@@ -35,13 +35,18 @@ A new database needs nothing of this. One that has run a release before 0.5.0, o
 1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send it too, and you can go back to that release. Each start warns that it is so.
 2. Once no process of the release before runs any more, `bento work` included, and you will not go back, unset `APP_ENCRYPTION`, and restart every instance. From now on, only encrypted values count.
 
-**Make sure of the first half of step 2.** A release before 0.5.0 looks for an email's text only where it is readable. A process of it that still runs, such as a worker with a deployment of its own, finds none in an email that was written with `on`, and sends it without its text. No start can see that process.
+**Make sure of the first half of step 2.** No start can see a process of a release before 0.5.0 that still runs, such as a worker with a deployment of its own. Beside instances with `on`, emails come late, or wait until you set `both` again:
+
+- That release leaves alone an email that was written with `on`, in whose row it would find no text: the row is on the channel `encrypted_email`, which it does not know. Where it took the job of that email, this release queues another after some 10 minutes.
+- The emails that it writes itself do not count while `on` is set, so only its own workers send them.
 
 The rest can be done too early without harm: while an email waits whose text is not encrypted, a start stops, names the column, and changes nothing. Such emails go by themselves, most within minutes, as they are sent. To see how many are left: `SELECT count(*) FROM notifications.notifications WHERE body <> '' AND (key_version IS NULL OR key_version = 0);` If a start stops for this on a database that has had `on` all along, something other than the server put the email there. Do not set `both`, which would send it: look at the row, and delete it.
 
+What [a module of your own](#3-encrypt-a-column-of-your-module) stored while `off` was set does not go by itself, and nothing in Bento writes it again yet: that comes next (#211). Until then, such a module gets to `on` once its own code has written each of those values anew, with `both`.
+
 A worker of the release before empties only the readable text of what it sends. What it left encrypted goes with the email, `MAIL_RETENTION_DAYS` later, or, once step 2 is done, with `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;`
 
-**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then wait until this says 0 before you deploy a release before 0.5.0, for the reason above: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
+**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then wait until this says 0 before you deploy a release before 0.5.0, which leaves such emails alone until this release is back: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
 
 ## 3. Encrypt a column of your module
 
@@ -80,7 +85,9 @@ The database can no longer check the value itself, so what a `CHECK` did there, 
 **The list and the repository**, in `modules/billing/infrastructure/src/postgres.rs`. The list names each encrypted column once, and the repository gets the module's keys beside its database:
 
 ```rust
-const NAME: EncryptedColumn = EncryptedColumn::new("billing.invoices", "name");
+/// What an invoice is called. Tied to its owner, who may read it.
+const NAME: EncryptedColumn =
+    EncryptedColumn::new("billing.invoices", "name").tied_to(&["owner_id"]);
 
 /// The columns that the module encrypts.
 pub const ENCRYPTED: &[EncryptedColumn] = &[NAME];
@@ -91,17 +98,21 @@ pub struct PgInvoiceRepository {
 }
 ```
 
+**Tie a value to what decides who sees it**, here the invoice's owner. Else whoever can write to the database makes themselves the owner of somebody else's invoice, and has the server show them its name. Tied, it opens only beside the `owner_id` that it was written with.
+
 To write a row, ask for the key first, then store each value sealed, and `key_version` with it:
 
 ```rust
 let key = self.keys.to_write().await?;
-let row = key.row(invoice.id().as_uuid());
+let owner = invoice.owner_id().as_uuid();
+let ties = [("owner_id", Some(owner.as_bytes().as_slice()))];
+let row = key.row(invoice.id().as_uuid()).tied_to(&ties);
 sqlx::query(
     "INSERT INTO billing.invoices (id, owner_id, name, key_version, created_at) \
      VALUES ($1, $2, $3, $4, $5)",
 )
 .bind(invoice.id().as_uuid())
-.bind(invoice.owner_id().as_uuid())
+.bind(owner)
 .bind(row.seal(&NAME, invoice.name().as_bytes())?)
 .bind(row.version())
 ```
@@ -117,7 +128,8 @@ let invoices: Result<_, _> = rows.into_iter().map(|row| row.into_invoice(&keys))
 ```rust
 impl InvoiceRow {
     fn into_invoice(self, keys: &Opener) -> Result<Invoice, AppError> {
-        let row = keys.row(self.id, self.key_version);
+        let ties = [("owner_id", Some(self.owner_id.as_bytes().as_slice()))];
+        let row = keys.row(self.id, self.key_version).tied_to(&ties);
         Ok(Invoice::restore(
             InvoiceId::from_uuid(self.id),
             OwnerId::from_uuid(self.owner_id),
@@ -173,7 +185,7 @@ What to watch for:
 
 - **A row has one version for all its columns.** An `UPDATE` that writes one encrypted column writes them all, and `key_version`.
 - **A value is tied to its row's `id`, and to its table and column.** Renaming one, giving a row another id, or copying it in SQL leaves a value that does not open.
-- **The row's other columns can still be changed** by whoever can write to the database. Where a value must not count beside another one's, as a link must not beside another address than its own, tie it to them: `EncryptedColumn::new(…).tied_to(&["recipient"])`, and `key.row(id).tied_to(&[("recipient", Some(address.as_bytes()))])` where a row is written and read. Code that changes one of them writes the encrypted value again.
+- **The row's other columns can still be changed** by whoever can write to the database. Tie a value to each one beside which it must not count when that has changed: who may read it, as above, or where it goes, as an email's body is tied to its address. Where such a column is null, its tie is `None`. Code that changes one of them writes the encrypted value again.
 - **Within a transaction**, read with `to_read_on(&mut tx, versions)`, which takes no second connection from the pool, and ask for `to_write()` before the transaction begins.
 - **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, and one whose key is missing once `data_keys` is restored.
 - **Only the table is encrypted.** Keep the value out of what else a module writes: logs, records of changes, the payloads of jobs, and [caches](cache-what-a-module-reads.md).

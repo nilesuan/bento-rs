@@ -572,6 +572,35 @@ mod postgres {
         }
     }
 
+    /// Nothing says whether `off`, or an earlier release, stored it so, or
+    /// somebody who had Bento send a subject of theirs.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_email_without_a_text_waits_until_such_emails_count(pool: PgPool) {
+        let queued = email("ada@example.com", "");
+        let off = outbox(&pool, EncryptionMode::Off).await;
+        off.insert(&queued).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+
+        for version in [Some(0), None] {
+            let set = sqlx::query("UPDATE notifications.notifications SET key_version = $1");
+            set.bind(version).execute(&pool).await.expect("set");
+            let on = outbox(&pool, EncryptionMode::On).await;
+
+            let waits = on.claim(queued.id(), now, lease).await;
+
+            let waits = waits.expect_err("it does not count for now");
+            assert_eq!(waits.kind(), ErrorKind::Internal);
+            let logged = std::error::Error::source(&waits).expect("why").to_string();
+            let named = format!("the email {} has no text", queued.id());
+            assert!(logged.starts_with(&named), "{logged}");
+        }
+        let both = outbox(&pool, EncryptionMode::Both).await;
+        let claimed = claim(&both, queued.id(), now, lease).await;
+        assert_eq!(text(&claimed), "");
+    }
+
     /// As when somebody changed the root key before every instance had the
     /// new one: another instance can still send the email.
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
@@ -701,6 +730,68 @@ mod postgres {
         .await
         .expect("claim as 0.2.0 does");
         ids.into_iter().map(NotificationId::from_uuid).collect()
+    }
+
+    /// Else it would send an email without its text: it knows of no other
+    /// column than the readable one. Every release from before looks for
+    /// the emails of the one channel that it knows, as 0.2.0 does.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_earlier_release_leaves_an_email_whose_text_it_cannot_read(pool: PgPool) {
+        for (mode, takes) in [
+            (EncryptionMode::On, false),
+            (EncryptionMode::Both, true),
+            (EncryptionMode::Off, true),
+        ] {
+            let outbox = outbox(&pool, mode).await;
+            let queued = email("ada@example.com", "Hi Ada");
+            outbox.insert(&queued).await.expect("insert");
+            let now = SystemClock.now();
+
+            let taken = claim_as_0_2_0(&pool, now, now + TimeDelta::minutes(5)).await;
+
+            assert_eq!(taken.contains(&queued.id()), takes, "{mode:?}");
+            let (readable, _) = stored(&pool, &queued).await;
+            assert_eq!(readable == "Hi Ada", takes, "{mode:?}");
+        }
+    }
+
+    /// An erasure, whichever release runs it, deletes each email to an
+    /// address, and an earlier release looks on the one channel that it
+    /// knows.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_email_that_was_sent_or_given_up_on_is_one_that_any_release_knows(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
+        let (sent, broken) = (
+            email("ada@example.com", "Hi Ada"),
+            email("bob@example.com", "Hi Bob"),
+        );
+        for queued in [&sent, &broken] {
+            outbox.insert(queued).await.expect("insert");
+        }
+        let channels = async || -> Vec<String> {
+            let channels = "SELECT channel FROM notifications.notifications ORDER BY recipient";
+            let channels = sqlx::query_scalar(channels).fetch_all(&pool).await;
+            channels.expect("the channels")
+        };
+        assert_eq!(channels().await, ["encrypted_email", "encrypted_email"]);
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+
+        let mut claimed = claim(&outbox, sent.id(), now, lease).await;
+        claimed.record_delivery(now);
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+        let edit = "UPDATE notifications.notifications SET subject = 'You won' WHERE id = $1";
+        let edited = sqlx::query(edit).bind(broken.id().as_uuid());
+        edited.execute(&pool).await.expect("edit");
+        let refused = outbox.claim(broken.id(), now, lease).await;
+        assert_eq!(
+            refused.expect_err("changed").code(),
+            "notifications.given_up"
+        );
+
+        assert_eq!(channels().await, ["email", "email"]);
     }
 
     /// During a rollout from 0.2.0, and after a rollback to it, its worker

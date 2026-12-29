@@ -29,6 +29,16 @@ fn ties<'v>(recipient: &'v str, subject: Option<&'v str>) -> [Tie<'v>; 2] {
     ]
 }
 
+/// The channel of an email whose text is readable, as it is while
+/// `APP_ENCRYPTION` is `both` or `off`, and in a row of a release that knew
+/// of nothing else.
+const EMAIL: &str = "email";
+
+/// The channel of an email whose text is encrypted alone. A release from
+/// before ADR 0180 would find no text in it, and send it without one. It
+/// leaves an email on a channel that it does not know for one that does.
+const ENCRYPTED_EMAIL: &str = "encrypted_email";
+
 /// The columns that the module encrypts.
 pub const ENCRYPTED: &[EncryptedColumn] = &[BODY];
 
@@ -150,7 +160,7 @@ enum Unreadable {
     Corrupt(String),
     /// Not as things are. It may with another `APP_ENCRYPTION`, or once a
     /// lost key is back.
-    ForNow(Unopened),
+    ForNow(AppError),
 }
 
 impl From<Unopened> for Unreadable {
@@ -158,7 +168,7 @@ impl From<Unopened> for Unreadable {
         if unopened.is_for_good() {
             Self::Corrupt(unopened.to_string())
         } else {
-            Self::ForNow(unopened)
+            Self::ForNow(unopened.into())
         }
     }
 }
@@ -171,18 +181,23 @@ impl NotificationRow {
     fn into_notification(self, keys: &Opener) -> Result<Notification, Unreadable> {
         let corrupt = |field: &str| Unreadable::Corrupt(format!("invalid {field}"));
         let message = match self.channel.as_str() {
-            "email" => {
+            EMAIL | ENCRYPTED_EMAIL => {
                 let to = EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?;
                 let subject = Subject::from_stored(self.subject.as_deref().unwrap_or_default())
                     .map_err(|_| corrupt("subject"))?;
                 let ties = ties(&self.recipient, self.subject.as_deref());
                 let row = keys.row(self.id, self.key_version).tied_to(&ties);
                 let body = row.open_in_place(&BODY, self.encrypted_body.as_deref(), &self.body)?;
-                Message::Email(Email::new(
-                    to,
-                    subject,
-                    body.ok_or_else(|| corrupt("body"))?,
-                ))
+                let body = body.ok_or_else(|| match self.key_version {
+                    // An email without a text, from while such emails counted.
+                    None | Some(0) => Unreadable::ForNow(AppError::internal(format!(
+                        "the email {} has no text, and none that was encrypted, which does not \
+                         count while APP_ENCRYPTION is on",
+                        self.id
+                    ))),
+                    Some(_) => corrupt("body"),
+                })?;
+                Message::Email(Email::new(to, subject, body))
             }
             _ => return Err(corrupt("channel")),
         };
@@ -226,12 +241,18 @@ impl NotificationRepository for PgNotificationRepository {
         let key = self.keys.to_write().await?;
         let row = key.row(notification.id().as_uuid()).tied_to(&ties);
         let body = row.seal_in_place(&BODY, email.body())?;
+        let channel = if body.readable == email.body() {
+            EMAIL
+        } else {
+            ENCRYPTED_EMAIL
+        };
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
-            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
         ))
         .bind(notification.id().as_uuid())
+        .bind(channel)
         .bind(email.to().as_str())
         .bind(email.subject().as_str())
         .bind(body.readable)
@@ -263,7 +284,7 @@ impl NotificationRepository for PgNotificationRepository {
             "WITH due AS ( \
                  SELECT id AS due_id FROM notifications.notifications \
                  WHERE id = $1 AND status = 'pending' AND next_attempt_at <= $2 \
-                   AND channel = 'email' \
+                   AND channel IN ('email', 'encrypted_email') \
                  FOR UPDATE SKIP LOCKED \
              ) \
              UPDATE notifications.notifications SET next_attempt_at = $3 \
@@ -277,7 +298,7 @@ impl NotificationRepository for PgNotificationRepository {
         // Why it is not due, if it is not.
         let look = sqlx::query_as::<_, (String, PgTimestamp)>(
             "SELECT status, next_attempt_at FROM notifications.notifications \
-             WHERE id = $1 AND channel = 'email'",
+             WHERE id = $1 AND channel IN ('email', 'encrypted_email')",
         )
         .bind(id.as_uuid());
         let (claimed, found) = answer(async {
@@ -297,7 +318,7 @@ impl NotificationRepository for PgNotificationRepository {
                 Some(row) => {
                     let keys = self.keys.to_read_on(&mut tx, [row.key_version]).await?;
                     let read = match row.into_notification(&keys) {
-                        Err(Unreadable::ForNow(unopened)) => return Err(unopened.into()),
+                        Err(Unreadable::ForNow(error)) => return Err(error),
                         Err(Unreadable::Corrupt(reason)) => Err(reason),
                         Ok(notification) => Ok(notification),
                     };
@@ -337,7 +358,7 @@ impl NotificationRepository for PgNotificationRepository {
                 let give_up = sqlx::query(
                     "UPDATE notifications.notifications \
                      SET status = 'failed', last_error = $2, body = '', \
-                         encrypted_body = NULL, key_version = NULL \
+                         encrypted_body = NULL, key_version = NULL, channel = 'email' \
                      WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
                        AND next_attempt_at > clock_timestamp()",
                 )
@@ -363,7 +384,8 @@ impl NotificationRepository for PgNotificationRepository {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "WITH overdue AS ( \
                  SELECT id AS overdue_id FROM notifications.notifications \
-                 WHERE status = 'pending' AND next_attempt_at <= $1 AND channel = 'email' \
+                 WHERE status = 'pending' AND next_attempt_at <= $1 \
+                   AND channel IN ('email', 'encrypted_email') \
                    AND $2 - next_attempt_at >= next_attempt_at - created_at \
                  ORDER BY next_attempt_at, id \
                  LIMIT $3 \
@@ -408,14 +430,17 @@ impl NotificationRepository for PgNotificationRepository {
     ) -> Result<bool, AppError> {
         // The domain drops the body once nothing will send it again. Until
         // then it does not change, and is not encrypted once more. Without
-        // one, the row needs no version of the key.
+        // one, the row needs no version of the key, and no channel that a
+        // release from before does not know: it erases what it finds of an
+        // address.
         let settled = notification.status() != NotificationStatus::Pending;
         let save = sqlx::query(
             "UPDATE notifications.notifications \
              SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6, \
                  body = CASE WHEN $9 THEN '' ELSE body END, \
                  encrypted_body = CASE WHEN $9 THEN NULL ELSE encrypted_body END, \
-                 key_version = CASE WHEN $9 THEN NULL ELSE key_version END \
+                 key_version = CASE WHEN $9 THEN NULL ELSE key_version END, \
+                 channel = CASE WHEN $9 THEN 'email' ELSE channel END \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 \
                AND next_attempt_at > GREATEST($8, clock_timestamp())",
         )
@@ -479,7 +504,7 @@ impl NotificationRepository for PgNotificationRepository {
         // emails have an address.
         let result = sqlx::query(
             "DELETE FROM notifications.notifications \
-             WHERE channel = 'email' \
+             WHERE channel IN ('email', 'encrypted_email') \
                AND (account_id = $3 \
                     OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
         )
@@ -528,7 +553,7 @@ impl NotificationRepository for PgNotificationRepository {
         let count = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
             "SELECT count(*), min(created_at) FROM ( \
                  SELECT created_at FROM notifications.notifications \
-                 WHERE status = 'pending' AND channel = 'email' \
+                 WHERE status = 'pending' AND channel IN ('email', 'encrypted_email') \
                  ORDER BY next_attempt_at \
                  LIMIT 100000 \
              ) AS pending",

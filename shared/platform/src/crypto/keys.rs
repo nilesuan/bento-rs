@@ -369,8 +369,9 @@ impl ModuleKeys {
     }
 
     /// What opens the values of rows that were read, whose `key_version` is
-    /// one of `versions`. Fails when the settings lack the root key that one
-    /// of them is locked with, which says nothing of the values.
+    /// one of `versions`. While only encrypted values count, it fails when
+    /// the settings lack the root key that one of them is locked with, which
+    /// says nothing of the values.
     pub async fn to_read(
         &self,
         versions: impl IntoIterator<Item: Into<Option<i32>>>,
@@ -411,10 +412,13 @@ impl ModuleKeys {
                 at_hand = self.read_since(Instant::now(), on).await?;
             }
             // Then the value may well be right, and an instance with the
-            // right settings opens it.
-            for version in needed {
-                if let Some(Version::Locked { .. }) = at_hand.found.get(&version) {
-                    return Err(self.locked(version).into());
+            // right settings opens it. In the other modes, the row may hold
+            // the value readable too, which needs no key.
+            if self.0.encryption.mode() == EncryptionMode::On {
+                for version in needed {
+                    if let Some(Version::Locked { .. }) = at_hand.found.get(&version) {
+                        return Err(self.locked(version).into());
+                    }
                 }
             }
         }
@@ -755,9 +759,10 @@ impl<'o> RowOpener<'o> {
                 return Err(self.unopened(column, Why::RetiredVersion(version)));
             }
             Some(Version::Open(_, key)) => key,
-            Some(Version::Locked { .. }) | None => {
-                return Err(self.unopened(column, Why::NoSuchVersion(version)));
+            Some(Version::Locked { .. }) => {
+                return Err(self.unopened(column, Why::LockedVersion(version)));
             }
+            None => return Err(self.unopened(column, Why::NoSuchVersion(version))),
         };
         let place = place(column, self.id, self.ties)
             .map_err(|tie| self.unopened(column, Why::NotTied(tie)))?;
@@ -1019,6 +1024,7 @@ mod tests {
         for why in [
             Why::Readable,
             Why::NoSuchVersion(1),
+            Why::LockedVersion(1),
             Why::NotTied("owner_id"),
         ] {
             assert!(!unopened(why.clone()).is_for_good(), "{why:?}");
@@ -1269,6 +1275,28 @@ mod tests {
                 readable,
                 expected.map(|(note, version)| (note.to_owned(), version))
             );
+        }
+
+        /// As while the root key and `both` are rolled out: a worker that is
+        /// deployed last has neither yet, and reads what the others write.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn an_instance_without_a_root_key_reads_what_is_readable_too(pool: PgPool) {
+            migrate(&pool).await;
+            let no_key = encryption(EncryptionMode::Off, None, &[]);
+            let late = start(&pool, &no_key)
+                .await
+                .expect("nothing needs a key yet");
+            let on = Encryption::for_tests();
+            let both = start(&pool, &on.clone().with_mode(EncryptionMode::Both)).await;
+            let on = start(&pool, &on).await.expect("it starts");
+            let readable = save(&pool, &both.expect("it starts"), "kept").await;
+            let encrypted = save(&pool, &on, "hidden").await;
+
+            let found = note(&pool, &late, readable).await;
+            assert_eq!(found, Ok(Some("kept".to_owned())));
+            let found = note(&pool, &late, encrypted).await;
+            assert_eq!(why(found), Some(Why::LockedVersion(1)));
         }
 
         #[sqlx::test]

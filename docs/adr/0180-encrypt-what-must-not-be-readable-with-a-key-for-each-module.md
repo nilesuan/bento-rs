@@ -42,7 +42,7 @@ Not taken:
 
 - without a root key, or with one of less than 32 bytes, or that has a comma in it, since it could not be listed in `APP_ENCRYPTION_PREVIOUS_KEYS` later;
 - with a root key that does not open a version that is in use;
-- with `on`, while a column on a list holds a value that is not encrypted. So a start that goes from `both` to `on` too early says so, and loses nothing. It cannot see a process of a release without encryption that still runs, which would send what `on` writes without its text: the guide has the operator make sure that none does;
+- with `on`, while a column on a list holds a value that is not encrypted. So a start that goes from `both` to `on` too early says so, and loses nothing. It cannot see a process of a release without encryption that still runs: the guide has the operator make sure that none does;
 - while rows need a version that `data_keys` does not hold. Going on would hide that a key is lost, and a new version could take its number.
 
 The settings alone show most of this, so a command that lacks the root key stops before it migrates. The release before may still serve from that database.
@@ -51,11 +51,13 @@ The settings alone show most of this, so a command that lacks the root key stops
 
 **A value that does not open is an error, never an empty value.** The log says where the value was, and holds nothing of it. An email whose body, address or subject was changed is given up on, and its body is deleted. One that only does not count as things are is left as it is, and tried again: a readable one, which counts with `both`; and one whose version is missing, or locked with a root key that this instance lacks, as after a mistake in a change of the settings.
 
+**An email whose text is encrypted alone is on a channel of its own**, `encrypted_email`. A release without encryption would find no text in its row, and send it without one, as it did in a trial where an upgrade went straight to `on`. But each release sends only what is on the channel `email`, and leaves the others to one that knows them. So the worst that such an upgrade does, or a rollback, is that an email waits. Once it is sent or given up on, the row is back on `email`, where the earlier release looks for what it has to erase.
+
 ## Consequences
 
 - Someone who gets the database, or a backup of it, reads no waiting email's body. They still read its recipient and its subject. Whoever has the settings too, or the running server, reads it all.
 - Someone who can change the database cannot have Bento send a text of theirs, nor one email's text to another address. They can still delete emails, or make themselves an admin (#462).
-- **Breaking: every deployment needs a root key**, or `APP_ENCRYPTION=off`. One that upgrades goes through `both`: the [guide](../guides/encrypt-sensitive-data.md) has the steps. To go back to 0.4.0, `both` has to be set first, for as long as emails may wait: 0.4.0 finds no body in one that was written with `on`, and sends it empty.
+- **Breaking: every deployment needs a root key**, or `APP_ENCRYPTION=off`. One that upgrades goes through `both`: the [guide](../guides/encrypt-sensitive-data.md) has the steps. To go back to 0.4.0, `both` has to be set first, for as long as emails may wait: 0.4.0 does not send one that was written with `on`.
 - **Whoever loses the root key loses what is encrypted**, for good. Today that is the emails that wait. A copy of it belongs apart from the backups of the database.
 - Each value takes 40 bytes more. Nothing can search or sort by it.
 - An encrypted column needs a table with an `id UUID PRIMARY KEY` and a `key_version`, which has an index, so that a start finds what it looks for without reading the table. One that takes a readable column's place needs an index of the rows whose readable column holds something, too. Its module needs a `data_keys`. `platform::testing::encrypted_columns_are_there` checks all this in the module's Postgres tests.

@@ -173,7 +173,9 @@ pub enum RootKeyError {
         "missing required environment variable APP_ENCRYPTION_KEY: it locks the keys that \
          encrypt sensitive values in the database, and every command but `migrate`, \
          `migrations` and `routes` needs it. Make one with `openssl rand -base64 48`, and keep a \
-         copy of it, apart from the database's backups: without it, what it protects is lost"
+         copy of it, apart from the database's backups: without it, what it protects is lost. \
+         If this database was used by a release before 0.5.0, set APP_ENCRYPTION=both with it, \
+         until no process of that release runs any more"
     )]
     Missing,
     #[error(
@@ -209,11 +211,13 @@ pub struct Unopened {
 impl Unopened {
     /// Whether the value is gone for good: it was changed or moved, or put
     /// back after its key was retired. Otherwise it may count again, once
-    /// `APP_ENCRYPTION` is `both`, or its key is back in `data_keys`: keep
-    /// it.
+    /// `APP_ENCRYPTION` is `both`, or its key is back in `data_keys`, or the
+    /// root key in the settings: keep it.
     pub fn is_for_good(&self) -> bool {
         match self.why {
-            Why::Readable | Why::NoSuchVersion(_) | Why::NotTied(_) => false,
+            Why::Readable | Why::NoSuchVersion(_) | Why::LockedVersion(_) | Why::NotTied(_) => {
+                false
+            }
             Why::RetiredVersion(_) | Why::Changed(_) | Why::NoText => true,
         }
     }
@@ -232,6 +236,8 @@ enum Why {
     Readable,
     #[error("needs version {0} of the module's key, which is not in its data_keys")]
     NoSuchVersion(i32),
+    #[error("needs version {0} of the module's key, which no root key in the settings opens")]
+    LockedVersion(i32),
     #[error("needs version {0} of the module's key, which was retired")]
     RetiredVersion(i32),
     #[error(

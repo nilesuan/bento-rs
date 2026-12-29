@@ -106,7 +106,9 @@ impl Command {
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
     /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
-    /// which a script may run while a deployment migrates.
+    /// which a script may run while a deployment migrates. Those two need
+    /// the tables of the modules' keys all the same: until `migrate` has
+    /// made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
