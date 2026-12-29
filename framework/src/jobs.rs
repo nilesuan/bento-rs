@@ -35,7 +35,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field::Empty};
 use uuid::Uuid;
 
-use crate::Heartbeat;
+use crate::{Heartbeat, switches::MODULE_OFF};
 
 /// How often an idle worker looks for due jobs.
 pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -476,10 +476,16 @@ impl Worker {
     /// Ends the try of `claim`'s job, which `started` then and ended with
     /// `result`, and records how it ended in the job's span and metrics.
     async fn end(self, claim: Claim, result: Result<(), AppError>, started: Instant) {
+        // Another process may have the job's module on.
+        let left = matches!(&result, Err(err) if err.code() == MODULE_OFF);
         // A job put off did not fail: it has yet to be tried.
-        let put_off = matches!(&result, Err(err) if err.retry_after().is_some());
+        let put_off = left || matches!(&result, Err(err) if err.retry_after().is_some());
         let failure = result.as_ref().err().map(AppError::code);
-        match self.finish.execute(&claim, result).await {
+        let ended = match &result {
+            Err(why) if left => self.finish.leave(&claim, why).await,
+            _ => self.finish.execute(&claim, result).await,
+        };
+        match ended {
             Ok(outcome) => {
                 let span = Span::current();
                 span.record("job.outcome", outcome.as_str());

@@ -152,6 +152,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [commands.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | DEBUG | `the job cannot run yet; it is put off` | `reason`, `retry_at` | [finish_job.rs] |
+| INFO | `this worker cannot run the job, and leaves it for one that can. …`, the first time that a worker leaves a job which waits for a feature of a module that is off in its process, and may be on in another | `reason`, `due_at` | [finish_job.rs] |
+| INFO | `no worker that can run the job took it within a day: it is dropped`, of such a job | `reason` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | WARN | `the job's lease ran out before it died; another worker holds it` | none | [finish_job.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
@@ -219,8 +221,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts requests was not checked: …`, once as `serve` starts, once a limit on requests is on, unless an identity provider keeps the accounts | `cache` (its variable), `error` | [rate_limits.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | WARN | `nothing can tell whether the feature is on, so work for it is queued, …`, as a use case queues work for a feature whose rollout cannot be read | `feature`, `error` | [kernel's features.rs] |
-| INFO | `the feature is off by the turn of this work, which is dropped`, as a job finds that the feature it was queued for is off | `feature`, `queued_at` | [kernel's features.rs] |
-| INFO | `the feature's module is off, and no process that has it on took this work in a day: it is dropped`, of a job that was queued for a feature of a module that is now off | `feature`, `queued_at` | [switches.rs] |
+| INFO | `the feature is off by the turn of this work, which is dropped`, as a job finds that the feature it was queued for is off | `feature` | [kernel's features.rs] |
 | WARN | `a feature that no module declares is off; …`, each time a use case or a job asks for it | `feature` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
@@ -428,7 +429,6 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [delete_content.rs]: ../../modules/files/application/src/delete_content.rs
 [sweep_unused_content.rs]: ../../modules/files/application/src/sweep_unused_content.rs
 [features.rs]: ../../framework/src/features.rs
-[switches.rs]: ../../framework/src/switches.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [kernel's features.rs]: ../../shared/kernel/src/features.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs

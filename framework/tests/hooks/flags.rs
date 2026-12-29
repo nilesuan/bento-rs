@@ -17,8 +17,8 @@ use axum::{
 };
 use framework::{Host, Manifest, Module, NoFields, Off, Parts, Worker};
 use kernel::{
-    Actor, AppError, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob, TimeDelta,
-    testing::TracedErrors,
+    Actor, AppError, Clock as _, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob,
+    SystemClock, TimeDelta, testing::TracedErrors,
 };
 use serde_json::json;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -84,9 +84,8 @@ async fn come_in(State(bell): State<Arc<Bell>>) -> ApiResult<StatusCode> {
 
 #[async_trait]
 impl JobHandler for Bell {
-    async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        let system = Actor::system();
-        if !self.features.still_on(&system, RINGING, job).await? {
+    async fn handle(&self, _: &Job) -> Result<(), AppError> {
+        if !self.features.still_on(&Actor::system(), RINGING).await? {
             return Ok(());
         }
         self.rung.fetch_add(1, Ordering::SeqCst);
@@ -167,26 +166,33 @@ async fn work_behind_a_feature_is_queued_while_it_is_on_and_dropped_once_it_is_o
 }
 
 /// As while servers restart one after another, to turn the module on again.
+/// One job waited two days for its time, and the other was just queued.
 #[tokio::test]
 async fn a_worker_that_has_the_module_off_leaves_its_work_to_one_that_has_it_on() {
     let door = Door::default();
     let rung = door.rung.clone();
+    let rung = || rung.load(Ordering::SeqCst);
     let program = a_program().module(door).build();
     let restarted = start(&program).await;
     let not_yet = start_without(&program, "door", Off::RanBefore).await;
     let admin = restarted.admin().await;
     turn(&restarted, &admin, true).await;
+    let wait = TimeDelta::days(2);
+    let later = NewJob::new(RING, &()).unwrap().at(SystemClock.now() + wait);
+    restarted.enqueue(later).await;
     restarted.run_jobs().await;
+    restarted.advance(wait);
     someone_comes_in(&restarted).await;
 
     // Both take jobs from one queue, and the wrong one is first.
     let handlers = not_yet.modules.job_handlers.clone();
-    let first = Worker::new(&restarted.modules.jobs, handlers, NonZeroU32::MIN);
+    let two = NonZeroU32::new(2).unwrap();
+    let first = Worker::new(&restarted.modules.jobs, handlers, two);
     restarted.modules.queue.settled().await;
-    assert_eq!(first.run_due().await, [RING]);
-    assert_eq!(rung.load(Ordering::SeqCst), 0);
+    assert_eq!(first.run_due().await, [RING, RING]);
+    assert_eq!(rung(), 0);
     restarted.advance(TimeDelta::seconds(15));
     restarted.run_jobs().await;
 
-    assert_eq!(rung.load(Ordering::SeqCst), 1);
+    assert_eq!(rung(), 2);
 }

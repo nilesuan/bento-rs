@@ -160,7 +160,7 @@ if self.features.may_be_on(&Actor::system(), SLACK).await {
 The handler asks before it does anything:
 
 ```rust
-if !self.features.still_on(&Actor::system(), SLACK, job).await? {
+if !self.features.still_on(&Actor::system(), SLACK).await? {
     return Ok(());
 }
 ```
@@ -168,7 +168,7 @@ if !self.features.still_on(&Actor::system(), SLACK, job).await? {
 So an alert that waits when an admin turns Slack off is dropped, with a line in the log, and turning Slack on again does not send it hours late. While the rollout cannot be read, the job is queued, and then tried again, as [the table](../architecture.md#work-that-waits-in-a-queue) says ([ADR 0171](../adr/0171-keep-the-flag-of-an-optional-part.md)). A whole module that does this is in `framework/tests/hooks/flags.rs`, with a test that turns its feature off in between.
 
 - **Ask for the same caller both times.** That is the system only for a feature that is all or nothing: a rollout to some users never includes it. For any other, it is the person whom the work is for: put their id in the payload, and have the handler ask for `Actor::user(id)`.
-- **Return the error, whatever it is**, as `?` does. Where a worker has the feature's whole module [off](../architecture.md#work-that-waits-in-a-queue), and another may have it on, the error puts the job off.
+- **Return an error of `still_on` as it is**, as `?` does. Where a worker has the feature's whole module [off](../architecture.md#work-that-waits-in-a-queue), and another may have it on, that error leaves the job to the other.
 - **Leave nothing half done.** If the module has noted that the alert is to be sent, the handler notes that it was not, before it returns.
 - **Ask again at each step of long work**, as the sweep of files does at each page: a feature stops only what asks.
 

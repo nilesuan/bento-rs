@@ -304,6 +304,9 @@ pub trait JobHandler: Send + Sync {
     ///   second to a day from now, and the try does not count: as when what
     ///   the job calls asks its callers to wait. Nothing else limits how
     ///   often a job is put off, so the handler decides when to give up;
+    /// - the one that [`FeatureFlags::still_on`](crate::FeatureFlags::still_on)
+    ///   fails with where the feature's module is off in this process leaves
+    ///   the job to a worker of another, and the try does not count;
     /// - any other kind, such as `NotFound` or `Validation`, says that the
     ///   job can never succeed, and it is kept as a dead job at once.
     async fn handle(&self, job: &Job) -> Result<(), AppError>;

@@ -74,13 +74,14 @@ pub trait JobQueue: Send + Sync {
 
     /// Gives the job back untried, due again at `run_at`: the claim does not
     /// count as a try, and the job keeps the error of its last try. A worker
-    /// that does not know its kind, such as an older release's during a
-    /// rollout, leaves it so for one that does, and says in `since` when one
-    /// first passed it over, which the next claim reads back. One whose
-    /// handler cannot run it yet puts it off so, without a `since`: it knows
-    /// the kind, so the job forgets, as after a `retry`, when it was passed
-    /// over. As with `retry`, a worker whose lease has run out changes
-    /// nothing, or at most has the job run once more.
+    /// that cannot run it in its process leaves it so for one that can, and
+    /// says in `since` when one first passed it over, which the next claim
+    /// reads back: one that does not know its kind, such as an older
+    /// release's during a rollout, or one with the module off whose feature
+    /// the job waits for. One whose handler cannot run it yet puts it off so,
+    /// without a `since`: the job then forgets, as after a `retry`, when it
+    /// was passed over. As with `retry`, a worker whose lease has run out
+    /// changes nothing, or at most has the job run once more.
     async fn pass_over(
         &self,
         job: &ClaimedJob,

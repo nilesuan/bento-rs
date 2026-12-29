@@ -1,8 +1,8 @@
 use std::{error::Error as _, sync::Arc};
 
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UniqueKeys, clip_error, put_off_delay,
-    retry_delay,
+    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UNKNOWN_KIND_PATIENCE, UniqueKeys,
+    clip_error, pass_over_delay, put_off_delay, retry_delay,
 };
 use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
@@ -132,6 +132,44 @@ impl FinishJob {
             "the job died; an admin can retry it"
         );
         Ok(Outcome::Dead)
+    }
+
+    /// Leaves `claim`'s job, which this process cannot run because of `why`,
+    /// for a worker of one that can, untried, as
+    /// [`ClaimJobs`](crate::ClaimJobs) leaves one whose kind it does not
+    /// know. Once workers have left it for [`UNKNOWN_KIND_PATIENCE`], drops
+    /// it instead: nothing is left to run it for.
+    pub async fn leave(&self, claim: &Claim, why: &AppError) -> Result<Outcome, AppError> {
+        let now = self.clock.now();
+        let reason = describe(why);
+        let first = claim.job.job().passed_over_at();
+        let since = first.unwrap_or(now);
+        if now - since >= UNKNOWN_KIND_PATIENCE {
+            tracing::info!(
+                reason = %reason,
+                "no worker that can run the job took it within a day: it is dropped"
+            );
+            return self.execute(claim, Ok(())).await;
+        }
+        // Its unique key, if it has one, outlasts the wait: the claim keeps
+        // it for longer.
+        let at = now + pass_over_delay(now - since);
+        self.queue.pass_over(&claim.job, at, Some(since)).await?;
+        if first.is_none() {
+            tracing::info!(
+                reason = %reason,
+                due_at = %at,
+                "this worker cannot run the job, and leaves it for one that can. It is dropped \
+                 if none takes it within a day"
+            );
+        } else {
+            tracing::debug!(
+                reason = %reason,
+                due_at = %at,
+                "left the job for a worker that can run it, again"
+            );
+        }
+        Ok(Outcome::PutOff { at })
     }
 }
 
@@ -449,6 +487,57 @@ mod tests {
         let claims = newer.claim_jobs.execute(10).await.unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].job().attempt(), 1, "still untried");
+    }
+
+    /// Leaves the one job that is due after `seconds`, as a worker does whose
+    /// process has the job's module off.
+    async fn leave(jobs: &Jobs, seconds: i64) -> Outcome {
+        let off = AppError::conflict("feature.module_off", "the module is off here");
+        let jobs = jobs.at(at(seconds));
+        let claims = jobs.claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        jobs.finish_job.leave(&claims[0], &off).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_job_left_for_another_worker_is_due_again_soon_and_counts_no_try() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+
+        assert_eq!(leave(&jobs, 0).await, Outcome::PutOff { at: at(15) });
+
+        let early = jobs.at(at(14)).claim_jobs.execute(10).await.unwrap();
+        assert!(early.is_empty());
+        let other = jobs.at(at(15)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(other[0].job().attempt(), 1, "still untried");
+    }
+
+    /// The day starts when a worker first leaves it, however long ago the job
+    /// was queued: this one waited three days for its time.
+    #[tokio::test]
+    async fn a_job_that_every_worker_leaves_for_a_day_is_dropped() {
+        const DAY: i64 = 24 * 60 * 60;
+        let due = 3 * DAY;
+        let jobs = Jobs::new();
+        let job = NewJob::new(DELETE_CONTENT, &"files/1").unwrap().at(at(due));
+        jobs.at(at(0)).enqueue_job.execute(job, None).await.unwrap();
+
+        assert_eq!(
+            leave(&jobs, due).await,
+            Outcome::PutOff { at: at(due + 15) }
+        );
+        let last = due + DAY + 299;
+        let left = leave(&jobs, due + DAY - 1).await;
+        assert_eq!(left, Outcome::PutOff { at: at(last) });
+        assert_eq!(leave(&jobs, last).await, Outcome::Done);
+
+        let later = jobs
+            .at(at(last + DAY))
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert!(later.is_empty() && jobs.dead_jobs().await.is_empty());
     }
 
     #[tokio::test]
