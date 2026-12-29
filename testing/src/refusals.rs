@@ -392,8 +392,11 @@ fn field(operation: &'static str) -> &'static str {
 
 /// The `id` of what a request made, for [`World::new`].
 pub fn id(made: TestResponse) -> String {
+    // The body may hold a secret, such as a new service account's, so a
+    // failure does not print it.
     let id = made.body["id"].as_str();
-    id.unwrap_or_else(|| panic!("no id in {made:?}")).to_owned()
+    id.unwrap_or_else(|| panic!("no id in a {} answer", made.status))
+        .to_owned()
 }
 
 /// What the requests of a [`Table`] find: an app where someone has one of
@@ -565,13 +568,12 @@ impl Callers {
         let body = body.unwrap_or_default().replace("<caller>", &user.email);
         let body = Body::from(self.fill(&body));
         let response = self.app().send_raw(method, path, body, &headers).await;
-        // A file's content is not JSON: `null` stands for it.
-        let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
-        let answer = if response.status.is_success() {
+        let TestResponse { status, body, .. } = response.json_or_null();
+        let answer = if status.is_success() {
             DONE.to_owned()
         } else {
             let code = body["code"].as_str().unwrap_or_default();
-            format!("{} {code}", response.status.as_u16())
+            format!("{} {code}", status.as_u16())
         };
         (answer, body)
     }

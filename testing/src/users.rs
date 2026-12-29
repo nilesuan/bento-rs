@@ -53,7 +53,7 @@ impl TestUser {
         let field = |name: &str| {
             session[name]
                 .as_str()
-                .unwrap_or_else(|| panic!("no {name} in {session}"))
+                .unwrap_or_else(|| panic!("no {name} in the session"))
                 .to_owned()
         };
         Self {
@@ -93,10 +93,11 @@ impl TestApp {
         TestUser::from_session(email, &response.body)
     }
 
-    pub async fn sign_in(&self, email: &str, password: &str) -> TestResponse {
+    /// Signs in over REST with the password `typed`, right or wrong.
+    pub async fn sign_in(&self, email: &str, typed: &str) -> TestResponse {
         self.post(
             "/api/v1/auth/sign-in",
-            json!({ "email": email, "password": password }),
+            json!({ "email": email, "password": typed }),
         )
         .await
     }

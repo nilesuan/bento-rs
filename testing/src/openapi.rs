@@ -4,9 +4,14 @@
 
 use std::{collections::BTreeSet, path::Path};
 
-use axum::http::{Method, StatusCode};
+use axum::{
+    body::Body,
+    http::{Method, StatusCode},
+};
 use framework::{Program, openapi, openapi_json};
 use serde_json::{Value, json};
+use url::form_urlencoded;
+use uuid::Uuid;
 
 use crate::{TestApp, app::modules, snapshots};
 
@@ -54,7 +59,7 @@ pub fn resolve<'a>(document: &'a Value, value: &'a Value) -> &'a Value {
                 document,
                 document
                     .pointer(pointer)
-                    .unwrap_or_else(|| panic!("{reference} is in the document")),
+                    .unwrap_or_else(|| panic!("{reference} is not in the document")),
             )
         }
         None => value,
@@ -164,17 +169,18 @@ pub fn check_security(document: &Value) {
     }
 }
 
-/// Every operation is a route of `app`: sent with its method, and its path
-/// with each parameter filled in, it never meets the router's fallbacks.
+/// Every operation is a route of `app`: sent with its method, and each
+/// parameter that it requires, it never meets the router's fallbacks.
 pub async fn check_routes(app: &TestApp, document: &Value) {
     let operations = operations(document);
     assert!(!operations.is_empty());
 
-    for (path, method, _) in operations {
-        let uri = fill(&path);
+    for (path, method, operation) in operations {
+        let uri = uri(document, &path, &operation, &[]);
         let method = Method::from_bytes(method.to_uppercase().as_bytes()).expect("a method");
-        let response = app.send(method.clone(), &uri, None, None).await;
+        let answer = app.send_raw(method.clone(), &uri, Body::empty(), &[]).await;
 
+        let response = answer.json_or_null();
         let code = response.body["code"].as_str().unwrap_or_default();
         assert!(
             !(response.status == StatusCode::NOT_FOUND && code == "request.unknown_route"),
@@ -190,19 +196,99 @@ pub async fn check_routes(app: &TestApp, document: &Value) {
     }
 }
 
-/// A path with each parameter filled in: a UUID, which every parameter
-/// takes, as a name or an id.
-fn fill(path: &str) -> String {
-    let mut filled = String::new();
+/// Where a request to `operation` goes: its `path`, with a value for each
+/// parameter, and in the query those that it requires, and `query`.
+fn uri(document: &Value, path: &str, operation: &Value, query: &[(&str, &str)]) -> String {
+    let parameters: Vec<&Value> = operation["parameters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|parameter| resolve(document, parameter))
+        .collect();
+    let mut uri = String::new();
     let mut rest = path;
     while let Some(start) = rest.find('{') {
         let end = rest[start..].find('}').expect("a closed parameter") + start;
-        filled.push_str(&rest[..start]);
-        filled.push_str("00000000-0000-0000-0000-000000000000");
+        let name = &rest[start + 1..end];
+        let described = parameters
+            .iter()
+            .find(|parameter| parameter["in"] == "path" && parameter["name"] == name);
+        let value = value_for(document, described.unwrap_or(&&Value::Null));
+        uri.push_str(&rest[..start]);
+        uri.push_str(&encoded(&value));
         rest = &rest[end + 1..];
     }
-    filled.push_str(rest);
-    filled
+    uri.push_str(rest);
+
+    let required = parameters
+        .iter()
+        .filter(|parameter| parameter["in"] == "query" && parameter["required"] == true)
+        .map(|parameter| {
+            let name = parameter["name"].as_str().expect("a parameter's name");
+            (name, value_for(document, parameter))
+        });
+    let given = query.iter().map(|&(name, value)| (name, value.to_owned()));
+    let query: Vec<String> = required
+        .chain(given)
+        .map(|(name, value)| format!("{}={}", encoded(name), encoded(&value)))
+        .collect();
+    if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(&query.join("&"));
+    }
+    uri
+}
+
+/// A value that `parameter` takes: its example, if the document gives one, or
+/// else one that its schema allows.
+fn value_for(document: &Value, parameter: &Value) -> String {
+    let schema = resolve(document, &parameter["schema"]);
+    let given = [
+        &parameter["example"],
+        &schema["example"],
+        &schema["examples"][0],
+        &schema["const"],
+        &schema["enum"][0],
+        &schema["default"],
+    ];
+    if let Some(value) = given.into_iter().find(|value| !value.is_null()) {
+        return value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+    }
+
+    // In OpenAPI 3.1 a schema may have several types, such as one with `null`.
+    let is = |kind: &str| {
+        let kinds = &schema["type"];
+        *kinds == kind
+            || kinds
+                .as_array()
+                .is_some_and(|kinds| kinds.contains(&json!(kind)))
+    };
+    if is("integer") || is("number") {
+        let least = schema["minimum"].as_number();
+        return least.map_or_else(|| "1".to_owned(), ToString::to_string);
+    }
+    if is("boolean") {
+        return "true".to_owned();
+    }
+    match schema["format"].as_str() {
+        Some("date") => "2026-01-31".to_owned(),
+        Some("date-time") => "2026-01-31T12:00:00Z".to_owned(),
+        // A UUID, which any other text takes too, as an id or a name.
+        _ => {
+            let most = schema["maxLength"].as_u64().unwrap_or(u64::MAX);
+            let most = usize::try_from(most).unwrap_or(usize::MAX);
+            Uuid::nil().to_string().chars().take(most).collect()
+        }
+    }
+}
+
+/// `text`, as a path or a query holds it.
+fn encoded(text: &str) -> String {
+    let encoded: String = form_urlencoded::byte_serialize(text.as_bytes()).collect();
+    // A space, which a path takes only so.
+    encoded.replace('+', "%20")
 }
 
 /// Every list's `limit` is a number from 1 to 100, and `app` refuses one
@@ -224,15 +310,15 @@ pub async fn check_limits(app: &TestApp, document: &Value) -> Vec<String> {
             assert_eq!(schema["maximum"], 100, "{method} {path}");
             assert_eq!(schema["default"], 20, "{method} {path}");
 
-            let response = app.get_as(&ada, &format!("{}?limit=0", fill(&path))).await;
-            assert_eq!(
-                response.status,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{method} {path}: {response:?}"
-            );
-            assert_eq!(
-                response.body["code"], "page.invalid_limit",
-                "{method} {path}"
+            let uri = uri(document, &path, &operation, &[("limit", "0")]);
+            let response = app.download_as(&ada, &uri).await.json_or_null();
+            assert!(
+                response.status == StatusCode::UNPROCESSABLE_ENTITY
+                    && response.body["code"] == "page.invalid_limit",
+                "{method} {uri} was answered {} {}, not 422 page.invalid_limit. If it refused \
+                 another parameter, give that one an `example` that it takes.",
+                response.status.as_u16(),
+                response.body,
             );
         }
     }

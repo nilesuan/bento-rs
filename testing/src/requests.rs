@@ -32,16 +32,27 @@ pub struct RawResponse {
 impl RawResponse {
     /// The response with its body parsed as JSON.
     pub fn json(self) -> TestResponse {
-        let content_type = self
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
         let body = if self.body.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&self.body).expect("JSON body")
         };
+        self.with_body(body)
+    }
+
+    /// The same, for a check that knows nothing of the route: `Value::Null`
+    /// stands for a body that is not JSON, such as a file's content.
+    pub(crate) fn json_or_null(self) -> TestResponse {
+        let body = serde_json::from_slice(&self.body).unwrap_or_default();
+        self.with_body(body)
+    }
+
+    fn with_body(self, body: Value) -> TestResponse {
+        let content_type = self
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         TestResponse {
             status: self.status,
             content_type,

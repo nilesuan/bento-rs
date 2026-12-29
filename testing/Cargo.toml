@@ -30,6 +30,7 @@ http-body-util.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tower.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 # A module such as a project's own, for the tests to check.
@@ -37,6 +38,7 @@ uuid.workspace = true
 web.workspace = true
 anyhow.workspace = true
 async-graphql.workspace = true
+serde.workspace = true
 tempfile.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
