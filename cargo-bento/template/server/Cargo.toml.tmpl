@@ -1,0 +1,35 @@
+[package]
+name = "server"
+description = "The {{name}} program: what it is called, and the modules that it adds to Bento's own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The one binary. The package stays `server`, whatever the binary is called,
+# so `cargo run -p server` always works.
+[[bin]]
+name = "{{name}}"
+path = "src/main.rs"
+
+[dependencies]
+kernel.workspace = true
+framework.workspace = true
+# example:start
+orders-api.workspace = true
+orders-application.workspace = true
+orders-domain.workspace = true
+orders-infrastructure.workspace = true
+# example:end
+anyhow.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+testing.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

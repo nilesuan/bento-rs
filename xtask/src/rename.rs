@@ -299,8 +299,17 @@ pub(crate) fn name(root: &Path) -> Option<String> {
     binary_name(&read(&root.join("server/Cargo.toml")).ok()?)
 }
 
+/// Bento's name, in two parts, so that `rename` leaves it as it is.
+const ORIGINAL: &str = concat!("ben", "to");
+
+/// Whether `root` is a checkout of Bento's own repository, which projects are
+/// copied from, and not a project's.
+pub(crate) fn is_the_original(root: &Path) -> bool {
+    name(root).as_deref() == Some(ORIGINAL)
+}
+
 /// The `name` of the `[[bin]]` target in a Cargo manifest.
-fn binary_name(manifest: &str) -> Option<String> {
+pub fn binary_name(manifest: &str) -> Option<String> {
     name_in(manifest, "[[bin]]")
 }
 
@@ -420,16 +429,6 @@ mod tests {
             ["README.md", "server/Cargo.toml"].map(PathBuf::from)
         );
         assert!(renamed.moved.is_empty());
-    }
-
-    /// Bento's name, in two parts, so that `rename` leaves it as it is.
-    const ORIGINAL: &str = concat!("ben", "to");
-
-    /// Whether `root` is a checkout of Bento's own repository, which projects
-    /// are copied from, and not a project's.
-    fn is_the_original(root: &Path) -> bool {
-        let manifest = read(&root.join("server/Cargo.toml")).expect("a manifest");
-        binary_name(&manifest).as_deref() == Some(ORIGINAL)
     }
 
     /// A project would keep Bento's name where SQL holds it: in the name of
@@ -765,6 +764,7 @@ mod tests {
             "server",
             "framework",
             "checks",
+            "testing",
         ] {
             assert!(check_name(bad).is_err(), "{bad}");
         }

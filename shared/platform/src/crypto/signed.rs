@@ -75,6 +75,30 @@ pub struct SignedTable {
 /// such as the members of a team. The signature of that row covers the whole
 /// list: nobody misses a row that is gone, so a signature on each would not
 /// do.
+///
+/// # Deleting what is on lists
+///
+/// What goes may be on the lists of many, such as a role that people have,
+/// and each of their signatures covers it. So the module's code takes it off
+/// every list first, all in one transaction:
+///
+/// 1. It locks the item's own row with `FOR UPDATE`. Whoever puts the item on
+///    a list just then holds that row `FOR KEY SHARE`, as the check of a
+///    foreign key does, or a statement of their own where there is none. So
+///    this waits for them, and those who come later wait for this.
+/// 2. It asks who has the item, locks their rows
+///    ([`ModuleKeys::lock_all`]), takes it off each, there and in the
+///    database, and saves their signatures.
+/// 3. It deletes the item.
+///
+/// Who has it is asked after the lock, and not before: somebody may get it
+/// in between, and their row would count no more.
+///
+/// A foreign key must not take the item off in the code's place, since it
+/// signs nothing: leave out `ON DELETE CASCADE`, and Postgres refuses to
+/// delete what is still on a list. `platform::testing::signed_tables_are_there`
+/// refuses a key that does, unless the list says that its
+/// [items are taken off first](Self::items_taken_off_first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignedList {
     pub(crate) table: &'static str,
@@ -82,6 +106,8 @@ pub struct SignedList {
     pub(crate) owner: &'static str,
     /// The column with the ids that are on the list.
     pub(crate) item: &'static str,
+    /// Whether the code answers for a foreign key that deletes them.
+    pub(crate) items_taken_off_first: bool,
 }
 
 impl SignedList {
@@ -89,7 +115,27 @@ impl SignedList {
     /// schema, that has the same `owner`. Both are a `UUID NOT NULL`, and an
     /// index finds the rows of one `owner`.
     pub const fn new(table: &'static str, owner: &'static str, item: &'static str) -> Self {
-        Self { table, owner, item }
+        Self {
+            table,
+            owner,
+            item,
+            items_taken_off_first: false,
+        }
+    }
+
+    /// Promises that wherever the module's code deletes an item, it has taken
+    /// it off every list first, and signed whose they are, in the [steps
+    /// above](Self#deleting-what-is-on-lists).
+    ///
+    /// For a table whose migration was merged before its rows were signed,
+    /// with `ON DELETE CASCADE` on the item: that then finds nothing left to
+    /// delete. Where the code forgets a list, the key takes the item off
+    /// without a word, and who had it counts no more. So a new table does
+    /// without both.
+    #[must_use]
+    pub const fn items_taken_off_first(mut self) -> Self {
+        self.items_taken_off_first = true;
+        self
     }
 
     /// The link table, with its schema.
@@ -121,7 +167,9 @@ impl SignedTable {
 
     /// The signature of each row covers these lists as well, each in a link
     /// table of its own. Delete a row together with what is on its lists:
-    /// what is left there, nobody signed.
+    /// what is left there, nobody signed. And before something that is on
+    /// lists goes, such as a role, take it off each of them, and sign whose
+    /// they are: [`SignedList`] has the steps.
     pub const fn with_lists(mut self, lists: &'static [SignedList]) -> Self {
         self.lists = lists;
         self
@@ -175,6 +223,7 @@ impl SignedTable {
             columns: BTreeMap::new(),
             lists: BTreeMap::new(),
             checked: true,
+            read: Signature::default(),
         };
         for (column, value) in columns {
             row.set(column, *value)?;
@@ -206,6 +255,7 @@ impl SignedTable {
                 columns,
                 lists,
                 checked: false,
+                read: Signature::default(),
             },
             version: row.try_get("key_version")?,
             code: row.try_get("signature")?,
@@ -249,7 +299,10 @@ impl SignedTable {
             "signature".to_owned(),
         ];
         selected.extend(self.columns.iter().map(|column| (*column).to_owned()));
-        selected.extend(self.lists.iter().map(|SignedList { table, owner, item }| {
+        selected.extend(self.lists.iter().map(|list| {
+            let SignedList {
+                table, owner, item, ..
+            } = list;
             format!(
                 "ARRAY(SELECT list.{item} FROM {table} AS list \
                        WHERE list.{owner} = signed.id) AS \"{table}\""
@@ -299,6 +352,8 @@ pub struct SignedRow {
     lists: BTreeMap<&'static str, BTreeSet<Uuid>>,
     /// Whether the module wrote it, so that it may be signed.
     checked: bool,
+    /// The signature that it was read with.
+    read: Signature,
 }
 
 /// Shows nothing that it holds.
@@ -315,6 +370,16 @@ impl fmt::Debug for SignedRow {
 impl SignedRow {
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// The signature that the row had when it was read, whatever has changed
+    /// in it since. Both parts are `None` for a new row, and for one that
+    /// had none.
+    ///
+    /// As long as the database still holds it, the row holds what was read:
+    /// that is how [a change without a lock](ModuleKeys::signed_rows) knows.
+    pub fn signature(&self) -> &Signature {
+        &self.read
     }
 
     /// From now on `column` holds `value`. Write the same to the database.
@@ -575,6 +640,7 @@ impl Opener {
         } = stored;
         let why = self.why_unsigned(&row, version, code.as_deref());
         row.checked = why.is_none();
+        row.read = Signature { version, code };
         match why {
             Some(why) if self.mode == EncryptionMode::On => {
                 Err(self.unsigned(&row.table, row.id, why))
@@ -595,6 +661,9 @@ impl Opener {
 
     /// The `T` that was read, if its row is as the module wrote it. Where it
     /// is not, the source of the error is an [`Unsigned`].
+    ///
+    /// That says nothing of which row it is: compare what the query looked for
+    /// with what the `T` holds, as with [`ModuleKeys::only_signed`].
     pub fn signed<T: OfSignedTable>(&self, read: Signed<T>) -> Result<T, AppError> {
         self.lists(&T::TABLE)?;
         self.check(read.stored)?;
@@ -621,6 +690,7 @@ impl Opener {
             }),
             _ => {
                 row.checked = true;
+                row.read = Signature { version, code };
                 Ok(row)
             }
         }
@@ -675,8 +745,8 @@ impl Opener {
     }
 }
 
-/// What the columns `key_version` and `signature` of a row take.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the columns `key_version` and `signature` of a row take, or held.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Signature {
     /// The version of the module's key that made it. 0 while
     /// `APP_ENCRYPTION` is `off`, and `None` for a row that did not check out
@@ -822,6 +892,14 @@ impl ModuleKeys {
     ///
     /// It says nothing of a row that is not there at all: where rows hold
     /// their lists alone, [the query asks](OfSignedTable) for those too.
+    ///
+    /// **Nor does it say that a row is the one that the query looked for**,
+    /// only that the module wrote it. Whoever can change more of the database
+    /// than its rows can have a query give another one, which the module wrote
+    /// for somebody else: with a view in the table's place, or with an
+    /// operator of their own, for which any two names are equal. So before
+    /// anything goes by a `T`, compare what you asked for with what it holds:
+    /// the id, a name, the hash of a token.
     pub async fn only_signed<T: OfSignedTable>(
         &self,
         rows: impl IntoIterator<Item = Signed<T>>,
@@ -832,6 +910,10 @@ impl ModuleKeys {
 
     /// As [`only_signed`](Self::only_signed), within the transaction of
     /// `conn`: it takes no other connection.
+    ///
+    /// Where that locks the rows, and they have lists, read them in a
+    /// statement after the lock, as [`signed_rows_on`](Self::signed_rows_on)
+    /// says.
     pub async fn only_signed_on<T: OfSignedTable>(
         &self,
         conn: &mut PgConnection,
@@ -845,8 +927,19 @@ impl ModuleKeys {
     /// read from, to change that one in the database and here alike, and
     /// [sign](Sealer::sign) it.
     ///
-    /// Without a lock on the rows, let the change be of a row that is still
-    /// as it was read: `WHERE used_at IS NULL`, for one that sets it.
+    /// Without a lock on the rows, somebody else may change one between the
+    /// read and the change. What is signed would not be what the row holds
+    /// then, and it would count no more. So change it only while it still has
+    /// the [signature that was read](SignedRow::signature), beside the
+    /// condition that has the change happen once, and where that changes no
+    /// row, read it again:
+    ///
+    /// ```sql
+    /// UPDATE clubs.passes SET used_at = $2, key_version = $3, signature = $4
+    /// WHERE id = $1 AND used_at IS NULL AND signature IS NOT DISTINCT FROM $5
+    /// ```
+    ///
+    /// Where the rows have lists, [lock](Self::lock) them instead.
     pub async fn signed_rows<T: OfSignedTable>(
         &self,
         rows: impl IntoIterator<Item = Signed<T>>,
@@ -859,6 +952,14 @@ impl ModuleKeys {
 
     /// As [`signed_rows`](Self::signed_rows), within the transaction of
     /// `conn`, which locked the rows: it takes no other connection.
+    ///
+    /// Where the rows have lists, lock them in one statement, and read them
+    /// in the next. A `SELECT … FOR NO KEY UPDATE` that reads the lists too,
+    /// and has to wait for whoever changes one, gives the row as it is after
+    /// that change, and the lists as they were before. The two do not fit: a
+    /// row that is as it should be would not count, or, while
+    /// `APP_ENCRYPTION` is `both`, lose its signature when it is saved.
+    /// [`lock_all`](Self::lock_all) does it right.
     pub async fn signed_rows_on<T: OfSignedTable>(
         &self,
         conn: &mut PgConnection,
@@ -880,6 +981,9 @@ impl ModuleKeys {
     /// so what this code made of a row that checked out, never what the
     /// database holds after the change: someone else may have had a hand in
     /// that.
+    ///
+    /// It is the row `id`, and no other: it fails where the database gives one
+    /// that nobody asked for.
     pub async fn lock(
         &self,
         conn: &mut PgConnection,
@@ -917,8 +1021,7 @@ impl ModuleKeys {
     }
 
     /// The rows of `table` with these `ids`, as they are once each is locked,
-    /// in the order of their ids. Not one that somebody saves meanwhile: it
-    /// would not be locked.
+    /// in the order of their ids.
     async fn read_locked(
         &self,
         conn: &mut PgConnection,
@@ -927,29 +1030,43 @@ impl ModuleKeys {
     ) -> Result<Vec<StoredRow>, AppError> {
         self.lists(table)?;
         in_a_transaction(conn, table)?;
-        // ast-grep-ignore: no-formatted-sql (the name is from code)
-        let mut lock = QueryBuilder::<Postgres>::new(format!(
-            "SELECT id FROM {} WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
-            table.name
-        ));
-        let locked: Vec<Uuid> = lock
-            .build_query_scalar()
-            .bind(ids)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(AppError::internal)?;
-        // Not in one statement with the lock, which would see the lists as
-        // they were before the transaction that it waited for.
-        table
-            .select()
-            .build()
-            .bind(locked)
-            .fetch_all(conn)
-            .await
-            .map_err(AppError::internal)?
-            .iter()
-            .map(|row| table.read(row).map_err(AppError::internal))
-            .collect()
+        let asked: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut locked = BTreeSet::new();
+        // Somebody may delete a row, and make it again, while this waits for
+        // its lock: that then finds none, and the read finds one that is not
+        // locked. That does not happen each time.
+        for _ in 0..10 {
+            let missing: Vec<Uuid> = asked.difference(&locked).copied().collect();
+            // ast-grep-ignore: no-formatted-sql (the name is from code)
+            let mut lock = QueryBuilder::<Postgres>::new(format!(
+                "SELECT id FROM {} WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+                table.name
+            ));
+            let found: Vec<Uuid> = lock
+                .build_query_scalar()
+                .bind(missing)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(AppError::internal)?;
+            locked.extend(found);
+            // Not in one statement with the lock, which would see the lists
+            // as they were before the transaction that it waited for.
+            let rows = table.select().build().bind(ids).fetch_all(&mut *conn).await;
+            let rows: Vec<StoredRow> = rows
+                .map_err(AppError::internal)?
+                .iter()
+                .map(|row| table.read(row).map_err(AppError::internal))
+                .collect::<Result<_, _>>()?;
+            let read: BTreeSet<Uuid> = rows.iter().map(StoredRow::id).collect();
+            // Each that is locked is there, and once.
+            if !read.is_subset(&asked) || !locked.is_subset(&read) || read.len() < rows.len() {
+                return Err(KeysError::AnotherRow { table: table.name }.into());
+            }
+            if locked == read {
+                return Ok(rows);
+            }
+        }
+        Err(AppError::internal(sqlx::Error::RowNotFound))
     }
 
     /// Of `ids`, those that have no row in `table`, as `rows` has none of
@@ -983,8 +1100,12 @@ impl ModuleKeys {
         // since, with what is on its lists, is seen to have done both. Every
         // name in it is from code.
         let mut query = QueryBuilder::<Postgres>::new(owners.collect::<Vec<_>>().join(" UNION "));
-        let query = query.build_query_scalar().bind(others);
-        query.fetch_all(conn).await.map_err(AppError::internal)
+        let query = query.build_query_scalar().bind(&others);
+        let found: Vec<Uuid> = query.fetch_all(conn).await.map_err(AppError::internal)?;
+        if found.iter().any(|id| !others.contains(id)) {
+            return Err(KeysError::AnotherRow { table: table.name }.into());
+        }
+        Ok(found)
     }
 }
 
@@ -1501,7 +1622,7 @@ mod tests {
 
         use super::*;
         use crate::{
-            crypto::Encryption,
+            crypto::{Encryption, Renewed},
             testing::{
                 SIGNED_TYPES, every_column_has_its_place, module_keys, signed_tables_are_there,
             },
@@ -2032,12 +2153,12 @@ mod tests {
             assert_eq!(locked.len(), 2);
         }
 
-        /// Whoever has it takes it for locked, and signs what it held: a
-        /// change that somebody else makes meanwhile would be lost, and the
-        /// row would no longer count.
+        /// Changed without a lock, it would lose what somebody else changes
+        /// meanwhile, and no longer count. Left out, it would look as if it
+        /// were not there.
         #[sqlx::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn a_row_that_is_not_locked_is_not_given(pool: PgPool) {
+        async fn a_row_that_somebody_makes_meanwhile_is_locked_too(pool: PgPool) {
             migrate(&pool).await;
             let on = keys(&pool, EncryptionMode::On).await;
             let first = save_a_team(&pool, &on).await;
@@ -2064,35 +2185,238 @@ mod tests {
                 .iter()
                 .map(|row| row.as_ref().expect("it counts").id())
                 .collect();
-            assert_eq!(ids, [first]);
-            assert!(is_locked(&pool, &TEAMS, first).await);
-            assert!(!is_locked(&pool, &TEAMS, second).await);
+            assert_eq!(ids, [first, second]);
+            for id in ids {
+                assert!(is_locked(&pool, &TEAMS, id).await);
+            }
             drop(tx);
 
-            // Somebody deletes the first, and makes it again, while it waits.
+            // Somebody deletes the first, and makes it again with one member
+            // more, while it waits.
+            let member = Uuid::from_u128(7);
             let mut replaces = pool.begin().await.expect("begin");
+            let team = on.lock(&mut replaces, &TEAMS, first).await;
+            let mut team = team.expect("it counts").expect("it is there");
+            team.add(&MEMBERS, member);
             for statement in [
                 "CREATE TEMP TABLE kept ON COMMIT DROP AS SELECT * FROM things.teams",
                 "DELETE FROM things.teams",
                 "INSERT INTO things.teams SELECT * FROM kept",
+                "INSERT INTO things.team_members SELECT id, \
+                     '00000000-0000-0000-0000-000000000007' FROM things.teams ORDER BY id LIMIT 1",
             ] {
                 let done = sqlx::query(statement).execute(&mut *replaces).await;
                 done.expect(statement);
             }
+            let sealer = on.to_write().await.expect("a key");
+            let saved = sealer.save_signatures(&mut replaces, &TEAMS, &[team]).await;
+            saved.expect("signed");
             let ((tx, locked), ()) = tokio::join!(
                 async {
                     let mut tx = pool.begin().await.expect("begin");
                     let locked = on.lock(&mut tx, &TEAMS, first).await;
-                    (tx, locked.expect("nothing that does not count"))
+                    (tx, locked.expect("it counts"))
                 },
                 async {
                     waiting(&pool, 1).await;
                     replaces.commit().await.expect("commit");
                 }
             );
-            assert!(locked.is_none(), "the one that it waited for is gone");
-            assert!(!is_locked(&pool, &TEAMS, first).await);
+            let locked = locked.expect("it is there, before and after");
+            assert!(locked.has(&MEMBERS, member));
+            assert!(is_locked(&pool, &TEAMS, first).await);
             drop(tx);
+        }
+
+        /// Whoever may create an operator, and set where the server's login
+        /// looks for one, would else have an honest change of one person's
+        /// row made to another's, and signed.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_row_that_nobody_asked_for_is_refused(pool: PgPool) {
+            migrate(&pool).await;
+            let on = keys(&pool, EncryptionMode::On).await;
+            let (ada, eve) = (save_a_team(&pool, &on).await, save_a_team(&pool, &on).await);
+            give(&pool, &on, ada, eve).await;
+            for statement in [
+                "CREATE SCHEMA theirs",
+                "CREATE FUNCTION theirs.same(UUID, UUID) RETURNS BOOLEAN \
+                     LANGUAGE sql IMMUTABLE AS 'SELECT true'",
+                "CREATE OPERATOR theirs.= \
+                     (LEFTARG = UUID, RIGHTARG = UUID, FUNCTION = theirs.same)",
+            ] {
+                run(&pool, statement).await;
+            }
+            let options = (*pool.connect_options()).clone();
+            let fooled = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(options.options([("search_path", "theirs,pg_catalog")]));
+            let sealer = on.to_write().await.expect("a key");
+
+            let mut tx = fooled.begin().await.expect("begin");
+            let one = on.lock(&mut tx, &TEAMS, ada).await.map(|_| ());
+            let nobody = on.lock(&mut tx, &TEAMS, Uuid::now_v7()).await.map(|_| ());
+            let person = Uuid::now_v7();
+            let made = sealer.lock_or_make(&mut tx, &PEOPLE, person).await;
+            drop(tx);
+            fooled.close().await;
+
+            for refused in [one, nobody, made.map(|_| ())] {
+                let refused = refused.expect_err("another row, too");
+                assert!(said(&refused).contains("did not ask for"), "{refused:?}");
+            }
+            let mut tx = pool.begin().await.expect("begin");
+            let team = on.lock(&mut tx, &TEAMS, ada).await.expect("it counts");
+            assert_eq!(team.map(|team| team.id()), Some(ada));
+        }
+
+        /// As the text of [`ModuleKeys::signed_rows`] has it.
+        async fn change(
+            pool: &PgPool,
+            sealer: &Sealer,
+            mut row: SignedRow,
+            column: &'static str,
+            value: &'static str,
+        ) -> u64 {
+            let before = row.signature().code.clone();
+            match value {
+                "true" | "false" => row.set(column, &(value == "true")).expect("set"),
+                uses => row
+                    .set(column, &uses.parse::<i32>().expect("a number"))
+                    .expect("set"),
+            }
+            let signature = sealer.sign(&row).expect("signed");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE things.passes SET {column} = {value}, key_version = $2, signature = $3 \
+                 WHERE id = $1 AND {column} <> {value} AND signature IS NOT DISTINCT FROM $4"
+            )))
+            .bind(row.id())
+            .bind(signature.version)
+            .bind(signature.code)
+            .bind(before)
+            .execute(pool)
+            .await
+            .expect("changed")
+            .rows_affected()
+        }
+
+        /// The first of the passes, as it is read without a lock.
+        async fn read_a_pass(pool: &PgPool, keys: &ModuleKeys) -> SignedRow {
+            let read: Vec<Signed<Pass>> = sqlx::query_as("SELECT * FROM things.passes LIMIT 1")
+                .fetch_all(pool)
+                .await
+                .expect("the pass");
+            let mut rows = keys.signed_rows(read).await.expect("the keys");
+            rows.pop().expect("it counts").1
+        }
+
+        /// Two that change another column each would else leave a signature
+        /// of neither.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_change_without_a_lock_is_only_of_what_was_read(pool: PgPool) {
+            migrate(&pool).await;
+            let on = keys(&pool, EncryptionMode::On).await;
+            save_a_pass(&pool, &on, "ada").await;
+            let sealer = on.to_write().await.expect("a key");
+            let (one, other) = (read_a_pass(&pool, &on).await, read_a_pass(&pool, &on).await);
+            assert_eq!(one.signature().version, Some(1));
+
+            let first = change(&pool, &sealer, one, "uses", "3").await;
+            let second = change(&pool, &sealer, other, "open", "false").await;
+            let again = read_a_pass(&pool, &on).await;
+            let again = change(&pool, &sealer, again, "open", "false").await;
+
+            assert_eq!((first, second, again), (1, 0, 1));
+            assert_eq!(passes(&pool, &on).await.len(), 1);
+
+            // One that had none is signed by the command, between the two.
+            run(
+                &pool,
+                "UPDATE things.passes SET key_version = NULL, signature = NULL",
+            )
+            .await;
+            let both = keys(&pool, EncryptionMode::Both).await;
+            let sealer = both.to_write().await.expect("a key");
+            let read = read_a_pass(&pool, &both).await;
+            assert_eq!(*read.signature(), Signature::default());
+            both.new_version().await.expect("a new version");
+            let mut renewed = Renewed::default();
+            both.renew(&mut renewed).await.expect("over every row");
+            let late = change(&pool, &sealer, read, "open", "true").await;
+            let again = read_a_pass(&pool, &both).await;
+            let again = change(&pool, &sealer, again, "open", "true").await;
+
+            assert_eq!((renewed.rows, late, again), (1, 0, 1));
+            assert_eq!(passes(&pool, &on).await.len(), 1);
+        }
+
+        /// In the steps that the text of [`SignedList`] has. Ada has the
+        /// team, and Ben gets it in this moment.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn what_is_deleted_is_taken_off_every_list_first(pool: PgPool) {
+            migrate(&pool).await;
+            run(
+                &pool,
+                "ALTER TABLE things.memberships ADD FOREIGN KEY (team_id) REFERENCES things.teams",
+            )
+            .await;
+            let on = keys(&pool, EncryptionMode::On).await;
+            let (team, stays) = (save_a_team(&pool, &on).await, save_a_team(&pool, &on).await);
+            let (ada, ben) = (Uuid::now_v7(), Uuid::now_v7());
+            for given in [stays, team] {
+                give(&pool, &on, ada, given).await;
+            }
+            let sealer = on.to_write().await.expect("a key");
+            let mut gives = pool.begin().await.expect("begin");
+            let made = sealer.lock_or_make(&mut gives, &PEOPLE, ben).await;
+            let mut row = made.expect("a person");
+            row.add(&MEMBERSHIPS, team);
+            put_into(&mut gives, ben, team).await;
+            let saved = sealer.save_signatures(&mut gives, &PEOPLE, &[row]).await;
+            saved.expect("signed");
+
+            let (had, ()) = tokio::join!(
+                async {
+                    let mut tx = pool.begin().await.expect("begin");
+                    let locked = "SELECT id FROM things.teams WHERE id = $1 FOR UPDATE";
+                    let locked = sqlx::query(locked).bind(team).execute(&mut *tx).await;
+                    locked.expect("locked");
+                    let had = "SELECT person_id FROM things.memberships WHERE team_id = $1";
+                    let had = sqlx::query_scalar(had).bind(team).fetch_all(&mut *tx).await;
+                    let had: Vec<Uuid> = had.expect("who has it");
+                    let mut rows = Vec::new();
+                    for row in on.lock_all(&mut tx, &PEOPLE, &had).await.expect("locked") {
+                        let mut row = row.expect("it counts");
+                        assert!(row.remove(&MEMBERSHIPS, team));
+                        rows.push(row);
+                    }
+                    let saved = sealer.save_signatures(&mut tx, &PEOPLE, &rows).await;
+                    saved.expect("signed");
+                    for gone in [
+                        "DELETE FROM things.memberships WHERE team_id = $1",
+                        "DELETE FROM things.teams WHERE id = $1",
+                    ] {
+                        let done = sqlx::query(gone).bind(team).execute(&mut *tx).await;
+                        done.expect(gone);
+                    }
+                    tx.commit().await.expect("commit");
+                    had.len()
+                },
+                async {
+                    waiting(&pool, 1).await;
+                    gives.commit().await.expect("commit");
+                }
+            );
+
+            assert_eq!(had, 2);
+            for (person, holds) in [(ada, vec![stays]), (ben, vec![])] {
+                let mut tx = pool.begin().await.expect("begin");
+                let row = on.lock(&mut tx, &PEOPLE, person).await.expect("it counts");
+                let row = row.expect("it is there");
+                assert_eq!(row.items(&MEMBERSHIPS).collect::<Vec<_>>(), holds);
+            }
         }
 
         /// A transaction may hold the last connection that its pool has, and
@@ -2474,8 +2798,14 @@ mod tests {
                 }
             );
 
-            assert_eq!(locked.len(), 1, "{locked:?}");
+            assert_eq!(locked.len(), 2, "{locked:?}");
             assert!(locked.iter().all(Result::is_ok), "{locked:?}");
+            // Nor one that was made after the read, which found none.
+            let mut tx = pool.begin().await.expect("begin");
+            let without = on
+                .listed_without_a_row(&mut tx, &PEOPLE, &[second], &[])
+                .await;
+            assert!(without.expect("asked again").is_empty());
         }
 
         /// As the text of [`OfSignedTable`] has it.
@@ -2874,6 +3204,32 @@ mod tests {
                     "things.passes has an index on key_version of every row",
                 ),
                 (
+                    "ALTER TABLE things.team_members \
+                         ADD FOREIGN KEY (user_id) REFERENCES things.people ON DELETE CASCADE",
+                    "team_members_user_id_fkey has Postgres take what is deleted off a list",
+                ),
+                (
+                    // Not what is on the list, but the row goes all the same.
+                    "ALTER TABLE things.team_members ADD COLUMN by UUID, \
+                         ADD FOREIGN KEY (by) REFERENCES things.people ON DELETE CASCADE",
+                    "team_members_by_fkey has Postgres take what is deleted off a list",
+                ),
+                (
+                    "ALTER TABLE things.team_members ADD FOREIGN KEY (team_id) \
+                         REFERENCES things.teams ON DELETE CASCADE ON UPDATE CASCADE",
+                    "team_members_team_id_fkey has Postgres change a column",
+                ),
+                (
+                    "ALTER TABLE things.teams \
+                         ADD FOREIGN KEY (club_id) REFERENCES things.people ON DELETE SET NULL",
+                    "teams_club_id_fkey has Postgres change a column that a signature covers",
+                ),
+                (
+                    "ALTER TABLE things.passes \
+                         ADD FOREIGN KEY (team_id) REFERENCES things.teams ON UPDATE CASCADE",
+                    "passes_team_id_fkey has Postgres change a column that a signature covers",
+                ),
+                (
                     "ALTER TABLE things.teams DROP COLUMN signature",
                     "things.teams has no column signature",
                 ),
@@ -2921,6 +3277,78 @@ mod tests {
                 let said = said.or_else(|| refused.downcast_ref::<&str>().map(|&said| said.into()));
                 let said = said.expect("a message");
                 assert!(said.contains(lacks), "{change}: {said}");
+            }
+        }
+
+        /// A whole row may go, with all that is on its lists. So may what is
+        /// on one, where the code answers for it.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_foreign_key_that_leaves_every_signature_as_it_was_is_fine(pool: PgPool) {
+            const PROMISED: &[SignedTable] =
+                &[
+                    SignedTable::new("things.teams", &["name", "open", "club_id"])
+                        .with_lists(&[MEMBERS.items_taken_off_first()]),
+                ];
+            migrate(&pool).await;
+            for key in [
+                "ALTER TABLE things.team_members \
+                     ADD FOREIGN KEY (team_id) REFERENCES things.teams ON DELETE CASCADE",
+                "ALTER TABLE things.team_members ADD FOREIGN KEY (user_id) REFERENCES things.people",
+                "ALTER TABLE things.teams \
+                     ADD FOREIGN KEY (club_id) REFERENCES things.people ON DELETE CASCADE",
+            ] {
+                run(&pool, key).await;
+                signed_tables_are_there(&pool, "things", ALL).await;
+            }
+
+            let taken_off = "ALTER TABLE things.team_members \
+                 ADD FOREIGN KEY (user_id) REFERENCES things.people ON DELETE CASCADE";
+            run(&pool, taken_off).await;
+
+            signed_tables_are_there(&pool, "things", PROMISED).await;
+        }
+
+        /// Without quotes, `user` is who is connected: the signature of each
+        /// row would be checked against that.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_name_that_needs_quotes_is_refused(pool: PgPool) {
+            const NAMED: [(&str, &[SignedTable]); 4] = [
+                ("user", &[SignedTable::new("things.passes", &["user"])]),
+                ("Passes", &[SignedTable::new("things.Passes", &["holder"])]),
+                (
+                    "order",
+                    &[PEOPLE.with_lists(&[SignedList::new(
+                        "things.order",
+                        "person_id",
+                        "team_id",
+                    )])],
+                ),
+                (
+                    "group",
+                    &[PEOPLE.with_lists(&[SignedList::new(
+                        "things.memberships",
+                        "person_id",
+                        "group",
+                    )])],
+                ),
+            ];
+            migrate(&pool).await;
+            run(
+                &pool,
+                "ALTER TABLE things.passes RENAME COLUMN holder TO \"user\"",
+            )
+            .await;
+
+            for (name, tables) in NAMED {
+                let pool = pool.clone();
+                let check = async move { signed_tables_are_there(&pool, "things", tables).await };
+                let refused = tokio::spawn(check).await.expect_err(name).into_panic();
+
+                let said = refused.downcast_ref::<String>().expect("a message");
+                let expected = format!("takes `{name}` for something else");
+                assert!(said.contains(&expected), "{said}");
             }
         }
     }

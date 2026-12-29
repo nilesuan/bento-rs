@@ -33,4 +33,5 @@
 - [ ] Docs, and the AGENTS.md of each folder changed, are updated if commands, rules, layout or behaviour changed
 - [ ] An ADR is added for any architectural decision
 - [ ] `CHANGELOG.md` has an entry for a notable change; a fix says what projects must change
+- [ ] `framework/UPGRADE.md` says what this asks of a project that takes Bento as packages, if it asks anything ([what counts](../framework/AGENTS.md#rules))
 - [ ] `docs/product/` is updated if the release's scope, risks, known issues or evidence changed, or what is kept about users

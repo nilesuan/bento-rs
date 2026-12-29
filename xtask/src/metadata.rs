@@ -27,6 +27,8 @@ pub(crate) struct Metadata {
 #[derive(Deserialize)]
 pub(crate) struct Package {
     pub name: String,
+    #[serde(default)]
+    pub version: String,
     pub manifest_path: PathBuf,
     pub dependencies: Vec<Dependency>,
     #[serde(default)]
@@ -65,11 +67,7 @@ impl Metadata {
     /// project by `git`, does it ask Cargo where it keeps every package,
     /// which fetches those that are not there yet.
     pub(crate) fn folder_of(&self, name: &str) -> Result<Option<PathBuf>, String> {
-        let folder = |packages: &[Package]| {
-            let package = packages.iter().find(|package| package.name == name)?;
-            package.manifest_path.parent().map(Path::to_path_buf)
-        };
-        if let Some(member) = folder(&self.packages) {
+        if let Some(member) = folder(&self.packages, name) {
             return Ok(Some(member));
         }
         let mut named = self
@@ -84,10 +82,22 @@ impl Metadata {
         if let Some(path) = named.find_map(|dependency| dependency.path.clone()) {
             return Ok(Some(path));
         }
+        self.folder_in_use(name)
+    }
+
+    /// The folder of the package `name`, of all that the workspace is built
+    /// from, wherever Cargo keeps it. It fetches those that are not there yet.
+    pub(crate) fn folder_in_use(&self, name: &str) -> Result<Option<PathBuf>, String> {
         // Without those of other platforms, which a build here never needs.
         let every = metadata(&self.workspace_root, &["--filter-platform", "host-tuple"])?;
-        Ok(folder(&every.packages))
+        Ok(folder(&every.packages, name))
     }
+}
+
+/// The folder of the package `name`, if it is one of `packages`.
+fn folder(packages: &[Package], name: &str) -> Option<PathBuf> {
+    let package = packages.iter().find(|package| package.name == name)?;
+    package.manifest_path.parent().map(Path::to_path_buf)
 }
 
 /// What Cargo says of the workspace at `root`, and of its own packages alone.

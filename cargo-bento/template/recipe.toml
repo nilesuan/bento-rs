@@ -1,0 +1,109 @@
+# What `cargo bento new` makes a project of, from this repository as it is at
+# the release that the project takes Bento from (docs/adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md):
+#
+# - the files that `taken` names, with the project's name in place of Bento's;
+# - every other file of this folder, at the path that it has here, without
+#   `.tmpl`. Those are written by hand, with placeholders, `{{name}}`, and
+#   blocks, `# example:start` to `# example:end`, which
+#   cargo-bento/src/project.rs lists.
+#
+# In both, the path of a file that the project lacks becomes its address on
+# GitHub, at the release.
+
+# How this file is written. A command refuses a recipe of a format that it
+# does not know: raise it, with FORMAT in cargo-bento/src/recipe.rs, with any
+# change that an older command would read wrongly.
+format = 1
+
+# Files of the repository, and folders, with every file in them.
+taken = [
+    ".dockerignore",
+    ".editorconfig",
+    ".env.example",
+    ".gitignore",
+    "Dockerfile",
+    "app.toml",
+    "clippy.toml",
+    "deny.toml",
+    "docker",
+    "docker-compose.yml",
+    "modules/AGENTS.md",
+    "modules/CLAUDE.md",
+    "modules/orders",
+    "rust-toolchain.toml",
+    "server/AGENTS.md",
+    "server/CLAUDE.md",
+    "server/built-ins.json",
+    "server/openapi.json",
+    "server/schema.graphql",
+    "server/src/main.rs",
+    "server/src/orders.rs",
+    "server/tests/api/orders.rs",
+]
+
+# What comes with the example alone. The snapshots of the API are those of a
+# server with it: without it, the first run of the tests writes them, but in CI,
+# which fails until they are there.
+example = [
+    "modules/orders",
+    "server/built-ins.json",
+    "server/openapi.json",
+    "server/schema.graphql",
+    "server/src/orders.rs",
+    "server/tests/api/orders.rs",
+]
+
+# What a project has once its tools ran: cargo writes the lockfile, and the
+# tests a snapshot that is missing. What names one means the project's own.
+later = [
+    "Cargo.lock",
+    "server/built-ins.json",
+    "server/openapi.json",
+    "server/schema.graphql",
+]
+
+# The other files that are read, for what the placeholders stand for.
+read = [
+    ".github/workflows/commit.yml",
+    ".github/workflows/pull-request.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "server/Cargo.toml",
+]
+
+# What the repository's own tests are, which a project has none of.
+[[leave-out]]
+file = "server/AGENTS.md"
+heading = "The tests of Bento itself"
+
+# Cargo keeps what it fetches from a git repository in a folder of its own.
+[[replace]]
+file = "Dockerfile"
+text = """
+    --mount=type=cache,target=/app/target,sharing=locked \\
+"""
+with = """
+    --mount=type=cache,target=/usr/local/cargo/git \\
+    --mount=type=cache,target=/app/target,sharing=locked \\
+"""
+
+# Where Bento comes from while it is not on crates.io.
+[[replace]]
+file = "deny.toml"
+text = "allow-git = []"
+with = "allow-git = [{{git}}]"
+
+[[replace]]
+file = "deny.toml"
+text = "[licenses]\n"
+with = """
+[licenses]
+# The project's own crates, which are never published, name no licence.
+private = { ignore = true }
+"""
+
+# The version of the project itself, in `[workspace.package]`.
+[[replace]]
+file = "server/openapi.json"
+text = "\"version\": \"{{version}}\""
+with = "\"version\": \"0.1.0\""

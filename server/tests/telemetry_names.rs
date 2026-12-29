@@ -42,6 +42,7 @@ use platform::{
     config::Config,
     crypto::EncryptedColumn,
     resources::{Opening, Resources},
+    telemetry::RESOURCE_ATTRIBUTES,
     testing::unread_module_keys,
 };
 use serde_json::json;
@@ -53,8 +54,9 @@ use users_domain::{
 };
 use uuid::Uuid;
 
-// The end-to-end tests' app: this uses a part of its helpers.
-#[allow(dead_code)]
+// The end-to-end tests' app: this uses a part of its helpers, and of what it
+// takes from `testing`.
+#[allow(dead_code, unused_imports)]
 #[path = "api/support.rs"]
 mod support;
 
@@ -146,6 +148,16 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
          Exported, and not promised: {unlisted:#?}\n\
          A promised name changes only as ADR 0110 says. A new one gets a row there, and \
          do_what_is_recorded() here does what records it."
+    );
+    // `platform` holds each export to this list of them.
+    assert_eq!(
+        plan.resource
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(RESOURCE_ATTRIBUTES),
+        "docs/product/observability-plan.md, \"Resource attributes\", and RESOURCE_ATTRIBUTES, in \
+         platform's telemetry.rs"
     );
 }
 
@@ -401,6 +413,8 @@ struct Plan {
     spans: Table,
     metrics: Table,
     attributes: Table,
+    /// What every export says it comes from.
+    resource: Table,
 }
 
 /// The rows of a table, by the name in their first cell: their second cell,
@@ -434,6 +448,7 @@ impl Plan {
             spans: table(&plan, "Spans"),
             metrics: table(&plan, "Metrics"),
             attributes: table(&plan, "Attributes"),
+            resource: table(&plan, "Resource attributes"),
         }
     }
 

@@ -28,13 +28,14 @@ Every new Rust API needs the same foundations, and building them each time is sl
 
 | Role | What they do | Critical path |
 |---|---|---|
-| Developer starting a project | Starts a repository as a copy of Bento, and renames it | [New project](../guides/new-project.md): `cargo xtask rename <name>`, `docker compose up -d`, `cargo run -p server` |
+| Developer starting a project | Starts one that takes Bento as packages | [New project](../guides/new-project.md): `cargo bento new <name>`, `docker compose up -d`, `cargo run -p server` |
+| Developer or agent keeping a project up to date | Takes a newer release of Bento | [Take a newer release](../guides/new-project.md#take-a-newer-release): `cargo bento update`, then what the [upgrade guide](../../framework/UPGRADE.md) asks |
 | Developer or agent adding a feature | Adds a use case, a module, an adapter or a job | [Add a use case](../guides/add-a-use-case.md): `cargo xtask new-use-case <module> <UseCase>`; [add a module](../guides/add-a-module.md): `cargo xtask new-module <module>`; [run work in the background](../guides/run-work-in-the-background.md) |
 | API client and its end user | Signs up or signs in, then calls REST or GraphQL | Sign up, verify the email address, sign in, call an endpoint with the access token, refresh it |
 | Admin | Manages roles, policies, feature rollouts and dead jobs | Grant the first admin with `bento grant-role`, then use the admin endpoints |
 | Operator | Configures, deploys and watches the service | [Build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability](../guides/observability.md) |
 
-The smallest useful end-to-end experience: a renamed project that serves sign-up, sign-in and one example module over REST and GraphQL, with its tests passing.
+The smallest useful end-to-end experience: a new project that serves sign-up, sign-in and one example module over REST and GraphQL, with its tests passing.
 
 ## Scope and non-goals
 
@@ -56,7 +57,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
 |---|---|---|---|---|
 | FR-01 | A modular monolith: each module is a set of crates, one per layer, built into one `bento` binary | Must: Bento's shape | Request; the first commit | `cargo build` produces one binary that serves every module |
 | FR-02 | The dependency rule holds: inner layers use no framework or I/O crate, and no module depends on another | Must: what keeps modules swappable | Request; the first commit, #5 | `cargo xtask architecture` fails on a violation, and passes in CI ([xtask/src/architecture.rs](../../xtask/src/architecture.rs)) |
-| FR-03 | REST and GraphQL serve the same use cases, with one set of wire types; the GraphQL schema is committed | Must: requested | Request; the first commit | [rest.rs](../../server/tests/api/rest.rs) and [graphql.rs](../../server/tests/api/graphql.rs) pass; `graphql_schema_matches_the_committed_snapshot` passes. Since #439, GraphQL is served only where a project turns it on ([switches.rs](../../server/tests/switches.rs)) |
+| FR-03 | REST and GraphQL serve the same use cases, with one set of wire types; the GraphQL schema is committed | Must: requested | Request; the first commit | [rest.rs](../../server/tests/api/rest.rs), [graphql.rs](../../server/tests/api/graphql.rs) and [orders.rs](../../server/tests/api/orders.rs) pass; `graphql_schema_matches_the_committed_snapshot` passes. Since #439, GraphQL is served only where a project turns it on ([switches.rs](../../server/tests/switches.rs)) |
 | FR-04 | Accounts: sign-up, sign-in, sign-out, email verification and password reset. Argon2id hashes; short access tokens; refresh tokens that rotate, where reuse ends the session | Must: requested | Request; #1 | [identity.rs](../../server/tests/api/identity.rs) passes, including `refresh_tokens_rotate_and_a_reused_one_ends_the_session` and `weak_passwords_are_refused` |
 | FR-05 | An OIDC identity provider can keep the accounts instead, configured by environment variables, with tokens checked against its keys | Should: requested, swappable providers | Request; #6 | [provider.rs](../../server/tests/api/provider.rs) passes, including `tokens_it_did_not_sign_for_this_api_are_refused` |
 | FR-06 | IAM-style authorization: policies of actions, resources and conditions, attached to roles, groups, users and service accounts, denied unless allowed; admins change them at run time; other people's data answers 404 | Must: requested | Request; #1, #23, #24 | [access.rs](../../server/tests/api/access.rs) passes, including `policies_admins_write_apply_at_once_and_a_deny_wins` |

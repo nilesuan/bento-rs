@@ -70,8 +70,9 @@ pub fn unread_module_keys(
 /// key (ADR 0181), and in each table on the list an id, a `key_version` with
 /// an index, the columns themselves, and what they are tied to. Where one
 /// takes the place of a readable column, an index finds the rows in which
-/// that one holds a text. Each module that encrypts a column runs it in its
-/// Postgres tests.
+/// that one holds a text. What a value is tied to is of a type whose bytes the
+/// code can give as Postgres sends them, and no name needs quotes. Each module
+/// that encrypts a column runs it in its Postgres tests.
 pub async fn encrypted_columns_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -86,6 +87,11 @@ pub async fn encrypted_columns_are_there(
         ties,
     } in columns
     {
+        let mut names = vec![*table, *id, *name];
+        names.extend(*replaces);
+        names.extend(mark.map(|mark| mark.column));
+        names.extend(*ties);
+        assert_plain(pool, &names).await;
         assert_type(pool, table, id, &["uuid not null"]).await;
         assert_type(pool, table, "key_version", &["integer", "integer not null"]).await;
         assert_index(pool, table, "key_version", None).await;
@@ -96,7 +102,15 @@ pub async fn encrypted_columns_are_there(
             assert_index(pool, table, id, Some(&holds_a_text)).await;
         }
         for tie in *ties {
-            type_of(pool, table, tie).await;
+            let found = type_of(pool, table, tie).await;
+            let found = found.strip_suffix(" not null").unwrap_or(&found);
+            assert!(
+                TIED_TYPES.contains(&found),
+                "{table}.{tie} is {found}, whose bytes the code would have to give as Postgres \
+                 sends them: a value that is tied to it would be lost once the module's key is \
+                 changed. Tie it to one of {}",
+                TIED_TYPES.join(", ")
+            );
         }
         if let Some(mark) = mark {
             type_of(pool, table, mark.column).await;
@@ -144,6 +158,12 @@ pub async fn encrypted_columns_are_there(
         .expect("a version says when it was retired");
 }
 
+/// The types of a column that a value is tied to: the code gives what it
+/// holds in the bytes that Postgres sends (`Tie`), which for these are a
+/// text's own, or the 16 of a UUID. Whatever reads the value gives the same
+/// again, right or wrong, so only a change of the key would find a mistake.
+const TIED_TYPES: [&str; 3] = ["uuid", "text", "character varying"];
+
 /// The types of a signed column. A signature is made of the bytes that the
 /// code binds, and checked against those that Postgres sends, and of these
 /// types it sends what it was given. Others it stores in a form of its own:
@@ -169,9 +189,10 @@ pub(crate) const SIGNED_TYPES: [&str; 12] = [
 /// needs (ADR 0182): in each an `id`, a `key_version` with an index, a
 /// `signature`, and the columns that this covers, each of a type whose values
 /// come back as they were signed; the link tables of its lists, with an index
-/// on whose list it is; and the tables of its keys and of its changes. Each
-/// module that signs a table runs it in its Postgres tests, with
-/// [`every_column_has_its_place`].
+/// on whose list it is; and the tables of its keys and of its changes. No name
+/// needs quotes, and no foreign key changes behind the code's back what a
+/// signature covers. Each module that signs a table runs it in its Postgres
+/// tests, with [`every_column_has_its_place`].
 pub async fn signed_tables_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -183,6 +204,8 @@ pub async fn signed_tables_are_there(
         lists,
     } in tables
     {
+        assert_plain(pool, &[*name]).await;
+        assert_plain(pool, columns).await;
         assert_type(pool, name, "id", &["uuid not null"]).await;
         assert_type(pool, name, "key_version", &["integer"]).await;
         assert_index(pool, name, "key_version", None).await;
@@ -197,12 +220,20 @@ pub async fn signed_tables_are_there(
                 SIGNED_TYPES.join(", ")
             );
         }
-        for SignedList { table, owner, item } in *lists {
+        let mut covered = vec!["id", "key_version", "signature"];
+        covered.extend(*columns);
+        assert_no_key_edits(pool, name, &covered, None).await;
+        for list in *lists {
+            let SignedList {
+                table, owner, item, ..
+            } = list;
+            assert_plain(pool, &[*table, *owner, *item]).await;
             for id in [owner, item] {
                 assert_type(pool, table, id, &["uuid not null"]).await;
             }
             // Each check of a row reads what is on its lists.
             assert_index(pool, table, owner, None).await;
+            assert_no_key_edits(pool, table, &[owner, item], Some(list)).await;
         }
     }
     let keys = module_keys(pool, module, tables, EncryptionMode::On).await;
@@ -312,6 +343,77 @@ pub async fn is_readable_in(pool: &PgPool, table: &'static str, text: &str) -> b
         .fetch_one(pool)
         .await
         .expect("the table's rows")
+}
+
+/// Checks that Postgres takes each of `names` as it stands. The queries of
+/// [`ModuleKeys`] write them without quotes, and there `user`, say, is no
+/// column, but the login that asks.
+async fn assert_plain(pool: &PgPool, names: &[&str]) {
+    for name in names {
+        for part in name.split('.') {
+            let is_plain: bool = sqlx::query_scalar("SELECT quote_ident($1) = $1")
+                .bind(part)
+                .fetch_one(pool)
+                .await
+                .expect("how Postgres writes the name");
+            assert!(
+                is_plain,
+                "{name}: without quotes, which `platform::crypto` leaves out, Postgres takes \
+                 `{part}` for something else. Choose another name"
+            );
+        }
+    }
+}
+
+/// Checks that no foreign key of `table` has Postgres change what a signature
+/// covers, as the row that it refers to is deleted or gets another key: it
+/// signs nothing, and whose row it is would count no more. `covered` are the
+/// columns that a signature covers, and `list` is what the table is, where it
+/// is the link table of one.
+async fn assert_no_key_edits(
+    pool: &PgPool,
+    table: &str,
+    covered: &[&str],
+    list: Option<&SignedList>,
+) {
+    // What it does then is a letter: `c` cascades, `n` sets a null, `d` the
+    // default, and the others do nothing.
+    let keys: Vec<(String, Vec<String>, String, String)> = sqlx::query_as(
+        "SELECT conname::text, \
+                ARRAY(SELECT attname::text FROM pg_attribute \
+                      WHERE attrelid = conrelid AND attnum = ANY(conkey)), \
+                confdeltype::text, confupdtype::text \
+         FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass ORDER BY conname",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .expect("the table's foreign keys");
+    for (key, columns, on_delete, on_update) in keys {
+        let is_covered = columns.iter().any(|name| covered.contains(&name.as_str()));
+        let writes = matches!(on_delete.as_str(), "n" | "d")
+            || matches!(on_update.as_str(), "c" | "n" | "d");
+        assert!(
+            !(is_covered && writes),
+            "{table}: the foreign key {key} has Postgres change a column that a signature covers, \
+             and sign nothing, so that the row counts no more. Leave out its `ON DELETE SET …` \
+             and `ON UPDATE …`, and change the column in the code, which signs the row"
+        );
+        let Some(list) = list else {
+            continue;
+        };
+        let takes_off = on_delete == "c" && columns != [list.owner];
+        let is_promised =
+            list.items_taken_off_first && columns.iter().any(|name| name == list.item);
+        assert!(
+            !takes_off || is_promised,
+            "{table}: the foreign key {key} has Postgres take what is deleted off a list, and \
+             sign nothing, so that whose list it is counts no more. Leave out its `ON DELETE \
+             CASCADE`, and take it off in the code first: the text of `SignedList` has the \
+             steps. Where a merged migration made the key, say that the code does so with \
+             `SignedList::items_taken_off_first`"
+        );
+    }
 }
 
 /// The type of `column` in `table`, as `integer not null`.

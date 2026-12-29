@@ -109,7 +109,7 @@ Who may do what, in [policies](docs/architecture.md#what-they-may-do) like those
 
 [![users](docs/assets/modules/users.svg)](modules/users/)<br>
 **[users](modules/users/)**<br>
-People and their profiles, and [erasing](docs/architecture.md#erasing-a-user) someone from every module. Keep it, and add your own fields.
+People and their profiles, and [erasing](docs/architecture.md#erasing-a-user) someone from every module. What else you know about them goes in a module of yours.
 
 </td>
 <td width="33%" valign="top">
@@ -134,6 +134,8 @@ Around them, you also get:
 [Everything that is included](docs/whats-included.md) has the full list, with the details.
 
 ## Quick start
+
+This runs Bento itself, with its example, for you to look around in. For an API of your own, [start a new project](#start-a-new-project).
 
 You need [Rust](https://rustup.rs) and Docker. The first build takes a few minutes.
 
@@ -178,15 +180,27 @@ curl localhost:8080/api/v1/orders -H "authorization: Bearer <accessToken>"
 
 ## Start a new project
 
-Bento is not on crates.io yet ([the plan](docs/adr/0117-ship-bento-as-packages.md)), so a project starts as a copy of this repository, with the framework in it. [Make yours](docs/guides/new-project.md#1-create-the-repository), then give it your name, and its first module:
+`cargo bento` makes your project, under a name of your own, with the example, the tests, CI and an image to deploy. Bento is not on crates.io yet ([the plan](docs/adr/0117-ship-bento-as-packages.md)), so Cargo takes it from this repository, by a release's tag. 0.5.0 is the first release that it can take: until [that is out](https://github.com/nilesuan/bento-rs/releases), [take a commit](docs/guides/new-project.md#make-the-project).
 
 ```sh
-cargo xtask rename my-api                          # the binary, the database, the docs and the links
+cargo install --locked --git https://github.com/nilesuan/bento-rs --tag v0.5.0 cargo-bento
+cargo bento new my-api && cd my-api
+```
+
+Bento is a dependency there, so what you read and review is your own code. It starts with your first module:
+
+```sh
 cargo xtask new-module billing --entity invoice    # a module, from its table to its REST and GraphQL API
 cargo xtask new-use-case billing GetInvoice        # and one more thing that it can do
 ```
 
-What these write compiles, passes its tests and follows the rules, for you to make yours. Your code goes in `modules/` and `server/`. Leave `framework/` and `shared/` as they are, and a later release is easier to take. [Start a new project](docs/guides/new-project.md) has every step, from removing `orders` to protecting your `main` branch.
+What these write compiles, passes its tests and follows the rules, for you to make yours. And when a newer Bento is out:
+
+```sh
+cargo bento update    # its packages, and what changed in the files that your project started with, merged into yours
+```
+
+It stops where one deploy safely can, and shows what each release on the way asks of you. [Start a new project](docs/guides/new-project.md) has the rest: what to settle first, how to take `orders` out, and how to copy this whole repository instead, if you want to own Bento's code and change it.
 
 ## How it fits together
 
@@ -213,6 +227,8 @@ To see it in code, follow an order: [the rule](modules/orders/domain/src/order.r
 
 | Command | What it does |
 | --- | --- |
+| `cargo bento new <name>` | Starts [a project of your own](#start-a-new-project) |
+| `cargo bento update` | Takes it to a newer release of Bento |
 | `cargo run -p server` | Runs the API and its background workers |
 | `cargo test --workspace` | Runs every test that needs no service |
 | `cargo test -p 'orders-*'` | Tests one module |
@@ -247,7 +263,8 @@ Come and cook with us, whether you write the code yourself or with an agent. Ben
 | [Decision records](docs/adr/README.md) | learn why things are the way they are |
 | [Security assurance case](docs/product/assurance-case.md) | see what is promised about security, and why each promise should hold |
 | [Status, plans and risks](docs/product/status.md) | see where the release stands and what comes next |
-| [Changelog](CHANGELOG.md) | see what changed, and what your project should port |
+| [Changelog](CHANGELOG.md) | see what changed, and what to do about it in your project |
+| [Upgrade guide](framework/UPGRADE.md) | take a newer release of Bento's packages into your project |
 
 Until 1.0.0, a release may change what your modules are built on. The changelog marks each breaking change, and says what to do about it.
 

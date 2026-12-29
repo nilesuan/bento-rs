@@ -12,6 +12,8 @@ The [decision records](adr/) explain why each of these choices was made.
 
 ## Modules
 
+What to keep is a choice for a project that is a [copy of this repository](guides/new-project.md#or-copy-the-whole-repository). One that takes Bento as packages has every module but `orders` for as long as it is on Bento, and keeps what else it knows about a user in a module of its own.
+
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, changing and resetting a password; service accounts, which programs sign in as, with a client secret; and the apps that people let into their accounts, on a page of its own. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens, service accounts and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
@@ -65,7 +67,9 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
 | `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
+| `testing` | What the end-to-end tests of every program share: the program in memory, its users and requests, and the checks that its whole API follows the rules, such as that each route refuses a caller whom no policy allows it ([ADR 0201](adr/0201-share-the-tests-helpers-as-a-package.md)). |
 | `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
+| `cargo-bento` | The command that starts a project built on Bento, and takes it to a newer release: `cargo bento new` writes it, as the recipe of the release that it takes says ([ADR 0202](adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)), and `cargo bento update` merges what a newer one would write ([ADR 0204](adr/0204-update-a-project-by-a-three-way-merge.md)). |
 
 ## The dependency rule
 
@@ -96,11 +100,13 @@ What each crate may depend on (normal dependencies; a test may use any crate of 
 | `<m>/application` | `kernel`, its own `domain` and `contracts` |
 | `<m>/infrastructure` | `kernel`, `platform`, its own `domain` |
 | `<m>/api` | `kernel`, `web`, its own `application` |
-| `framework` | anything but `server` |
-| `server` | anything, but a crate of a module that `framework` wires |
+| `framework` | anything but `server`, `testing`, `xtask` and `cargo-bento` |
+| `server` | anything, but `testing`, `xtask`, `cargo-bento` and a crate of a module that `framework` wires |
+| `testing` | anything but `server`, `xtask` and `cargo-bento` |
 | `xtask` | none |
+| `cargo-bento` | `xtask`, whose code gives a project its name. Nothing depends on it |
 
-No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` see more than one, and connect them ([Talking to another module](#talking-to-another-module)).
+No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` connect them ([Talking to another module](#talking-to-another-module)). `testing` sees more than one too, and only `server`'s tests may use it.
 
 Each module is wired in one place: Bento's own in `framework`, and the project's in `server`, which uses of Bento's what `framework` passes on, such as `framework::users::UserDirectory`. So a project's code counts on the contracts and ports that it is given, never on how a module of Bento's is built ([ADR 0134](adr/0134-plug-modules-in-through-one-trait.md)). `server`'s tests may use any crate.
 
@@ -562,7 +568,7 @@ Two crates put modules together, and nothing else does ([ADR 0134](adr/0134-plug
 - **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
 - **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens, and the codes that apps are sent, use SHA-256.
 - **What has to be read back, but by nobody who gets hold of the database, is encrypted** ([ADR 0180](adr/0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md)). A module lists such columns, and reads and writes them through its own key (`platform::crypto`), which it makes by itself and keeps in its table `<module>.data_keys`, locked with the root key, `APP_ENCRYPTION_KEY`. That one is never in the database. A value opens in its own row and column alone, and, where the list says so, beside what other columns held, so one that somebody put there does not count. Today the outbox does this with an email's body, which may hold a verification or reset link, until the email is sent or given up on, and then deletes it. A project's module does it with [a list and two columns](guides/encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module).
-- **The keys can be changed while the server runs** ([ADR 0181](adr/0181-change-the-keys-while-the-server-runs.md)). `bento keys rotate` makes a new version of a module's key, and writes every row anew that an older one encrypted or signed, some hundred at a time. Each row says which version it is on, so two processes can do this at once, and one that was cut off is started again. The `Sweeper` of each instance looks every minute, by an index, for rows that others still wrote with the old version. What does not open, or was not signed, is left as it is, and named. A version that no row has needed for an hour is retired: nothing that uses it counts any more. `bento keys relock` locks the versions with a new root key, and writes no row of data. Each new version is recorded in the module's table of changes, which `notifications` keeps for this alone ([how to change them](guides/encrypt-sensitive-data.md#4-change-the-keys)).
+- **The keys can be changed while the server runs** ([ADR 0181](adr/0181-change-the-keys-while-the-server-runs.md)). `bento keys rotate` makes a new version of a module's key, and writes every row anew that an older one encrypted or signed, some hundred at a time. Each row says which version it is on, so two processes can do this at once. The `Sweeper` of each instance looks every minute, by an index, for rows that are still on an old version: those that others wrote with it since, and what a command that was cut off has left. What does not open, or was not signed, is left as it is, and named. A version that no row has needed for an hour is retired: nothing that uses it counts any more. `bento keys relock` locks the versions with a new root key, and writes no row of data. Each new version is recorded in the module's table of changes, which `notifications` keeps for this alone ([how to change them](guides/encrypt-sensitive-data.md#4-change-the-keys)).
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 - **Deleting a user erases them in every schema**, and their files' contents in the blob store, each module its own ([Erasing a user](#erasing-a-user)).
 - **What stopped being needed is deleted after a retention period** ([ADR 0039](adr/0039-delete-rows-past-their-retention-period.md)). Each module deletes its own rows, through a use case that only the system runs, and the `Sweeper` (`framework/src/retention.rs`), a background worker, runs them as each instance starts and every hour:

@@ -25,8 +25,8 @@ services:
       - "127.0.0.1:8025:8025"
 
   # An S3 API on http://localhost:9090, for FILES_STORAGE=s3 (bucket
-  # `bento`) and for the S3 contract tests (bucket `bento-test`). Contents
-  # are kept in memory: restarting it empties both buckets.
+  # `bento`) and for tests (bucket `bento-test`). Contents are kept in
+  # memory: restarting it empties both buckets.
   s3mock:
     image: adobe/s3mock:5
     environment:
@@ -42,9 +42,9 @@ services:
       retries: 10
 
   # An SQS API on http://localhost:9324, for JOBS_QUEUE=sqs (the queue
-  # `bento-jobs`, from docker/elasticmq.conf) and for the SQS contract tests,
-  # which make queues of their own. Messages are kept in memory: restarting
-  # it empties every queue.
+  # `bento-jobs`, from docker/elasticmq.conf) and for tests, which make
+  # queues of their own. Messages are kept in memory: restarting it empties
+  # every queue.
   elasticmq:
     image: softwaremill/elasticmq-native:1.7.1
     ports:
@@ -59,10 +59,10 @@ services:
       retries: 10
 
   # An AMQP broker on localhost:5672, for JOBS_QUEUE=rabbitmq
-  # (JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672) and for the
-  # RabbitMQ contract tests, which make queues of their own. Its management
-  # UI is on http://localhost:15672. Jobs that wait need RabbitMQ 4.4 or
-  # later, which holds a message in a quorum queue until its time.
+  # (JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672) and for tests,
+  # which make queues of their own. Its management UI is on
+  # http://localhost:15672. Jobs that wait need RabbitMQ 4.4 or later, which
+  # holds a message in a quorum queue until its time.
   rabbitmq:
     image: rabbitmq:4.4.1-management-alpine
     environment:
@@ -84,8 +84,8 @@ services:
       retries: 20
 
   # A cache with the Redis protocol, for CACHE_URL=redis://localhost:6379
-  # and for the Redis contract tests. Valkey is the open-source (BSD) fork
-  # of Redis; the redis:// URL and the client are the same for either.
+  # and for tests. Valkey is the open-source (BSD) fork of Redis; the
+  # redis:// URL and the client are the same for either.
   valkey:
     image: valkey/valkey:9-alpine
     ports:

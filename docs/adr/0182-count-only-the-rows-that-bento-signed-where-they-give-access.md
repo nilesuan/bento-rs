@@ -29,12 +29,16 @@ Not taken:
 
 **What hangs on a row is signed with it, as a whole.** The signature of a role covers the ids of all its policies, and that of a person those of all their roles, groups and policies. So a row that somebody adds to a list, takes off it, or moves to another is noticed. People and service accounts had no row of their own in `access`: the table `access.principals` gives them one to sign. What is on a list whose row is not there was signed by nobody, so it does not count either, and whoever asks for such a row is told so.
 
+**What is deleted is taken off every list first**, by the code, which signs the rows that had it. The text of `SignedList` has the order, in which nobody can get it meanwhile. A foreign key that takes it off by itself signs nothing, and everybody who had it would count no more. So a test of each module refuses such a key (`platform::testing::signed_tables_are_there`), unless the list says that the code comes first, as for the foreign keys that `access` had before its rows were signed.
+
 **What does not check out is not used**, and an error in the log names the row, and holds nothing of it. The metric `crypto.refused` counts it, by table and reason. Such a row takes no other with it, whatever somebody wrote into it: the rest of what a query found is read.
 
 - In `identity`, it counts as missing. The person signs in again, or asks for a new link.
 - In `access`, the request is refused with an internal error, because what is missing may be a statement that denies something.
 
-**Bento never signs what it has not checked.** A change locks the row, checks it with its lists, changes it, and signs what the code made of it, never what it reads back, all in one transaction. So an honest change does not sign what somebody else put there, and two people who change the same row at the same moment both succeed, one after the other. New keys go by the same rule.
+**Bento never signs what it has not checked.** A change locks the row, checks it with its lists, changes it, and signs what the code made of it, never what it reads back, all in one transaction. So an honest change does not sign what somebody else put there, and two people who change the same row at the same moment both succeed, one after the other. A change without a lock, in one statement, is made only while the row still has the signature that was read. New keys go by the same rule.
+
+**A signature says that Bento wrote a row, and not that it is the one that a query looked for.** Someone who can do more than write rows can have a query give another one, as genuine as the right one: with an operator of their own, which finds any two names equal, and a `search_path` for the server's login that leads to it, or with a view in the table's place. So the code compares what it asked for with what the row holds and its signature covers: the id, the name, the hash of a token. `ModuleKeys::lock` does so by itself. That holds whatever a query went through. A `search_path` that the server sets for itself would not: it does nothing about a view, and behind a pooler Bento sets nothing that a session keeps ([ADR 0113](0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 
 **`APP_ENCRYPTION` says which rows count**, as it does for encrypted values:
 

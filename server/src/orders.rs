@@ -114,35 +114,21 @@ impl Seed for SampleOrders {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use kernel::SystemClock;
-    use users_application::{RegisterUser, UserDirectoryService, UserRegistryService};
-    use users_contracts::UserRegistry;
-    use users_infrastructure::InMemoryUserRepository;
-    use uuid::Uuid;
+    use orders_domain::OrderId;
+    use testing::TestApp;
 
     use super::*;
 
     #[tokio::test]
     async fn a_customer_is_a_user_from_the_moment_they_sign_up() {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let directory = Arc::new(UserDirectoryService::new(users.clone()));
-        let registry = UserRegistryService::new(RegisterUser::new(
-            users.clone(),
-            users,
-            Arc::new(SystemClock),
-            Duration::from_secs(60),
-        ));
-        let customers = UsersCustomerDirectory::new(directory);
-        let stranger = CustomerId::from_uuid(Uuid::now_v7());
+        let app = TestApp::of(&crate::program()).await;
+        let customers = UsersCustomerDirectory::new(app.modules().user_directory.clone());
+        // An order's id, which is no user's.
+        let stranger = CustomerId::from_uuid(OrderId::generate().as_uuid());
 
-        let ada = registry
-            .register_user("ada@example.com", "Ada Lovelace")
-            .await
-            .expect("a valid user");
+        let ada = app.sign_up("ada@example.com").await;
 
-        let ada = CustomerId::from_uuid(ada.id);
+        let ada = CustomerId::from_uuid(ada.uuid());
         assert!(customers.exists(ada).await.expect("an answer"));
         assert!(!customers.exists(stranger).await.expect("an answer"));
     }

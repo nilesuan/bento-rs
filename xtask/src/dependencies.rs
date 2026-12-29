@@ -21,13 +21,16 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsStr,
     fs::{self, DirEntry, File, TryLockError},
     path::{self, Path, PathBuf},
 };
 
-use crate::metadata::{Metadata, cargo_metadata};
+use crate::{
+    lockfile::{LOCKFILE, Locked, Lockfile},
+    metadata::{Metadata, cargo_metadata},
+};
 
 /// Where Cargo keeps what it compiles with the dev profile, which `build`,
 /// `test`, `clippy` and `run` use, for this machine: in a build folder, a
@@ -251,18 +254,15 @@ impl First {
         match parts[..] {
             [Some("registry"), Some("src"), Some(_), Some(folder)] => {
                 self.locked.iter().filter(named).find(|locked| {
-                    locked.commit.is_none()
+                    locked.commit().is_none()
                         && folder == format!("{}-{}", locked.name, locked.version)
                 })
             }
-            [Some("git"), Some("checkouts"), Some(_), Some(commit)] => {
-                self.locked.iter().filter(named).find(|locked| {
-                    locked
-                        .commit
-                        .as_deref()
-                        .is_some_and(|full| full.starts_with(commit))
-                })
-            }
+            [Some("git"), Some("checkouts"), Some(_), Some(commit)] => self
+                .locked
+                .iter()
+                .filter(named)
+                .find(|locked| locked.commit().is_some_and(|full| full.starts_with(commit))),
             _ => None,
         }
     }
@@ -325,52 +325,12 @@ fn repository(workspace: &Path) -> Vec<PathBuf> {
     vec![repository.to_owned(), real(&git.join(shared.trim()))]
 }
 
-/// A version of a package that `Cargo.lock` names, from a registry or from
-/// git, whose source `cargo fetch` puts in Cargo's home.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Locked {
-    name: String,
-    version: String,
-    /// The commit, for a version from git.
-    commit: Option<String>,
-}
-
 /// The versions that `Cargo.lock` names in `workspace`, from a registry or from
-/// git: none without one. It reads the file as Cargo writes it, a line for each
-/// key of a `[[package]]`, and leaves out the other tables, such as the patches
-/// that nothing uses.
+/// git, whose source `cargo fetch` puts in Cargo's home: none without one.
 fn locked(workspace: &Path) -> Vec<Locked> {
-    let text = fs::read_to_string(workspace.join("Cargo.lock")).unwrap_or_default();
-    let mut locked = Vec::new();
-    let mut package = None;
-    // A table ends where the next begins, or with the file.
-    for line in text.lines().chain(["[]"]) {
-        if line.starts_with('[') {
-            locked.extend(package.take().and_then(|keys: BTreeMap<&str, &str>| {
-                // A member of the workspace, or a package in a folder, has none.
-                let source = *keys.get("source")?;
-                let commit = match source.strip_prefix("git+") {
-                    Some(url) => Some(url.rsplit_once('#')?.1.to_owned()),
-                    None => None,
-                };
-                Some(Locked {
-                    name: keys.get("name")?.to_string(),
-                    version: keys.get("version")?.to_string(),
-                    commit,
-                })
-            }));
-            if line == "[[package]]" {
-                package = Some(BTreeMap::new());
-            }
-        } else if let Some(keys) = &mut package
-            && let Some((key, value)) = line.split_once(" = ")
-            && let Some(value) = value
-                .strip_prefix('"')
-                .and_then(|value| value.strip_suffix('"'))
-        {
-            keys.insert(key, value);
-        }
-    }
+    let text = fs::read_to_string(workspace.join(LOCKFILE)).unwrap_or_default();
+    let mut locked = Lockfile::parse(&text).packages;
+    locked.retain(|package| package.source.is_some());
     locked
 }
 

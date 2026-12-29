@@ -254,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_includes_the_buckets_below_it_and_no_other() {
+        // `buckets_never_change` says that this user falls in bucket 85.
+        let user = Actor::user(Uuid::from_u128(1));
+        let share = |percent| Rollout::new(false, percent, []).unwrap();
+
+        assert!(!share(85).includes(FEATURE, &user));
+        assert!(share(86).includes(FEATURE, &user));
+        // Off is off for every user, those in bucket 0 too.
+        assert!(included(&share(0), FEATURE).is_empty());
+        assert_eq!(included(&share(100), FEATURE).len(), 10_000);
+    }
+
+    #[test]
     fn each_feature_picks_its_own_users() {
         let ten = Rollout::new(false, 10, []).unwrap();
 

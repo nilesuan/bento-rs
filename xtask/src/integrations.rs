@@ -3296,7 +3296,12 @@ mod tests {
     #[test]
     fn the_docs_and_the_image_call_for_none() {
         assert_eq!(
-            changing(&["README.md", "docs/testing.md", "Dockerfile"]),
+            changing(&[
+                "README.md",
+                "docs/testing.md",
+                "framework/UPGRADE.md",
+                "Dockerfile"
+            ]),
             Selection::default()
         );
     }

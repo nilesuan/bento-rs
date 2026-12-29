@@ -1,8 +1,152 @@
 # Start a new project on Bento
 
+Bento is a framework that your modules plug into. `cargo bento new` makes a project that takes it as a dependency: what you keep, read and review is your own modules, the program that plugs them in, and little else. Bento's own code stays in its repository, and a later release brings its fixes, with [`cargo bento update`](#take-a-newer-release).
+
+You can [change a part of that code](#change-what-the-framework-does) in your project. To own all of it, [copy the whole repository](#or-copy-the-whole-repository) instead.
+
+## What you need
+
+- [Rust](https://rustup.rs) 1.95 or later, git, and Docker, for the services that you develop with, such as Postgres.
+- A release of Bento, 0.5.0 or later. Bento is not on crates.io yet, so Cargo takes it from [its repository](https://github.com/nilesuan/bento-rs), by the tag of a [release](https://github.com/nilesuan/bento-rs/releases). 0.5.0 is the first that a project can take. Until it is out, a commit does.
+
+## Make the project
+
+Install the command once, which takes a minute or two, then have it make the project, in a new folder of the folder that you are in:
+
+```sh
+cargo install --locked --git https://github.com/nilesuan/bento-rs --tag v0.5.0 cargo-bento
+cargo bento new my-api
+```
+
+Put the newest release's tag in place of `v0.5.0`: a project is on the release that its command is from. **Until 0.5.0 is out**, install the command from `main`, and name a commit, here the newest:
+
+```sh
+cargo install --locked --git https://github.com/nilesuan/bento-rs cargo-bento
+cargo bento new my-api --rev "$(git ls-remote https://github.com/nilesuan/bento-rs refs/heads/main | cut -f 1)"
+```
+
+`my-api` becomes the name of the folder, the program, the database and the image. It takes small letters, digits and hyphens, 64 at most.
+
+| Option | What it does |
+| --- | --- |
+| `--no-example` | Leaves out `orders`, the example, a module that shows every pattern |
+| `--tag <tag>` | Takes another release than the command's own |
+| `--rev <commit>` | Takes Bento as it is at a commit |
+| `--path <folder>` | Takes Bento from a checkout on your machine, to try a change to Bento itself |
+
+The command ends with how to run the project:
+
+```sh
+cd my-api
+cp .env.example .env
+echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env       # signs access tokens
+echo "APP_ENCRYPTION_KEY=$(openssl rand -base64 48)" >> .env    # opens what the database holds encrypted
+docker compose up -d
+cargo run -p server        # the first build takes a few minutes
+```
+
+Its `README.md` goes on from there: an admin and a few users to sign in as, GraphiQL, the emails that it sends, and your first module.
+
+## What it holds
+
+| Folder | What is there |
+| --- | --- |
+| `server/` | The program: its name, your modules, each plugged in by one file, and the end-to-end tests |
+| `modules/` | Your modules, each in layers. `orders` is there to copy from |
+| `xtask/` | Two short files, which run Bento's checks and its generators, as `cargo xtask` |
+| `.github/` | What CI runs, and Dependabot's settings |
+| `.agents/skills/` | How a coding agent takes the project to a newer release of Bento |
+| The root | The manifests and the lockfile, the lints, the `Dockerfile`, the services of `docker-compose.yml`, `.env.example`, `app.toml`, which says what runs, and `AGENTS.md`, the commands and the rules for people and coding agents |
+
+That is 77 files, or 36 without the example. Accounts, access, feature flags, email, files, jobs and the audit log are Bento's, and so are these documents: what a file of the project says of them links to GitHub, to the release that it is on.
+
+So **a module of Bento's, `users` included, is not yours to edit**, unless you [take it over](#change-what-the-framework-does). Keep what else you know about a person in a module of your own, by the user's id.
+
+The project is in a git repository of its own, with nothing committed yet, unless you made it inside one, which then holds it. Commit it, and make your repository, here with the GitHub CLI. Without the example, run `cargo test --workspace` before that: it writes the three files that describe the API, and your CI fails while one is missing.
+
+```sh
+git add --all && git commit -m "chore: start on Bento"
+gh repo create my-api --private --source . --push
+```
+
+## Settle these first
+
+- **The name**, before anything keeps it. It is also that of the issuer of access tokens and of the queue on RabbitMQ, unless a setting says otherwise. `cargo xtask rename <name>` gives the project another, in its files alone: not in a database, a registry or a token that has the old one.
+- **What it serves.** GraphQL and uploads are off in `app.toml`, which is what you deploy, and on in `.env.example`, which is what you develop with. Turn on in `app.toml` what you use, then delete the variables ([Switches](../architecture.md#switches)).
+- **Who keeps the accounts, and how emails are sent**, with the rest of [section 4](#4-configure-sign-in-and-email), before real users arrive: some of it is hard to change once they have.
+- **What `main` lets in.** CI has four checks: `Format, lint and test`, `Migrations`, `Dependencies` and `Image`. Require them, as [section 7](#7-protect-the-repository) says. Leave out what it says of other checks, and of the `release` environment and its keys, which a copy has: your CI builds the image, and publishes none.
+- **Who watches Bento's releases.** Until Bento is on crates.io, nothing warns you of a flaw in it: the databases that `cargo deny` and Dependabot read hold the crates of crates.io alone. On [Bento's page](https://github.com/nilesuan/bento-rs), choose **Watch**, **Custom**, then **Releases**. `cargo update` never moves your project to another release: [`cargo bento update`](#take-a-newer-release) does.
+- **The licence**, if others may use your code. The project has none.
+
+## Take the example out
+
+Do it once you have a module of your own, and before your first release: once a release has run with a module, [removing it takes several](change-the-database-schema.md#common-changes).
+
+1. Delete `modules/orders`, `server/src/orders.rs` and `server/tests/api/orders.rs`.
+2. Delete what names it:
+   - in `Cargo.toml` and `server/Cargo.toml`, its four crates. In `Cargo.toml`, below `[workspace.metadata.bento]`, `answers` then says `example = false`, or each update tells of the example's files again;
+   - in `server/src/lib.rs`, `mod orders;`, `pub use orders::Orders;` and `.module(orders)`. Have `program()` build the program itself: `program_with` is there to give a test the orders' memory;
+   - in `server/tests/api/main.rs`, `mod orders;`;
+   - in `server/tests/api/refusals.rs`, its rows in `ASKS`, its feature in `SETUP`, its lists in `STATE`, and the order that `world` makes.
+3. Name a module of yours in its place, as the example, in `AGENTS.md`, `modules/AGENTS.md` and `server/AGENTS.md`, and take the steps out of `README.md`.
+4. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api`, then the checks.
+
+A database that the project has run on, such as the one on your machine, still holds what is the example's. `docker compose down --volumes` empties every service there, and the next start makes the database again. In a database that you keep:
+
+- **Its data**: the schema `orders`, with the orders, the records of who cancelled them, and its migrations' history. Drop it, with `DROP SCHEMA orders CASCADE;`.
+- **Its policies**, which each start warns about until you retire them. Name them in `server/src/lib.rs`, after `.module(…)`: `.retired_policies(["OrdersSelfService", "OrdersReadOnlyAccess", "OrdersFullAccess"])`. The next start detaches and deletes them ([ADR 0032](../adr/0032-retire-built-ins-by-name.md)).
+
+To call a module of your own `orders`, take this one out first, in a push of its own, as step 1 of [section 3](#3-keep-or-drop-the-example-modules) says.
+
+## Take a newer release
+
+Commit what you have, on a branch that starts from `main`, then run this in the project:
+
+```sh
+cargo bento update
+```
+
+It goes to the newest release that one deploy can take you to from the one on `main`, since a [migration may take away what a much older release still reads](change-the-database-schema.md). If a newer one is out, it says so: deploy the first, then run it again. While nothing of your project is deployed, merging the first is enough. On the way, it
+
+1. makes the edits that a rule of a release can make, if one has any;
+2. gives Bento's packages the new release, wherever your manifests name them;
+3. merges what changed in the files that your project started with, such as the `Dockerfile` and `ci.yml`, into yours. What you deleted stays deleted, and git's marks show where you and Bento changed the same lines;
+4. moves the crates that you share with Bento to the versions that it was tested with;
+5. writes the files that describe your API again, so that the diff shows what changes for your clients.
+
+Then it prints what the [upgrade guide](../../framework/UPGRADE.md) says of each release on the way, and what is left for you, in order. It commits nothing: read `git diff`, run the checks, and commit all of it together. An agent can do the whole of it, by the skill `upgrading-bento` that your project has.
+
+**Something else may begin an upgrade**: a person who edits the tag in `Cargo.toml`, or, once Bento is on crates.io, `cargo update` or Dependabot. Your project's checks then fail where the new release asks for something, and tell you to run `cargo bento update`, which finishes it.
+
+**To take an update back**, look first at whether it was deployed:
+
+- **Not merged yet**: leave its branch.
+- **Merged, and deployed nowhere**: revert its commit, all of it. Your CI refuses that, since it takes what is merged for deployed, and a database that the newer release has migrated stops a server on the older one. Only you know that nothing ran it. Run `cargo xtask migrations --base <commit>`, with the last commit that you deployed. If that passes, merge in spite of the check.
+- **Deployed**: keep it, and go on to a release that fixes what is wrong with it. Until then, run the image from before it, [with `DATABASE_RUN_MIGRATIONS=false`](change-the-database-schema.md#releasing).
+
+## Change what the framework does
+
+Look first for what goes on working with each release: a [setting](../architecture.md#configuration), a [policy](change-the-default-policies.md), or what `framework::Bento` takes in `server/src/lib.rs`, such as [the words of its emails](send-email.md#send-an-email-of-your-own) or a file store of your own. If none of these does it, [ask for one that would](https://github.com/nilesuan/bento-rs/issues).
+
+Where that is not enough, take over the package that does it. Here it is the one that says how often an email is tried again:
+
+```sh
+cargo bento take bento-notifications-domain
+```
+
+That copies the package into `modules/notifications/domain`, the folder that it has here, and names the copy in your `Cargo.toml`: as a member of the workspace, so that its tests run with yours, and under `[patch]`, so that the rest of Bento uses it. Commit the copy as it came, then change it. Each update merges the new release into it, and what you and Bento both changed is yours to settle, so change as little as you can. To give the package back, delete its folder and its two lines in `Cargo.toml`, then run `cargo update --workspace`. That works for as long as its migrations, if it has any, are Bento's alone: once a database has run one that you added to the copy, the copy stays.
+
+It takes any package that [the root manifest](../../Cargo.toml) names, but `bento-checks`, whose folder is your own `xtask/`.
+
+## Or copy the whole repository
+
+A project can also start as a copy of this repository, with all of Bento's code in it, for you to own and change: a field of `users`, a rule inside a use case of `identity`. No fix reaches it by itself. For each release, someone reads the [changelog](../../CHANGELOG.md), and makes in the copy the changes that it asks for.
+
+The numbered sections below are the steps. Section 4 is for every project, and so is most of section 7.
+
 ## 1. Create the repository
 
-Bento is a framework that your modules plug into. It is not on crates.io yet, so a project starts as a copy of this repository, the framework included, with a history of its own ([ADR 0143](../adr/0143-start-a-project-from-a-clone.md)). Make the copy, then your repository, here with the GitHub CLI:
+Make the copy, with a history of its own ([ADR 0143](../adr/0143-start-a-project-from-a-clone.md)), then your repository, here with the GitHub CLI:
 
 ```sh
 git clone --depth 1 https://github.com/nilesuan/bento-rs my-api && cd my-api &&
@@ -53,7 +197,7 @@ With `files` on, choose where contents go in each environment (`FILES_STORAGE`: 
 2. In the root `Cargo.toml`, remove its crates from `members` and `[workspace.dependencies]`.
 3. In `server/Cargo.toml`, remove its dependencies.
 4. Delete `server/src/orders.rs`. In `server/src/lib.rs`, remove `mod orders;`, `pub use orders::Orders;` and `.module(orders)`, and have `program()` build the program itself: `program_with` is there to give a test the orders' memory.
-5. Remove its tests from `server/tests/api/rest.rs` and `graphql.rs`, and `features.rs`, which releases `orders:Reorder`: write the same tests for your first feature. In `server/tests/commands.rs`, `set_rollout_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates` and `set_rollout_gives_up_when_a_request_would_while_the_rollout_is_locked` set that feature too: have them set `identity:ConnectedApps`, which comes with Bento, or yours. In `openapi.rs`, remove `an_order_is_the_order_that_the_openapi_document_describes` and the check that the lists include `/api/v1/orders`, and lower `PATHS` by 4, `OPERATIONS` by 5 and `LISTS` by 1. In `refusals.rs`, remove its rows, the order that `World::new` seeds, and the reads of orders in `STATE`, and name `identity:ConnectedApps` in place of `orders:Reorder` in `SETUP` and in the row of `features:UpdateFeature`. Remove what the other tests take from it: its repository and `seed_order` in `support.rs`; its orders in `changes.rs`, `erasure.rs`, `identity.rs`, `read_your_writes.rs` and `seed.rs`, in `server/tests/read_your_writes.rs`, and in `seed_fills_a_new_database_once_and_prints_the_addresses_alone` in `server/tests/commands.rs`; and its routes in `http.rs` and `rate_limits.rs`. In `changes.rs` and `erasure.rs`, set `identity:ConnectedApps` in place of `orders:Reorder`. Where such a test is about something else, give it another module's route.
+5. Delete `server/tests/api/orders.rs`, which holds its own tests, and `features.rs` beside it, which releases `orders:Reorder`, with their lines in `main.rs`: write the same tests for your first module and feature. In `server/tests/commands.rs`, `set_rollout_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates` and `set_rollout_gives_up_when_a_request_would_while_the_rollout_is_locked` set that feature too: have them set `identity:ConnectedApps`, which comes with Bento, or yours. In `openapi.rs`, remove the check that the lists include `/api/v1/orders`, and lower `PATHS` by 4, `OPERATIONS` by 5 and `LISTS` by 1. In `refusals.rs`, remove its rows, the order that `world` seeds, and the reads of orders in `STATE`, and name `identity:ConnectedApps` in place of `orders:Reorder` in `SETUP` and in the row of `features:UpdateFeature`. Remove what the other tests take from it: its repository, `seed_order` and `orders_eraser` in `support.rs`; its orders in `changes.rs`, `erasure.rs`, `graphql.rs`, `identity.rs`, `read_your_writes.rs` and `seed.rs`, in `server/tests/read_your_writes.rs`, and in `seed_fills_a_new_database_once_and_prints_the_addresses_alone` in `server/tests/commands.rs`; and its routes in `http.rs`, `rest.rs` and `rate_limits.rs`. In `changes.rs` and `erasure.rs`, set `identity:ConnectedApps` in place of `orders:Reorder`. Where such a test is about something else, give it another module's route.
 6. The orders policies (`OrdersSelfService`, `OrdersReadOnlyAccess`, `OrdersFullAccess`) ship with the module. If your program has started on a database that you keep, have the next start detach and delete them there, with `.retired_policies([…])` in `server/src/lib.rs`; unlisted, they stay installed, and each start warns about them ([ADR 0032](../adr/0032-retire-built-ins-by-name.md)). Once a release has run with the module, list them in a later release only, as step 8 says.
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi built_ins`, then the checks below.
 8. Its data stays in the database, in the `orders` schema with its migration history. Before anything is deployed, drop it (`DROP SCHEMA orders CASCADE;`), or reset the database. Once a release has run with the module, wait until no instance runs a release that has it, and until you will not roll back to one, then delete its policies and its data as the database guide says ([remove a module](change-the-database-schema.md#common-changes)). A rollback assumes the schema only grew ([change the database schema](change-the-database-schema.md)): a release with the module would find its tables gone, or make them again empty, and its orders lost. No migration drops it, since a module's migrations change only its own schema.
@@ -129,8 +273,9 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 - `osv-scanner.toml` has Scorecard skip RUSTSEC-2026-0543, chrono is unmaintained, until its `effectiveUntil`, as Bento's maintainer agreed. Keep it only if you agree too, and while `cargo tree -i chrono` shows object_store alone, since it skips the advisory wherever chrono comes from; otherwise delete the file ([ADR 0157](../adr/0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md)).
 - Update the first section of `AGENTS.md` ("What this is") so agents know what the product does. Codex reads 32,768 bytes of the root's and a folder's together: `cargo xtask architecture`, part of `cargo test`, names those that hold more.
 - Give a module of yours that has rules of its own an `AGENTS.md`, a `CLAUDE.md` beside it holding `@AGENTS.md`, and a row in the root's "Where things are". `cargo xtask architecture` checks all three ([ADR 0031](../adr/0031-instructions-per-folder.md)).
+- Delete `cargo-bento/`, the command that starts other projects on Bento, unless you mean to keep one of your own: its tests compare it with this repository, so they fail once your program has a module that Bento's has not. With it go its name in the root `Cargo.toml`, the dependencies there that Cargo then says are unused, and `xtask/tests/project.rs`, which lays out a project from it. Step 6 finds the links to it.
 - Keep `docs/adr/`. The records explain the architecture you inherited. Number your own after the last of them.
-- Take over `docs/product/`, or delete it. It describes Bento's own release: its status, requirements, risks and test report. If you delete it, also remove what points at it: its line in `AGENTS.md`'s layout and the rule under "Definition of done" that names it, the checklist item in `.github/pull_request_template.md`, the first paragraph of `SECURITY.md`, its rows in `README.md` and `docs/README.md`, the tests that read it, and each link to it, which step 6 takes out. Those tests are `server/tests/telemetry_names.rs` and, in `shared/platform`, `the_resource_has_the_attributes_that_are_promised_and_no_other` and `rb_01s_query_names_the_session_that_holds_the_migration_lock_and_no_other`. To keep the first two, which hold your telemetry to the names that your dashboards use, move the [list](../product/observability-plan.md#stable-names) instead, and give them its new path. Projects that follow the same handbook keep the files whose structure they need, such as `status.md`, `register.md`, `risks.md` and `known-issues.md`, and rewrite them for the product. `threat-model.md`, `assurance-case.md`, `privacy.md`, `runbook.md` and `observability-plan.md` describe the code you inherited, so they are a good start for your own.
+- Take over `docs/product/`, or delete it. It describes Bento's own release: its status, requirements, risks and test report. If you delete it, also remove what points at it: its line in `AGENTS.md`'s layout and the rule under "Definition of done" that names it, the checklist item in `.github/pull_request_template.md`, the first paragraph of `SECURITY.md`, its rows in `README.md` and `docs/README.md`, the tests that read it, and each link to it, which step 6 takes out. Those tests are `server/tests/telemetry_names.rs` and `server/tests/runbook.rs`. To keep the first, which holds your telemetry to the names that your dashboards use, move the [list](../product/observability-plan.md#stable-names) instead, and give it the new path. Projects that follow the same handbook keep the files whose structure they need, such as `status.md`, `register.md`, `risks.md` and `known-issues.md`, and rewrite them for the product. `threat-model.md`, `assurance-case.md`, `privacy.md`, `runbook.md` and `observability-plan.md` describe the code you inherited, so they are a good start for your own.
 - Start `CHANGELOG.md` afresh, or keep Bento's history under a heading of its own. Fixes to Bento that come later say what to port. Bento's version numbers say what porting a release costs: a patch only fixes, and security fixes come as patches ([ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md)).
 - Set `version` under `[workspace.package]` in the root `Cargo.toml` to your project's own, such as `0.1.0`. It is what telemetry reports as `service.version`, Sentry's release and the version in the `User-Agent` of calls to identity and email providers. Bento's number means nothing to your project once you start.
 - In `SECURITY.md`, `CODE_OF_CONDUCT.md` and `.github/ISSUE_TEMPLATE/config.yml`, check that the reporting links name your repository. `cargo xtask rename` rewrites their owner only when `origin` names another repository, over `https://` or `git@`: without `origin`, with an `ssh://` one, or with one that still names Bento's, they keep its owner, and reports would go to Bento's maintainer. Change them by hand if so. They point at your repository's private vulnerability reporting, which you turn on in the repository's settings, under "Security". Check the **Task** form's link in `.github/ISSUE_TEMPLATE/task.yml` too: it is rewritten in the same way.

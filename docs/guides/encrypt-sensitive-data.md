@@ -32,7 +32,7 @@ Each module encrypts with a key of its own, which it makes by itself and keeps i
 
 A new database needs nothing of this. One that has run a release before 0.5.0, or with `APP_ENCRYPTION=off`, comes to encryption in three steps, and loses no email:
 
-1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send it too, and you can go back to that release. Each start warns that it is so.
+1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send it too, and you can go back to that release. Each start warns that it is so. Where this release runs already, with `off` and no root key, give every instance the key first, still with `off`: one without it cannot read what the others then store encrypted alone, such as a column of your own module's, and does not start again.
 2. Once no process of the release before runs any more, `bento work` included, and you will not go back, take out what its workers left encrypted of the emails that they sent: `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;` Then run `bento keys rotate --all`, with the settings that the instances have now. It encrypts every value that is there, whoever wrote it. So first look for what you do not expect, such as an email to somebody that you do not know.
 3. Unset `APP_ENCRYPTION`, and restart every instance. From now on, only encrypted values count. Within minutes, the workers empty the columns that held them readable, and `bento keys rotate --all` does so at once.
 
@@ -191,7 +191,7 @@ What to watch for:
 - **Ask for the key just before you write.** What `to_write()` gives stops working after half an hour, since the key may have changed: work that takes longer, such as an import, asks again for each batch. It commits each batch too: rows that wait in an open transaction for more than an hour may have been written with a version that is retired by then, and do not count.
 - **A row has one version for all its columns.** An `UPDATE` that writes one encrypted column writes them all, and `key_version`.
 - **A value is tied to its row's `id`, and to its table and column.** Renaming one, giving a row another id, or copying it in SQL leaves a value that does not open.
-- **The row's other columns can still be changed** by whoever can write to the database. Tie a value to each one beside which it must not count when that has changed: who may read it, as above, or where it goes, as an email's body is tied to its address. Where such a column is null, its tie is `None`. Code that changes one of them writes the encrypted value again.
+- **The row's other columns can still be changed** by whoever can write to the database. Tie a value to each one beside which it must not count when that has changed: who may read it, as above, or where it goes, as an email's body is tied to its address. It has to be a `UUID` or a `TEXT`. Where it is null, its tie is `None`. Code that changes one of them writes the encrypted value again.
 - **Within a transaction**, read with `to_read_on(&mut tx, versions)`, which takes no second connection from the pool, and ask for `to_write()` before the transaction begins.
 - **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, one whose key is missing once `data_keys` is restored, and one whose key is locked with a root key that this process lacks once it has that.
 - **Only the table is encrypted.** Keep the value out of what else a module writes: logs, records of changes, the payloads of jobs, and [caches](cache-what-a-module-reads.md).
@@ -224,7 +224,7 @@ Change them when somebody has read them, or may have, and otherwise as often as 
 - **Each instance writes with the old version for up to a minute more**, until it has heard of the new one. The workers write those rows anew within the next minutes.
 - **An hour after the last row has left it, the old version is retired.** `bento keys list` says so. From then on nothing that uses it counts, since somebody must have put it back. One instance has to run for that whole hour to see it. The version stays in the table, and nothing has to be deleted.
 - **A row that does not open, or was not signed, is left as it is.** The command names it, says why, and ends with exit code 1. The workers log it. Something other than the server has written or changed it, or it was put back from a copy of the database. Look at the row, then delete it, or have the person enter the value again.
-- **Nor does a row stop the others that Postgres refuses to write**, such as one that breaks a check which your module's table has had since. The command names it, with Postgres's code and the constraint. Correct the row or the check. Until then it stays on its version.
+- **Nor does a row stop the others that Postgres does not write**, such as one that breaks a check which your module's table has had since, or that a trigger holds back. The command names it, with Postgres's code and the constraint. Correct the row, the check or the trigger. Until then it stays on its version. Where Postgres writes no row at all, for want of a right, say, the command ends with that error.
 - **After the first change of the key of a very large table**, run `ANALYZE` on it, so that Postgres finds the few rows that are left on an old version by the index.
 - **Admins see each new version** in the one list of changes, as `notifications:MakeKey`.
 
@@ -234,6 +234,8 @@ Change them when somebody has read them, or may have, and otherwise as often as 
 2. Make the new one `APP_ENCRYPTION_KEY`, put the old one in `APP_ENCRYPTION_PREVIOUS_KEYS` in its place, and restart every instance. Each start warns that the old one is still needed.
 3. Once every instance has the settings of step 2, run `bento keys relock` with them.
 4. Take the old one out of `APP_ENCRYPTION_PREVIOUS_KEYS`, and restart every instance. Until you do, each start says that it locks nothing any more.
+
+An instance that was left out of step 1 or 2 writes nothing more once there is a version that it cannot open, and its log names that version. Give it the root key, and restart it.
 
 Where all instances stop before the first one starts again, begin with step 2. **Keep a copy of the old root key** for as long as you keep backups from before step 3: nothing else opens what is encrypted there.
 

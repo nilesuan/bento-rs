@@ -1,0 +1,29 @@
+[package]
+name = "cargo-bento"
+description = "The command that starts a project on Bento: `cargo bento new <name>`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# With a library, the package can be a dependency, which is how the command
+# has Cargo fetch it from crates.io, with the files that a project starts with.
+[lib]
+name = "command"
+
+[[bin]]
+name = "cargo-bento"
+path = "src/main.rs"
+
+[dependencies]
+# The checks that a project runs: the code that gives one its name is there.
+checks.workspace = true
+pulldown-cmark.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true

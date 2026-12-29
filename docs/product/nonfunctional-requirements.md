@@ -24,7 +24,7 @@
   - building: Rust 1.95.0 or later, on Linux or macOS;
   - running: the distroless Linux container image, with configuration from the environment;
   - regions: N/A, since Bento itself is not deployed.
-- **Consequences of failure:** a defect in Bento is copied into every project built on it. A security defect is the most expensive kind, because no update path reaches those projects ([assumptions](assumptions.md), ASM-08).
+- **Consequences of failure:** a defect in Bento is in every project built on it. A security defect is the most expensive kind, because no fix reaches those projects by itself ([assumptions](assumptions.md), ASM-08).
 
 ## Quality requirements
 

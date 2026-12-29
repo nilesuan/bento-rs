@@ -119,6 +119,14 @@ const VCS_REVISION: &str = "vcs.ref.head.revision";
 /// processes sent a signal.
 const INSTANCE_ID: &str = "service.instance.id";
 
+/// The attributes by which every signal says what it comes from, beside the
+/// SDK's own and those that a deployment adds: the commit only where the build
+/// named it. Their names are a promise
+/// ([ADR 0110](../../../docs/adr/0110-promise-the-names-of-spans-metrics-and-attributes.md)),
+/// which `docs/product/observability-plan.md` makes, in Bento's repository.
+pub const RESOURCE_ATTRIBUTES: [&str; 4] =
+    ["service.name", "service.version", INSTANCE_ID, VCS_REVISION];
+
 /// How long stopping waits for each exporter to send what it holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1331,26 +1339,10 @@ mod tests {
         assert_eq!(read(&resource_of(None, SERVICE)), None);
     }
 
-    /// The names of what every export says it comes from are a promise (ADR
-    /// 0110), which the plan makes; `server/tests/telemetry_names.rs` holds
-    /// the server to those of its spans and metrics.
+    /// `server/tests/telemetry_names.rs` compares the list with what the plan
+    /// promises.
     #[test]
-    fn the_resource_has_the_attributes_that_are_promised_and_no_other() {
-        let plan = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/product/observability-plan.md"
-        ))
-        .expect("the plan can be read");
-        let (_, section) = plan
-            .split_once("\n#### Resource attributes\n")
-            .expect("the plan lists them");
-        let promised: BTreeSet<&str> = section
-            .lines()
-            .skip_while(|line| !line.starts_with('|'))
-            .map_while(|line| line.strip_prefix('|'))
-            .filter_map(|row| row.trim_start().strip_prefix('`')?.split('`').next())
-            .collect();
-
+    fn the_resource_has_the_attributes_that_are_listed_and_no_other() {
         let resource = resource_of(
             None,
             Service {
@@ -1365,9 +1357,9 @@ mod tests {
             .filter(|key| !key.starts_with("telemetry.sdk."))
             .collect();
         assert_eq!(
-            has, promised,
-            "the resource, and docs/product/observability-plan.md, \"Resource attributes\". A \
-             promised name changes only as ADR 0110 says. A new one gets a row there"
+            has,
+            BTreeSet::from(RESOURCE_ATTRIBUTES),
+            "the resource, and RESOURCE_ATTRIBUTES. A promised name changes only as ADR 0110 says"
         );
     }
 

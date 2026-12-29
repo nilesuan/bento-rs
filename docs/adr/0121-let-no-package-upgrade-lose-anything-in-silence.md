@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0117](0117-ship-bento-as-packages.md)
+- Amended by [0203](0203-show-a-project-what-an-upgrade-asks.md): which part holds each line of the table, and how; the last release that asked for something is read from the upgrade guide
 
 ## Context
 

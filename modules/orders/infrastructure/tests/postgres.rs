@@ -4,8 +4,8 @@
 
 use sqlx::PgPool;
 
-// The tests are in a module named after the integration whose service
-// they need, which CI selects them by (xtask/src/integrations.rs).
+// The tests are in a module named after the service that they need, by
+// which `cargo test -- --ignored postgres::` selects them.
 mod postgres {
     use super::*;
 

@@ -258,9 +258,14 @@ fn outputs_of(text: &str) -> Outputs {
 /// one output of its own.
 fn everything(step: &Asking) -> Outputs {
     let packages = load(&workspace_root()).expect("the workspace's packages");
+    let mut all = Affected::all(&packages);
+    // The workflow says so in a copy of this repository too, which may have
+    // deleted the command that makes projects: the job that makes one asks
+    // first whether the repository is Bento's own.
+    all.project = true;
     let mut printed = outputs_of(&format!(
         "{}{}",
-        Affected::all(&packages).github_output(),
+        all.github_output(),
         Selection::everywhere().github_output()
     ));
     printed.insert("server".to_owned(), "true".to_owned());

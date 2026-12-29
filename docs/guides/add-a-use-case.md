@@ -31,7 +31,7 @@ The command refuses a use case that acts on no single thing, such as one that cr
 
 ## The walkthrough
 
-This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. A rename of someone else is recorded, as [ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md) says. Every step names a file and shows the code. Other use cases follow the same path.
+This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. A rename of someone else is recorded, as [ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md) says. Every step names a file and shows the code. Other use cases follow the same path. In a project that takes Bento as packages, `users` is not there to change: take the same steps in a module of your own.
 
 ## 1. Domain: the behaviour and the action
 
@@ -594,7 +594,7 @@ Renaming is cheap. A field whose use case hashes or checks a password, or sends 
 
 ## 6. End-to-end tests
 
-Add a `patch_as` helper next to `post_as` in `server/tests/api/support.rs`:
+Requests like `post_as` come with `testing::TestApp`, which has none for `PATCH`. Add a `patch_as` helper to the `TestApp` of `server/tests/api/support.rs`, which imports `axum::http::Method` and `serde_json::Value` for it:
 
 ```rust
 pub async fn patch_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {

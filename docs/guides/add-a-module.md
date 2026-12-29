@@ -215,7 +215,7 @@ The command writes end-to-end tests of its routes and fields, in `server/tests/a
 
 Some of the tests in `server/tests/api/` list what every module declares. The commands add billing's part, and you add that of what you write by hand:
 
-- `refusals.rs`: each route and field has its rows, one for each action that it asks for, `World::new` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). If billing keeps a feature, turn it on in `SETUP`.
+- `refusals.rs`: each route and field has its rows, one for each action that it asks for, `world` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). If billing keeps a feature, turn it on in `SETUP`.
 - `openapi.rs`: `PATHS`, `OPERATIONS` and `LISTS` count the paths, operations and paged lists.
 
 Then:

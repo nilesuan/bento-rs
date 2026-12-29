@@ -275,6 +275,26 @@ pub enum KeysError {
          signature, and give each row once"
     )]
     NotSaved { table: &'static str },
+    #[error(
+        "Postgres left rows of {table} as they were that were to be written anew, and gave no \
+         error"
+    )]
+    NotWritten { table: &'static str },
+    #[error(
+        "a query for rows of {table} by their ids gave one that it did not ask for, or did not \
+         give each once. The table, or the way that Postgres compares two ids, is no longer what \
+         the migrations made: look for a view in the table's place, and for an operator `=` or a \
+         `search_path` that somebody has set for this database login"
+    )]
+    AnotherRow { table: &'static str },
+    #[error(
+        "no root key in the settings opens version {version} of the {module} module's key, which \
+         is newer than those that do. What an older one encrypts or signs may no longer count, \
+         so nothing is written: give this process the root key that locked that version, which \
+         the others have, as APP_ENCRYPTION_KEY or in APP_ENCRYPTION_PREVIOUS_KEYS, and start it \
+         again"
+    )]
+    NewerVersionLocked { module: &'static str, version: i32 },
     #[error("{column} takes the place of a readable column: write both, with `seal_in_place`")]
     InPlace { column: EncryptedColumn },
     #[error("{column} takes no other column's place: write it with `seal`")]
@@ -666,6 +686,9 @@ impl ModuleKeys {
     /// a connection of its own from the pool. Ask again for each transaction:
     /// it stops working after half an hour, since the key may have been
     /// changed by then.
+    ///
+    /// Fails while the settings lack the root key of a newer version than
+    /// those that open: what an older one writes may soon no longer count.
     pub async fn to_write(&self) -> Result<Sealer, AppError> {
         let versions = match self.mode() {
             EncryptionMode::Off => self.at_hand(),
@@ -674,15 +697,37 @@ impl ModuleKeys {
         Ok(self.sealer(&versions)?)
     }
 
+    /// The newest of `versions`, to encrypt and sign with.
+    ///
+    /// Fails while one that is newer, and counts, does not open, as where
+    /// this process was not told of a new root key. The others write with that
+    /// one, and retire the versions before: what this one wrote with them
+    /// would be lost then. Reading what opens goes on.
+    pub(super) fn to_seal_with<'v>(
+        &self,
+        versions: &'v Versions,
+    ) -> Result<(i32, &'v Arc<DataKey>), KeysError> {
+        let module = self.0.module;
+        let newest = versions.newest();
+        let after = newest.map_or(0, |(version, _)| version);
+        let mut newer = versions.found.iter().rev();
+        let newer = newer.find(|(_, found)| matches!(found, Version::Locked { retired: false }));
+        match newer {
+            Some((version, _)) if *version > after => {
+                let version = *version;
+                Err(KeysError::NewerVersionLocked { module, version })
+            }
+            _ => newest.ok_or(KeysError::NoVersion { module }),
+        }
+    }
+
     /// What encrypts and signs with the newest of `versions`; or, while
     /// `APP_ENCRYPTION` is `off`, with none.
     fn sealer(&self, versions: &Versions) -> Result<Sealer, KeysError> {
-        let module = self.0.module;
         let key = match self.mode() {
             EncryptionMode::Off => None,
             EncryptionMode::On | EncryptionMode::Both => {
-                let newest = versions.newest().ok_or(KeysError::NoVersion { module });
-                let (version, key) = newest?;
+                let (version, key) = self.to_seal_with(versions)?;
                 Some((version, Arc::clone(key)))
             }
         };
@@ -1138,6 +1183,13 @@ impl<'s> RowSealer<'s> {
 
 /// Opens the values of rows that were read, and checks the signatures of
 /// others.
+///
+/// That one opens, or checks out, says that the module wrote it, for the row
+/// that it is in. It does not say that this row is the one that the query
+/// looked for: whoever can change more of the database than its rows can have
+/// it give another. So where something goes by which row it is, compare what
+/// you asked for with what the row holds: its id, or a column that the value is
+/// [tied to](EncryptedColumn::tied_to).
 #[derive(Clone)]
 pub struct Opener {
     module: &'static str,
@@ -2310,6 +2362,15 @@ pub(super) mod tests {
                     "things.things has no column address",
                 ),
                 (
+                    "ALTER TABLE things.things ALTER COLUMN address TYPE TIMESTAMPTZ USING NULL",
+                    "things.things.address is timestamp with time zone, whose bytes the code",
+                ),
+                (
+                    // Postgres takes off the blanks that do not fit.
+                    "ALTER TABLE things.things ALTER COLUMN address TYPE VARCHAR(9)",
+                    "things.things.address is character varying(9), whose bytes the code",
+                ),
+                (
                     "ALTER TABLE things.things ALTER COLUMN key_version TYPE BIGINT",
                     "things.things.key_version is bigint",
                 ),
@@ -2352,6 +2413,31 @@ pub(super) mod tests {
                 let said = said.or_else(|| refused.downcast_ref::<&str>().map(|&said| said.into()));
                 let said = said.expect("a message");
                 assert!(said.contains(lacks), "{change}: {said}");
+            }
+        }
+
+        /// Without quotes, `user` is who is connected, and would be encrypted
+        /// in the place of what the column holds.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_name_that_needs_quotes_is_refused(pool: PgPool) {
+            const NAMED: [(&str, EncryptedColumn); 4] = [
+                ("user", EncryptedColumn::new("things.things", "user")),
+                ("Things", EncryptedColumn::new("things.Things", "name")),
+                ("end", LINK.tied_to(&["address", "end"])),
+                ("select", NOTE.in_place_of("select")),
+            ];
+            migrate(&pool).await;
+
+            for (name, column) in &NAMED {
+                let (pool, columns) = (pool.clone(), std::slice::from_ref(column));
+                let check =
+                    async move { encrypted_columns_are_there(&pool, "things", columns).await };
+                let refused = tokio::spawn(check).await.expect_err(name).into_panic();
+
+                let said = refused.downcast_ref::<String>().expect("a message");
+                let expected = format!("takes `{name}` for something else");
+                assert!(said.contains(&expected), "{said}");
             }
         }
 

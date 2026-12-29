@@ -4,9 +4,9 @@
 # images that were reviewed, and the same ones each time (ADR 0030). The tag
 # beside a digest says where it came from, for people; the digest decides.
 # Dependabot proposes new digests for the `FROM` lines
-# (.github/dependabot.yml), in pull requests that CI builds and scans. It
-# does not read the `# syntax` line above, the BuildKit frontend that reads
-# this file: update that digest by hand
+# (.github/dependabot.yml), in pull requests whose image CI builds. It does
+# not read the `# syntax` line above, the BuildKit frontend that reads this
+# file: update that digest by hand
 # (`docker buildx imagetools inspect docker/dockerfile:1`).
 
 # ---- build ----
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo install cargo-auditable --locked --version 0.7.8
 WORKDIR /app
 COPY . .
-# Cache mounts keep the cargo registry and the compiled dependencies between
+# Cache mounts keep what cargo fetches and the compiled dependencies between
 # builds. Cargo skips a crate whose files are older than its last build, and
 # every build on this machine shares the cache: a checkout with older files,
 # such as another worktree or another project built on Bento, would get the
@@ -32,10 +32,9 @@ COPY . .
 #
 # GIT_COMMIT is the commit the image is built from, which the binary
 # reports to OpenTelemetry (`vcs.ref.head.revision`) and in Sentry's
-# release: `--build-arg GIT_COMMIT=$(git rev-parse HEAD)`, as CI and the
-# release workflow pass it. Left out, the binary names no commit. It is
-# declared just before the build, so that a new commit leaves the layers
-# above cached.
+# release: `--build-arg GIT_COMMIT=$(git rev-parse HEAD)`, as the workflows
+# pass it. Left out, the binary names no commit. It is declared just before
+# the build, so that a new commit leaves the layers above cached.
 ARG GIT_COMMIT=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target,sharing=locked \

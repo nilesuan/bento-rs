@@ -20,9 +20,9 @@ commands:
                     (default: origin/main)
     --all           every package, whatever changed
     --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`,
-                    `msrv`, `fuzz` and `generators`, and the integration
-                    tests the change calls for: `integrations`, `services`
-                    and `runs` (xtask/src/integrations.rs)
+                    `msrv`, `fuzz`, `generators` and `project`, and the
+                    integration tests the change calls for: `integrations`,
+                    `services` and `runs` (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
@@ -35,9 +35,12 @@ commands:
                   action runs (ADR 0075, ADR 0081), that each step that runs
                   ClusterFuzzLite's images gets no token where it may fuzz a
                   pull request (ADR 0141), and ends its listing of artifacts
-                  at the last page (ADR 0095), and that nothing hides code
-                  that has a contract from Verus (ADR 0091); also runs as
-                  part of `cargo test`
+                  at the last page (ADR 0095), that nothing hides code that
+                  has a contract from Verus (ADR 0091), and, in a project
+                  that takes Bento as packages, that those are of one
+                  release, that no copy which the project made of one is
+                  behind, and that the project was shown what the release
+                  asks of it (ADR 0203); also runs as part of `cargo test`
   copy-dependencies <checkout>
                   copy the dependencies that this checkout has compiled to
                   the empty build folder of another, such as a new worktree,
@@ -52,7 +55,11 @@ commands:
                     integration's reason, as CI selects it by both
   migrations      check that merged migrations are unchanged, or gone with
                   their whole module, and that new ones keep the running
-                  release working (docs/guides/change-the-database-schema.md)
+                  release working (docs/guides/change-the-database-schema.md);
+                  in a project that takes Bento as packages, also that one
+                  deploy can take it from the Bento of <ref> to its own, and
+                  that no copy of a package goes with migrations that Bento's
+                  own package lacks (ADR 0203)
     --base <ref>    the branch releases are built from: a migration that
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
@@ -192,6 +199,52 @@ fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
     }
 }
 
+/// What the check of the migrations looks at.
+struct Compared {
+    changes: crate::migrations::Changes,
+    /// Whether what is added is new. Else it may be merged already, and break a
+    /// newer rule that it cannot change to follow: with `--all`, and in a
+    /// project, which takes over packages of Bento's that have migrations.
+    is_new: bool,
+    modules: Vec<String>,
+    /// What is wrong with the migrations of those packages, and with what the
+    /// change does to the project's Bento.
+    lost: Vec<String>,
+    refused: Option<String>,
+}
+
+impl Compared {
+    /// The change to the workspace at `root` since it left `base`, or all of
+    /// the workspace.
+    fn new(root: &Path, base: Option<&str>) -> Result<Self, String> {
+        let modules = crate::migrations::modules(root)?;
+        let Some(base) = base else {
+            return Ok(Self {
+                changes: crate::migrations::Changes {
+                    added: crate::migrations::all(root)?,
+                    ..Default::default()
+                },
+                is_new: false,
+                modules,
+                lost: Vec::new(),
+                refused: None,
+            });
+        };
+        let mut changes = crate::migrations::changes(root, base)?;
+        // Bento's own migrations come with its packages.
+        let project = crate::upgrade::Project::of(root)?;
+        let change = project.as_ref().map(|it| it.change(base)).transpose()?;
+        let lost = change.as_ref().map(|it| it.of_copies(&mut changes));
+        Ok(Self {
+            lost: lost.transpose()?.unwrap_or_default(),
+            refused: change.as_ref().and_then(|it| it.refused()),
+            is_new: project.is_none(),
+            changes,
+            modules,
+        })
+    }
+}
+
 fn migrations(root: &Path, options: &[&str]) -> ExitCode {
     let mut base = "origin/main";
     let mut all = false;
@@ -206,18 +259,15 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
             _ => return usage(root),
         }
     }
-    let checked = if all {
-        crate::migrations::all(root).map(|added| crate::migrations::Changes {
-            added,
-            ..Default::default()
-        })
-    } else {
-        crate::migrations::changes(root, base)
-    };
-    let (changes, mut modules) = match checked
-        .and_then(|changes| crate::migrations::modules(root).map(|modules| (changes, modules)))
-    {
-        Ok(found) => found,
+    let compared = Compared::new(root, (!all).then_some(base));
+    let Compared {
+        changes,
+        is_new,
+        mut modules,
+        lost,
+        refused,
+    } = match compared {
+        Ok(compared) => compared,
         Err(err) => {
             let why =
                 format!("{err}\nPass --base <ref>, the branch releases are built from, or --all.");
@@ -227,7 +277,7 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
 
     // A module that goes leaves its schema, which no other module's migration
     // may read or change, now as before.
-    modules.extend(changes.removed.iter().cloned());
+    modules.extend(changes.removed.keys().cloned());
     // Nor may one read or change that of a module of Bento's, which every
     // program has, wherever its code is.
     modules.extend(MODULES.iter().map(|module| (*module).to_owned()));
@@ -250,7 +300,11 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
             path.display()
         );
     }
-    for module in &changes.removed {
+    for lost in &lost {
+        problems += 1;
+        eprintln!("- {lost}\n");
+    }
+    for module in changes.removed.keys() {
         println!(
             "note: this change removes the module {module}, and its migrations with it. Its \
              schema stays in each database that ran them. Drop it by hand once no instance runs \
@@ -266,12 +320,10 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
                 return failed(root, &format!("{}: {err}", migration.path.display()));
             }
         };
-        // With `--all`, a merged migration may break a newer rule: it cannot
-        // change to follow it.
-        let findings = if all {
-            crate::migrations::lint_merged(migration, &modules, &sql)
-        } else {
+        let findings = if is_new {
             crate::migrations::lint(&migration.module, &modules, &sql)
+        } else {
+            crate::migrations::lint_merged(migration, &modules, &sql)
         };
         for finding in findings {
             problems += 1;
@@ -282,6 +334,10 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
                 finding.message
             );
         }
+    }
+    if let Some(refused) = refused {
+        problems += 1;
+        eprintln!("- {}\n", linked(root, &refused));
     }
     let result = if problems == 0 {
         println!("migrations: ok ({} checked)", changes.added.len());
@@ -537,6 +593,9 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 "are not"
             }
         );
+    }
+    if affected.project {
+        eprintln!("A new project is made and tried.");
     }
     if selection.everywhere {
         eprintln!("Every integration test runs, in every package.");

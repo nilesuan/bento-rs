@@ -2,6 +2,16 @@
 
 What you can run from the root of the repository. The server's commands read their settings from environment variables, and in development from `.env` ([configuration](architecture.md#configuration)). Where the server is deployed, the program is `bento`: `bento migrate` does there what `cargo run -p server -- migrate` does here.
 
+## Start a project, and keep it up to date
+
+| Command | What it does |
+| --- | --- |
+| `cargo bento new <name>` | Make a project that takes Bento as a dependency, in a new folder of that name, once [the command is installed](guides/new-project.md#make-the-project). `cargo bento --help` lists its options |
+| `cargo bento update` | Take the project that you are in to the newest release of Bento that one deploy can safely reach: its packages, and what changed in the files that it started with, merged into yours. It prints what each release on the way asks of you ([guide](guides/new-project.md#take-a-newer-release)). It commits nothing, and exits 1 while something is left, such as a conflict |
+| `cargo bento take <package>` | Copy a package of Bento's, such as `bento-notifications-domain`, into the project, to change it there ([guide](guides/new-project.md#change-what-the-framework-does)) |
+
+The commands below are there in such a project too, for its own code.
+
 ## Run it
 
 | Command | What it does |
@@ -36,8 +46,8 @@ What you can run from the root of the repository. The server's commands read the
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo fmt --all` | Format the code, as CI checks |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
-| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, that the Markdown files' relative links resolve, anchors included ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)), and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository. The images that `container:`, `services:` or a script start, and what a step's local action runs, are left to review ([ADR 0075](adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)). Also that each step that runs ClusterFuzzLite's images gets no token where it may fuzz a pull request's code ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)), and ends its listing of the repository's artifacts at the last page ([ADR 0095](adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)); and that each step that runs `taiki-e/install-action` sets `fallback: none`, so that it installs only a release whose hash the action's manifest holds ([ADR 0156](adr/0156-let-install-action-fall-back-to-nothing.md)) |
-| `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
+| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, that the Markdown files' relative links resolve, anchors included ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)), and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository. The images that `container:`, `services:` or a script start, and what a step's local action runs, are left to review ([ADR 0075](adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)). Also that each step that runs ClusterFuzzLite's images gets no token where it may fuzz a pull request's code ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)), and ends its listing of the repository's artifacts at the last page ([ADR 0095](adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)); and that each step that runs `taiki-e/install-action` sets `fallback: none`, so that it installs only a release whose hash the action's manifest holds ([ADR 0156](adr/0156-let-install-action-fall-back-to-nothing.md)). In a project that takes Bento as packages, also that it was shown what the release in use asks of it, and that the packages it took over have what that one has ([ADR 0203](adr/0203-show-a-project-what-an-upgrade-asks.md)) |
+| `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged. In a project that takes Bento as packages, also that one deploy can take it to the release that it moves to ([ADR 0203](adr/0203-show-a-project-what-an-upgrade-asks.md)) |
 | `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](guides/prove-a-function.md)) |
 
 [Testing](testing.md) says what to test where, and what CI runs.
@@ -51,4 +61,4 @@ What you can run from the root of the repository. The server's commands read the
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
 | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
-| `cargo xtask rename <name>` | Give a new project its name, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |
+| `cargo xtask rename <name>` | Give a project another name, or a copy of this repository its first, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |

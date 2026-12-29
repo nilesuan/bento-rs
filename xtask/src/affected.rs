@@ -23,6 +23,8 @@
 //! Whenever a package is affected, so is
 //! the package in `xtask/`, whose architecture test reads every package's
 //! manifest and migrations, and the code of each module's application crate.
+//! So is the one in `cargo-bento/`, whose tests make projects of the
+//! repository's files, and look here for each file that a project's name.
 //!
 //! [`rename`](crate::rename) affects every package too: it writes the
 //! renamed copy of each that Format and lint compiles.
@@ -40,15 +42,21 @@
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 //!
-//! The fuzz targets are built and run whenever a package is affected, by
-//! more than agents' instructions or a Markdown file outside every package,
-//! and when ClusterFuzzLite's settings, `.clusterfuzzlite/`, change
-//! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
+//! The fuzz targets are built and run whenever a package is affected, by more
+//! than agents' instructions, the upgrade guide or a Markdown file outside
+//! every package, and when ClusterFuzzLite's settings, `.clusterfuzzlite/`,
+//! change ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 //!
 //! What `cargo xtask new-module` and `new-use-case` write is tried again
 //! when the commands or their templates change, and when what a new module
-//! is built from or wired into does: `shared/`, `framework/` and `server/`
+//! is built from, wired into or tested with does: `shared/`, `framework/`,
+//! `server/` and `testing/`
 //! ([ADR 0106](../../docs/adr/0106-generate-modules-and-use-cases-from-templates.md)).
+//!
+//! A new project is made, built and tried again when what `cargo bento new`
+//! makes one of changes, or the code that it is built with: `shared/`,
+//! `framework/`, `testing/` and `xtask/`. A change to one of Bento's modules
+//! alone leaves it to the run on `main`.
 
 use std::{
     collections::BTreeSet,
@@ -58,6 +66,7 @@ use std::{
 use crate::{
     agents,
     metadata::{Metadata, cargo_metadata},
+    upgrade,
 };
 
 /// Files that every build reads; `deny.toml`, which the Dependencies job
@@ -106,6 +115,7 @@ const GENERATORS: &[&str] = &[
     "shared/",
     "framework/",
     "server/",
+    "testing/",
     "xtask/src/generate.rs",
     "xtask/src/new_module.rs",
     "xtask/src/new_use_case.rs",
@@ -113,10 +123,40 @@ const GENERATORS: &[&str] = &[
     "xtask/templates/",
 ];
 
+/// The files that a new project starts with: those that are written for one,
+/// and those that it takes from the repository, as
+/// `cargo-bento/template/recipe.toml` lists them; and what else the command
+/// brings into one. A test of `cargo-bento` compares the two. Those that every build reads are in [`EVERYTHING`].
+const PROJECT_FILES: &[&str] = &[
+    "cargo-bento/template/",
+    "modules/AGENTS.md",
+    "modules/CLAUDE.md",
+    "modules/orders/",
+    "server/",
+    ".dockerignore",
+    ".editorconfig",
+    ".env.example",
+    ".gitignore",
+    "Dockerfile",
+    "LICENSE",
+    "app.toml",
+    "docker-compose.yml",
+    "docker/",
+];
+
+/// The code that makes a new project, and that the project is built, checked
+/// and tested with. Only the run on `main` tries one for a change to a module
+/// of Bento's, which reaches a project through `framework/`.
+const PROJECT_CODE: &[&str] = &[
+    "cargo-bento/",
+    "framework/",
+    "shared/",
+    "testing/",
+    "xtask/",
+];
+
 /// Instructions for coding agents, which any folder may hold
-/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
-/// reads them, even inside a package: only the architecture test of
-/// [`TOOLING`] does.
+/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)).
 const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 
 /// The folder of the package that is affected whenever any is: its
@@ -125,6 +165,12 @@ const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 /// the package of the checks, in a project one that calls them, so it is
 /// known by its folder and not its name.
 const TOOLING: &str = "xtask";
+
+/// The folder of the package that makes new projects, which only Bento's
+/// repository has. It is affected whenever any is, too: its tests make
+/// projects of the files that are here, whichever package holds them, and
+/// look for each file that a project's name.
+const MAKER: &str = "cargo-bento";
 
 /// A package's directories that only its own tests, benchmarks, examples
 /// and fuzz targets use. A `fuzz/` directory is a cargo-fuzz project, a
@@ -156,8 +202,9 @@ pub enum Owner<'a> {
     Switches(&'a str),
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
-    /// Agents' instructions, or a Markdown file outside every package, which
-    /// only the tooling package's architecture test reads.
+    /// Agents' instructions, the upgrade guide, or a Markdown file outside
+    /// every package, which only the tooling package's architecture test
+    /// reads.
     Instructions(&'a str),
     /// A package's code.
     Code(&'a str),
@@ -180,12 +227,16 @@ pub struct Affected {
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
     /// Whether the fuzz targets must be built and run again: a package is
-    /// affected, by more than agents' instructions or a Markdown file
-    /// outside every package, or a file that only their build reads changed.
+    /// affected, by more than agents' instructions, the upgrade guide or a
+    /// Markdown file outside every package, or a file that only their build
+    /// reads changed.
     pub fuzz: bool,
     /// Whether what `cargo xtask new-module` and `new-use-case` write must
     /// be tried again.
     pub generators: bool,
+    /// Whether a new project must be made and tried again: never where the
+    /// workspace has no package that makes one.
+    pub project: bool,
 }
 
 impl Affected {
@@ -202,6 +253,7 @@ impl Affected {
             msrv: true,
             fuzz: true,
             generators: true,
+            project: in_folder(packages, MAKER).is_some(),
         }
     }
 
@@ -221,16 +273,17 @@ impl Affected {
 
     /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
     /// arguments above, empty when no package is affected; `all`; `image`;
-    /// `msrv`; `fuzz`; and `generators`.
+    /// `msrv`; `fuzz`; `generators`; and `project`.
     pub fn github_output(&self) -> String {
         format!(
-            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\ngenerators={}\n",
+            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\ngenerators={}\nproject={}\n",
             self.cargo_args().join(" "),
             self.everything,
             self.image,
             self.msrv,
             self.fuzz,
-            self.generators
+            self.generators,
+            self.project
         )
     }
 }
@@ -259,19 +312,35 @@ pub fn one_line(text: &str) -> String {
 /// The package of `packages` whose architecture test runs the checks, if the
 /// workspace has one.
 fn tooling(packages: &[Package]) -> Option<&Package> {
+    in_folder(packages, TOOLING)
+}
+
+/// The package of `packages` that is in the folder `dir`.
+fn in_folder<'a>(packages: &'a [Package], dir: &str) -> Option<&'a Package> {
     packages
         .iter()
-        .find(|package| package.dir == Path::new(TOOLING))
+        .find(|package| package.dir == Path::new(dir))
+}
+
+/// Whether the file at `path` is one of agents' instructions.
+fn instructs_agents(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
+}
+
+/// Whether no build reads the file at `path`, even inside a package, but only
+/// the architecture test of [`TOOLING`]: agents' instructions, and the guide
+/// to an upgrade, which is in a package so that each project gets it.
+fn is_only_checked(path: &Path) -> bool {
+    // Those of a new project are for its agents, and here files as any other
+    // that `cargo bento new` writes.
+    instructs_agents(path) && !path.starts_with(agents::NEW_PROJECT)
+        || path == Path::new(upgrade::HERE)
 }
 
 /// What `path`, relative to the workspace root, belongs to.
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
-    let instructions = path
-        .file_name()
-        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent));
-    // Those of a new project are for its agents, and here files as any other
-    // that `cargo bento new` writes.
-    if instructions && !path.starts_with(agents::NEW_PROJECT) {
+    if is_only_checked(path) {
         return match tooling(packages) {
             Some(tooling) => Owner::Instructions(&tooling.name),
             None => Owner::Nothing,
@@ -334,8 +403,11 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut image = false;
     let mut fuzz = false;
     let mut generators = false;
+    let mut project = false;
     let mut dependencies = false;
     for path in changed {
+        project |= matches_any(path, PROJECT_FILES)
+            || matches_any(path, PROJECT_CODE) && !instructs_agents(path);
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
@@ -364,16 +436,19 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
 
     let mut names = reached_from(packages, code);
     names.extend(tests);
-    if !names.is_empty()
-        && let Some(tooling) = tooling(packages)
-    {
-        names.insert(&tooling.name);
+    let maker = in_folder(packages, MAKER);
+    let project = project && maker.is_some();
+    // Some of what a project starts with is in no package.
+    if project || !names.is_empty() {
+        let readers = tooling(packages).into_iter().chain(maker);
+        names.extend(readers.map(|package| package.name.as_str()));
     }
 
     Affected {
         everything: false,
         fuzz,
         generators,
+        project,
         packages: names.into_iter().map(str::to_owned).collect(),
         image: image || dependencies,
         msrv: dependencies,
@@ -790,6 +865,87 @@ mod tests {
         ] {
             assert!(!changing(&[path]).generators, "{path}");
         }
+
+        let mut packages = workspace();
+        packages.push(package("testing", "testing", &["framework"], &[]));
+        let table = PathBuf::from("testing/src/refusals.rs");
+        assert!(
+            affected(&packages, &[table]).generators,
+            "what its tests call"
+        );
+    }
+
+    /// The same, with the package that makes projects, as only Bento's
+    /// repository has it.
+    fn with_the_maker() -> Vec<Package> {
+        let mut packages = workspace();
+        packages.push(package("maker", MAKER, &["xtask"], &[]));
+        packages
+    }
+
+    /// What it starts with, and the code that it is built with.
+    #[test]
+    fn a_new_project_is_tried_again_when_one_may_break() {
+        let packages = with_the_maker();
+        let changing = |path: &str| affected(&packages, &[PathBuf::from(path)]);
+        for path in [
+            "cargo-bento/src/new.rs",
+            "cargo-bento/template/AGENTS.md.tmpl",
+            "cargo-bento/template/recipe.toml",
+            "framework/src/program.rs",
+            "shared/kernel/src/lib.rs",
+            "testing/src/refusals.rs",
+            "xtask/src/new_module.rs",
+            "server/src/orders.rs",
+            "server/tests/api/refusals.rs",
+            "modules/orders/domain/src/order.rs",
+            ".env.example",
+            "docker/elasticmq.conf",
+            "Cargo.toml",
+            // Of agents' instructions, those that a project takes.
+            "modules/AGENTS.md",
+            "server/AGENTS.md",
+        ] {
+            assert!(changing(path).project, "{path}");
+            // A project makes no other.
+            let paths = [PathBuf::from(path)];
+            assert!(!affected(&workspace(), &paths).project, "{path}");
+        }
+        for path in [
+            "modules/users/domain/src/user.rs",
+            "AGENTS.md",
+            "cargo-bento/AGENTS.md",
+            "framework/AGENTS.md",
+            "xtask/CLAUDE.md",
+            "docs/guides/new-project.md",
+            "README.md",
+        ] {
+            assert!(!changing(path).project, "{path}");
+        }
+        assert!(
+            changing("Cargo.lock")
+                .github_output()
+                .ends_with("\nproject=true\n")
+        );
+    }
+
+    /// Its tests make projects of the repository's files, whichever package
+    /// holds them, and no dependency says so.
+    #[test]
+    fn the_package_that_makes_projects_is_tested_with_the_files_of_others() {
+        let packages = with_the_maker();
+        for (path, reached) in [
+            (".env.example", &["maker", "xtask"][..]),
+            ("server/AGENTS.md", &["maker", "xtask"]),
+            ("server/tests/api/orders.rs", &["maker", "server", "xtask"]),
+            // One that a project's files name may be gone, or a heading in it.
+            ("docs/testing.md", &["maker", "xtask"]),
+            ("cargo-bento/AGENTS.md", &["maker", "xtask"]),
+            ("docs/diagram.svg", &[]),
+        ] {
+            let affected = affected(&packages, &[PathBuf::from(path)]);
+            assert_eq!(names(&affected), reached, "{path}");
+        }
     }
 
     #[test]
@@ -819,7 +975,8 @@ mod tests {
         assert!(affected.cargo_args().is_empty());
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n\
+             project=false\n"
         );
     }
 
@@ -837,6 +994,7 @@ mod tests {
         ]);
         assert_eq!(names(&affected), ["xtask"]);
         assert!(!affected.image && !affected.msrv && !affected.fuzz);
+        assert!(!affected.generators);
 
         let code = changing(&["server/AGENTS.md", "server/src/AGENTS.rs"]);
         assert_eq!(names(&code), ["server", "xtask"], "only those two names");
@@ -844,6 +1002,20 @@ mod tests {
 
         for path in ["server/tests/api/users.rs", ".clusterfuzzlite/build.sh"] {
             assert!(changing(&["AGENTS.md", path]).fuzz, "{path}");
+        }
+    }
+
+    /// It is in the framework's package, and no program is built from it.
+    #[test]
+    fn the_upgrade_guide_affects_only_the_check_that_reads_it() {
+        let affected = changing(&["framework/UPGRADE.md"]);
+        assert_eq!(names(&affected), ["xtask"]);
+        assert!(!affected.image && !affected.msrv && !affected.fuzz);
+        assert!(!affected.generators);
+
+        // Only that one.
+        for path in ["framework/README.md", "framework/src/UPGRADE.md"] {
+            assert!(names(&changing(&[path])).contains(&"server"), "{path}");
         }
     }
 
@@ -869,8 +1041,6 @@ mod tests {
         for path in files {
             assert_eq!(names(&changing(path)), ["writer", "xtask"], "{path}");
         }
-        let its_own = changing("cargo-bento/AGENTS.md");
-        assert_eq!(names(&its_own), ["xtask"]);
     }
 
     #[test]
@@ -886,7 +1056,8 @@ mod tests {
         assert!(!affected.image && !affected.msrv && !affected.fuzz);
         assert_eq!(
             affected.github_output(),
-            "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n"
+            "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\n\
+             generators=false\nproject=false\n"
         );
     }
 
@@ -926,7 +1097,8 @@ mod tests {
         assert!(!affected.image && !affected.msrv);
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n\
+             project=false\n"
         );
 
         let docs = changing(&["docs/testing.md"]);
@@ -972,13 +1144,15 @@ mod tests {
         );
         assert_eq!(
             some.github_output(),
-            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n"
+            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\n\
+             msrv=false\nfuzz=true\ngenerators=false\nproject=false\n"
         );
         let all = changing(&["Cargo.lock"]);
         assert_eq!(all.cargo_args(), ["--workspace"]);
         assert_eq!(
             all.github_output(),
-            "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\ngenerators=true\n"
+            "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\n\
+             generators=true\nproject=false\n"
         );
     }
 }

@@ -129,6 +129,11 @@ impl EncryptedColumn {
     /// was written: a link, say, only beside the address that it goes to.
     /// They stay readable, but whoever changes one with SQL takes the value
     /// away with it. Code that changes one writes the value again.
+    ///
+    /// Each is a `UUID`, a `TEXT` or a `VARCHAR` without a length. The code
+    /// gives the [bytes that Postgres sends](Tie) for it, and of another type,
+    /// such as a time, it would easily give others: then the value opens
+    /// until the module's key is changed, and never again.
     pub const fn tied_to(mut self, columns: &'static [&'static str]) -> Self {
         self.ties = columns;
         self

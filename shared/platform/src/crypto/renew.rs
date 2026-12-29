@@ -10,13 +10,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error as _,
-    fmt, slice,
-    sync::Arc,
+    fmt,
     time::Duration,
 };
 
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
-use sqlx::{PgConnection, Postgres, QueryBuilder, Row, postgres::PgRow};
+use sqlx::{
+    PgConnection, Postgres, QueryBuilder, Row,
+    postgres::{PgDatabaseError, PgRow},
+};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -33,8 +35,13 @@ use crate::{
     database::{PgTimestamp, list_changes_in},
 };
 
-/// How many rows one transaction writes at most.
+/// How many rows one transaction writes at most. It writes fewer where
+/// Postgres takes too long for as many, as with very long lists.
 const BATCH: usize = 500;
+
+/// How many rows, each of which takes Postgres too long even alone, say that
+/// the database is slow, and none of them to blame.
+const SLOW_ALONE: usize = 3;
 
 /// About how many bytes of values one transaction reads and writes, unless
 /// one row has more: they are all in memory at once.
@@ -252,7 +259,8 @@ struct StoredValues {
 
 /// Which rows of a part of a table to look at.
 enum Rows<'i> {
-    After(Option<Uuid>),
+    /// So many of those after this one.
+    After(Option<Uuid>, usize),
     With(&'i [Uuid]),
 }
 
@@ -534,7 +542,7 @@ impl EncryptedTable {
         conn: &mut PgConnection,
         rows: &[StoredValues],
         mode: EncryptionMode,
-    ) -> sqlx::Result<()> {
+    ) -> Result<(), AppError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -586,7 +594,11 @@ impl EncryptedTable {
                 update = update.bind(readable);
             }
         }
-        update.execute(conn).await?;
+        let saved = update.execute(conn).await.map_err(AppError::internal)?;
+        // A trigger may pass a row over, without an error.
+        if u64::try_from(rows.len()) != Ok(saved.rows_affected()) {
+            return Err(KeysError::NotWritten { table: self.name }.into());
+        }
         Ok(())
     }
 }
@@ -626,39 +638,105 @@ fn value(
     Ok(Some(text.into_bytes()))
 }
 
-/// Why Postgres refuses to write a row, such as for a check of its table or
-/// one of its triggers: its code, and the constraint. Another try ends the
-/// same, and other rows may well be fine. `None` for any other error.
-///
-/// Nothing else of what Postgres says is told: it may quote the row.
-fn refusal(error: &AppError) -> Option<String> {
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        let error_of_sqlx = error
-            .downcast_ref::<sqlx::Error>()
-            .or_else(|| Some(&**error.downcast_ref::<Arc<sqlx::Error>>()?));
-        if let Some(error) = error_of_sqlx {
-            let code = code_of(error)?;
-            // A value that it does not take, a constraint, an error that a
-            // trigger raises, and a limit, as on what an index holds.
-            let of_a_row = ["22", "23", "P0", "54"];
-            if !of_a_row.iter().any(|class| code.starts_with(class)) {
-                return None;
-            }
-            let constraint = error.as_database_error()?.constraint();
-            let constraint = constraint.map(|name| format!(", for {name}"));
-            let constraint = constraint.unwrap_or_default();
-            return Some(format!("Postgres refuses it ({code}{constraint})"));
-        }
-        cause = error.source();
-    }
-    None
+/// Why Postgres did not write a batch of rows anew: mostly for one of them,
+/// so that it may well write the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    /// A statement took longer than it may. With fewer rows it may not.
+    TooSlow,
+    /// It gave no error, and left a row as it was.
+    PassedOver,
+    /// It gave this error, such as for a check of the table, or one that a
+    /// trigger raises.
+    Error {
+        code: String,
+        constraint: Option<String>,
+        /// Whether it is of a function, such as a trigger's, and not of the
+        /// statement itself.
+        in_a_function: bool,
+    },
 }
 
-/// Does `call`, and for an operator tries again what failed, since a
-/// connection that broke, or a statement that waited for too long, says
-/// nothing of the rest. A row that Postgres refuses to write fails at once.
-async fn persist<T, F>(by: By, call: impl Fn() -> F) -> Result<T, AppError>
+/// Nothing else of what Postgres says is told: it may quote the row.
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooSlow => f.write_str("Postgres takes longer for it than it may (57014)"),
+            Self::PassedOver => f.write_str(
+                "Postgres leaves it as it is and gives no error, as where a trigger returns NULL",
+            ),
+            Self::Error {
+                code, constraint, ..
+            } => {
+                write!(f, "Postgres refuses it ({code}")?;
+                if let Some(constraint) = constraint {
+                    write!(f, ", for {constraint}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+impl Refusal {
+    /// What `error` has against the rows of a batch. `None` for one that says
+    /// nothing of them, such as a connection that broke: another try may do.
+    fn of(error: &AppError) -> Option<Self> {
+        let error = error.source()?;
+        if let Some(KeysError::NotSaved { .. } | KeysError::NotWritten { .. }) =
+            error.downcast_ref()
+        {
+            return Some(Self::PassedOver);
+        }
+        // Not what is within a `KeysError`: that comes of a statement on the
+        // versions of the key.
+        let error = error.downcast_ref::<sqlx::Error>()?;
+        let code = code_of(error)?.into_owned();
+        // query_canceled: by `statement_timeout`, or by somebody.
+        if code == "57014" {
+            return Some(Self::TooSlow);
+        }
+        // The connection, the state of the transaction, one that is to be
+        // tried again, what the server has too little of, a lock that was not
+        // to be had, somebody who stops the server, and the disk.
+        let passes = ["08", "25", "40", "53", "55", "57", "58"];
+        if passes.iter().any(|class| code.starts_with(class)) {
+            return None;
+        }
+        let error = error.as_database_error()?;
+        let of_postgres = error.try_downcast_ref::<PgDatabaseError>();
+        Some(Self::Error {
+            code,
+            constraint: error.constraint().map(str::to_owned),
+            in_a_function: of_postgres.is_some_and(|error| error.r#where().is_some()),
+        })
+    }
+
+    /// Whether `each` of several rows, of which none was written, got the same
+    /// for what is no row's fault: a right that the login lacks, a column that
+    /// is not there, or a database that is too slow for any of them.
+    fn is_no_rows_fault(each: &[Self]) -> bool {
+        let Some(first) = each.first() else {
+            return false;
+        };
+        let enough = match first {
+            Self::TooSlow => SLOW_ALONE,
+            Self::Error {
+                code,
+                in_a_function: false,
+                ..
+            } if code.starts_with("42") || code.starts_with("0A") => 2,
+            Self::Error { .. } | Self::PassedOver => return false,
+        };
+        each.len() >= enough && each.iter().all(|refusal| refusal == first)
+    }
+}
+
+/// Does `call`, which writes `rows` rows, and for an operator tries again what
+/// failed, since a connection that broke says nothing of the rest. What
+/// Postgres has against a row fails at once, and so does what took it too
+/// long, unless there are no fewer rows to try it with.
+async fn persist<T, F>(by: By, rows: usize, call: impl Fn() -> F) -> Result<T, AppError>
 where
     F: Future<Output = Result<T, AppError>>,
 {
@@ -674,10 +752,11 @@ where
                 "the database did not answer within {ANSWERS_WITHIN:?}"
             )),
         };
-        if refusal(&error).is_some() {
-            return Err(error);
-        }
-        let Some(pause) = pauses.next() else {
+        let may_pass = match Refusal::of(&error) {
+            None => true,
+            Some(refusal) => refusal == Refusal::TooSlow && rows < 2,
+        };
+        let Some(pause) = pauses.next().filter(|_| may_pass) else {
             return Err(error);
         };
         tracing::warn!(
@@ -780,7 +859,7 @@ impl ModuleKeys {
         // instance or a command has just made counts at once.
         let versions = self.read_since(Instant::now(), None).await?;
         let module = self.0.module;
-        let (newest, _) = versions.newest().ok_or(KeysError::NoVersion { module })?;
+        let (newest, _) = self.to_seal_with(&versions)?;
         if tending
             .rests
             .is_some_and(|(before, until)| before == newest && Instant::now() < until)
@@ -863,6 +942,7 @@ impl ModuleKeys {
             if let (Table::Signed(table), By::Operator) = (&table, by) {
                 self.missing_rows(table, renewed).await?;
             }
+            let mut at_once = BATCH;
             for part in table.parts(by, self.mode(), newest, older) {
                 let mut passed_over = Vec::new();
                 let mut after = None;
@@ -871,12 +951,14 @@ impl ModuleKeys {
                         return Ok(());
                     }
                     let began = Instant::now();
-                    let (ids, more) =
-                        persist(by, || self.look(&table, &part, Rows::After(after))).await?;
+                    let next = || self.look(&table, &part, Rows::After(after, at_once));
+                    let (ids, more) = persist(by, 0, next).await?;
                     if ids.is_empty() {
                         break;
                     }
-                    let batch = self.batch_or_each(&table, &part, &ids, by).await?;
+                    let batch = self
+                        .batch_or_halves(&table, &part, &ids, by, &mut at_once)
+                        .await?;
                     passed_over.extend(ids.iter().filter(|id| !batch.seen.contains(id)));
                     renewed.add(batch);
                     after = ids.last().copied();
@@ -886,7 +968,8 @@ impl ModuleKeys {
                     rest(began).await;
                 }
                 if by == By::Operator {
-                    self.wait_for(&table, &part, passed_over, renewed).await?;
+                    self.wait_for(&table, &part, passed_over, &mut at_once, renewed)
+                        .await?;
                 }
             }
         }
@@ -900,16 +983,17 @@ impl ModuleKeys {
         table: &Table,
         part: &str,
         mut held: Vec<Uuid>,
+        at_once: &mut usize,
         renewed: &mut Renewed,
     ) -> Result<(), AppError> {
         let by = By::Operator;
         let began = Instant::now();
         loop {
-            for ids in std::mem::take(&mut held).chunks(BATCH) {
+            for ids in std::mem::take(&mut held).chunks(*at_once) {
                 // Without those that were deleted, or that others have
                 // written anew.
-                let (ids, _) = persist(by, || self.look(table, part, Rows::With(ids))).await?;
-                let batch = self.batch_or_each(table, part, &ids, by).await?;
+                let (ids, _) = persist(by, 0, || self.look(table, part, Rows::With(ids))).await?;
+                let batch = self.batch_or_halves(table, part, &ids, by, at_once).await?;
                 held.extend(ids.iter().filter(|id| !batch.seen.contains(id)));
                 renewed.add(batch);
             }
@@ -962,19 +1046,19 @@ impl ModuleKeys {
         rows: Rows<'_>,
     ) -> Result<(Vec<Uuid>, bool), AppError> {
         let (name, id, size) = (table.name(), table.id(), table.size());
-        let which = match rows {
-            Rows::After(None) => String::new(),
-            Rows::After(Some(_)) => format!("AND {id} > $1"),
-            Rows::With(_) => format!("AND {id} = ANY($1)"),
+        let (which, most) = match rows {
+            Rows::After(None, most) => (String::new(), most),
+            Rows::After(Some(_), most) => (format!("AND {id} > $1"), most),
+            Rows::With(ids) => (format!("AND {id} = ANY($1)"), ids.len()),
         };
         // ast-grep-ignore: no-formatted-sql (names and conditions from code)
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {id}, {size} FROM {name} WHERE ({part}) {which} ORDER BY {id} LIMIT {BATCH}"
+            "SELECT {id}, {size} FROM {name} WHERE ({part}) {which} ORDER BY {id} LIMIT {most}"
         ));
         let query = query.build_query_as::<(Uuid, i64)>();
         let query = match rows {
-            Rows::After(None) => query,
-            Rows::After(Some(after)) => query.bind(after),
+            Rows::After(None, _) => query,
+            Rows::After(Some(after), _) => query.bind(after),
             Rows::With(ids) => query.bind(ids),
         };
         let mut tx = self.begin(BEGIN_LOOK).await?;
@@ -985,7 +1069,7 @@ impl ModuleKeys {
         // Each batch in turn takes those that this one leaves; where the ids
         // are given, all of them are for one.
         let limit = match rows {
-            Rows::After(_) => BATCH_BYTES,
+            Rows::After(..) => BATCH_BYTES,
             Rows::With(_) => i64::MAX,
         };
         let mut bytes: i64 = 0;
@@ -997,49 +1081,76 @@ impl ModuleKeys {
             }
             ids.push(id);
         }
-        let more = ids.len() < all || all == BATCH;
+        let more = ids.len() < all || all == most;
         Ok((ids, more))
     }
 
     /// Does as [`batch`](Self::batch) with the rows that nobody holds. Where
-    /// Postgres refuses to write one of them, it gives each a transaction of
-    /// its own, and leaves out only what is refused then: a row that cannot
-    /// be written would otherwise hold up all of those after it, for good.
-    async fn batch_or_each(
+    /// Postgres does not write them all, it gives each half of them a
+    /// transaction of its own, and so on. It leaves out only a row that is
+    /// not written alone either: that would otherwise hold up all of those
+    /// after it, for good.
+    ///
+    /// `at_once` becomes how many to come with the next time: as many as were
+    /// written in time, or twice as many as now where all were.
+    async fn batch_or_halves(
         &self,
         table: &Table,
         part: &str,
         ids: &[Uuid],
         by: By,
+        at_once: &mut usize,
     ) -> Result<Batch, AppError> {
-        let batch = persist(by, || self.batch(table, part, ids, by, Held::Skip)).await;
-        match batch {
-            Err(error) if refusal(&error).is_some() => {}
-            batch => return batch,
-        }
         let mut all = Batch::default();
-        for id in ids {
-            let only = slice::from_ref(id);
-            let one = persist(by, || self.batch(table, part, only, by, Held::Skip)).await;
-            let one = match one {
-                Ok(one) => one,
-                Err(error) => match refusal(&error) {
-                    Some(refusal) => {
-                        let name = table.name();
-                        let why = format!("the row {id} of {name} cannot be written: {refusal}");
-                        Batch {
-                            seen: BTreeSet::from([*id]),
-                            left: vec![LeftOut::new(name, *id, why)],
-                            ..Batch::default()
-                        }
-                    }
-                    None => return Err(error),
-                },
-            };
-            all.seen.extend(one.seen);
-            all.from.extend(one.from);
-            all.left.extend(one.left);
+        if ids.is_empty() {
+            return Ok(all);
         }
+        let (mut in_time, mut too_slow) = (1, false);
+        let mut refused = Vec::new();
+        let mut last = None;
+        let mut halves = vec![ids];
+        while let Some(ids) = halves.pop() {
+            let write = || self.batch(table, part, ids, by, Held::Skip);
+            let error = match persist(by, ids.len(), write).await {
+                Ok(batch) => {
+                    in_time = in_time.max(ids.len());
+                    all.add(batch);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            let Some(refusal) = Refusal::of(&error) else {
+                return Err(error);
+            };
+            let is_slow = refusal == Refusal::TooSlow;
+            too_slow |= is_slow;
+            let [id] = ids else {
+                let (first, second) = ids.split_at(ids.len() / 2);
+                halves.extend([second, first]);
+                continue;
+            };
+            let name = table.name();
+            let why = format!("the row {id} of {name} cannot be written: {refusal}");
+            all.seen.insert(*id);
+            all.left.push(LeftOut::new(name, *id, why));
+            refused.push(refusal);
+            last = Some(error);
+            if is_slow && all.from.is_empty() && Refusal::is_no_rows_fault(&refused) {
+                break;
+            }
+        }
+        // Else each row of the table would be named in turn.
+        if let Some(error) = last
+            && all.from.is_empty()
+            && Refusal::is_no_rows_fault(&refused)
+        {
+            return Err(error);
+        }
+        *at_once = if too_slow {
+            in_time
+        } else {
+            BATCH.min(*at_once * 2)
+        };
         Ok(all)
     }
 
@@ -1057,13 +1168,40 @@ impl ModuleKeys {
         // before the transaction, which holds a connection already.
         self.recent(None).await?;
         let mut tx = self.begin(BEGIN_CHANGE).await?;
-        let batch = match table {
+        match self.batch_on(&mut tx, table, part, ids, by, held).await {
+            Ok(batch) => {
+                // Some checks wait until here.
+                tx.commit().await.map_err(AppError::internal)?;
+                Ok(batch)
+            }
+            Err(error) => {
+                // Not once the connection is back in its pool: it would hold
+                // the rows until then, and each half of them, which comes
+                // next, passes over what somebody holds.
+                if let Err(error) = tx.rollback().await {
+                    tracing::debug!(%error, "a batch of rows was not rolled back at once");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn batch_on(
+        &self,
+        conn: &mut PgConnection,
+        table: &Table,
+        part: &str,
+        ids: &[Uuid],
+        by: By,
+        held: Held,
+    ) -> Result<Batch, AppError> {
+        match table {
             Table::Encrypted(table) => {
                 let mut query = table.select(part, held.lock());
-                let rows = query.build().bind(ids).fetch_all(&mut *tx).await;
-                let rows = rows.map_err(|error| self.failed(error))?;
-                self.check_history(&mut tx).await?;
-                self.encrypt_anew(&mut tx, table, &rows, by).await?
+                let rows = query.build().bind(ids).fetch_all(&mut *conn).await;
+                let rows = rows.map_err(AppError::internal)?;
+                self.check_history(conn).await?;
+                self.encrypt_anew(conn, table, &rows, by).await
             }
             Table::Signed(table) => {
                 // ast-grep-ignore: no-formatted-sql (names and conditions from code)
@@ -1073,16 +1211,12 @@ impl ModuleKeys {
                     held.lock()
                 ));
                 let lock = lock.build_query_scalar().bind(ids);
-                let locked: Vec<Uuid> = lock
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(|error| self.failed(error))?;
-                self.check_history(&mut tx).await?;
-                self.sign_anew(&mut tx, table, &locked, by).await?
+                let locked = lock.fetch_all(&mut *conn).await;
+                let locked: Vec<Uuid> = locked.map_err(AppError::internal)?;
+                self.check_history(conn).await?;
+                self.sign_anew(conn, table, &locked, by).await
             }
-        };
-        tx.commit().await.map_err(|error| self.failed(error))?;
-        Ok(batch)
+        }
     }
 
     async fn encrypt_anew(
@@ -1114,8 +1248,7 @@ impl ModuleKeys {
                 }
             }
         }
-        let saved = table.save(conn, &anew, opener.mode).await;
-        saved.map_err(|error| self.failed(error))?;
+        table.save(conn, &anew, opener.mode).await?;
         Ok(batch)
     }
 
@@ -1135,7 +1268,7 @@ impl ModuleKeys {
             .bind(locked)
             .fetch_all(&mut *conn)
             .await;
-        let rows = rows.map_err(|error| self.failed(error))?;
+        let rows = rows.map_err(AppError::internal)?;
         let mut batch = Batch::default();
         let mut stored = Vec::new();
         for row in &rows {
@@ -1184,12 +1317,12 @@ impl ModuleKeys {
             let mut after = None;
             loop {
                 let began = Instant::now();
-                let owners = persist(by, || self.owners(table, list, after)).await?;
+                let owners = persist(by, 0, || self.owners(table, list, after)).await?;
                 let Some(last) = owners.last().copied() else {
                     break;
                 };
                 if self.mode() == EncryptionMode::Both {
-                    persist(by, || self.make_rows(table, &owners)).await?;
+                    persist(by, 0, || self.make_rows(table, &owners)).await?;
                 } else {
                     for owner in owners {
                         let why = format!(
@@ -1268,12 +1401,12 @@ impl ModuleKeys {
                     return Ok(None);
                 }
                 let began = Instant::now();
-                let (ids, more) =
-                    persist(by, || self.look(&table, &part, Rows::After(after))).await?;
+                let next = || self.look(&table, &part, Rows::After(after, BATCH));
+                let (ids, more) = persist(by, 0, next).await?;
                 if ids.is_empty() {
                     break;
                 }
-                if persist(by, || self.opens_one(&table, &part, &ids)).await? {
+                if persist(by, 0, || self.opens_one(&table, &part, &ids)).await? {
                     return Ok(Some(true));
                 }
                 after = ids.last().copied();
@@ -1624,6 +1757,14 @@ impl ModuleKeys {
         let reader = self.0.database.reader();
         let made = self.make_key();
         list_changes_in(reader, &self.changes(), Some(&made), filter, page).await
+    }
+}
+
+impl Batch {
+    fn add(&mut self, other: Self) {
+        self.seen.extend(other.seen);
+        self.from.extend(other.from);
+        self.left.extend(other.left);
     }
 }
 
