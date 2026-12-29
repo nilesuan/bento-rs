@@ -1,11 +1,13 @@
 //! What the server does on a timer, beside the job worker: deleting what
-//! the modules keep past its retention period (ADR 0039), and queuing a job
-//! for each email that no job has sent (ADR 0103). Each module does so with
-//! its own rows, through a use case only the system runs; the sweeper runs
-//! them.
+//! the modules keep past its retention period (ADR 0039), queuing a job
+//! for each email that no job has sent (ADR 0103), and queuing each day's
+//! sweep of the contents that no file record names (ADR 0164). Each module
+//! does so with its own rows, through a use case only the system runs; the
+//! sweeper runs them.
 
 use std::{collections::BTreeMap, error::Error as _, sync::Arc, time::Duration};
 
+use files_application::SweepUnusedContent;
 use identity_application::{DeleteExpiredTokens, DeletedTokens};
 use jobs_application::DeleteOldDeadJobs;
 use kernel::{AppError, Sweep, SweptBatch};
@@ -78,7 +80,10 @@ impl Swept {
 /// share the work rather than wait for each other.
 ///
 /// In the same way, every [`REQUEUE_INTERVAL`], it has a job queued for each
-/// email that is overdue: see [`RequeueOverdueEmails`].
+/// email that is overdue: see [`RequeueOverdueEmails`]. And with each sweep,
+/// it has the next day's sweep of the contents that no file record names
+/// queued, which the first instance to ask queues: see
+/// [`SweepUnusedContent`].
 #[derive(Clone)]
 pub struct Sweeper {
     /// `None` when an identity provider keeps the accounts.
@@ -87,6 +92,7 @@ pub struct Sweeper {
     dead_jobs: DeleteOldDeadJobs,
     erasures: DeleteEndedErasures,
     project: Vec<ModuleSweep>,
+    unused_contents: SweepUnusedContent,
     overdue_emails: RequeueOverdueEmails,
     /// Of the search for overdue emails.
     heartbeat: Heartbeat,
@@ -100,6 +106,7 @@ impl Sweeper {
             dead_jobs: modules.jobs.delete_old_dead_jobs.clone(),
             erasures: modules.users.delete_ended_erasures.clone(),
             project: modules.plugged.sweeps.clone(),
+            unused_contents: modules.files.sweep_unused_content.clone(),
             overdue_emails: modules.notifications.requeue_overdue.clone(),
             heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
@@ -175,8 +182,9 @@ impl Sweeper {
     }
 
     /// Deletes a batch at a time from each module, until none has a full
-    /// batch left. Once `shutdown` is true it starts no other batch, in
-    /// this module or the next, and returns what the batches it finished
+    /// batch left, then has the next day's sweep of unused contents queued.
+    /// Once `shutdown` is true it starts no other batch, in this module or
+    /// the next, queues nothing, and returns what the batches it finished
     /// deleted. A module that fails is logged, and the others are swept all
     /// the same; the next sweep tries again.
     pub async fn sweep(&self, shutdown: &watch::Receiver<bool>) -> Swept {
@@ -242,6 +250,15 @@ impl Sweeper {
             );
         }
         self.sweep_the_projects(shutdown, &mut swept.project).await;
+        if !*shutdown.borrow()
+            && let Err(err) = self.unused_contents.schedule().await
+        {
+            tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "queuing the next day's sweep of the contents that no file record names failed"
+            );
+        }
         swept
     }
 
@@ -388,12 +405,14 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use files_application::SweepUnusedContent;
+    use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use jobs_application::DeleteOldDeadJobs;
     use jobs_domain::{DeadJob, DeadJobRepository, JobCatalog, JobId};
     use kernel::{
         AppError, Clock, FixedClock, Jobs, NewJob, Page, PageRequest, Sweep, SweptBatch,
         SystemClock, TimeDelta, Timestamp,
-        testing::{FakeJobs, TracedErrors},
+        testing::{FakeFeatures, FakeJobs, TracedErrors},
     };
     use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
     use notifications_domain::{
@@ -994,6 +1013,7 @@ mod tests {
                 std::time::Duration::from_secs(60),
             ),
             project: Vec::new(),
+            unused_contents: unused_contents(Arc::new(FakeJobs::new())),
             overdue_emails: RequeueOverdueEmails::new(
                 outbox.clone(),
                 Arc::new(FakeJobs::new()),
@@ -1001,6 +1021,83 @@ mod tests {
             ),
             heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
+    }
+
+    /// The files module's daily sweep of an empty store, at
+    /// 2026-12-29T10:00:00Z, which queues its passes in `jobs`.
+    fn unused_contents(jobs: Arc<FakeJobs>) -> SweepUnusedContent {
+        SweepUnusedContent::new(
+            Arc::new(InMemoryFileRepository::default()),
+            Arc::new(InMemoryBlobStore::default()),
+            jobs,
+            Arc::new(FakeFeatures::off()),
+            Arc::new(FixedClock("2026-12-29T10:00:00Z".parse().unwrap())),
+            TimeDelta::days(1),
+        )
+    }
+
+    #[tokio::test]
+    async fn each_sweep_has_the_next_days_sweep_of_unused_contents_queued_once() {
+        let (_stop, stopped) = watch::channel(false);
+        let none = FullBatches::empty();
+        let jobs = Arc::new(FakeJobs::new());
+        let sweeper = Sweeper {
+            unused_contents: unused_contents(jobs.clone()),
+            ..sweeper(&none, &none)
+        };
+
+        sweeper.sweep(&stopped).await;
+        sweeper.sweep(&stopped).await;
+
+        let queued: Vec<_> = jobs
+            .enqueued()
+            .iter()
+            .map(|job| (job.kind(), job.run_at()))
+            .collect();
+        assert_eq!(
+            queued,
+            [(
+                files_domain::jobs::SWEEP_UNUSED_CONTENT,
+                Some("2026-12-30T00:00:00Z".parse().unwrap())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_asked_to_stop_queues_no_sweep_of_unused_contents() {
+        let (stop, stopped) = watch::channel(false);
+        stop.send_replace(true);
+        let none = FullBatches::empty();
+        let jobs = Arc::new(FakeJobs::new());
+        let sweeper = Sweeper {
+            unused_contents: unused_contents(jobs.clone()),
+            ..sweeper(&none, &none)
+        };
+
+        sweeper.sweep(&stopped).await;
+
+        assert!(jobs.enqueued().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_of_unused_contents_that_cannot_be_queued_is_logged() {
+        let traced = TracedErrors::start();
+        let (_stop, stopped) = watch::channel(false);
+        let none = FullBatches::empty();
+        let sweeper = Sweeper {
+            unused_contents: unused_contents(Arc::new(FakeJobs::down())),
+            ..sweeper(&none, &none)
+        };
+
+        sweeper.sweep(&stopped).await;
+
+        assert_eq!(none.batches(), 2, "the rows were swept");
+        let events = traced.events();
+        let messages: Vec<_> = events.iter().map(|event| event.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["queuing the next day's sweep of the contents that no file record names failed"]
+        );
     }
 
     /// A store whose every batch is full, which counts the batches it is

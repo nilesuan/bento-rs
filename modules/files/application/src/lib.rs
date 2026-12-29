@@ -1,7 +1,8 @@
 //! Files use cases, one file each, the handlers of the module's jobs,
-//! [`EraseOwnerFiles`], which erases a deleted user's files, and the
-//! records of the files someone deleted from another user, for the audit
-//! module.
+//! [`EraseOwnerFiles`], which erases a deleted user's files,
+//! [`SweepUnusedContent`], the daily sweep of the contents that no record
+//! names, and the records of the files someone deleted from another user,
+//! for the audit module.
 
 mod change_records;
 mod delete_content;
@@ -10,13 +11,20 @@ mod download_file;
 mod erase_owner;
 mod get_file;
 mod list_files;
+mod sweep_unused_content;
 mod upload_file;
 mod view;
 
 use std::sync::Arc;
 
-use files_domain::{BlobStore, ChangeLog, FileRepository, jobs::DELETE_CONTENT};
-use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
+use files_domain::{
+    BlobStore, ChangeLog, FileRepository,
+    jobs::{DELETE_CONTENT, SWEEP_UNUSED_CONTENT},
+};
+use kernel::{
+    Authorizer, ChangeRecords, Clock, FeatureFlags, JobHandler, JobKind, Jobs, TimeDelta,
+    UserEraser,
+};
 
 use crate::change_records::Records;
 
@@ -27,6 +35,7 @@ pub use erase_owner::EraseOwnerFiles;
 pub use files_domain::{Content, Pieces};
 pub use get_file::GetFile;
 pub use list_files::ListFiles;
+pub use sweep_unused_content::{PAGE, REMOVALS, SweepUnusedContent};
 pub use upload_file::{MOST_OF_UNKNOWN_SIZE, UploadContent, UploadFile, UploadFileInput};
 pub use view::{FileContent, FileView};
 
@@ -40,6 +49,9 @@ pub struct FilesUseCases {
     pub list_files: ListFiles,
     pub delete_file: DeleteFile,
     pub delete_content: DeleteContent,
+    /// The daily sweep of the contents that no record names: the
+    /// retention sweeper queues each day's pass with it.
+    pub sweep_unused_content: SweepUnusedContent,
     erase_owner_files: EraseOwnerFiles,
     changes: Arc<dyn ChangeLog>,
 }
@@ -49,14 +61,23 @@ impl FilesUseCases {
     /// in the server. `changes` reads the records that `files` saves with
     /// each deletion of someone else's file. `blobs` keeps the contents,
     /// wherever `framework` decided. `jobs` queues the module's jobs: the jobs
-    /// module's, in the server.
+    /// module's, in the server. `features` says whether the module's
+    /// features are on: the features module's, in the server. A content that
+    /// no record names is young for `sweep_grace` after the store took it,
+    /// and the daily sweep leaves it until then: longer than an upload can
+    /// take (ADR 0164).
+    // One argument for each port, and the grace period, which `framework`
+    // names.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         changes: Arc<dyn ChangeLog>,
         blobs: Arc<dyn BlobStore>,
         jobs: Arc<dyn Jobs>,
+        features: Arc<dyn FeatureFlags>,
         clock: Arc<dyn Clock>,
+        sweep_grace: TimeDelta,
     ) -> Self {
         Self {
             upload_file: UploadFile::new(
@@ -69,8 +90,16 @@ impl FilesUseCases {
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
-            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock),
-            delete_content: DeleteContent::new(blobs),
+            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock.clone()),
+            delete_content: DeleteContent::new(blobs.clone()),
+            sweep_unused_content: SweepUnusedContent::new(
+                files.clone(),
+                blobs,
+                jobs.clone(),
+                features,
+                clock,
+                sweep_grace,
+            ),
             erase_owner_files: EraseOwnerFiles::new(files, jobs),
             changes,
         }
@@ -96,6 +125,10 @@ impl FilesUseCases {
             (
                 files_domain::jobs::ERASE_OWNER_FILES,
                 Arc::new(self.erase_owner_files.clone()),
+            ),
+            (
+                SWEEP_UNUSED_CONTENT,
+                Arc::new(self.sweep_unused_content.clone()),
             ),
         ]
     }
