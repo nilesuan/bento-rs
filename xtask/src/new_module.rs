@@ -48,7 +48,8 @@ const ADDITIONS: &[(&str, At, &str)] = &[
     ),
     (
         "Cargo.toml",
-        At::BelowLine(" = { path = \"modules/"),
+        // Bento's own modules have a `package` before it.
+        At::BelowLine("path = \"modules/"),
         r#"warehouse-domain = { path = "modules/warehouse/domain" }
 warehouse-application = { path = "modules/warehouse/application" }
 warehouse-infrastructure = { path = "modules/warehouse/infrastructure" }
@@ -591,6 +592,26 @@ mod tests {
         );
         assert_eq!(stand_in_left(&copy, &made.written), None);
         assert_eq!(copy.new_violations(), [""; 0]);
+    }
+
+    /// The first module of a project that has taken the example out goes
+    /// below those of Bento's own.
+    #[test]
+    fn a_new_module_has_a_place_in_a_workspace_without_the_example() {
+        let copy = Fixture::of_workspace();
+        let manifest = copy.read("Cargo.toml");
+        let kept: Vec<&str> = manifest
+            .lines()
+            .filter(|line| !line.contains("modules/orders/"))
+            .collect();
+        copy.write("Cargo.toml", &kept.join("\n"));
+
+        let made = write(&copy.0, "menagerie", Some("arctic_fox"), noon()).expect("a module");
+
+        assert_eq!(made.written.by_hand, [""; 0]);
+        let manifest = copy.read("Cargo.toml");
+        let below = "\" }\nmenagerie-domain = { path = \"modules/menagerie/domain\" }\n";
+        assert!(manifest.contains(below), "{manifest}");
     }
 
     /// The program lists its modules in one place, and the new one is there
