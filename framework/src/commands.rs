@@ -607,11 +607,10 @@ fn asked_of<'a>(program: &Program, config: &'a Config, module: &str) -> Option<&
 /// read only now that its database has said that it ran, since one that never
 /// did needs none.
 ///
-/// They may no longer say where the files are, and nothing here can tell: a
-/// job that finds no content there
-/// [fails](files_application::DeleteContent::while_off), and waits for an
-/// admin. Nor does `serve` stop where their directory cannot be written: it
-/// may never have held a file, and nobody uploads one.
+/// They may no longer say where the files are: the jobs that remove those
+/// [find out](files_application::FilesUseCases::while_off). Nor does `serve`
+/// stop where their directory cannot be written: it may never have held a
+/// file, and nobody uploads one.
 fn files_left(off: &OffModules) -> anyhow::Result<Option<FilesConfig>> {
     if !off.that(Off::RanBefore).any(|module| module == FILES) {
         return Ok(None);

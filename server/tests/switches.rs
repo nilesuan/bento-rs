@@ -593,7 +593,7 @@ mod binary {
     /// Whoever turned the module off may have dropped its settings too.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn a_deleted_users_file_is_not_forgotten_where_nothing_says_any_more_where_it_is() {
+    fn a_deleted_users_file_is_not_forgotten_where_no_setting_says_any_more_where_it_is() {
         let database = new_database("settings_lost");
         let dir = tempfile::tempdir().expect("a new directory");
         let serving = Serving::start(&database, dir.path(), &[("FILES_ENABLED", "true")]);
@@ -607,10 +607,19 @@ mod binary {
         let delete = format!("DELETE /api/v1/users/{}", ada.id);
         let (status, body) = serving.json(&delete, Some(&serving.sign_in(&admin)), &Value::Null);
         assert_eq!(status, 204, "{body}");
-        let failed = "SELECT kind FROM jobs.jobs WHERE last_error LIKE '%nothing is stored under%'";
-        wait_until("the removal fails", || first(&database, failed).is_some());
+        let failed = "SELECT kind FROM jobs.jobs WHERE last_error LIKE '%data in files;%'";
+        wait_until("the erasure fails", || first(&database, failed).is_some());
+        let record = "SELECT blob_key FROM files.files";
+        let key = first(&database, record).expect("its record stays too");
         assert_eq!(contents(dir.path()), 1);
-        serving.stop();
+        let lines = serving.stop();
+        let why = logged(
+            &lines,
+            "could not erase a deleted user's data in a module; the job tries again",
+        );
+        let error = why["fields"]["error"].as_str().expect("a reason");
+        let says = format!("nothing is stored under {key} where this server looks");
+        assert!(error.contains(&says), "{error}");
 
         // Told again, it finds the file. The job is due later.
         let again = Serving::start(&database, dir.path(), &[]);
@@ -619,6 +628,7 @@ mod binary {
             "UPDATE jobs.jobs SET run_at = now() RETURNING kind",
         );
         wait_until("her content is deleted", || contents(dir.path()) == 0);
+        wait_until("so is its record", || first(&database, record).is_none());
         again.stop();
     }
 

@@ -12,13 +12,14 @@ mod get_file;
 mod list_files;
 mod upload_file;
 mod view;
+mod whereabouts;
 
 use std::sync::Arc;
 
 use files_domain::{BlobStore, ChangeLog, FileRepository, jobs::DELETE_CONTENT};
 use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
 
-use crate::change_records::Records;
+use crate::{change_records::Records, whereabouts::Whereabouts};
 
 pub use delete_content::DeleteContent;
 pub use delete_file::DeleteFile;
@@ -42,6 +43,7 @@ pub struct FilesUseCases {
     pub delete_content: DeleteContent,
     erase_owner_files: EraseOwnerFiles,
     changes: Arc<dyn ChangeLog>,
+    whereabouts: Whereabouts,
 }
 
 impl FilesUseCases {
@@ -70,19 +72,23 @@ impl FilesUseCases {
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
             delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock),
-            delete_content: DeleteContent::new(blobs),
-            erase_owner_files: EraseOwnerFiles::new(files, jobs),
+            delete_content: DeleteContent::new(blobs.clone()),
+            erase_owner_files: EraseOwnerFiles::new(files.clone(), jobs),
             changes,
+            whereabouts: Whereabouts::new(files, blobs),
         }
     }
 
     /// The same, for a module that is off, of which only the jobs, the eraser
-    /// and the records of changes are used: the job that removes a content
-    /// fails while it [finds none](DeleteContent::while_off).
+    /// and the records of changes are used. Its settings may no longer say
+    /// where the files are (ADR 0170): what removes a deleted user's files
+    /// then fails, unless it finds files there.
     #[must_use]
     pub fn while_off(self) -> Self {
+        let whereabouts = &self.whereabouts;
         Self {
-            delete_content: self.delete_content.while_off(),
+            delete_content: self.delete_content.while_off(whereabouts.clone()),
+            erase_owner_files: self.erase_owner_files.while_off(whereabouts.clone()),
             ..self
         }
     }

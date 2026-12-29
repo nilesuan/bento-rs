@@ -11,7 +11,7 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::delete_content::removal_of;
+use crate::{delete_content::removal_of, whereabouts::Whereabouts};
 
 /// How many of the owner's files are deleted at a time.
 const BATCH: u32 = 100;
@@ -39,11 +39,27 @@ const BATCH: u32 = 100;
 pub struct EraseOwnerFiles {
     files: Arc<dyn FileRepository>,
     jobs: Arc<dyn Jobs>,
+    /// What it asks before each batch, while the module is off.
+    whereabouts: Option<Whereabouts>,
 }
 
 impl EraseOwnerFiles {
     pub fn new(files: Arc<dyn FileRepository>, jobs: Arc<dyn Jobs>) -> Self {
-        Self { files, jobs }
+        Self {
+            files,
+            jobs,
+            whereabouts: None,
+        }
+    }
+
+    /// The same, while the module is off: where the store may be another one
+    /// than the files are in, it fails and leaves their records, which name
+    /// the contents for as long as it takes.
+    pub(crate) fn while_off(self, whereabouts: Whereabouts) -> Self {
+        Self {
+            whereabouts: Some(whereabouts),
+            ..self
+        }
     }
 }
 
@@ -105,6 +121,9 @@ impl EraseOwnerFiles {
     /// `until`, and queues a job for the rest.
     async fn batch(&self, owner: OwnerId, until: Timestamp, rest: Rest) -> Result<(), AppError> {
         let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
+        if let (Some(whereabouts), Some(file)) = (&self.whereabouts, files.first()) {
+            whereabouts.check(file.blob_key()).await?;
+        }
         let more = files.len() > BATCH as usize;
         if more && rest == Rest::First {
             self.queue_the_rest(owner, until).await?;
@@ -369,6 +388,44 @@ mod tests {
         kernel::JobHandler::handle(&whole, &job).await.unwrap();
 
         assert_eq!(next(), 1, "the next job, once this one's 100 are gone");
+    }
+
+    /// Its settings may name another store than the one that they are in. The
+    /// records then stay, and name the contents.
+    #[tokio::test]
+    async fn while_the_module_is_off_it_deletes_nothing_until_the_store_is_the_right_one() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let (elsewhere, blobs) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        for _ in 0..(BATCH + 5) {
+            stored_file(&files, &blobs, ada).await;
+        }
+        let with = |blobs: &InMemoryBlobStore| {
+            let whereabouts = Whereabouts::new(files.clone(), Arc::new(blobs.clone()));
+            EraseOwnerFiles::new(files.clone(), jobs.clone()).while_off(whereabouts)
+        };
+        let left = async || {
+            let owner = OwnerId::from_uuid(ada);
+            let left = files.some_of_owner(owner, Timestamp::MAX, 2 * BATCH).await;
+            left.unwrap().len()
+        };
+        let rest = job(ERASE_OWNER_FILES_UNTIL, &rest_of(ada, UNTIL));
+
+        let first = with(&elsewhere).erase_user(&erased(ada)).await;
+        let next = with(&elsewhere).handle(&rest).await;
+        for tried in [first, next] {
+            assert_eq!(tried.unwrap_err().kind(), ErrorKind::Internal);
+        }
+        assert_eq!(left().await, BATCH as usize + 5);
+        assert!(jobs.enqueued().is_empty(), "nor is a content removed");
+
+        with(&blobs).erase_user(&erased(ada)).await.unwrap();
+        assert_eq!(left().await, 5);
+        with(&blobs).handle(&rest).await.unwrap();
+        assert_eq!(left().await, 0);
+        // An owner who has none asks nothing of the store.
+        with(&elsewhere).erase_user(&erased(ada)).await.unwrap();
     }
 
     /// A copy of a job for the rest of a deleted owner's files that runs
