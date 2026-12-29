@@ -3,7 +3,10 @@ use std::sync::Arc;
 use files_domain::{BlobKey, BlobStore, FileRepository, OwnerId};
 use kernel::AppError;
 
-/// How many contents of the store it looks at: a page of its list.
+/// How many of the newest files it looks for in the store.
+const LOOKS_FOR: u32 = 10;
+
+/// How many contents of the store it looks at after that: a page of its list.
 const LOOKS_AT: u32 = 1000;
 
 /// Tells, while the module is off, whether the blob store is the one that its
@@ -40,25 +43,37 @@ impl Whereabouts {
     }
 
     /// Looks for the content under `key`, and then for that of any file that
-    /// has a record, among the first 1,000 that the store lists. It counts as
-    /// other files those that are not `owner`'s, where one is given: a job
-    /// that deletes the last ones may have removed their contents already.
+    /// has a record: for those of the newest 10, and then among the first
+    /// 1,000 that the store lists, which are the oldest. Neither would do
+    /// alone: the first may all be contents that no record names any more,
+    /// and a store that was put back from a backup lacks the newest. It
+    /// counts as other files those that are not `owner`'s, where one is
+    /// given: a job that deletes the last ones may have removed their
+    /// contents already.
     pub async fn look(&self, key: &BlobKey, owner: Option<OwnerId>) -> Result<Store, AppError> {
-        let read = self.blobs.get(key).await;
-        if matches!(read, Ok(Some(_))) {
-            return Ok(Store::Right);
+        let newest = self.files.newest_besides(None, LOOKS_FOR).await?;
+        let mut unread = None;
+        for known in std::iter::once(key).chain(&newest) {
+            match self.blobs.get(known).await {
+                Ok(Some(_)) => return Ok(Store::Right),
+                Ok(None) => {}
+                // It may still be listed, and removed.
+                Err(err) => unread = Some(err),
+            }
         }
-        // One that cannot be read may still be listed, and removed.
         let page = self.blobs.list(None, LOOKS_AT).await?;
         let listed: Vec<BlobKey> = page.into_iter().map(|blob| blob.key).collect();
         if listed.contains(key) || !self.files.existing_keys(&listed).await?.is_empty() {
             return Ok(Store::Right);
         }
-        read?;
-        Ok(if self.files.any_besides(owner).await? {
-            Store::Another
-        } else {
+        if let Some(err) = unread {
+            return Err(err);
+        }
+        let others = self.files.newest_besides(owner, 1).await?;
+        Ok(if others.is_empty() {
             Store::Unknown
+        } else {
+            Store::Another
         })
     }
 }
@@ -141,6 +156,47 @@ mod tests {
         assert_eq!(with_his.unwrap(), Store::Another);
     }
 
+    /// As where the removals of contents failed for long, and left more than
+    /// a page of them: their files were the oldest.
+    #[tokio::test]
+    async fn the_right_store_is_known_by_its_newest_files_whatever_it_lists_first() {
+        let files = InMemoryFileRepository::default();
+        let (blobs, elsewhere) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
+        for _ in 0..LOOKS_AT {
+            deleted_file(&blobs).await;
+            deleted_file(&elsewhere).await;
+        }
+        let ada = Uuid::now_v7();
+        stored_file(&files, &blobs, ada).await;
+        // One of hers whose content is gone, and its record not yet.
+        let lost = InMemoryBlobStore::default();
+        let hers = stored_file(&files, &lost, ada).await;
+
+        let seen = seen_from(&files, blobs.clone(), &hers, None).await;
+        let but_hers = seen_from(&files, blobs, &hers, Some(OwnerId::from_uuid(ada))).await;
+        let another = seen_from(&files, elsewhere, &hers, None).await;
+
+        assert_eq!(seen.unwrap(), Store::Right);
+        assert_eq!(but_hers.unwrap(), Store::Right, "her other file shows it");
+        assert_eq!(another.unwrap(), Store::Another);
+    }
+
+    /// As one that was put back from a backup older than the records.
+    #[tokio::test]
+    async fn the_right_store_is_known_by_what_it_lists_where_it_lacks_the_newest_files() {
+        let files = InMemoryFileRepository::default();
+        let (blobs, lost) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        for _ in 0..LOOKS_FOR {
+            stored_file(&files, &lost, Uuid::now_v7()).await;
+        }
+        let deleted = deleted_file(&lost).await;
+
+        let seen = seen_from(&files, blobs, &deleted, None).await;
+
+        assert_eq!(seen.unwrap(), Store::Right);
+    }
+
     /// A store of which the server may list and remove the contents, but not
     /// read them: such as files that root has put back from a backup.
     struct Unreadable(InMemoryBlobStore);
@@ -170,15 +226,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_content_that_cannot_be_read_is_there_if_it_is_listed() {
-        let no_files = InMemoryFileRepository::default();
+        let (files, no_files) = (
+            InMemoryFileRepository::default(),
+            InMemoryFileRepository::default(),
+        );
         let blobs = InMemoryBlobStore::default();
         let deleted = deleted_file(&blobs).await;
 
         let listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted, None).await;
         blobs.delete(deleted.blob_key()).await.unwrap();
-        let not_listed = seen_from(&no_files, Unreadable(blobs), &deleted, None).await;
+        let not_listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted, None).await;
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        let that_of_another = seen_from(&files, Unreadable(blobs), &deleted, None).await;
 
         assert_eq!(listed.unwrap(), Store::Right);
+        assert_eq!(that_of_another.unwrap(), Store::Right);
         let err = not_listed.unwrap_err();
         assert_eq!(
             err.kind(),

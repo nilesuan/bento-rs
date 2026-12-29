@@ -369,8 +369,12 @@ mod tests {
             self.inner.existing_keys(keys).await
         }
 
-        async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
-            self.inner.any_besides(owner).await
+        async fn newest_besides(
+            &self,
+            owner: Option<OwnerId>,
+            limit: u32,
+        ) -> Result<Vec<BlobKey>, AppError> {
+            self.inner.newest_besides(owner, limit).await
         }
     }
 

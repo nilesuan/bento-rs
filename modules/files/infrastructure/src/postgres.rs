@@ -183,26 +183,36 @@ impl FileRepository for PgFileRepository {
                 .fetch_all(self.db.writer())
                 .await
                 .map_err(AppError::internal)?;
-        named
-            .iter()
-            .map(|key| {
-                BlobKey::parse(key).ok_or_else(|| {
-                    AppError::internal(format!("files.files has an invalid blob_key {key:?}"))
-                })
-            })
-            .collect()
+        parse_keys(&named)
     }
 
-    async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
-        // It stops at the first one it finds.
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM files.files WHERE owner_id IS DISTINCT FROM $1)",
+    async fn newest_besides(
+        &self,
+        owner: Option<OwnerId>,
+        limit: u32,
+    ) -> Result<Vec<BlobKey>, AppError> {
+        // By the primary key, whose UUIDs are in the order of their time.
+        let newest: Vec<String> = sqlx::query_scalar(
+            "SELECT blob_key FROM files.files WHERE owner_id IS DISTINCT FROM $1 \
+             ORDER BY id DESC LIMIT $2",
         )
         .bind(owner.map(|owner| owner.as_uuid()))
-        .fetch_one(self.db.writer())
+        .bind(i64::from(limit))
+        .fetch_all(self.db.writer())
         .await
-        .map_err(AppError::internal)
+        .map_err(AppError::internal)?;
+        parse_keys(&newest)
     }
+}
+
+fn parse_keys(keys: &[String]) -> Result<Vec<BlobKey>, AppError> {
+    keys.iter()
+        .map(|key| {
+            BlobKey::parse(key).ok_or_else(|| {
+                AppError::internal(format!("files.files has an invalid blob_key {key:?}"))
+            })
+        })
+        .collect()
 }
 
 #[async_trait]

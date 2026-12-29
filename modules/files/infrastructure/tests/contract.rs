@@ -43,7 +43,7 @@ mod records {
             records_who_deleted_each_file,
             a_duplicate_record_leaves_the_file_as_it_was,
             tells_which_keys_a_record_names,
-            tells_whether_anyone_else_has_a_file,
+            gives_the_keys_of_the_newest_files_but_one_owners,
             the_key_of_a_deleted_file_is_named_no_more,
         ];
 
@@ -460,25 +460,35 @@ mod records {
         assert_eq!(files.existing_keys(&[]).await.expect("existing_keys"), []);
     }
 
-    async fn tells_whether_anyone_else_has_a_file(files: &dyn FileRepository) {
+    async fn gives_the_keys_of_the_newest_files_but_one_owners(files: &dyn FileRepository) {
         let (ada, bob) = (owner(), owner());
-        let any = async |besides| files.any_besides(besides).await.expect("any_besides");
-        assert!(!any(None).await, "there is none yet");
+        let newest = async |besides, limit| {
+            let newest = files.newest_besides(besides, limit).await;
+            newest.expect("newest_besides")
+        };
+        assert_eq!(newest(None, 10).await, [], "there is none yet");
 
-        let hers = file_at(ada, "a.txt", SystemClock.now());
-        files.insert(&hers).await.expect("insert");
-        assert!(any(None).await);
-        assert!(!any(Some(ada)).await, "they are all hers");
-        assert!(any(Some(bob)).await);
+        // Their ids are made in this order, but they are saved in another.
+        let file = |owner, name| file_at(owner, name, SystemClock.now());
+        let (first, hers, last) = (file(bob, "1.txt"), file(ada, "2.txt"), file(bob, "3.txt"));
+        for file in [&hers, &last, &first] {
+            files.insert(file).await.expect("insert");
+        }
+        let [first_key, her_key, last_key] =
+            [&first, &hers, &last].map(|file| file.blob_key().clone());
 
-        let his = file_at(bob, "b.txt", SystemClock.now());
-        files.insert(&his).await.expect("insert");
-        assert!(any(Some(ada)).await);
+        assert_eq!(
+            newest(None, 10).await,
+            [last_key.clone(), her_key.clone(), first_key.clone()]
+        );
+        assert_eq!(newest(None, 2).await, [last_key.clone(), her_key.clone()]);
+        assert_eq!(newest(Some(ada), 10).await, [last_key, first_key]);
+        assert_eq!(newest(Some(bob), 10).await, [her_key]);
 
-        for file in [hers, his] {
+        for file in [first, last] {
             files.delete(file.id(), None).await.expect("delete");
         }
-        assert!(!any(None).await, "none is left");
+        assert_eq!(newest(Some(ada), 10).await, [], "the rest are hers");
     }
 
     async fn the_key_of_a_deleted_file_is_named_no_more(files: &dyn Store) {

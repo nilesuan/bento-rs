@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     fmt,
     ops::Bound,
@@ -111,12 +112,23 @@ impl FileRepository for InMemoryFileRepository {
             .collect())
     }
 
-    async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
+    async fn newest_besides(
+        &self,
+        owner: Option<OwnerId>,
+        limit: u32,
+    ) -> Result<Vec<BlobKey>, AppError> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(state
+        let mut others: Vec<&File> = state
             .files
             .iter()
-            .any(|file| Some(file.owner_id()) != owner))
+            .filter(|file| Some(file.owner_id()) != owner)
+            .collect();
+        others.sort_by_key(|file| Reverse(file.id().as_uuid()));
+        Ok(others
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|file| file.blob_key().clone())
+            .collect())
     }
 }
 
