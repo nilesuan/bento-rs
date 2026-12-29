@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+description = "What `cargo xtask` runs: Bento's checks of this project, and its commands that write a module, a use case or a migration."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+checks.workspace = true
+
+[lints]
+workspace = true

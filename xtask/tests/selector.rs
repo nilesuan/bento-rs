@@ -21,13 +21,13 @@ use std::{
     process::{Command, Output},
 };
 
-use tempfile::TempDir;
-use workflows::{block, entry, indentation, workflows};
-use xtask::{
+use checks::{
     affected::{Affected, load},
     integrations::Selection,
     workspace_root,
 };
+use tempfile::TempDir;
+use workflows::{block, entry, indentation, workflows};
 
 /// The workflow that asks xtask on each push, as the pushed branch has it.
 const COMMIT: &str = ".github/workflows/commit.yml";
@@ -150,8 +150,9 @@ fn starts_on_a_pull_request(text: &str) -> bool {
 }
 
 /// How often `text` runs `cargo xtask affected`, on one line or over more: by
-/// that alias, or with `cargo run` and its options, where `--` comes before
-/// what xtask is asked.
+/// that alias, or with `cargo run` and its options, which name the package,
+/// its folder or its program, and where `--` comes before what xtask is
+/// asked.
 fn asks(text: &str) -> usize {
     let words: Vec<&str> = text
         .lines()
@@ -166,7 +167,7 @@ fn asks(text: &str) -> usize {
                 .iter()
                 .rev()
                 .take_while(|word| !word.ends_with("cargo"))
-                .any(|word| word.contains("xtask")),
+                .any(|word| word.contains("xtask") || word.contains("bento-checks")),
             word => word.ends_with("xtask"),
         })
         .count()
@@ -561,7 +562,11 @@ fn a_workflow_that_asks_is_found_however_it_asks() {
         ("cargo xtask affected --base main", 1),
         ("cargo --locked xtask \\\n  affected", 1),
         ("run: >\n  cargo xtask\n  affected", 1),
-        ("cargo run --package xtask --locked -- affected --github", 1),
+        (
+            "cargo run --package bento-checks --locked -- affected --github",
+            1,
+        ),
+        ("cargo run --locked --bin xtask -- affected", 1),
         ("cargo run --manifest-path xtask/Cargo.toml -- affected", 1),
         (
             "packages=$(cargo xtask affected)\ntarget/debug/xtask affected",
@@ -569,7 +574,10 @@ fn a_workflow_that_asks_is_found_however_it_asks() {
         ),
         ("cargo xtask migrations\nid: affected", 0),
         ("# cargo xtask affected", 0),
-        ("cargo run --package xtask\ncargo test -- affected", 0),
+        (
+            "cargo run --package bento-checks\ncargo test -- affected",
+            0,
+        ),
     ] {
         assert_eq!(asks(text), times, "{text}");
     }

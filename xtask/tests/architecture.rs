@@ -4,7 +4,7 @@
 
 #[test]
 fn the_workspace_follows_the_architecture_rules() {
-    let violations = xtask::architecture::check(&xtask::workspace_root())
+    let violations = checks::architecture::check(&checks::workspace_root())
         .expect("could not inspect the workspace");
     assert!(
         violations.is_empty(),

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amended by [0143](0143-start-a-project-from-a-clone.md): CI's step runs where the program has Bento's name, and no longer where GitHub marks the repository as a template
+- Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): the templates are built into the package `bento-checks`, so that the commands work in a project that has no `xtask/templates/`, and `new-module` writes a project's first module too
 
 ## Context
 

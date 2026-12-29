@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, fs};
 
-use xtask::workspace_root;
+use checks::workspace_root;
 
 /// The name and the text of each workflow. A project that is checked elsewhere
 /// has none.

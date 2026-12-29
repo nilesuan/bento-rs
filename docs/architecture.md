@@ -65,7 +65,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
 | `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
-| `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. |
+| `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
 
 ## The dependency rule
 
@@ -103,6 +103,8 @@ What each crate may depend on (normal dependencies; a test may use any crate of 
 No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` see more than one, and connect them ([Talking to another module](#talking-to-another-module)).
 
 Each module is wired in one place: Bento's own in `framework`, and the project's in `server`, which uses of Bento's what `framework` passes on, such as `framework::users::UserDirectory`. So a project's code counts on the contracts and ports that it is given, never on how a module of Bento's is built ([ADR 0134](adr/0134-plug-modules-in-through-one-trait.md)). `server`'s tests may use any crate.
+
+A crate's role comes from its folder. A project that takes Bento as packages has those from outside its workspace, where the name of each gives its role: `bento-kernel` has that of `shared/kernel`, and `bento-framework` that of `framework`. The project's crates name six of them: `bento-kernel`, `bento-platform`, `bento-web` and `bento-framework`, each where the table lets them, `bento-testing` in `server`'s tests alone, and `bento-checks` in `xtask` alone. The check refuses any other, such as `bento-users-domain`, in tests too, since any release may change it. A package that the project has taken over is a crate of its workspace, in the folder that it has here ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)).
 
 In addition, `kernel`, `contracts`, `domain` and `application` must not depend on framework or I/O crates (axum, async-graphql, sqlx, tokio, tower, lettre, redis, …). Their code and build scripts use only the external crates on `INNER_CRATES`, in `xtask/src/architecture.rs`, each listed with what it is for, so that a crate nobody thought of is refused too. A project lists those that its own modules need beside them, in the root `Cargo.toml`:
 
