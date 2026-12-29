@@ -390,7 +390,7 @@ fn in_manifest(manifest: &str, opening: &str, holding: &str) -> Option<usize> {
     });
     let (first, _) = lines.find(|(_, line)| *line == opening)?;
     let below = lines
-        .take_while(|(_, line)| !line.starts_with(closing))
+        .take_while(|(_, line)| !line.trim_start().starts_with(closing))
         .filter(|(_, line)| line.contains(holding))
         .last();
     Some(below.map_or(first, |(end, _)| end))
@@ -1127,6 +1127,18 @@ mod tests {
             ]
             .map(Some)
         );
+        // However far in the end of the list, or the next table, starts.
+        let indented = text.replace("\n]", "\n  ]").replace("[e]", "  [e]");
+        for (opening, holding, line) in [
+            ("[a]", " = 1", "z = 1"),
+            ("members = [", " = 1", "    \"m/z\","),
+        ] {
+            assert_eq!(
+                added(&indented, At::Manifest(opening, holding), line),
+                added(text, At::Manifest(opening, holding), line)
+                    .map(|added| added.replace("\n]", "\n  ]").replace("[e]", "  [e]"))
+            );
+        }
         for gone in ["[g]", "exclude = ["] {
             assert_eq!(added(text, At::Manifest(gone, " = 1"), "z = 1"), None);
         }
