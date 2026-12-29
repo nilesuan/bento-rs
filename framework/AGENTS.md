@@ -51,7 +51,7 @@ src/testing.rs         what several modules' tests here use
 tests/hooks/           each hook, used by a small library program (library.rs) that a test runs in memory (app.rs)
 ```
 
-`cargo test -p framework` runs its own tests. Those that call the API end to end, or run the commands, are [the program's](../server/AGENTS.md), since they need one.
+`cargo test -p bento-framework` runs its own tests. Those that call the API end to end, or run the commands, are [the program's](../server/AGENTS.md), since they need one.
 
 ## Rules
 

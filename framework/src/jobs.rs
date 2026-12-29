@@ -328,7 +328,7 @@ impl Worker {
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
             endings: TaskTracker::new(),
-            metrics: JobMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
+            metrics: JobMetrics::new(&global::meter(env!("CARGO_CRATE_NAME"))),
             heartbeat: Heartbeat::reaching("the job worker", JOB_STALL),
         }
     }

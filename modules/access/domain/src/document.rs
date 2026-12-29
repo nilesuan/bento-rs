@@ -345,7 +345,7 @@ fn check_resource(resource: &str) -> Result<Syntax, String> {
         Some(rest) if !rest.is_empty() => Ok(full),
         _ => Err(format!(
             "{resource:?} is not a resource; write `*` or a URN, \
-             `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/*`"
+             `urn:bento:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/*`"
         )),
     }
 }

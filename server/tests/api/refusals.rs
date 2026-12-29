@@ -15,7 +15,7 @@ use axum::{
     body::Body,
     http::{Method, header},
 };
-use kernel::APP;
+use kernel::URN_PREFIX;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -941,7 +941,7 @@ impl World {
     /// match every id too: `${*}` matches only the `*` of a list.
     fn urn(&self, ask: &Ask) -> String {
         let resource = self.fill(ask.resource).replace('*', "${*}");
-        format!("urn:{APP}::{resource}")
+        format!("{URN_PREFIX}:{resource}")
     }
 
     async fn set_up(&self, request: &str, body: Option<&str>) {

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amends [0009](0009-access-module.md)
+- Amended by [0117](0117-ship-bento-as-packages.md): every project's names start with `urn:bento:`, whatever the project is called, so a policy moves between projects as it is, and no longer says which one it is from
 
 ## Context
 

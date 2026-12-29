@@ -44,7 +44,7 @@ pub fn report_backlogs(modules: &Modules) {
         outbox: modules.notifications.measure_outbox.clone(),
     };
     let readings = Arc::new(Readings::new(stores, PATIENCE));
-    report_to(&global::meter(env!("CARGO_PKG_NAME")), &readings);
+    report_to(&global::meter(env!("CARGO_CRATE_NAME")), &readings);
 }
 
 fn report_to(meter: &Meter, readings: &Arc<Readings>) {

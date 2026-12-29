@@ -21,7 +21,7 @@ cargo-fuzz = true
 ignored = ["arbitrary"]
 
 [dependencies]
-identity-domain = { path = ".." }
+identity-domain = { package = "bento-identity-domain", path = ".." }
 # How browsers read an address. The root's Cargo.lock picks the version.
 url = "2.5.9"
 # Not in the root's Cargo.lock, so pinned here, and bumped by hand.

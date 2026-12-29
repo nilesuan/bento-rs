@@ -10,7 +10,7 @@ use warehouse_domain::{
 use crate::TinyWidgetView;
 
 /// Fetches one tiny widget. Needs `warehouse:GetTinyWidget` on
-/// `urn:<app>::warehouse:tiny-widget/<id>`, with its facts. One that the
+/// `urn:bento::warehouse:tiny-widget/<id>`, with its facts. One that the
 /// caller may not read is `warehouse.not_found`, like one that does not
 /// exist.
 #[derive(Clone)]
