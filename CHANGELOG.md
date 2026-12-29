@@ -12,6 +12,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   A project made from an earlier commit copies `.github/workflows/fork.yml`, the output `jobs` under `workflow_call:` in `commit.yml` and `secrets.yml`, and `forks.rs`, `selector.rs` and `workflows/mod.rs` from `xtask/tests/`. It lists each job that it has added to `commit.yml` in `fork.yml` too, and its ruleset stays as it is.
 
+- **The blob store lists what it holds, and the file records say which keys they name** (#58, [ADR 0164](docs/adr/0164-sweep-the-contents-that-no-file-record-names.md)), for a daily sweep of the contents that no record names, which comes next, behind a feature that is off until an admin turns it on. `BlobStore::list(after, limit)` gives a page of the keys after `after`, in the order of their bytes, as S3 lists them, each with when the store took it (`StoredBlob`), and leaves out what is not a key, such as a directory's temporary files. `FileRepository::existing_keys(keys)` says which of up to 1,000 keys a record names, read from the writer. Nothing calls either yet.
+
+  **Breaking** for a project with a `BlobStore` or `FileRepository` of its own, a test double included: it implements the new method, and an adapter passes the contract's new checks (rule 12). A project made from an earlier commit takes `StoredBlob` and the two methods from `modules/files/domain/src/ports.rs`, with its export in `lib.rs`, and `Ord` on `BlobKey`; each adapter's implementation, in `memory.rs` (whose store now has a clock), `local.rs`, `s3.rs` and `postgres.rs`; and the checks in `modules/files/infrastructure/tests/contract.rs`.
+
 ### Changed
 
 - **The image says which user it runs as** (#489): the `Dockerfile` sets `USER 65532:65532` in its last stage, the user that its base, distroless's `nonroot`, already gave it. So the image stays non-root if its base changes, and a check that reads the `Dockerfile` alone, such as Semgrep's `missing-user-entrypoint`, sees it. A deployment changes nothing: the image runs as the same user.

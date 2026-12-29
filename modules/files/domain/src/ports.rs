@@ -40,6 +40,12 @@ pub trait FileRepository: Send + Sync {
         until: Timestamp,
         limit: u32,
     ) -> Result<Vec<File>, AppError>;
+
+    /// Which of `keys` a file record names, in no set order, read from the
+    /// writer: whoever removes the content of the others must not miss a
+    /// record that a replica has not seen yet (ADR 0164). For a page of
+    /// [`BlobStore::list`], 1,000 keys at most.
+    async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError>;
 }
 
 /// The records of the files that someone deleted from another user
@@ -80,4 +86,26 @@ pub trait BlobStore: Send + Sync {
 
     /// Removes what is stored under `key`. Removing a missing key succeeds.
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError>;
+
+    /// Up to `limit` of the contents that it holds whose keys come after
+    /// `after`, or from the first where that is `None`, in the order of
+    /// their keys, with when each was stored (ADR 0164). The next page is the
+    /// one after the last key of this one, and an empty page is the end: one
+    /// may hold fewer than `limit` though more come after it, such as when a
+    /// content was removed as it was read. Names in the store that are not
+    /// keys, such as the temporary files of a write to a directory, are left
+    /// out. A content that is stored or removed while the pages are read may
+    /// be in them or not. A name that the store cannot read at all may fail
+    /// the listing.
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError>;
+}
+
+/// A content that a [`BlobStore`] holds, as [`BlobStore::list`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    pub key: BlobKey,
+    /// When it was stored, by the store's own clock: no later than when it
+    /// could first be read, and, for one that went up in parts, as a large
+    /// content does to S3, when its upload began.
+    pub stored_at: Timestamp,
 }

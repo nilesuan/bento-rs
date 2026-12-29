@@ -187,7 +187,7 @@ mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use files_domain::{BlobKey, FileId, authorization::SIZE};
+    use files_domain::{BlobKey, FileId, StoredBlob, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Change, ErrorKind, Page, PageRequest, TimeDelta, Timestamp,
@@ -407,6 +407,10 @@ mod tests {
         async fn delete(&self, _: &BlobKey) -> Result<(), AppError> {
             Ok(())
         }
+
+        async fn list(&self, _: Option<&BlobKey>, _: u32) -> Result<Vec<StoredBlob>, AppError> {
+            Ok(Vec::new())
+        }
     }
 
     struct Watch(Arc<Mutex<Timestamp>>);
@@ -622,6 +626,10 @@ mod tests {
         ) -> Result<Vec<File>, AppError> {
             Ok(Vec::new())
         }
+
+        async fn existing_keys(&self, _: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]
@@ -661,6 +669,10 @@ mod tests {
 
         async fn delete(&self, _: &BlobKey) -> Result<(), AppError> {
             Err(AppError::internal("the store stopped answering"))
+        }
+
+        async fn list(&self, _: Option<&BlobKey>, _: u32) -> Result<Vec<StoredBlob>, AppError> {
+            Ok(Vec::new())
         }
     }
 
