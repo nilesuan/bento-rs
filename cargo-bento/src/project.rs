@@ -14,7 +14,7 @@ use crate::{
     manifest::Manifest,
     recipe::{Recipe, holds},
     release::Release,
-    source::{REPOSITORY, quoted},
+    source::{REPOSITORY, Source, quoted},
     template,
 };
 
@@ -25,6 +25,28 @@ pub struct Answers {
     pub name: String,
     /// Whether it starts with the example, the module `orders`.
     pub example: bool,
+}
+
+/// How a project names the release that it is on: where it takes that from,
+/// and its version.
+#[derive(Debug, Clone, Copy)]
+pub struct Named<'a> {
+    pub source: &'a Source,
+    pub version: &'a str,
+}
+
+impl<'a> Named<'a> {
+    pub fn of(release: &'a Release) -> Self {
+        Self {
+            source: &release.source,
+            version: &release.version,
+        }
+    }
+
+    /// What names, on GitHub, the files of that release.
+    pub fn reference(&self) -> String {
+        self.source.reference(self.version)
+    }
 }
 
 /// Writes the project that `release` makes with `answers` into `folder`,
@@ -51,6 +73,18 @@ pub fn write(
 
 /// The files of that project, each by its path from the project's root.
 pub fn files(release: &Release, answers: &Answers) -> Result<BTreeMap<String, String>, String> {
+    files_named(release, answers, Named::of(release))
+}
+
+/// The same files, but where they say which release the project is on, they
+/// name `named`. So what differs between a release's files under two names is
+/// the name alone, which an update changes before it merges anything
+/// ([`crate::raise`]).
+pub fn files_named(
+    release: &Release,
+    answers: &Answers,
+    named: Named<'_>,
+) -> Result<BTreeMap<String, String>, String> {
     rename::check_name(&answers.name)?;
     let recipe = &release.recipe;
     let wanted = |path: &str| answers.example || !holds(&recipe.example, path);
@@ -89,13 +123,14 @@ pub fn files(release: &Release, answers: &Answers) -> Result<BTreeMap<String, St
     let packages = release.manifest.packages().into_keys().collect();
     let writer = Writer {
         release,
+        named,
         answers,
         recipe,
         addresses: Addresses {
             project: &project,
             repository: &release.files,
             url: REPOSITORY,
-            reference: &release.source.reference(&release.version),
+            reference: &named.reference(),
         },
         names: Names::new(&current, &answers.name, &packages),
     };
@@ -132,6 +167,7 @@ fn condition_of(answers: &Answers, condition: &str) -> Result<bool, String> {
 /// What makes each file of one project.
 struct Writer<'a> {
     release: &'a Release,
+    named: Named<'a>,
     answers: &'a Answers,
     recipe: &'a Recipe,
     addresses: Addresses<'a>,
@@ -157,8 +193,12 @@ impl Writer<'_> {
         }
         let mut text = self.renamed(&self.addressed(path, &text)?);
         for replacement in self.recipe.replace.iter().filter(|it| it.file == path) {
-            let fill = |text: &str| template::fill(text, &|word, of| self.value(word, of));
-            let (old, new) = (fill(&replacement.text)?, fill(&replacement.with)?);
+            let fill = |text: &str, named| {
+                template::fill(text, &|word, of| self.value_named(named, word, of))
+            };
+            // What is there is of the release itself, whatever it is called.
+            let old = fill(&replacement.text, Named::of(self.release))?;
+            let new = fill(&replacement.with, self.named)?;
             if text.matches(old.as_str()).count() != 1 {
                 return Err(format!(
                     "it does not hold {old:?} once, which the recipe replaces"
@@ -192,16 +232,24 @@ impl Writer<'_> {
 
     /// What stands in place of `{{word argument}}`.
     fn value(&self, word: &str, argument: &str) -> Result<String, String> {
-        let (release, source) = (self.release, &self.release.source);
+        self.value_named(self.named, word, argument)
+    }
+
+    /// The same, where the project is on `named`.
+    fn value_named(&self, named: Named<'_>, word: &str, argument: &str) -> Result<String, String> {
+        let (release, source) = (self.release, named.source);
         let missing = || format!("the repository has no {word} {argument}");
         Ok(match (word, argument) {
             ("name", "") => self.answers.name.clone(),
             ("example", "") => self.answers.example.to_string(),
             // Bento's version, and how to say which Bento it is.
-            ("version", "") => release.version.clone(),
+            ("version", "") => named.version.to_owned(),
             ("source", "") => source.describe(),
             // What the project's manifest notes of the source, if anything.
-            ("note", "") => source.note().unwrap_or_default(),
+            ("note", "") => source
+                .note()
+                .map(|(key, value)| format!("{key} = {value}"))
+                .unwrap_or_default(),
             // The repository that Cargo may fetch from, if it does.
             ("git", "") => source.git().map(quoted).unwrap_or_default(),
             // Bento's repository; all of it as the release has it; and one
@@ -307,7 +355,7 @@ fn inheriting(manifest: &str, root: &Manifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sample::Sample, source::Source};
+    use crate::sample::Sample;
 
     const RECIPE: &str = "cargo-bento/template/recipe.toml";
 

@@ -1,0 +1,35 @@
+# Upgrade a project to a newer Bento
+
+What each release of Bento asks of a project that takes it as packages, the newest release first. It is for the person who upgrades a project, and for an agent that does it for them. Each release has it in its package `bento-framework`.
+
+**`cargo bento update` does the work.** Run it in the project, once everything there is committed. It goes to the newest release that one deploy can take the project to. It raises Bento's packages, makes the changes that a program can make, brings what is new into the files that `cargo bento new` wrote and into the packages that the project took over, and prints the sections below of the releases that it passes. It commits nothing. Read what it changed, settle the conflicts that it left, do what the sections say, run the checks, and commit all of it together. It also finishes an upgrade that something else began, such as `cargo update` or Dependabot: until then, the project's checks fail wherever that upgrade asks for something.
+
+**How to read a section.** It names the oldest release that one deploy takes a project here from. Then it says that there is nothing to do, or has a heading for each thing that the release asks of a project: how likely that is to matter, what to search the project for, and what to do with what you find. Where the search finds nothing, there is nothing to do for it. Do the sections in turn, the oldest first.
+
+**By hand,** an upgrade takes these steps:
+
+1. Read `release` under `[workspace.metadata.bento]` in the root `Cargo.toml`: the project's files are of that release. What the sections after it ask is yours to do, up to the release that you go to.
+2. In the root `Cargo.toml`, give every package of Bento's the tag of the release that you go to. Where Bento's own `Cargo.toml` has an incompatible version of a crate that the project uses too, such as axum, raise that one with them.
+3. Do what each of those sections asks. Then compare the files that `cargo bento new` wrote with those of a new project made from that release, and take what is new.
+4. If the project took a package over, bring what changed in it between the two tags into the copy, and give the copy the version of the release.
+5. Write that release as `release` under `[workspace.metadata.bento]`, run the checks, and commit all of it together.
+
+**A release may be more than one deploy away.** While a deploy runs, the old release and the new one work on one database, which the new one has migrated already, and a migration may take away what a much older release still reads. So go to the newest release whose section names yours, or an older one, deploy it everywhere, and go on from there. `cargo bento update` stops at that release too, and in the project's CI `cargo xtask migrations` refuses to go further.
+
+**An advisory may name the releases on the way.** Only the newest release gets a security fix. So a project that is some deploys behind passes releases that the advisory still names, and `cargo deny` fails on each. Add the advisory to `ignore`, under `[advisories]` in the project's `deny.toml`, with the release that fixes it as the reason and a day by which you will be there. Take it out with the upgrade to that release:
+
+```toml
+ignore = [
+    { id = "RUSTSEC-2027-0001", reason = "fixed in Bento 0.7.1, one deploy further", expiry = "2027-02-01" },
+]
+```
+
+**While Bento is not on crates.io,** Cargo takes it from its repository, by the tag of a release. It never moves a tag, so `cargo update` brings no release of Bento, not even a fix. And no advisory reaches a project: `cargo deny` and Dependabot match one only to packages from crates.io. Watch the [releases](https://github.com/nilesuan/bento-rs/releases) and the [security advisories](https://github.com/nilesuan/bento-rs/security/advisories) of the repository instead.
+
+## Unreleased
+
+One deploy takes a project here from 0.4.0 or later.
+
+Nothing to do.
+
+This is the first release that a project can take as packages. A project that is a copy of Bento's repository moves to them once: make a new project with `cargo bento new`, and move the modules of your own there.

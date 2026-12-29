@@ -2,6 +2,7 @@
 # compares them with this list, and says how to write it again.
 
 # In every project
+.agents/skills/upgrading-bento/SKILL.md
 .cargo/config.toml
 .dockerignore
 .editorconfig

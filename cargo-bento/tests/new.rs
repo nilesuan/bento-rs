@@ -249,6 +249,8 @@ fn the_projects_name_is_in_place_of_the_frameworks() {
                     || before.ends_with("cargo-")
                     || before.ends_with("workspace.metadata.")
                     || before.ends_with("urn:") && after.starts_with(':')
+                    // The skill that takes a newer release of it.
+                    || before.ends_with("upgrading-")
                     || format!("{before}bento-rs").ends_with(REPOSITORY)
                     // The anchor of a heading.
                     || before.ends_with("-of-");

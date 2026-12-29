@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use checks::upgrade::Version;
+
 /// Bento's repository, whose releases are its tags.
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -25,6 +27,11 @@ impl Source {
     /// The release that this command is of.
     pub fn of_this_command() -> Self {
         Self::Tag(format!("v{}", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// The release `version`, by its tag.
+    pub fn release(version: Version) -> Self {
+        Self::Tag(format!("v{version}"))
     }
 
     /// What a project's manifest gives a dependency on `package`, one of
@@ -74,12 +81,12 @@ impl Source {
     }
 
     /// What the project's manifest notes of where its Bento is from, beside
-    /// the version: nothing where that says it.
-    pub fn note(&self) -> Option<String> {
+    /// the version, as a key and its value: nothing where that says it.
+    pub fn note(&self) -> Option<(&'static str, String)> {
         match self {
             Self::Tag(_) | Self::CratesIo(_) => None,
-            Self::Rev(commit) => Some(format!("rev = {}", quoted(commit))),
-            Self::Path(root) => Some(format!("path = {}", quoted(&root.to_string_lossy()))),
+            Self::Rev(commit) => Some(("rev", quoted(commit))),
+            Self::Path(root) => Some(("path", quoted(&root.to_string_lossy()))),
         }
     }
 
@@ -174,8 +181,8 @@ mod tests {
             notes,
             [
                 None,
-                Some(r#"rev = "0a1b2c3""#.to_owned()),
-                Some(r#"path = "/work/checkout""#.to_owned()),
+                Some(("rev", r#""0a1b2c3""#.to_owned())),
+                Some(("path", r#""/work/checkout""#.to_owned())),
                 None
             ]
         );

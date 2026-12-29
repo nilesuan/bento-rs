@@ -33,6 +33,7 @@ This file holds what applies everywhere. A folder with rules of its own has an A
 | Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
 | Seed data, give a role, repair access, run the workers, read emails, see traces | [server/AGENTS.md](server/AGENTS.md#commands) |
+| Take a newer release of Bento | `cargo bento update`, as the skill [upgrading-bento](.agents/skills/upgrading-bento/SKILL.md) says |
 | Find Bento's code and documents on this machine | `cargo metadata --format-version 1 \| grep -o '[^"]*/shared/kernel/Cargo.toml'` prints a file of theirs |
 
 ## Where things are
@@ -44,6 +45,7 @@ This file holds what applies everywhere. A folder with rules of its own has an A
 | `xtask/` | What `cargo xtask` runs: Bento's checks and generators, nothing of the project's | This file |
 | `.github/` | What CI runs, and Dependabot's settings | This file |
 | `app.toml` | What runs beside REST: GraphQL and uploads, each off until a line turns it on | [Switches](docs/architecture.md#switches) |
+| `.agents/skills/` | How to do a job that takes more than one step: a skill for each, to read before you start on it | This file |
 | `Dockerfile`, `docker-compose.yml`, `docker/` | The image to deploy, and the services to develop with | This file |
 
 ## Rules
@@ -89,5 +91,5 @@ Each is here in short, with the number that it has in [Bento's own rules]({{addr
 - Make a long-lived access token, or an API key that skips the token endpoint, for a program. It signs in as a [service account](docs/guides/call-the-api-from-another-service.md).
 - Record a secret or personal data in a log, a span or a metric: it reaches every backend.
 - Spawn a task from a use case or a handler for work that must happen: queue a job.
-- Copy code of Bento's here to change what it does. A setting, a policy or a hook of `framework` may change it already; if none does, [ask for one]({{repository}}/issues).
-- Move one of Bento's packages to another release than the rest, or one of the crates that it shares with the project to an incompatible version: [README.md](README.md) says how to take a release.
+- Change what Bento does by copying its code. A setting, a policy or a hook of `framework` may change it already; if none does, [ask for one]({{repository}}/issues). Where that is not enough, and the person you work for agrees, `cargo bento take <package>` takes over the package that does it, and each update merges into the copy ([README.md](README.md)).
+- Move one of Bento's packages by hand, or one of the crates that it shares with the project to an incompatible version: `cargo bento update` moves them together, with the files that belong to them ([README.md](README.md)).

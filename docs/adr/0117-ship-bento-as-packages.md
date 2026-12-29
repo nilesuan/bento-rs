@@ -8,6 +8,8 @@
 - Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): `bento-checks` is built, a project names a sixth package, `bento-testing`, in the tests of its program, and the check refuses it any other
 - Amended by [0201](0201-share-the-tests-helpers-as-a-package.md): the helpers of the end-to-end tests are a package of their own, `bento-testing`, tried in a project outside this repository
 - Amended by [0202](0202-start-a-project-from-a-recipe-that-each-release-holds.md): `cargo bento new` is built. Until Bento is on crates.io, a project takes it from this repository, by a release's tag; its files come from that release; and there is no `--no-files`, since uploads are off until the project's `app.toml` turns them on
+- Amended by [0203](0203-show-a-project-what-an-upgrade-asks.md): the upgrade guide is built, in `bento-framework` alone and in a form that a program can read, and it names the oldest release that one deploy can replace
+- Amended by [0204](0204-update-a-project-by-a-three-way-merge.md): `cargo bento update` is built, and `cargo bento take` copies a package into the project that takes it over
 
 Nothing here was built when this was accepted. The results below come from a trial in a scratch folder on 2026-12-23, whose code is not kept.
 
