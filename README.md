@@ -141,7 +141,8 @@ You need [Rust](https://rustup.rs) and Docker. The first build takes a few minut
 git clone https://github.com/nilesuan/bento-rs && cd bento-rs
 docker compose up -d       # Postgres, a mailbox, S3, two queues and a cache, all on your machine
 cp .env.example .env
-echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env    # signs access tokens
+echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env       # signs access tokens
+echo "APP_ENCRYPTION_KEY=$(openssl rand -base64 48)" >> .env    # opens what the database holds encrypted
 
 export SEED_PASSWORD='correct horse battery staple'
 cargo run -p server -- seed    # makes an admin, five customers and their orders

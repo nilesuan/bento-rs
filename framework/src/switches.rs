@@ -161,6 +161,11 @@ pub(crate) fn turned_on_by(modules: &[&str]) -> String {
     named.join(", ")
 }
 
+/// The code of the error that a job gets, instead of an answer, when it asks
+/// whether a feature of a module that is off is still on: its worker then
+/// leaves it for one of another process.
+pub(crate) const MODULE_OFF: &str = "feature.module_off";
+
 /// The features of a module that is off, for the jobs that it still runs:
 /// each is off, whatever its rollout says, which counts again once the module
 /// is on. The features module knows none of them meanwhile, and would warn of
@@ -175,6 +180,20 @@ impl FeatureFlags for FeaturesOff {
 
     async fn is_on_for_anyone(&self, _: Feature) -> bool {
         false
+    }
+
+    async fn check(&self, _: &Actor, _: Feature) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    /// Only a process that has the module on queues work for its features,
+    /// and it may still run, as while servers restart one after another to
+    /// turn the module on again. This one has no say in what that one began.
+    async fn still_on(&self, _: &Actor, feature: Feature) -> Result<bool, AppError> {
+        Err(AppError::conflict(
+            MODULE_OFF,
+            format!("the module of {feature} is off in this process, and may be on in another"),
+        ))
     }
 }
 
@@ -241,6 +260,21 @@ mod tests {
         async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
             Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
         }
+    }
+
+    /// The jobs that it left still run, and ask for them.
+    #[tokio::test]
+    async fn the_features_of_a_module_that_is_off_are_off() {
+        let sweep = files_domain::features::SWEEP_UNUSED_CONTENT;
+        let system = Actor::system();
+
+        assert!(!FeaturesOff.is_on(&system, sweep).await);
+        assert!(!FeaturesOff.is_on_for_anyone(sweep).await);
+        assert!(!FeaturesOff.check(&system, sweep).await.unwrap());
+        assert!(!FeaturesOff.may_be_on(&system, sweep).await);
+        // What another process queued is not this one's to drop.
+        let err = FeaturesOff.still_on(&system, sweep).await.unwrap_err();
+        assert_eq!(err.code(), MODULE_OFF);
     }
 
     /// Nothing answers at the database, so none of them asks it.

@@ -1,7 +1,8 @@
 //! Feature flags over REST and GraphQL: every feature is off until an admin
 //! turns it on, for everyone, some users or a share of them, and a feature
 //! that is off does not exist for the caller. `orders:Reorder` is the
-//! example.
+//! example. Some features stay, and some are on for everyone or for no one:
+//! `files:SweepUnusedContent` is both (ADR 0171).
 
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use crate::support::{TestApp, TestResponse, TestUser};
 
 const REORDER: &str = "/api/v1/features/orders:Reorder";
+const SWEEP: &str = "/api/v1/features/files:SweepUnusedContent";
 
 /// `orders:Reorder` as `admin` lists it.
 async fn listed_reorder(app: &TestApp, admin: &TestUser) -> Value {
@@ -463,10 +465,11 @@ async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
     );
 }
 
-/// What `bento set-rollout orders:Reorder <rollout>` prints, on `app`'s
-/// modules.
-async fn set_rollout_command(app: &TestApp, rollout: Value) -> Result<Value, AppError> {
-    let args = ["orders:Reorder".to_owned(), rollout.to_string()];
+/// What `bento set-rollout <feature> <rollout>` prints, on `app`'s modules,
+/// for the feature at `uri`.
+async fn set_rollout_command(app: &TestApp, uri: &str, rollout: Value) -> Result<Value, AppError> {
+    let (_, feature) = uri.rsplit_once('/').expect("a feature's path");
+    let args = [feature.to_owned(), rollout.to_string()];
     let printed = SetRollout::from_args("bento", args)
         .expect("a call that it knows")
         .run(&app.modules().features, Duration::from_secs(30))
@@ -483,7 +486,7 @@ async fn a_rollout_set_from_the_command_line_applies_from_the_next_request() {
     let mutation = "mutation($id: UUID!) { reorder(id: $id) { customerId } }";
     let over_graphql = async || app.graphql_as(&ada, mutation, json!({ "id": order })).await;
 
-    let on = set_rollout_command(&app, json!({ "percent": 100 }))
+    let on = set_rollout_command(&app, REORDER, json!({ "percent": 100 }))
         .await
         .expect("on");
 
@@ -500,7 +503,9 @@ async fn a_rollout_set_from_the_command_line_applies_from_the_next_request() {
     assert_eq!(again["data"]["reorder"]["customerId"], ada.id, "{again}");
 
     app.advance(TimeDelta::seconds(1));
-    set_rollout_command(&app, json!({})).await.expect("off");
+    set_rollout_command(&app, REORDER, json!({}))
+        .await
+        .expect("off");
 
     let refused = reorder(&app, &ada, &order).await;
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{refused:?}");
@@ -531,7 +536,7 @@ async fn a_rollout_set_from_the_command_line_applies_from_the_next_request() {
 async fn the_command_line_undoes_no_change_made_since_the_version_it_names() {
     let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;
-    let first = set_rollout_command(&app, json!({ "percent": 10 }))
+    let first = set_rollout_command(&app, REORDER, json!({ "percent": 10 }))
         .await
         .expect("the first");
     let wider = json!({ "percent": 50, "expectedVersion": first["version"] });
@@ -539,8 +544,71 @@ async fn the_command_line_undoes_no_change_made_since_the_version_it_names() {
     app.advance(TimeDelta::seconds(1));
     let off = app.put_json_as(&admin, REORDER, json!({})).await;
     assert_eq!(off.status, StatusCode::OK, "{off:?}");
-    let refused = set_rollout_command(&app, wider).await.expect_err("stale");
+    let refused = set_rollout_command(&app, REORDER, wider)
+        .await
+        .expect_err("stale");
 
     assert_eq!(refused.code(), "features.changed_concurrently");
     assert_eq!(listed_reorder(&app, &admin).await, off.body);
+}
+
+#[tokio::test]
+async fn the_list_says_which_features_stay_and_which_are_on_for_everyone_or_for_no_one() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+
+    let listed = app.get_as(&admin, "/api/v1/features").await;
+    let query = "{ features { name lasting allOrNothing } }";
+    let over_graphql = app.graphql_as(&admin, query, json!({})).await;
+
+    for list in [&listed.body, &over_graphql["data"]["features"]] {
+        let says = |name: &str| {
+            let list = list.as_array().expect("a list");
+            let feature = list.iter().find(|feature| feature["name"] == name);
+            let feature = feature.expect("it is listed");
+            ["lasting", "allOrNothing"].map(|says| feature[says].as_bool().expect("yes or no"))
+        };
+        assert_eq!(says("identity:ConnectedApps"), [true, false]);
+        assert_eq!(says("files:SweepUnusedContent"), [true, true]);
+        assert_eq!(says("orders:Reorder"), [false, false]);
+    }
+}
+
+/// The system, which does what such a feature turns on, is in no share of the
+/// users: the feature would look on, and nothing would happen.
+#[tokio::test]
+async fn a_feature_that_is_all_or_nothing_takes_no_rollout_to_some_users() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let on = app
+        .put_json_as(&admin, SWEEP, json!({ "everyone": true }))
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{on:?}");
+    let mutation = "mutation($rollout: RolloutInput!) {
+        updateFeature(name: \"files:SweepUnusedContent\", rollout: $rollout) { name }
+    }";
+
+    for some in [
+        json!({ "percent": 100 }),
+        json!({ "users": [admin.id] }),
+        json!({ "everyone": true, "percent": 10 }),
+    ] {
+        let refused = app.put_json_as(&admin, SWEEP, some.clone()).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{some}");
+        assert_eq!(refused.body["code"], "features.all_or_nothing");
+        let refused = app
+            .graphql_as(&admin, mutation, json!({ "rollout": some }))
+            .await;
+        assert_eq!(
+            refused["errors"][0]["extensions"]["reason"], "features.all_or_nothing",
+            "{refused}"
+        );
+        let refused = set_rollout_command(&app, SWEEP, some).await;
+        let refused = refused.expect_err("from the command line too");
+        assert_eq!(refused.code(), "features.all_or_nothing");
+    }
+
+    let listed = app.get_as(&admin, "/api/v1/features").await;
+    let listed = listed.body.as_array().expect("a list").clone();
+    assert!(listed.contains(&on.body), "nothing changed: {listed:?}");
 }

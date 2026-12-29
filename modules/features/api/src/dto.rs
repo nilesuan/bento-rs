@@ -8,7 +8,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
-/// A feature that is being released, and who it is on for.
+/// A feature that an admin turns on and off, and who it is on for.
 #[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Feature")]
@@ -17,6 +17,14 @@ pub struct FeatureDto {
     pub name: String,
     /// What turning it on changes.
     pub description: String,
+    /// Whether it stays: it turns an optional part of the server on and off,
+    /// for as long as the server has that part. Any other is being released,
+    /// and goes once it is on for everyone.
+    pub lasting: bool,
+    /// Whether it is on for everyone or for no one, since it turns on what
+    /// the server does by itself: `percent` and `users` are refused
+    /// (`features.all_or_nothing`, 422).
+    pub all_or_nothing: bool,
     pub rollout: RolloutDto,
     /// When its rollout was last set. Null if it never was: it is off.
     pub updated_at: Option<DateTime>,
@@ -88,6 +96,8 @@ impl From<FeatureView> for FeatureDto {
         Self {
             name: feature.name,
             description: feature.description,
+            lasting: feature.lasting,
+            all_or_nothing: feature.all_or_nothing,
             rollout: feature.rollout.into(),
             updated_at: feature.updated_at.map(Into::into),
             updated_by: feature.updated_by,

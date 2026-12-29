@@ -63,9 +63,10 @@ use notifications_infrastructure::{
 };
 use platform::{
     config::{
-        AuthConfig, Config, ConfigError, FileStorage, FilesConfig, JobQueueConfig, MailProvider,
-        MailTransport,
+        AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig, JobQueueConfig,
+        MailProvider, MailTransport,
     },
+    crypto::Encryption,
     database,
     environment::Environment,
     resources::{Opening, Resources},
@@ -110,13 +111,21 @@ impl Command {
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
     /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
-    /// which a script may run while a deployment migrates.
+    /// which a script may run while a deployment migrates. Those two need
+    /// the tables of the modules' keys all the same: until `migrate` has
+    /// made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
             Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
+    }
+
+    /// Whether it wires the modules, whose keys the root key locks: all but
+    /// those that only migrate or list.
+    fn wires_modules(&self) -> bool {
+        !matches!(self, Self::Migrate | Self::Migrations | Self::Routes)
     }
 
     /// Whether its pools keep connections open, as `*_MIN_CONNECTIONS` say:
@@ -379,6 +388,11 @@ async fn run_with(
     if matches!(command, Command::Seed) {
         seed_password(config)?;
     }
+    // Before it migrates too: a release that then does not start would leave
+    // its tables to the one that serves. The modules read the settings again.
+    if command.wires_modules() {
+        Encryption::new(&config.encryption)?;
+    }
     let migrates = command.migrates(config);
     let opening = if command.keeps_connections_open() {
         Opening::KeepMinimum
@@ -540,6 +554,17 @@ async fn modules(
     // value, which may hold a password.
     for setting in config.sent_in_clear() {
         tracing::warn!(variable = %setting.variable, "{setting}");
+    }
+    match config.encryption.mode {
+        EncryptionMode::On => {}
+        EncryptionMode::Both => tracing::warn!(
+            "APP_ENCRYPTION is `both`: sensitive values are stored encrypted, and readable as \
+             well, for the time of a change. Take the setting away once every instance has it"
+        ),
+        EncryptionMode::Off => tracing::warn!(
+            "APP_ENCRYPTION is `off`: sensitive values, such as the links in emails that wait \
+             to be sent, are stored readable"
+        ),
     }
     let left = match &configured.files {
         Some(_) => None,
@@ -1340,12 +1365,16 @@ mod tests {
         ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
     ];
 
-    /// An environment that holds `variables`, and the URL of a database that
-    /// does not answer.
+    /// An environment that holds `variables`, the URL of a database that does
+    /// not answer, and a root key.
     fn set(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        const NOTHING: (&str, &str) = ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none");
+        let root_key = "root".repeat(8);
         move |name| {
-            let mut all = variables.iter().chain([&NOTHING]);
+            let others = [
+                ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none"),
+                ("APP_ENCRYPTION_KEY", root_key.as_str()),
+            ];
+            let mut all = variables.iter().chain(&others);
             let set = all.find(|(variable, _)| *variable == name);
             set.map(|(_, value)| (*value).to_owned())
         }

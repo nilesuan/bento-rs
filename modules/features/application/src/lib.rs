@@ -105,13 +105,17 @@ mod testing {
 
     pub const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
     pub const THUMBNAILS: Feature = Feature::new("files:Thumbnails", "Thumbnails of images.");
+    /// One that stays, and that the system asks for.
+    pub const SLACK: Feature = Feature::new("notifications:Slack", "Send alerts to Slack.")
+        .lasting()
+        .all_or_nothing();
 
     pub fn clock() -> FixedClock {
         FixedClock(Timestamp::from_timestamp(1_767_225_600, 0).unwrap())
     }
 
     pub fn catalog() -> Arc<FeatureCatalog> {
-        Arc::new(FeatureCatalog::new([REORDER, THUMBNAILS]).unwrap())
+        Arc::new(FeatureCatalog::new([REORDER, THUMBNAILS, SLACK]).unwrap())
     }
 
     /// Stores `rollout` for `name`, as an admin would have set it.

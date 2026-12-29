@@ -11,7 +11,7 @@ modules/<module>/
   contracts/             what the module offers others: traits and plain data, used only by bridges (optional)
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
-                         features.rs (the features it is releasing: FEATURES; optional),
+                         features.rs (its feature flags: FEATURES; optional),
                          jobs.rs (the kinds of background job it runs: JOBS; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
@@ -58,11 +58,11 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Put a feature behind a flag
 
-1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and `.features(…)` in the `Manifest` of its file in `server/src/`.
-2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which that file passes to the module's `<Module>UseCases::new`, as `host.features`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`, or, before anyone has signed in, `require_for_anyone`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
-3. **Test both sides** with `kernel::testing::FakeFeatures`, and end to end, where an admin turns the feature on first, as [testing](../docs/testing.md#writing-tests) says.
-4. **Release it** at run time: an admin turns it on for a few users, then a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
-5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on.
+1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first also needs `pub mod features;` in `domain/src/lib.rs`, and `.features(…)` in the `Manifest` of its file in `server/src/`. An optional part's is `.lasting()`, one for the server's own work `.all_or_nothing()`.
+2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which is `host.features` in that file, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`, or, before anyone has signed in, `require_for_anyone`. To change only part of what it does, branch on `is_on(actor, EXPORT_ORDERS)`, and leave the code for off as it was. Queued work asks `may_be_on`, and `still_on` at its turn.
+3. **Test both sides** with `kernel::testing::FakeFeatures`, and end to end, where an admin turns it on first ([testing](../docs/testing.md#writing-tests)).
+4. **Release it** at run time: an admin turns it on for a few users, a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
+5. **Remove it**, unless it is lasting, once it has proved itself for everyone: delete it and its checks, and keep the code for on.
 
 ## Run work in the background
 

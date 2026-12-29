@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0164](0164-sweep-the-contents-that-no-file-record-names.md): each day's pass counts the whole store first, and a second pass removes, no more than the count found, only where the files database names at least as many of the store's contents as it does not. ADR 0164 removed as it went, once the pass had found a record, and stopped at 1,000 unused contents with no record. The feature `files:SweepUnusedContent` stays once it is on for everyone
+- Amended by [0171](0171-keep-the-flag-of-an-optional-part.md): the feature `files:SweepUnusedContent` takes no rollout but to everyone, and a page that cannot tell whether it is on is tried again, where it went on and removed nothing
 
 ## Context
 

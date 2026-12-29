@@ -225,9 +225,9 @@ impl QueuedJob {
         self.trace.as_deref()
     }
 
-    /// When a worker that does not know its kind first passed it over,
-    /// leaving it for one that does, if one has since a worker that knows
-    /// the kind last gave it back
+    /// When a worker that does not know its kind, or whose process cannot
+    /// run it, first passed it over, leaving it for one that can, if one has
+    /// since a worker that can last gave it back
     /// ([`JobQueue::pass_over`](crate::JobQueue::pass_over)).
     pub fn passed_over_at(&self) -> Option<Timestamp> {
         self.passed_over_at
@@ -425,6 +425,9 @@ pub fn retry_delay(id: JobId, attempts: u32) -> TimeDelta {
 /// it ends and gives the job back, to be tried again
 /// ([`JobQueue::retry`](crate::JobQueue::retry)) or because its handler puts
 /// it off: one that never ends, as when its worker stops, does not.
+///
+/// A worker leaves for as long a job that waits for a feature of a module
+/// that is off in its process, and may be on in another.
 pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
 
 /// How long a job waits after a worker that does not know its kind passes

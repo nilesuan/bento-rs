@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use kernel::{Actor, Timestamp};
+use kernel::{Actor, Feature, Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -72,21 +72,38 @@ impl Rollout {
         }
     }
 
-    /// Whether it includes no one.
-    pub fn is_off(&self) -> bool {
-        !self.everyone && self.percent == 0 && self.users.is_empty()
+    /// Fails if `feature` may not have this rollout: one that is on for
+    /// everyone or for no one takes neither a share of users nor named ones,
+    /// nor beside `everyone`, where they would count for nothing.
+    pub fn check_for(&self, feature: Feature) -> Result<(), FeatureError> {
+        if feature.is_all_or_nothing() && self.names_some_users() {
+            return Err(FeatureError::AllOrNothing);
+        }
+        Ok(())
     }
 
-    /// Whether the feature named `feature` is on for `actor`. Only
-    /// `everyone` includes callers who are not signed in, service accounts
-    /// and the system: they have no user id.
-    pub fn includes(&self, feature: &str, actor: &Actor) -> bool {
-        if self.everyone {
-            return true;
+    /// Whether `feature` is on for `actor`. Only `everyone` includes callers
+    /// who are not signed in, service accounts and the system: they have no
+    /// user id. Nothing else counts for a feature that is on for everyone or
+    /// for no one: a rollout to some users, set before its module said so, is
+    /// off.
+    pub fn includes(&self, feature: Feature, actor: &Actor) -> bool {
+        if self.everyone || feature.is_all_or_nothing() {
+            return self.everyone;
         }
-        actor
-            .user_id()
-            .is_some_and(|user| self.users.contains(&user) || bucket(feature, user) < self.percent)
+        actor.user_id().is_some_and(|user| {
+            self.users.contains(&user) || bucket(feature.name(), user) < self.percent
+        })
+    }
+
+    /// Whether `feature` is on for anyone at all.
+    pub fn includes_anyone(&self, feature: Feature) -> bool {
+        self.everyone || !feature.is_all_or_nothing() && self.names_some_users()
+    }
+
+    /// Whether it names users, or a share of them.
+    fn names_some_users(&self) -> bool {
+        self.percent > 0 || !self.users.is_empty()
     }
 }
 
@@ -123,13 +140,14 @@ pub struct FeatureState {
 mod tests {
     use super::*;
 
-    const FEATURE: &str = "orders:Reorder";
+    const FEATURE: Feature = Feature::new("orders:Reorder", "Place an order again.");
+    const THUMBNAILS: Feature = Feature::new("files:Thumbnails", "Thumbnails of images.");
 
     fn users(count: u128) -> impl Iterator<Item = Uuid> {
         (1..=count).map(Uuid::from_u128)
     }
 
-    fn included(rollout: &Rollout, feature: &str) -> BTreeSet<Uuid> {
+    fn included(rollout: &Rollout, feature: Feature) -> BTreeSet<Uuid> {
         users(10_000)
             .filter(|user| rollout.includes(feature, &Actor::user(*user)))
             .collect()
@@ -139,7 +157,7 @@ mod tests {
     fn a_rollout_includes_no_one_by_default() {
         let off = Rollout::default();
 
-        assert!(off.is_off());
+        assert!(!off.includes_anyone(FEATURE));
         assert_eq!(off, Rollout::off());
         for caller in [
             Actor::user(Uuid::now_v7()),
@@ -166,7 +184,7 @@ mod tests {
     fn everyone_includes_every_caller() {
         let everyone = Rollout::new(true, 0, []).unwrap();
 
-        assert!(!everyone.is_off());
+        assert!(everyone.includes_anyone(FEATURE));
         for caller in [
             Actor::user(Uuid::now_v7()),
             Actor::service_account(Uuid::now_v7()),
@@ -187,12 +205,41 @@ mod tests {
         assert!(!named.includes(FEATURE, &Actor::user(Uuid::now_v7())));
         assert!(all_users.includes(FEATURE, &Actor::user(Uuid::now_v7())));
         for rollout in [named, all_users] {
+            assert!(rollout.includes_anyone(FEATURE));
             assert!(!rollout.includes(FEATURE, &Actor::anonymous()));
             assert!(!rollout.includes(FEATURE, &Actor::system()));
             assert!(
                 !rollout.includes(FEATURE, &Actor::service_account(robot)),
                 "a service account is not a user, even when its id is named"
             );
+        }
+    }
+
+    #[test]
+    fn a_feature_that_is_all_or_nothing_takes_no_rollout_to_some_users() {
+        const SLACK: Feature =
+            Feature::new("notifications:Slack", "Send alerts to Slack.").all_or_nothing();
+        let ada = Uuid::now_v7();
+
+        for (everyone, percent, users) in [
+            (false, 1, vec![]),
+            (false, 100, vec![]),
+            (false, 0, vec![ada]),
+            (true, 100, vec![ada]),
+        ] {
+            let some = Rollout::new(everyone, percent, users).unwrap();
+            assert_eq!(some.check_for(SLACK), Err(FeatureError::AllOrNothing));
+            assert_eq!(some.check_for(FEATURE), Ok(()));
+            // One that was stored before the module said so.
+            assert_eq!(some.includes_anyone(SLACK), everyone, "{some:?}");
+            for caller in [Actor::user(ada), Actor::system()] {
+                assert_eq!(some.includes(SLACK, &caller), everyone, "{some:?}");
+            }
+        }
+        for everyone in [true, false] {
+            let all_or_none = Rollout::new(everyone, 0, []).unwrap();
+            assert_eq!(all_or_none.check_for(SLACK), Ok(()));
+            assert_eq!(all_or_none.includes(SLACK, &Actor::system()), everyone);
         }
     }
 
@@ -210,8 +257,8 @@ mod tests {
     fn each_feature_picks_its_own_users() {
         let ten = Rollout::new(false, 10, []).unwrap();
 
-        let reorder = included(&ten, "orders:Reorder");
-        let thumbnails = included(&ten, "files:Thumbnails");
+        let reorder = included(&ten, FEATURE);
+        let thumbnails = included(&ten, THUMBNAILS);
 
         // Independent picks share about 10% of 10%: 100 of 10,000 users.
         let shared = reorder.intersection(&thumbnails).count();

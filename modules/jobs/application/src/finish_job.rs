@@ -1,8 +1,8 @@
 use std::{error::Error as _, sync::Arc};
 
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UniqueKeys, clip_error, put_off_delay,
-    retry_delay,
+    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UNKNOWN_KIND_PATIENCE, UniqueKeys,
+    clip_error, pass_over_delay, put_off_delay, retry_delay,
 };
 use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
@@ -10,6 +10,13 @@ use crate::{
     Claim,
     enqueue_job::{refresh, release},
 };
+
+/// The code of the error that puts a job off for want of a turn, where the
+/// job's module is off in this process. The queue then goes on knowing since
+/// when workers have left the job for another process
+/// ([`FinishJob::leave`]), which a job put off otherwise forgets: else one
+/// that finds no turn now and then would be left for ever.
+pub const NO_TURN_WHILE_OFF: &str = "job.no_turn_while_off";
 
 /// Ends a try with what its handler returned.
 #[derive(Clone)]
@@ -31,7 +38,8 @@ pub enum Outcome {
     /// not count as a try.
     PutOff { at: Timestamp },
     /// The job is kept as a dead job: the try failed for good, or it was
-    /// the last one the job's kind allows.
+    /// the last one the job's kind allows, or for a day no worker that can
+    /// run the job took it.
     Dead,
 }
 
@@ -96,7 +104,10 @@ impl FinishJob {
         let error = describe(&err);
         if let Some(wait) = err.retry_after() {
             let at = now + put_off_delay(wait);
-            self.queue.pass_over(&claim.job, at, None).await?;
+            let since = job
+                .passed_over_at()
+                .filter(|_| err.code() == NO_TURN_WHILE_OFF);
+            self.queue.pass_over(&claim.job, at, since).await?;
             refresh(&*self.keys, [job], at).await;
             tracing::debug!(
                 reason = %error,
@@ -114,21 +125,68 @@ impl FinishJob {
             tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
             return Ok(Outcome::Retried { at });
         }
-        let ended = bury(
-            &*self.queue,
-            &*self.dead,
-            &claim.job,
-            job.attempts(),
-            &error,
-            now,
-        )
-        .await?;
+        self.kill(claim, job.attempts(), &err, &error, now).await
+    }
+
+    /// Leaves `claim`'s job, which this process cannot run because of `why`,
+    /// for a worker of one that can, untried, as
+    /// [`ClaimJobs`](crate::ClaimJobs) leaves one whose kind it does not
+    /// know. Once workers have left it for [`UNKNOWN_KIND_PATIENCE`], keeps
+    /// it as a dead job instead.
+    pub async fn leave(&self, claim: &Claim, why: &AppError) -> Result<Outcome, AppError> {
+        let now = self.clock.now();
+        let job = claim.job.job();
+        let reason = describe(why);
+        let first = job.passed_over_at();
+        let since = first.unwrap_or(now);
+        if now - since >= UNKNOWN_KIND_PATIENCE {
+            let error = format!(
+                "for {} hours, workers that cannot run the job left it for one that can: retry it \
+                 once one runs. The last one said {reason}",
+                UNKNOWN_KIND_PATIENCE.num_hours()
+            );
+            // This claim ran nothing: the job was tried one time fewer.
+            let tries = job.attempts().saturating_sub(1);
+            return self.kill(claim, tries, why, &error, now).await;
+        }
+        // Its unique key, if it has one, outlasts the wait: the claim keeps
+        // it for longer.
+        let at = now + pass_over_delay(now - since);
+        self.queue.pass_over(&claim.job, at, Some(since)).await?;
+        if first.is_none() {
+            tracing::info!(
+                reason = %reason,
+                due_at = %at,
+                "this worker cannot run the job, and leaves it for one that can. It dies if none \
+                 takes it within a day"
+            );
+        } else {
+            tracing::debug!(
+                reason = %reason,
+                due_at = %at,
+                "left the job for a worker that can run it, again"
+            );
+        }
+        Ok(Outcome::PutOff { at })
+    }
+
+    /// Keeps `claim`'s job as a dead job after `tries` tries, because of
+    /// `err`. Admins read `details`.
+    async fn kill(
+        &self,
+        claim: &Claim,
+        tries: u32,
+        err: &AppError,
+        details: &str,
+        now: Timestamp,
+    ) -> Result<Outcome, AppError> {
+        let ended = bury(&*self.queue, &*self.dead, &claim.job, tries, details, now).await?;
         if ended {
-            release(&*self.keys, [job]).await;
+            release(&*self.keys, [claim.job.job()]).await;
         }
         tracing::error!(
-            error = err.source().unwrap_or(&err),
-            details = %error,
+            error = err.source().unwrap_or(err),
+            details = %details,
             "the job died; an admin can retry it"
         );
         Ok(Outcome::Dead)
@@ -449,6 +507,91 @@ mod tests {
         let claims = newer.claim_jobs.execute(10).await.unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].job().attempt(), 1, "still untried");
+    }
+
+    /// Leaves the one job that is due after `seconds`, as a worker does whose
+    /// process has the job's module off.
+    async fn leave(jobs: &Jobs, seconds: i64) -> Outcome {
+        let off = AppError::conflict("feature.module_off", "the module is off here");
+        let jobs = jobs.at(at(seconds));
+        let claims = jobs.claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        jobs.finish_job.leave(&claims[0], &off).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_job_left_for_another_worker_is_due_again_soon_and_counts_no_try() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+
+        assert_eq!(leave(&jobs, 0).await, Outcome::PutOff { at: at(15) });
+
+        let early = jobs.at(at(14)).claim_jobs.execute(10).await.unwrap();
+        assert!(early.is_empty());
+        let other = jobs.at(at(15)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(other[0].job().attempt(), 1, "still untried");
+    }
+
+    /// The day starts when a worker first leaves it, however long ago the job
+    /// was queued: this one waited three days for its time.
+    #[tokio::test]
+    async fn a_job_that_every_worker_leaves_for_a_day_dies_untried() {
+        const DAY: i64 = 24 * 60 * 60;
+        let due = 3 * DAY;
+        let jobs = Jobs::new();
+        let job = NewJob::new(DELETE_CONTENT, &"files/1").unwrap().at(at(due));
+        jobs.at(at(0)).enqueue_job.execute(job, None).await.unwrap();
+
+        assert_eq!(
+            leave(&jobs, due).await,
+            Outcome::PutOff { at: at(due + 15) }
+        );
+        let last = due + DAY + 299;
+        let left = leave(&jobs, due + DAY - 1).await;
+        assert_eq!(left, Outcome::PutOff { at: at(last) });
+        assert_eq!(leave(&jobs, last).await, Outcome::Dead);
+
+        let dead = jobs.dead_jobs().await;
+        assert_eq!((dead[0].attempts, dead[0].died_at), (0, at(last)));
+        assert_eq!(
+            dead[0].error,
+            "for 24 hours, workers that cannot run the job left it for one that can: retry it \
+             once one runs. The last one said feature.module_off: the module is off here"
+        );
+        let later = jobs.at(at(last + DAY)).claim_jobs.execute(10).await;
+        assert!(later.unwrap().is_empty());
+    }
+
+    /// Puts the one job that is due after `seconds` off for a second, with an
+    /// error of `code`.
+    async fn put_off(jobs: &Jobs, seconds: i64, code: &'static str) {
+        let jobs = jobs.at(at(seconds));
+        let claims = jobs.claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        let later = AppError::too_many_requests(code, "not yet", Duration::from_secs(1));
+        let ended = jobs.finish_job.execute(&claims[0], Err(later)).await;
+        let at = at(seconds + 1);
+        assert_eq!(ended.unwrap(), Outcome::PutOff { at });
+    }
+
+    /// Only a worker that can run the job, and puts it off, starts the day
+    /// again: one that had no turn for it, with its module off, does not.
+    #[tokio::test]
+    async fn a_job_that_found_no_turn_while_its_module_is_off_dies_after_the_same_day() {
+        const DAY: i64 = 24 * 60 * 60;
+        for (code, after_the_day) in [
+            (NO_TURN_WHILE_OFF, Outcome::Dead),
+            ("job.no_turn", Outcome::PutOff { at: at(DAY + 15) }),
+            ("mail.busy", Outcome::PutOff { at: at(DAY + 15) }),
+        ] {
+            let jobs = Jobs::new();
+            enqueue(&jobs, at(0)).await;
+            leave(&jobs, 0).await;
+
+            put_off(&jobs, 15, code).await;
+
+            assert_eq!(leave(&jobs, DAY).await, after_the_day, "{code}");
+        }
     }
 
     #[tokio::test]

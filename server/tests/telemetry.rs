@@ -160,6 +160,7 @@ mod binary {
                     ("APP_GRAPHQL", "true"),
                     ("FILES_ENABLED", "true"),
                     ("AUTH_JWT_SECRET", "telemetry-test-only-0123456789abcdef"),
+                    ("APP_ENCRYPTION_KEY", "telemetry-root-key-0123456789abcdef"),
                     ("MAIL_TRANSPORT", "log"),
                     ("FILES_LOCAL_DIR", files.to_str().expect("a path in UTF-8")),
                     ("RUST_LOG", "info"),

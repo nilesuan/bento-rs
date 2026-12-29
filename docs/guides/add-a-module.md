@@ -58,6 +58,8 @@ Keep its `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in
 
 The first migration is `migrations/<UTC timestamp>_create_invoices.sql`. Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Once it is on `main`, it never changes: the next change to the schema is another migration, which `cargo xtask new-migration billing <description>` starts ([guide](change-the-database-schema.md)).
 
+What nobody should read in the database, or in a backup of it, such as a customer's tax number, goes in an encrypted column. [Encrypt sensitive data](encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module) does it with this module.
+
 ## 4. Plug it into the program
 
 The program, `server`, holds one file for each of the project's modules, which implements `framework::Module` for it ([Composition root](../architecture.md#composition-root)). The command wrote billing's, `server/src/billing.rs`:
@@ -105,7 +107,7 @@ The command added billing to each of these too. Add a module that you write by h
 These are for you to add, in `server/src/billing.rs`, if billing needs them:
 
 - **Another module**: implement billing's port in a bridge, with that module's contract, as `UsersCustomerDirectory` does for orders with `host.users`, and give it to `BillingUseCases::new`. `host.notifier` queues an email in the same way ([guide](send-email.md)), and `host.contract::<dyn …>()?` is what another module of the project's offers (step 8).
-- **Features**: `.features(billing_domain::features::FEATURES)` in the manifest, and `host.features` for `BillingUseCases::new`, as orders gets it.
+- **Features**: `.features(billing_domain::features::FEATURES)` in the manifest, and `host.features` for `BillingUseCases::new`, as orders gets it. An optional part gets one, a basic does not ([which is which](../architecture.md#feature-flags)).
 - **Background jobs**: `.jobs(billing_domain::jobs::JOBS)` in the manifest, `host.jobs` for `BillingUseCases::new`, and `.job_handlers(use_cases.job_handlers())` on the parts ([guide](run-work-in-the-background.md)).
 - **Records of changes** (step 7): its `ChangeLog`, from the same adapter as the repository, as in orders' file, for `BillingUseCases::new`, and `.change_records(use_cases.change_records())` on the parts.
 - **Deleting rows that pile up** with use and stop being needed: `.sweep("invoice drafts", use_cases.sweep_drafts())` on the parts, whose use case implements `kernel::Sweep` ([retention](../conventions.md#retention)).

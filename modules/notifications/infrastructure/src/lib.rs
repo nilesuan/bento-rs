@@ -19,7 +19,7 @@ mod ses;
 pub use api::{ApiEmailSender, EmailApi, EmailApiSettings};
 pub use mailbox::InMemoryMailbox;
 pub use memory::InMemoryNotificationRepository;
-pub use postgres::PgNotificationRepository;
+pub use postgres::{ENCRYPTED, PgNotificationRepository};
 pub use senders::{LogEmailSender, MailSetupError, RefusingEmailSender, SmtpEmailSender};
 pub use ses::{SesEmailSender, SesSettings};
 

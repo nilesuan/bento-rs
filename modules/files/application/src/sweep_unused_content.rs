@@ -36,19 +36,19 @@ const DAY: i64 = 86_400;
 /// what it counted: numbers, never a key (ADR 0164).
 ///
 /// Each day's pass counts the whole store first, and removes nothing. Then,
-/// if it counted unused contents, `files:SweepUnusedContent` is on for the
-/// system, which only a rollout to everyone includes, and the files
-/// database names at least as many of the store's files' contents as it
-/// does not, a second pass goes through the store and removes the unused
+/// if it counted unused contents, `files:SweepUnusedContent` is on, and the
+/// files database names at least as many of the store's files' contents as
+/// it does not, a second pass goes through the store and removes the unused
 /// ones: [`REMOVALS`] at most for each page, no more in all than the count
 /// found, and none once the feature is off. Where the database names fewer,
 /// as a new one or another deployment's would, the count warns, and nothing
 /// is removed (ADR 0190).
 ///
-/// A page that fails, a removal included, is tried again as any job, from
-/// where it began: the contents that it had removed are not listed again,
-/// so the pass's count of removals leaves them out. A page that dies ends
-/// that day's pass, and the next day's starts over.
+/// A page that fails, since a removal did or since nothing can tell whether
+/// the feature is on, is tried again as any job, from where it began: the
+/// contents that it had removed are not listed again, so the pass's count of
+/// removals leaves them out. A page that dies ends that day's pass, and the
+/// next day's starts over.
 #[derive(Clone)]
 pub struct SweepUnusedContent {
     files: Arc<dyn FileRepository>,
@@ -100,11 +100,11 @@ impl SweepUnusedContent {
         Ok(())
     }
 
-    /// Whether the system may remove contents: only a rollout to everyone
-    /// includes it.
-    async fn removing(&self) -> bool {
+    /// Whether to remove contents. It fails when nothing can tell, and the
+    /// page is tried again.
+    async fn removing(&self) -> Result<bool, AppError> {
         self.features
-            .is_on(&Actor::system(), features::SWEEP_UNUSED_CONTENT)
+            .check(&Actor::system(), features::SWEEP_UNUSED_CONTENT)
             .await
     }
 
@@ -146,7 +146,7 @@ impl SweepUnusedContent {
     /// queues the pass that removes, where it may. Then logs what it
     /// counted.
     async fn end(&self, pass: Pass) -> Result<(), AppError> {
-        let removing = self.removing().await;
+        let removing = self.removing().await?;
         let Counts { used, unused, .. } = pass.counts;
         if pass.to_remove.is_some() {
             pass.removed(removing);
@@ -180,7 +180,7 @@ impl JobHandler for SweepUnusedContent {
         // The pass that removes asks for the feature at each page: once it
         // is off, the next page removes nothing.
         let mut may_remove = match pass.to_remove {
-            Some(most) if self.removing().await => most.saturating_sub(pass.counts.removed),
+            Some(most) if self.removing().await? => most.saturating_sub(pass.counts.removed),
             _ => 0,
         };
         let named = self.named(&listed).await?;
@@ -452,6 +452,14 @@ mod tests {
             } else {
                 FakeFeatures::off()
             };
+            self.sweep_asking(features, blobs)
+        }
+
+        fn sweep_asking(
+            &self,
+            features: FakeFeatures,
+            blobs: Arc<dyn BlobStore>,
+        ) -> SweepUnusedContent {
             SweepUnusedContent::new(
                 self.files.clone(),
                 blobs,
@@ -531,6 +539,12 @@ mod tests {
             );
             let handled = sweep.handle(&job).with_subscriber(self.logged.subscriber());
             Some(handled.await)
+        }
+
+        /// Has the job that ran last run again, as after a failure.
+        async fn run_again(&self, sweep: &SweepUnusedContent) -> Result<(), AppError> {
+            *self.ran.lock().unwrap() -= 1;
+            self.run_next(sweep).await.unwrap()
         }
 
         /// Runs the jobs queued, and those they queue, until none is left:
@@ -861,6 +875,41 @@ mod tests {
         assert_eq!(
             removed.counts(),
             "listed=600 not_files=0 used=300 young=0 unused=300 removed=100 removing=false"
+        );
+    }
+
+    /// Off and unknown are not the same: turned off, the pass goes on and
+    /// removes nothing, but a database that does not answer for a moment
+    /// must not have that day's removals left out.
+    #[tokio::test]
+    async fn a_page_that_cannot_tell_whether_the_feature_is_on_is_tried_again() {
+        let harness = Harness::new();
+        harness.file().await;
+        let unused = harness.unused().await;
+        let on = harness.sweep(true);
+        let unknown = harness.sweep_asking(FakeFeatures::unreadable(), harness.blobs.clone());
+        harness.clock.advance(TimeDelta::days(2));
+        on.schedule().await.unwrap();
+
+        // The count asks only at its end.
+        harness.run_next(&unknown).await.unwrap().unwrap();
+        let end_of_the_count = harness.run_next(&unknown).await.unwrap();
+        assert_eq!(end_of_the_count.unwrap_err().kind(), ErrorKind::Internal);
+        assert_eq!(harness.jobs.enqueued().len(), 2, "no removal is queued");
+        harness.run_again(&on).await.unwrap();
+
+        let removal = harness.run_next(&unknown).await.unwrap();
+        assert_eq!(removal.unwrap_err().kind(), ErrorKind::Internal);
+        assert!(harness.holds(&unused).await);
+        assert_eq!(harness.jobs.enqueued().len(), 3, "nor a next page");
+        harness.run_again(&on).await.unwrap();
+        harness.run(&on).await;
+
+        assert!(!harness.holds(&unused).await);
+        let (_, removed) = harness.counted_and_removed();
+        assert_eq!(
+            removed.counts(),
+            "listed=2 not_files=0 used=1 young=0 unused=1 removed=1 removing=true"
         );
     }
 

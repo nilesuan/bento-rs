@@ -61,7 +61,7 @@ mod tests {
     use super::*;
     use crate::{
         RolloutView,
-        testing::{REORDER, catalog, clock, set},
+        testing::{REORDER, SLACK, catalog, clock, set},
     };
 
     fn list(authorizer: &Arc<FakeAuthorizer>, store: &InMemoryFeatureStore) -> ListFeatures {
@@ -87,12 +87,15 @@ mod tests {
             .unwrap();
 
         let names: Vec<&str> = features.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["files:Thumbnails", "orders:Reorder"]);
+        assert_eq!(
+            names,
+            ["files:Thumbnails", "notifications:Slack", "orders:Reorder"]
+        );
         let thumbnails = &features[0];
         assert_eq!(thumbnails.rollout, RolloutView::default());
         assert_eq!(thumbnails.updated_at, None);
         assert_eq!(thumbnails.description, "Thumbnails of images.");
-        let reorder = &features[1];
+        let reorder = &features[2];
         assert_eq!(
             reorder.rollout,
             RolloutView {
@@ -103,6 +106,26 @@ mod tests {
         );
         assert_eq!(reorder.updated_at, Some(clock().0));
         assert_eq!(authorizer.asked(), [LIST_FEATURES.on(ALL_FEATURES)]);
+    }
+
+    #[tokio::test]
+    async fn says_which_features_stay_and_which_are_on_for_everyone_or_for_no_one() {
+        let store = InMemoryFeatureStore::default();
+        // Set before the module said that it is all or nothing.
+        let to_some = Rollout::new(false, 100, [Uuid::now_v7()]).unwrap();
+        set(&store, SLACK.name(), to_some).await;
+        let list = list(&Arc::new(FakeAuthorizer::allow_all()), &store);
+
+        let features = list.execute(&Actor::system()).await.unwrap();
+
+        let says = |feature: &FeatureView| (feature.lasting, feature.all_or_nothing);
+        assert_eq!(
+            features.iter().map(says).collect::<Vec<_>>(),
+            [(false, false), (true, true), (false, false)]
+        );
+        let slack = &features[1];
+        assert_eq!(slack.rollout, RolloutView::default(), "it is off");
+        assert_eq!(slack.updated_at, Some(clock().0), "but was set");
     }
 
     #[tokio::test]

@@ -139,10 +139,43 @@ While a job of the same kind with the same key waits, runs, or waits to be tried
 
 Test it with `FakeJobs`: `enqueued()` holds each `NewJob` it kept, and `unique_key()` says what it is unique by. `FakeJobs` runs no job, so a job unique by a key holds it for good there: another of its kind with that key is not kept, and gets the first one's id.
 
+### Work behind a feature
+
+An admin may turn a [feature](../architecture.md#feature-flags) off after its work was queued, and before a worker takes it. Take alerts that go to Slack, which not every project wants, and which the server sends by itself:
+
+```rust
+pub const SLACK: Feature = Feature::new("notifications:Slack", "Send alerts to Slack.")
+    .lasting()
+    .all_or_nothing();
+```
+
+The use case asks before it queues the job, and goes on either way:
+
+```rust
+if self.features.may_be_on(&Actor::system(), SLACK).await {
+    self.jobs.enqueue(NewJob::new(SEND_TO_SLACK, &alert)?).await?;
+}
+```
+
+The handler asks before it does anything:
+
+```rust
+if !self.features.still_on(&Actor::system(), SLACK).await? {
+    return Ok(());
+}
+```
+
+So an alert that waits when an admin turns Slack off is dropped, with a line in the log, and turning Slack on again does not send it hours late. While the rollout cannot be read, the job is queued, and then tried again, as [the table](../architecture.md#work-that-waits-in-a-queue) says ([ADR 0171](../adr/0171-keep-the-flag-of-an-optional-part.md)). A whole module that does this is in `framework/tests/hooks/flags.rs`, with a test that turns its feature off in between.
+
+- **Ask for the same caller both times.** That is the system only for a feature that is all or nothing: a rollout to some users never includes it. For any other, it is the person whom the work is for: put their id in the payload, and have the handler ask for `Actor::user(id)`.
+- **Return an error of `still_on` as it is**, as `?` does. Where a worker has the feature's whole module [off](../architecture.md#work-that-waits-in-a-queue), and another may have it on, that error leaves the job to the other, for up to a day.
+- **Leave nothing half done.** If the module has noted that the alert is to be sent, the handler notes that it was not, before it returns.
+- **Ask again at each step of long work**, as the sweep of files does at each page: a feature stops only what asks.
+
 ## 4. Test it
 
 - **The use case** queues the right job: use `kernel::testing::FakeJobs` and check `enqueued()`, which holds those that nobody waits for too. `FakeJobs::down()` is a queue that does not answer.
-- **The handler**, on its own: build a `kernel::Job` with `Job::new(id, KIND, payload, 1, enqueued_at)` and call `handle`. Test what it does with a payload it cannot read, and that running it twice does no harm.
+- **The handler**, on its own: build a `kernel::Job` with `Job::new(id, KIND, payload, 1, enqueued_at)` and call `handle`. Test what it does with a payload it cannot read, and that running it twice does no harm. Where it asks for a feature, test it with `FakeFeatures::off()` too, where it does nothing and succeeds, and with `FakeFeatures::unreadable()`, where it fails with an `Internal` error.
 - **End to end**, in `server/tests/api/`: `app.run_jobs()` runs every job that is due, as the worker does, and returns how many tries ran. `server/tests/api/jobs.rs` deletes a file, then runs the job that removes its content.
 
 ## Running the workers

@@ -29,11 +29,71 @@ pub struct Config {
     pub modules: BTreeMap<String, ModuleConfig>,
     pub log: LogConfig,
     pub telemetry: TelemetryConfig,
+    pub encryption: EncryptionConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub jobs: JobsConfig,
     pub workers: WorkersConfig,
     pub seed: SeedConfig,
+}
+
+/// How the modules keep what must not be readable in their databases, such
+/// as an email that waits to be sent: encrypted, with a key of the module's
+/// own, which a root key locks (ADR 0180).
+#[derive(Clone)]
+pub struct EncryptionConfig {
+    pub mode: EncryptionMode,
+    /// The root key (`APP_ENCRYPTION_KEY`): at least 32 bytes, secret, and
+    /// the same on every instance. Every command that wires the modules
+    /// needs it, unless `mode` is [`EncryptionMode::Off`] and nothing is
+    /// encrypted yet.
+    pub key: Option<String>,
+    /// The root keys that `key` replaced (`APP_ENCRYPTION_PREVIOUS_KEYS`,
+    /// separated by commas): they lock nothing any more, and still open what
+    /// they locked.
+    pub previous_keys: Vec<String>,
+}
+
+/// Written by hand so that no key reaches the logs.
+impl fmt::Debug for EncryptionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let previous = self.previous_keys.len();
+        f.debug_struct("EncryptionConfig")
+            .field("mode", &self.mode)
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .field("previous_keys", &format_args!("[<redacted>; {previous}]"))
+            .finish()
+    }
+}
+
+/// Whether the modules encrypt what they list: `APP_ENCRYPTION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionMode {
+    /// What is written is encrypted, and only that counts (`on`, the
+    /// default): a value that someone writes into the database by hand does
+    /// not.
+    On,
+    /// What is written is encrypted, and kept readable as well where a
+    /// release or a setting before this one looks for it; and readable
+    /// values still count (`both`). For the time in between: from a release
+    /// without encryption, or from `off`, to `on`, and back.
+    Both,
+    /// What is written is readable, and what is encrypted already still
+    /// opens (`off`).
+    Off,
+}
+
+impl FromStr for EncryptionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "on" => Ok(Self::On),
+            "both" => Ok(Self::Both),
+            "off" => Ok(Self::Off),
+            _ => Err("expected `on`, `both` or `off`".to_owned()),
+        }
+    }
 }
 
 /// The accounts that `seed` makes. Nothing else reads it.
@@ -1105,6 +1165,17 @@ pub enum ConfigError {
     WithoutGraphql(&'static str),
 }
 
+impl ConfigError {
+    /// The same, without an invalid value: for a variable that may hold a
+    /// secret by mistake.
+    fn unshown(self) -> Self {
+        match self {
+            Self::Invalid { name, reason, .. } => Self::InvalidSecret { name, reason },
+            other => other,
+        }
+    }
+}
+
 /// A setting that the server accepts, though it would put a secret on the
 /// network in clear, to a host off this machine, or let someone there read
 /// one: see [`Config::sent_in_clear`]. It shows its variable, never its
@@ -1207,6 +1278,15 @@ impl Config {
                         release: env.optional("SENTRY_RELEASE"),
                     }),
                 },
+            },
+            encryption: EncryptionConfig {
+                // Its name is the root key's without the end, so the key may
+                // have been put here.
+                mode: env
+                    .parse_or("APP_ENCRYPTION", "on")
+                    .map_err(ConfigError::unshown)?,
+                key: env.optional("APP_ENCRYPTION_KEY"),
+                previous_keys: env.list("APP_ENCRYPTION_PREVIOUS_KEYS"),
             },
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
@@ -2483,6 +2563,27 @@ mod tests {
         assert_eq!(auth.attempts_key, None);
     }
 
+    #[test]
+    fn the_modules_encrypt_as_app_encryption_says_with_the_keys_it_is_given() {
+        for (value, mode) in [
+            ("on", EncryptionMode::On),
+            ("both", EncryptionMode::Both),
+            ("off", EncryptionMode::Off),
+        ] {
+            let config = config(&[
+                DATABASE,
+                ("APP_ENCRYPTION", value),
+                ("APP_ENCRYPTION_KEY", "secret"),
+                ("APP_ENCRYPTION_PREVIOUS_KEYS", "token, password,"),
+            ]);
+
+            let encryption = config.unwrap().encryption;
+            assert_eq!(encryption.mode, mode);
+            assert_eq!(encryption.key.as_deref(), Some("secret"));
+            assert_eq!(encryption.previous_keys, ["token", "password"]);
+        }
+    }
+
     fn config_err(vars: &[(&str, &str)]) -> ConfigError {
         config(vars).expect_err("the configuration is refused")
     }
@@ -2518,6 +2619,9 @@ mod tests {
         assert_eq!(config.database.read_your_writes, Duration::from_secs(5));
         assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
+        assert_eq!(config.encryption.mode, EncryptionMode::On);
+        assert_eq!(config.encryption.key, None, "not every command needs it");
+        assert!(config.encryption.previous_keys.is_empty());
         let AuthConfig::Builtin(auth) = &config.auth else {
             panic!("this server keeps the accounts by default");
         };
@@ -4459,6 +4563,7 @@ mod tests {
             ("AUTH_PROVIDER", "ldap"),
             ("MAIL_TRANSPORT", "pigeon"),
             ("JOBS_QUEUE", "carrier-pigeon"),
+            ("APP_ENCRYPTION", "true"),
         ] {
             let err =
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
@@ -4485,6 +4590,19 @@ mod tests {
     }
 
     #[test]
+    fn a_root_key_put_into_the_setting_beside_its_own_is_not_shown() {
+        let key = "hunter2-hunter2-hunter2-hunter2-hunter2";
+
+        let refused = config(&[("DATABASE_URL", "postgres://x"), ("APP_ENCRYPTION", key)]);
+
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "invalid value for APP_ENCRYPTION (not shown, as it may hold a secret): expected \
+             `on`, `both` or `off`"
+        );
+    }
+
+    #[test]
     fn debug_output_redacts_secrets() {
         let config = config(&[
             ("DATABASE_URL", "postgres://user:hunter2@db/app"),
@@ -4502,6 +4620,14 @@ mod tests {
             ),
             ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
             ("SEED_PASSWORD", "hunter2 hunter2"),
+            (
+                "APP_ENCRYPTION_KEY",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-4",
+            ),
+            (
+                "APP_ENCRYPTION_PREVIOUS_KEYS",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-5",
+            ),
         ])
         .unwrap();
         let debug = format!("{config:?}");
@@ -4519,6 +4645,12 @@ mod tests {
             debug.contains(r#"attempts_key: Some("<redacted>")"#),
             "{debug}"
         );
+        assert!(
+            debug.contains(r#"key: Some("<redacted>"), previous_keys: [<redacted>; 1]"#),
+            "{debug}"
+        );
+        let wired = crate::crypto::Encryption::new(&config.encryption).unwrap();
+        assert!(!format!("{wired:?}").contains("hunter2"), "{wired:?}");
 
         let resend = self::config(&[
             DATABASE,

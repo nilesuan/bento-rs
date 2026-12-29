@@ -1,12 +1,12 @@
 //! Counts what the modules ask of feature flags: how often each feature is
 //! asked for, and is on, before its flag is removed. A check counts even
-//! when the caller is then refused. Whether a feature is on for everyone,
-//! its rollout says, not the count.
+//! when the caller is then refused, and only if it had an answer. Whether a
+//! feature is on for everyone, its rollout says, not the count.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::{Actor, Feature, FeatureFlags};
+use kernel::{Actor, AppError, Feature, FeatureFlags};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Meter},
@@ -31,8 +31,8 @@ impl CountedFlags {
                 .u64_counter("features.checks")
                 .with_unit("{check}")
                 .with_description(
-                    "Times a use case asked whether a feature is on, by feature and answer: on \
-                     or off.",
+                    "Times a use case or a job asked whether a feature is on, by feature and \
+                     answer: on or off.",
                 )
                 .build(),
         }
@@ -62,6 +62,12 @@ impl FeatureFlags for CountedFlags {
         let on = self.inner.is_on_for_anyone(feature).await;
         self.count(feature, on);
         on
+    }
+
+    async fn check(&self, actor: &Actor, feature: Feature) -> Result<bool, AppError> {
+        let on = self.inner.check(actor, feature).await?;
+        self.count(feature, on);
+        Ok(on)
     }
 }
 
@@ -98,6 +104,15 @@ mod tests {
         // Before anyone has signed in.
         assert!(flags.require_for_anyone(REORDER).await.is_ok());
         assert!(!flags.is_on_for_anyone(REFUNDS).await);
+        // By work that is queued, and then by its job.
+        assert!(!flags.may_be_on(&other, REFUNDS).await);
+        assert!(flags.still_on(&Actor::user(ada), REORDER).await.unwrap());
+        // One that nobody can answer.
+        let unreadable = CountedFlags::with_meter(
+            Arc::new(FakeFeatures::unreadable()),
+            &provider.meter("test"),
+        );
+        assert!(unreadable.check(&other, REFUNDS).await.is_err());
 
         provider.force_flush().unwrap();
         let mut points = Vec::new();
@@ -125,9 +140,9 @@ mod tests {
         assert_eq!(
             points,
             [
-                (of(REFUNDS, "off"), 1),
+                (of(REFUNDS, "off"), 2),
                 (of(REORDER, "off"), 1),
-                (of(REORDER, "on"), 3),
+                (of(REORDER, "on"), 4),
             ]
         );
     }
@@ -140,8 +155,10 @@ mod tests {
         assert!(flags.is_on(&caller, REORDER).await);
         assert!(flags.require(&caller, REORDER).await.is_ok());
         assert!(flags.is_on_for_anyone(REORDER).await);
+        assert!(flags.check(&caller, REORDER).await.unwrap());
         assert!(!flags.is_on(&caller, REFUNDS).await);
         assert!(!flags.is_on_for_anyone(REFUNDS).await);
+        assert!(!flags.check(&caller, REFUNDS).await.unwrap());
         for refused in [
             flags.require(&caller, REFUNDS).await,
             flags.require_for_anyone(REFUNDS).await,
