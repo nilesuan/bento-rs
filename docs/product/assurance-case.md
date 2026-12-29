@@ -135,7 +135,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 | Clippy, with every warning an error, and `unsafe_code = "forbid"` | `unwrap`, indexing and `panic!` in shipped code; any `unsafe` | Each push |
 | `cargo xtask architecture` | A use case that does not ask the authorizer, I/O in the rules, an action that is not pinned | Each push |
 | ast-grep | `format!` passed straight to a query, a secret in a log, a request that acts as the system | Each push |
-| CodeQL | Flows from a request to a dangerous use | Each pull request |
+| CodeQL | Flows from a request to a dangerous use | Each pull request, and each push to `main` |
 | Verus, `cargo xtask prove` | An input for which a policy's wildcards, the span in which a late job may still revoke a token, or what counts as a public address break their contract | Each push that can affect them |
 | Betterleaks | A secret in any commit | Each push |
 | cargo-deny and Grype | A known vulnerability in a crate or in the image | When dependencies or the image change, and each Monday |
