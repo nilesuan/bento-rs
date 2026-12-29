@@ -1,5 +1,5 @@
 [package]
-name = "users-infrastructure"
+name = "bento-users-infrastructure"
 description = "Adapters for the users domain's ports: Postgres and in-memory repositories, and the module's migrations."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# What code calls it.
+[lib]
+name = "users_infrastructure"
 
 [dependencies]
 kernel.workspace = true

@@ -249,7 +249,7 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         short
     };
     let word = |text| Name::snake(text).expect("lower-case words");
-    let names = Names::of(root, &module, &entity)?
+    let names = Names::of(&module, &entity)
         .with(&word("buff_up"), &verb)
         .with(&word("buff_up").third_person(), &verb.third_person())
         .with_text("<row-id>", &row_id);
@@ -665,8 +665,7 @@ mod tests {
         );
         // Written by hand, a module may keep what `new-module` refuses.
         let word = |text| Name::snake(text).expect("a word");
-        let by_hand = Names::of(&copy.0, &word("vivarium"), &word("hidden"))
-            .expect("the project has a name")
+        let by_hand = Names::of(&word("vivarium"), &word("hidden"))
             .with_text("<row-id>", "<hidden>")
             .with_text("…", "id");
         copy.write(

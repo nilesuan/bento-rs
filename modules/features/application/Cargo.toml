@@ -1,5 +1,5 @@
 [package]
-name = "features-application"
+name = "bento-features-application"
 description = "Features use cases: see every rollout, set one, ask which features are on; and the FeatureFlags that every module asks."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# What code calls it.
+[lib]
+name = "features_application"
 
 [dependencies]
 kernel.workspace = true

@@ -238,7 +238,7 @@ Some providers refuse the sender with a status that says only that the email was
 
 - In development, keep `smtp` and Mailpit: `docker compose up -d`, then read what the server sent at <http://localhost:8025>.
 - Before you go live, send one real email through the provider, from a staging server: sign up with your own address.
-- The adapters' tests check each provider's request and answers, SES's included, against a fake API on 127.0.0.1, and an SMTP server's replies against a fake one, with no network: `cargo test -p notifications-infrastructure`.
+- The adapters' tests check each provider's request and answers, SES's included, against a fake API on 127.0.0.1, and an SMTP server's replies against a fake one, with no network: `cargo test -p bento-notifications-infrastructure`.
 
 ## Add a provider
 
