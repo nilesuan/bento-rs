@@ -13,8 +13,8 @@ use axum::{
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use framework::{
-    App, Bento, ClientIp, Health, InMemory, Modules, Program, RequestCounters, RequestLimits,
-    Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
+    App, Bento, ClientIp, Health, InMemory, Modules, Off, OffModules, Program, RequestCounters,
+    RequestLimits, Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
 };
 use http_body_util::BodyExt;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
@@ -67,10 +67,20 @@ pub struct User {
 
 /// Starts `program` with `variables` set. Fails as its commands do.
 pub async fn try_start(program: &Program, variables: &[(&str, &str)]) -> anyhow::Result<Running> {
+    try_start_without(program, OffModules::default(), variables).await
+}
+
+/// As [`try_start`], with these modules off.
+pub async fn try_start_without(
+    program: &Program,
+    off: OffModules,
+    variables: &[(&str, &str)],
+) -> anyhow::Result<Running> {
     let mailbox = InMemoryMailbox::default();
     let clock = Arc::new(TestClock::default());
     let settings = Settings {
         environment: Environment::of(variables.iter().copied()),
+        off,
         ..Settings::for_tests()
     };
     let keys = settings.attempt_keys().expect("the tests' keys").clone();
@@ -94,12 +104,13 @@ pub async fn try_start(program: &Program, variables: &[(&str, &str)]) -> anyhow:
         health: Health::default(),
         request_timeout,
         client_ip: ClientIp::Header(HeaderName::from_static("x-forwarded-for")),
-        files: FileLimits {
+        files: Some(FileLimits {
             max_bytes: 1024,
             max_uploads: NonZeroUsize::MIN,
             max_downloads: NonZeroUsize::MIN,
-        },
+        }),
         cors_allowed_origins: Vec::new(),
+        graphql: true,
         graphiql: false,
         introspection: false,
         openapi: true,
@@ -118,6 +129,13 @@ pub async fn try_start(program: &Program, variables: &[(&str, &str)]) -> anyhow:
 /// Starts `program`, whose modules find none of their settings set.
 pub async fn start(program: &Program) -> Running {
     try_start(program, &[]).await.expect("it starts")
+}
+
+/// As [`start`], with `module` off.
+pub async fn start_without(program: &Program, module: &'static str, off: Off) -> Running {
+    let off = OffModules::default().and(module, off);
+    let started = try_start_without(program, off, &[]).await;
+    started.expect("it starts")
 }
 
 impl Running {
@@ -177,10 +195,17 @@ impl Running {
 
     /// The `data` of a GraphQL operation, which has to succeed.
     pub async fn graphql(&self, user: Option<&User>, query: &str) -> Value {
+        let answer = self.graphql_answer(user, query).await;
+        assert!(answer.get("errors").is_none(), "{answer}");
+        answer["data"].clone()
+    }
+
+    /// The whole answer to a GraphQL operation, whose `errors` say why it
+    /// failed.
+    pub async fn graphql_answer(&self, user: Option<&User>, query: &str) -> Value {
         let body = json!({ "query": query });
         let answer = self.send(Method::POST, "/graphql", user, Some(body)).await;
-        assert!(answer.body.get("errors").is_none(), "{}", answer.body);
-        answer.body["data"].clone()
+        answer.body
     }
 
     pub async fn send(

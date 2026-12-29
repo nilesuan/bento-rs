@@ -84,11 +84,13 @@ pub fn app_settings() -> AppSettings {
 }
 
 /// The settings of the router that `Settings` does not hold. By default,
-/// those of a deployment that sets none of them: no CORS, no GraphiQL, no
-/// introspection, no OpenAPI document and no limit on requests; and of one
-/// without a replica, which keeps no window of read-your-writes.
+/// those of a deployment that turns GraphQL on and sets none of the others:
+/// no CORS, no GraphiQL, no introspection, no OpenAPI document and no limit
+/// on requests; and of one without a replica, which keeps no window of
+/// read-your-writes.
 #[derive(Default)]
 struct Http {
+    without_graphql: bool,
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
@@ -417,6 +419,18 @@ impl TestApp {
         Self::build(Settings::for_tests(), http).await
     }
 
+    /// The app, with GraphQL off (`APP_GRAPHQL`), and GraphiQL and
+    /// introspection on, which `serve` refuses to start with.
+    pub async fn without_graphql() -> Self {
+        let http = Http {
+            without_graphql: true,
+            graphiql: true,
+            introspection: true,
+            ..Http::default()
+        };
+        Self::build(Settings::for_tests(), http).await
+    }
+
     /// The app, with the limits on requests that `limits` sets
     /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
     /// that the program sets, and `routes`.
@@ -574,12 +588,13 @@ impl TestApp {
             health: health.clone(),
             request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
-            files: FileLimits {
+            files: Some(FileLimits {
                 max_bytes: MAX_UPLOAD_BYTES,
                 max_uploads: MAX_UPLOADS,
                 max_downloads: MAX_DOWNLOADS,
-            },
+            }),
             cors_allowed_origins: http.cors_allowed_origins,
+            graphql: !http.without_graphql,
             graphiql: http.graphiql,
             introspection: http.introspection,
             openapi: http.openapi,

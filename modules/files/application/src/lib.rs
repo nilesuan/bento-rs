@@ -14,6 +14,7 @@ mod list_files;
 mod sweep_unused_content;
 mod upload_file;
 mod view;
+mod whereabouts;
 
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ use kernel::{
     UserEraser,
 };
 
-use crate::change_records::Records;
+use crate::{change_records::Records, whereabouts::Whereabouts};
 
 pub use delete_content::DeleteContent;
 pub use delete_file::DeleteFile;
@@ -54,6 +55,7 @@ pub struct FilesUseCases {
     pub sweep_unused_content: SweepUnusedContent,
     erase_owner_files: EraseOwnerFiles,
     changes: Arc<dyn ChangeLog>,
+    whereabouts: Whereabouts,
 }
 
 impl FilesUseCases {
@@ -94,14 +96,29 @@ impl FilesUseCases {
             delete_content: DeleteContent::new(blobs.clone()),
             sweep_unused_content: SweepUnusedContent::new(
                 files.clone(),
-                blobs,
+                blobs.clone(),
                 jobs.clone(),
                 features,
                 clock,
                 sweep_grace,
             ),
-            erase_owner_files: EraseOwnerFiles::new(files, jobs),
+            erase_owner_files: EraseOwnerFiles::new(files.clone(), jobs),
             changes,
+            whereabouts: Whereabouts::new(files, blobs),
+        }
+    }
+
+    /// The same, for a module that is off, of which only the jobs, the eraser
+    /// and the records of changes are used. Its settings may no longer say
+    /// where the files are (ADR 0170): the erasure of a user then fails, and
+    /// leaves their files, until it finds files there.
+    #[must_use]
+    pub fn while_off(self) -> Self {
+        let whereabouts = &self.whereabouts;
+        Self {
+            delete_content: self.delete_content.while_off(whereabouts.clone()),
+            erase_owner_files: self.erase_owner_files.while_off(whereabouts.clone()),
+            ..self
         }
     }
 
@@ -183,5 +200,66 @@ mod testing {
     pub async fn stored_content(blobs: &InMemoryBlobStore, file: &File) -> Vec<u8> {
         let content = blobs.get(file.blob_key()).await.unwrap();
         content.expect("a content").collect().await.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
+    use kernel::{
+        Author, ErasedUser, Job,
+        testing::{FakeAuthorizer, FakeFeatures, FakeJobs},
+    };
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::testing::{clock, stored_file};
+
+    /// The module's own, as `framework` builds it with a store that holds
+    /// nothing, and another one where the files are.
+    #[tokio::test]
+    async fn once_off_what_removes_a_deleted_users_files_fails_in_another_store() {
+        let (files, blobs) = (
+            Arc::new(InMemoryFileRepository::default()),
+            InMemoryBlobStore::default(),
+        );
+        let ada = Uuid::now_v7();
+        let hers = stored_file(&files, &blobs, ada).await;
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        let erased = ErasedUser {
+            id: ada,
+            email: "ada@example.com".to_owned(),
+            until: clock().0 + TimeDelta::days(1),
+            deleted_by: Author::System,
+        };
+        let removal = delete_content::removal_of(&hers).unwrap();
+        let (kind, payload) = (removal.kind(), removal.payload());
+        let removal = Job::new(Uuid::now_v7(), kind, payload, 1, clock().0);
+        let module = FilesUseCases::new(
+            Arc::new(FakeAuthorizer::allow_all()),
+            files.clone(),
+            files.clone(),
+            Arc::new(InMemoryBlobStore::default()),
+            Arc::new(FakeJobs::new()),
+            Arc::new(FakeFeatures::off()),
+            Arc::new(clock()),
+            TimeDelta::days(1),
+        );
+        let remove = async |module: &FilesUseCases| {
+            let handlers = module.job_handlers();
+            let handler = handlers.iter().find(|(handles, _)| *handles == kind);
+            handler.expect("one for it").1.handle(&removal).await
+        };
+
+        let off = module.clone().while_off();
+        assert!(off.user_eraser().erase_user(&erased).await.is_err());
+        assert!(remove(&off).await.is_err());
+        let left = files.find_by_id(hers.id()).await.unwrap();
+        assert!(left.is_some(), "its record names the content");
+
+        // On, its settings say where the files are.
+        module.user_eraser().erase_user(&erased).await.unwrap();
+        remove(&module).await.unwrap();
+        assert_eq!(files.find_by_id(hers.id()).await.unwrap(), None);
     }
 }

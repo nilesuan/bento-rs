@@ -207,6 +207,10 @@ mod tests {
         async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
             self.0.existing_keys(keys).await
         }
+
+        async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
+            self.0.newest_keys(limit).await
+        }
     }
 
     #[tokio::test]

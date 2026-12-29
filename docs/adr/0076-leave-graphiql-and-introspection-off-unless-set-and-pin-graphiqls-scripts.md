@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0065](0065-test-the-running-server-from-outside.md)
+- Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): GraphQL is off too unless it is turned on, and `GET /graphql` then answers 404; `serve` refuses GraphiQL and introspection without it
 
 ## Context
 

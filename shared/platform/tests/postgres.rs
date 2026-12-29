@@ -13,6 +13,9 @@
 //! `migration_status`: it says where each migration stands, by the module's
 //! history alone, which it neither changes nor makes, while another process
 //! migrates too; and `migrate` fails on just the states said to stop it.
+//! About `has_migrated`: it tells a module that has migrated from one that
+//! has not, or whose first migration failed, whatever the login may do in
+//! the module's schema.
 //! Ignored by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -27,8 +30,8 @@ use std::{
 
 use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
 use platform::database::{
-    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, migrate,
-    migration_status, push_page,
+    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, has_migrated,
+    migrate, migration_status, push_page,
 };
 use sqlx::{
     PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
@@ -918,6 +921,59 @@ mod postgres {
         let history = table(&mut connection, "billing._sqlx_migrations").await;
         assert_eq!(history, None, "it made the history");
         assert_eq!(table(&mut connection, "migrated").await, None);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_module_has_migrated_once_a_migration_of_it_has_succeeded(pool: PgPool) {
+        listen_to_migrate();
+        // A login that may use nothing of the test's.
+        let options = (*pool.connect_options()).clone();
+        let nobody = options.options([("role", "pg_signal_backend")]);
+        let nobody = PgPoolOptions::new().connect_lazy_with(nobody);
+        let billing = async || {
+            let [owner, nobody] = [&pool, &nobody].map(|pool| has_migrated(pool, "billing"));
+            (owner.await.unwrap(), nobody.await.unwrap())
+        };
+        // As a module's: in its own schema, its history too.
+        let module = |name: &'static str, sql: &'static str| {
+            let mut module = migrator(sql);
+            module.create_schema(name);
+            module.dangerous_set_table_name(format!("{name}._sqlx_migrations"));
+            module
+        };
+
+        // Others', one with the schema's name inside its own.
+        let orders = module("orders", "CREATE TABLE orders.orders ()");
+        let old = module("billing_old", "CREATE TABLE billing_old.invoices ()");
+        migrate(&pool, &[&orders, &old]).await.unwrap();
+        assert_eq!(billing().await, (false, false));
+        // A schema of that name that is not the module's.
+        sqlx::raw_sql("CREATE SCHEMA billing; CREATE TABLE billing.invoices ()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(billing().await, (false, false), "its history is not there");
+        sqlx::raw_sql("DROP SCHEMA billing CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fails = module("billing", "CREATE TABLE billing.invoices (); SELECT 1 / 0");
+        assert!(migrate(&pool, &[&fails]).await.is_err());
+        let history = "SELECT count(*) FROM billing._sqlx_migrations";
+        let applied: i64 = sqlx::query_scalar(history).fetch_one(&pool).await.unwrap();
+        assert_eq!(applied, 0, "the history is there, and holds nothing");
+        assert_eq!(billing().await, (false, false), "nothing has succeeded");
+
+        // It leaves no table: a module may keep its data elsewhere.
+        let mended = module("billing", "SELECT 1");
+        migrate(&pool, &[&mended]).await.unwrap();
+
+        assert_eq!(billing().await, (true, true));
+        let read = sqlx::raw_sql("SELECT FROM billing._sqlx_migrations")
+            .execute(&nobody)
+            .await;
+        assert!(read.is_err(), "the login may read the module's schema");
     }
 
     #[sqlx::test]

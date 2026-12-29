@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository,
+    AccessError, Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository,
     authorization::{self, PUT_POLICY},
 };
 use kernel::{Actor, AppError, Authorizer, Change, Clock};
@@ -23,7 +23,9 @@ pub struct PutPolicyInput {
 ///
 /// The document must parse, and every action, resource type and condition
 /// key in it must exist, so a typo is an error instead of a statement that
-/// silently never applies. Built-in policies change only with the code.
+/// silently never applies. Built-in policies change only with the code, and
+/// no other takes the name of one that this process does not install, since
+/// its module is off: the next start with the module on would fail.
 #[derive(Clone)]
 pub struct PutPolicy {
     authorizer: Arc<dyn Authorizer>,
@@ -65,6 +67,9 @@ impl PutPolicy {
                 policy.revise(&input.description, document, now)?;
                 policy
             }
+            None if self.catalog.ships(name.as_str()) => {
+                return Err(AccessError::BuiltInPolicy.into());
+            }
             None => Policy::create(name.clone(), &input.description, document, now)?,
         };
         let change = Change::new(actor, PUT_POLICY, authorization::policy(name.as_str()), now);
@@ -76,11 +81,14 @@ impl PutPolicy {
 
 #[cfg(test)]
 mod tests {
-    use kernel::Actor;
+    use kernel::{Actor, BuiltInPolicy, ModuleAccess, SystemClock};
     use serde_json::json;
 
     use super::*;
-    use crate::testing::Harness;
+    use crate::{
+        PolicyAuthorizer,
+        testing::{Harness, catalog_with},
+    };
 
     fn input(document: Value) -> PutPolicyInput {
         PutPolicyInput {
@@ -160,5 +168,44 @@ mod tests {
             let err = put(actor, name, anything.clone()).await.unwrap_err();
             assert_eq!(err.code(), code, "{name}");
         }
+    }
+
+    /// Otherwise no server would start once the module is turned on.
+    #[tokio::test]
+    async fn refuses_the_name_of_a_built_in_policy_whose_module_is_off() {
+        const REPORTS: ModuleAccess = ModuleAccess {
+            module: "reports",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: &[BuiltInPolicy {
+                name: "ReportsRead",
+                description: "",
+                document: r#"{ "Statement": [] }"#,
+                attach_to: &[],
+            }],
+            revision: 1,
+            retired_policies: &[],
+        };
+        let harness = Harness::new().await;
+        let admin = harness.user_with(&["admin"]).await;
+        let store = Arc::new(harness.store.clone());
+        let clock = Arc::new(SystemClock);
+        let put_policy = PutPolicy::new(
+            Arc::new(PolicyAuthorizer::new(store.clone(), clock.clone())),
+            store,
+            Arc::new(catalog_with(REPORTS).without_installing(["reports"])),
+            clock,
+        );
+        let put = async |name| {
+            let anything = json!({ "Effect": "Allow", "Action": "*", "Resource": "*" });
+            let input = input(json!({ "Statement": anything }));
+            put_policy.execute(&admin, name, input).await
+        };
+
+        let taken = put("ReportsRead").await.unwrap_err();
+
+        assert_eq!(taken.code(), "access.built_in_policy");
+        assert!(put("ReportsWrite").await.is_ok());
     }
 }

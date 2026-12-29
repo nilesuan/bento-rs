@@ -65,6 +65,10 @@ COPY --from=build /usr/local/bin/bento /usr/local/bin/bento
 # Owned by the nonroot user (65532), so a volume mounted on /data/files
 # starts out writable: `docker run -v bento-files:/data/files …`.
 COPY --from=build --chown=65532:65532 /data /data
+# What the project uses, for every container of the image, so that `serve`,
+# `work` and `migrate` agree (ADR 0170). A variable wins over it. It is at
+# the root, where no volume hides it, as one on /etc/bento would.
+COPY --chmod=444 app.toml /app.toml
 # The base's `nonroot` user, said again so that the image stays non-root
 # whatever its base, and by number, since Kubernetes can check
 # `runAsNonRoot` only against a numeric user.
@@ -72,7 +76,8 @@ USER 65532:65532
 # On SIGTERM, `bento serve` answers readiness with 503 for 5 seconds while
 # it still serves, so that load balancers stop sending it requests before
 # it stops accepting them (APP_SHUTDOWN_DELAY_SECS; 0 outside the image).
-ENV APP_HOST=0.0.0.0 \
+ENV APP_CONFIG_FILE=/app.toml \
+    APP_HOST=0.0.0.0 \
     APP_PORT=8080 \
     APP_SHUTDOWN_DELAY_SECS=5 \
     LOG_FORMAT=json \

@@ -7,7 +7,7 @@ use access_domain::{
         self, BUILT_IN_ROLES, DELETE_POLICY, MODULE_ACCESS, PUT_POLICY, PUT_ROLE, RETIRED_ROLES,
     },
 };
-use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
+use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, ModuleAccess, Timestamp};
 
 /// Installs the roles and policies that ship with the code, and keeps the
 /// stored ones in step with it. `framework` runs it at startup, before it
@@ -22,6 +22,11 @@ use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 ///   detached. A policy whose description or document changed in the code
 ///   is updated. One the catalog retires ([`Catalog::retires`]) is detached
 ///   from every role, group and principal, and deleted.
+/// - Those of a module that this process runs without
+///   ([`Catalog::installs`]) are neither created nor updated: a process that
+///   runs it does that. They are checked all the same, and a role created
+///   here gets those that are stored, since no start attaches a policy to a
+///   role once both are there.
 /// - A built-in role or policy that this code neither ships nor retires is
 ///   left as it is, and reported: a newer release made it, and an older
 ///   build, during a rollout or after a rollback, must not undo it.
@@ -141,7 +146,7 @@ impl InstallBuiltIns {
             .modules()
             .iter()
             .flat_map(|module| {
-                let parse = |built_in| self.parse(built_in, module.revision);
+                let parse = |built_in| self.parse(built_in, module);
                 module.policies.iter().map(parse)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -268,7 +273,7 @@ impl InstallBuiltIns {
         report: &mut InstalledBuiltIns,
         shipped: &[Parsed],
     ) -> Result<(), AppError> {
-        for policy in shipped {
+        for policy in shipped.iter().filter(|policy| policy.is_installed) {
             let urn = authorization::policy(policy.name.as_str());
             match settle(&urn, || self.install_policy(policy)).await? {
                 Installed::Created => report.created.push(urn),
@@ -285,7 +290,7 @@ impl InstallBuiltIns {
                     report.stale.push(urn);
                 }
             } else if shipped.iter().any(|shipped| &shipped.name == name) {
-                // Installed above.
+                // Installed above, or by a process that runs its module.
             } else if let Some(revision) = self.catalog.retires(name.as_str()) {
                 let written = policy.built_in_revision();
                 if written.is_some_and(|written| written > revision) {
@@ -383,7 +388,7 @@ impl InstallBuiltIns {
     /// A built-in policy that does not parse, names something that does not
     /// exist, or attaches to a role that is not built in is a bug in the
     /// code: the server refuses to start.
-    fn parse(&self, built_in: &BuiltInPolicy, revision: u32) -> Result<Parsed, AppError> {
+    fn parse(&self, built_in: &BuiltInPolicy, module: &ModuleAccess) -> Result<Parsed, AppError> {
         let name = PolicyName::parse(built_in.name)
             .map_err(|err| broken(format!("the built-in policy {:?}: {err}", built_in.name)))?;
         let document = PolicyDocument::parse(built_in.document)
@@ -399,18 +404,22 @@ impl InstallBuiltIns {
             description: built_in.description,
             document,
             attach_to,
-            revision,
+            revision: module.revision,
+            is_installed: self.catalog.installs(module.module),
         })
     }
 }
 
-/// A policy that ships, and the revision of its module's that it belongs to.
+/// A policy that ships.
 struct Parsed {
     name: PolicyName,
     description: &'static str,
     document: PolicyDocument,
     attach_to: Vec<RoleName>,
+    /// Of its module's that it belongs to.
     revision: u32,
+    /// Whether this process installs it: whether it runs its module.
+    is_installed: bool,
 }
 
 /// What a start did with a role or a policy that ships.
@@ -486,9 +495,7 @@ mod tests {
     use access_domain::ChangeLog;
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
-    use kernel::{
-        Action, Author, ChangeFilter, FixedClock, ModuleAccess, PageRequest, SystemClock,
-    };
+    use kernel::{Action, Author, ChangeFilter, FixedClock, PageRequest, SystemClock};
     use serde_json::json;
     use tokio::sync::oneshot;
     use uuid::Uuid;
@@ -790,6 +797,87 @@ mod tests {
         assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
         let again = newer().execute().await.unwrap();
         assert!(again.is_empty() && again.newer.is_empty(), "{again:?}");
+    }
+
+    /// The install of a process that runs without the reports module.
+    fn without_reports(harness: &Harness, reports: ModuleAccess) -> InstallBuiltIns {
+        let release = release(1, reports);
+        let catalog = release.catalog.without_installing(["reports"]);
+        install(harness, Release { catalog, ..release })
+    }
+
+    /// One process may run a module that another, of the same deployment,
+    /// does not.
+    #[tokio::test]
+    async fn a_process_without_a_module_leaves_its_policies_to_one_that_has_it() {
+        let harness = Harness::new().await;
+        let without = || without_reports(&harness, REPORTS_V2);
+        let policy = "urn:bento::access:policy/ReportsRead";
+
+        let nowhere = without().execute().await.unwrap();
+        assert!(nowhere.is_empty(), "{nowhere:?}");
+        let with = install(&harness, release(1, REPORTS_V1));
+        assert_eq!(with.execute().await.unwrap().created, [policy]);
+        let left = without().execute().await.unwrap();
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(left.unknown.is_empty(), "it is the module's: {left:?}");
+        assert_eq!(harness.get_policy("ReportsRead").await.description, "v1");
+        assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
+    }
+
+    /// No start attaches a policy to a role once both are there, so the one
+    /// that creates the role has to.
+    #[tokio::test]
+    async fn a_role_that_a_process_without_a_module_creates_gets_the_modules_policies() {
+        let harness = Harness::new().await;
+        let with = || install(&harness, release(1, REPORTS_V1));
+        with().execute().await.unwrap();
+        let support = RoleName::parse("support").unwrap();
+        // As if `support` were new in this release.
+        RoleRepository::delete(&harness.store, &support, &by_system())
+            .await
+            .unwrap();
+
+        let created = without_reports(&harness, REPORTS_V1).execute().await;
+
+        let created = created.unwrap();
+        assert_eq!(created.created, ["urn:bento::access:role/support"]);
+        assert!(created.unattached.is_empty(), "{created:?}");
+        assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
+        assert!(with().execute().await.unwrap().is_empty());
+    }
+
+    /// Otherwise the server would not start until the other module is on.
+    #[tokio::test]
+    async fn a_policy_that_ships_may_name_what_is_of_a_module_that_runs_elsewhere() {
+        const DESK: ModuleAccess = ModuleAccess {
+            module: "desk",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: &[BuiltInPolicy {
+                name: "DeskReadsOrders",
+                description: "",
+                document: r#"{ "Statement": {
+                    "Effect": "Allow",
+                    "Action": "orders:GetOrder",
+                    "Resource": "urn:bento::orders:order/*"
+                } }"#,
+                attach_to: &["support"],
+            }],
+            revision: 1,
+            retired_policies: &[],
+        };
+        let harness = Harness::new().await;
+        let release = release(1, DESK);
+        let catalog = release.catalog.without_installing(["orders"]);
+
+        let start = install(&harness, Release { catalog, ..release });
+        let report = start.execute().await.unwrap();
+
+        assert_eq!(report.created, ["urn:bento::access:policy/DeskReadsOrders"]);
+        assert!(report.stale.is_empty(), "{report:?}");
     }
 
     /// Admins say who has a default: an upgrade that changes the policy's

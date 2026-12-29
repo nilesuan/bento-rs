@@ -15,10 +15,11 @@ use uuid::Uuid;
 /// Retry a job once what killed it is fixed: a deploy, or the data it
 /// needed. A job that dies again is a dead job again. A job of a kind that
 /// no module declares any more fails with `jobs.kind_not_declared` (409),
-/// and stays dead. So does a job that the queue still holds, because the
-/// worker that killed it has yet to take it out, or an earlier retry queued
-/// it: it fails with `jobs.still_queued` (409), and nothing is forgotten or
-/// recorded.
+/// and stays dead. One of a module that this process runs without is queued,
+/// for a worker that has the module. A job that the queue still holds,
+/// because the worker that killed it has yet to take it out, or an earlier
+/// retry queued it, stays dead too: it fails with `jobs.still_queued` (409),
+/// and nothing is forgotten or recorded.
 ///
 /// The retry is recorded with the forgetting of the dead job, once the job
 /// is queued again: who retried it, and when (ADR 0049). The queue may be
@@ -69,7 +70,7 @@ impl RetryDeadJob {
             )
             .await?;
         let job = job.ok_or(JobsError::NotFound)?;
-        if self.catalog.find(job.kind()).is_none() {
+        if !self.catalog.declares(job.kind()) {
             return Err(JobsError::KindNotDeclared(job.kind().to_owned()).into());
         }
         // Queued before it stops being dead: if forgetting it fails, it is
@@ -110,7 +111,7 @@ mod tests {
     use super::*;
     use crate::{
         FinishJob, Outcome,
-        testing::{Jobs, at, enqueue, kill},
+        testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, kill},
     };
 
     #[tokio::test]
@@ -301,22 +302,46 @@ mod tests {
         assert!(strangers.records().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn a_job_of_a_kind_no_module_declares_any_more_stays_dead() {
-        let jobs = Jobs::new();
-        let id = kill(&jobs, at(0)).await;
-        // A deploy that no longer declares `files:DeleteContent`.
-        let retry = crate::JobsUseCases::new(
+    /// The retry of a process whose modules declare `catalog`.
+    fn retry_with(jobs: &Jobs, catalog: JobCatalog) -> RetryDeadJob {
+        let use_cases = crate::JobsUseCases::new(
             jobs.authorizer.clone(),
             jobs.queue.clone(),
             jobs.dead.clone(),
             jobs.dead.clone(),
             jobs.keys.clone(),
-            JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
+            catalog,
             Arc::new(kernel::FixedClock(at(60))),
             kernel::TimeDelta::days(90),
-        )
-        .retry_dead_job;
+        );
+        use_cases.retry_dead_job
+    }
+
+    /// Another process may run it. An admin who was told that no module
+    /// declares it would delete the job, which may be all that is left to
+    /// erase a user.
+    #[tokio::test]
+    async fn a_job_of_a_module_that_only_another_process_runs_is_queued_for_that_one() {
+        let jobs = Jobs::new();
+        let id = kill(&jobs, at(0)).await;
+        let catalog = JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap();
+        let without = retry_with(&jobs, catalog.without([DELETE_CONTENT]));
+
+        let admin = Actor::user(Uuid::now_v7());
+        without.execute(&admin, id).await.unwrap();
+
+        assert!(jobs.dead_jobs().await.is_empty());
+        let queued = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(queued.len(), 1, "a worker that has the module takes it");
+    }
+
+    #[tokio::test]
+    async fn a_job_of_a_kind_no_module_declares_any_more_stays_dead() {
+        let jobs = Jobs::new();
+        let id = kill(&jobs, at(0)).await;
+        // A deploy that no longer declares `files:DeleteContent`.
+        let deploy = JobCatalog::new([SEND_RECEIPT]).unwrap();
+        let retry = retry_with(&jobs, deploy);
 
         let err = retry
             .execute(&Actor::user(Uuid::now_v7()), id)
