@@ -17,6 +17,8 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 
 Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)). Those of 0001 to 0007, 0019 to 0023, 0032 to 0035 and 0046 were written before that rule, in the maintainer's time zone (AEDT, UTC+11): each is the day after the UTC date. They stay as written, since an accepted ADR is never rewritten.
 
+[ADR 0134](0134-plug-modules-in-through-one-trait.md) moved what every program shares from `server` into `framework`. Where a record older than 0134 names `server`, read `framework`, unless it names what is the project's. So the store that 0011 has `server/src/main.rs` pick is picked in `framework/src/commands.rs`, the middleware of 0017 is in `framework/src/observability.rs`, and the migrations that 0005 runs in `server::migrators()` order run in the order of `Program::migrations()`. These records stay as written too.
+
 ## Index
 
 | # | Decision | Status |
@@ -25,7 +27,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 |
-| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028, 0055 and 0088 |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
@@ -68,7 +70,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057, 0141, 0156, 0160 and 0210 |
 | [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted; amended by 0105 |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
-| [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050, 0101 and 0102 |
+| [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050, 0101, 0102 and 0103 |
 | [0049](0049-record-every-admin-action.md) | Record every admin action, in the module that does it | accepted; amended by 0051 and 0054 |
 | [0050](0050-hold-the-aws-sdk-at-debug.md) | Hold the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says | accepted |
 | [0051](0051-record-a-retry-with-the-forgetting-of-its-dead-job.md) | Record a dead job's retry with the forgetting of the dead job, once the job is queued again | accepted |
@@ -86,7 +88,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0063](0063-refuse-indexing-slicing-and-panic-outside-tests.md) | Refuse indexing, slicing and `panic!` outside tests | accepted |
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted |
 | [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076, 0141 and 0154 |
-| [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted |
+| [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted; amended by 0073 |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120 and 0125 |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 and 0210 |
 | [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |
@@ -110,14 +112,14 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 |
-| [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted |
-| [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
+| [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted; amended by 0141 |
+| [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted; amended by 0107 |
 | [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md) | Count only the asks that every build without tests makes | accepted; amended by 0120 |
 | [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084, 0131, 0155 and 0165 |
 | [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md) | Let only the latest last pass of an erasure erase, and make no account under an id being erased | accepted; amended by 0142 |
 | [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted; amended by 0141 |
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted; amended by 0084 |
-| [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted; amended by 0149 and 0150 |
+| [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted; amended by 0149, 0150 and 0153 |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted; amended by 0123, 0147, 0149, 0152 and 0153 |
 | [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) | Begin the list of revoked tokens again when another run of its server answers | accepted; amended by 0084 |
 | [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 |

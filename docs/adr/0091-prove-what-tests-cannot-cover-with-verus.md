@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-22
+- Amended by [0107](0107-refuse-stds-own-io-in-inner-layers.md): the rule that it adds, which refuses std's own I/O in inner layers, reads a `verus!` block too, so one of ast-grep's rules does read `glob`
 
 ## Context
 

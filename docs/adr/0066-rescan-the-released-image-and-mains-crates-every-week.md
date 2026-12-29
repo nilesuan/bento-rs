@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-13
 - Amends [0030](0030-pin-scan-and-sign-the-image.md) and [0056](0056-check-every-crates-advisories-and-licences.md)
+- Amended by [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md): the Advisories job pins `dtolnay/rust-toolchain` by a commit of its master branch, as every job does, where it named `@stable`
 
 ## Context
 
