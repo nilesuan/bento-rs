@@ -81,7 +81,7 @@ pub fn check(root: &Path) -> Vec<String> {
 /// working tree holds. Where git cannot list them, every file of the
 /// working tree but those in folders that are [`skipped`] and in other
 /// checkouts.
-pub(crate) fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<String> {
+pub fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<String> {
     let listed = crate::affected::git(
         root,
         &[
@@ -148,7 +148,7 @@ fn could_not_read(path: &Path, err: &std::io::Error) -> String {
 /// What is wrong with the links of the Markdown files under `folder`, `""`
 /// for all, of a repository whose files are `files`, by their paths from
 /// the root. `read` gives a file's text, or says why it cannot.
-fn problems(
+pub fn problems(
     files: &BTreeSet<String>,
     folder: &str,
     read: &dyn Fn(&str) -> Result<String, String>,
@@ -563,7 +563,7 @@ fn distance(a: &str, b: &str) -> usize {
 /// Whether `target` names a page elsewhere, by its scheme, as `https://…` and
 /// `mailto:…` do, or by its host, `//…`. A path such as `README.md:12` does
 /// neither.
-fn is_elsewhere(target: &str) -> bool {
+pub(crate) fn is_elsewhere(target: &str) -> bool {
     let is_scheme = |scheme: &str| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme

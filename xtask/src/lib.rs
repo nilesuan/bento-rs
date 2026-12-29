@@ -68,7 +68,7 @@ pub fn workspace_root() -> PathBuf {
 /// the command that it runs, which is xtask. A build script may read that,
 /// as ring's does: its crate, and all that is built from it, would be built
 /// again, and once more by the next `cargo` that someone runs.
-pub(crate) fn cargo(root: &Path) -> Command {
+pub fn cargo(root: &Path) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     let mut command = Command::new(cargo);
     command.current_dir(root);
@@ -91,7 +91,7 @@ pub(crate) fn cargo(root: &Path) -> Command {
 /// `git commit -a`. When a hook ran `cargo test`, the tests that make
 /// repositories of their own wrote to the developer's. Git's settings may be
 /// in the environment too, such as that `root` is safe to read: those stay.
-pub(crate) fn git_command(root: &Path) -> Command {
+pub fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(root);
     for name in [

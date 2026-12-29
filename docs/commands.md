@@ -2,6 +2,14 @@
 
 What you can run from the root of the repository. The server's commands read their settings from environment variables, and in development from `.env` ([configuration](architecture.md#configuration)). Where the server is deployed, the program is `bento`: `bento migrate` does there what `cargo run -p server -- migrate` does here.
 
+## Start a project
+
+| Command | What it does |
+| --- | --- |
+| `cargo bento new <name>` | Make a project that takes Bento as a dependency, in a new folder of that name, once [the command is installed](guides/new-project.md#make-the-project). `cargo bento --help` lists its options |
+
+The commands below are there in such a project too, for its own code.
+
 ## Run it
 
 | Command | What it does |
@@ -50,4 +58,4 @@ What you can run from the root of the repository. The server's commands read the
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
 | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
-| `cargo xtask rename <name>` | Give a new project its name, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |
+| `cargo xtask rename <name>` | Give a project another name, or a copy of this repository its first, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |

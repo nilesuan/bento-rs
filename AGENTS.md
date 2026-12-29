@@ -1,15 +1,15 @@
 # AGENTS.md
 
-Instructions for AI coding agents. Codex, Cursor, Copilot, Gemini and others read AGENTS.md files directly; Claude Code reads each through the `CLAUDE.md` beside it.
+Instructions for AI coding agents. Most read AGENTS.md files directly; Claude Code reads each through the `CLAUDE.md` beside it.
 
-This file holds what applies everywhere. A folder with rules of its own has an AGENTS.md too, listed in [Where things are](#where-things-are): read it before you change a file in that folder. It adds to this file, and never overrides it ([ADR 0031](docs/adr/0031-instructions-per-folder.md)).
+This file applies everywhere. A folder with rules of its own has an AGENTS.md too, [listed below](#where-things-are): read it before you change a file in that folder. It adds to this file, and never overrides it ([ADR 0031](docs/adr/0031-instructions-per-folder.md)).
 
 ## What this is
 
 Bento is a framework for Rust APIs. A project plugs its own modules in, and ships a **modular monolith**: one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
 - `identity`, `access`, `features`, `notifications`, `files`, `jobs` and `audit` are building blocks that projects keep: authentication, authorization, feature flags, email, uploads, background jobs and an audit log.
-- `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects extend `users`, and replace `orders` with their own modules.
+- `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing, OpenTelemetry (OTLP) and Sentry.
 
@@ -21,7 +21,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
 | Test one module | `cargo test -p 'orders-*'` |
-| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`): xtask alone for the docs. Its stderr ends with how to run its integration tests |
+| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`): two crates for the docs. Its stderr ends with how to run its integration tests |
 | Test everything, as CI does on `main` | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
@@ -36,7 +36,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Apply migrations and exit | `cargo run -p server -- migrate` |
 | Seed data, give a role, repair access, run the workers, read emails, see traces | [server/AGENTS.md](server/AGENTS.md#commands) |
 
-CI runs the same commands and rejects any failure: on a branch, only for what your change can affect ([what CI runs](docs/testing.md#what-ci-runs)).
+CI runs the same commands, on a branch only for what your change can affect ([what it runs](docs/testing.md#what-ci-runs)).
 
 ## Where things are
 
@@ -53,7 +53,8 @@ CI runs the same commands and rejects any failure: on a branch, only for what yo
 | `modules/features/`, `files/`, `jobs/`, `audit/` | Feature flags, uploads, background jobs, the audit log | modules/AGENTS.md |
 | `modules/users/`, `orders/` | The examples | modules/AGENTS.md |
 | `xtask/` | The checks, and what CI runs for a change | [AGENTS.md](xtask/AGENTS.md) |
-| `docs/` | Architecture, conventions, testing, guides, decision records; `docs/product/`, the product's documents | [AGENTS.md](docs/AGENTS.md) |
+| `cargo-bento/` | What `cargo bento new` makes a project of | [AGENTS.md](cargo-bento/AGENTS.md) |
+| `docs/` | Architecture, conventions, testing, guides, decision records, and the product's documents | [AGENTS.md](docs/AGENTS.md) |
 | `.github/` | Workflows, Dependabot, issue and pull request templates | [AGENTS.md](.github/AGENTS.md) |
 
 ## Rules

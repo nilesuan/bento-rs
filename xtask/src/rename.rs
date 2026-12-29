@@ -300,7 +300,7 @@ pub(crate) fn name(root: &Path) -> Option<String> {
 }
 
 /// The `name` of the `[[bin]]` target in a Cargo manifest.
-fn binary_name(manifest: &str) -> Option<String> {
+pub fn binary_name(manifest: &str) -> Option<String> {
     name_in(manifest, "[[bin]]")
 }
 

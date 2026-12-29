@@ -5,7 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use checks::affected::{affected, load};
+use checks::affected::{Package, affected, load};
 
 /// The module a package belongs to: `users` for `modules/users/domain`.
 fn module(dir: &Path) -> Option<&str> {
@@ -16,6 +16,16 @@ fn module(dir: &Path) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// The packages whose tests read what any other holds: the checks, and the
+/// command that makes projects. A project that started as a copy of this
+/// repository may have deleted that one.
+fn readers(packages: &[Package]) -> Vec<&str> {
+    let mut readers = vec!["bento-checks"];
+    let mut names = packages.iter().map(|package| package.name.as_str());
+    readers.extend(names.find(|name| *name == "cargo-bento"));
+    readers
 }
 
 #[test]
@@ -46,7 +56,8 @@ fn a_change_to_a_module_checks_no_other_module() {
                 );
             }
         }
-        for expected in [package.name.as_str(), "server", "bento-checks"] {
+        let expected = [package.name.as_str(), "server"];
+        for expected in expected.into_iter().chain(readers(&packages)) {
             assert!(
                 selection.packages.contains(expected),
                 "a change to {} would not check {expected}",
@@ -74,8 +85,8 @@ fn a_change_to_the_docs_checks_their_links_alone() {
     );
     assert_eq!(
         selection.packages.iter().collect::<Vec<_>>(),
-        ["bento-checks"],
-        "only its architecture test reads them"
+        readers(&packages),
+        "only the architecture test reads them, and the tests of the projects that name them"
     );
     assert!(!selection.image && !selection.msrv && !selection.fuzz);
 }

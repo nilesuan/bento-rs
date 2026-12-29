@@ -1,0 +1,34 @@
+# Keeps what the project is built with current, with a pull request for each
+# update, which CI checks like any other. No release of Bento comes this way,
+# since Dependabot passes over a package that Cargo.toml calls something else,
+# as `kernel` is bento-kernel there: README.md says how to take one.
+version: 2
+updates:
+  # The `FROM` lines of the Dockerfile. Dependabot does not read its
+  # `# syntax` line: that digest is updated by hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    # Three days, so that fixes to Debian's packages arrive soon.
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The actions of .github/workflows, in one pull request a week.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A release that turns out to be compromised is usually caught within
+    # days.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope

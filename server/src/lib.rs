@@ -1,8 +1,8 @@
 //! The program: what it is called, and the modules that it adds to the
-//! framework's own, each plugged in by a file of its own here, such as
-//! `orders.rs`. What every program shares is in the `framework` crate: its
-//! commands, the HTTP server, the workers, and the modules for accounts,
-//! access, features, files, emails, jobs and the audit log.
+//! framework's own, each plugged in by a file of its own here. What every
+//! program shares is in the `framework` crate: its commands, the HTTP server,
+//! the workers, and the modules for accounts, access, features, files,
+//! emails, jobs and the audit log.
 
 mod orders;
 

@@ -1,8 +1,8 @@
 # Modules
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. The [identity](identity/AGENTS.md), [access](access/AGENTS.md) and [notifications](notifications/AGENTS.md) modules add rules of their own.
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. A module that has rules of its own has an `AGENTS.md` too, which [the root's list](../AGENTS.md#where-things-are) names.
 
-Copy from the examples: `orders` shows private data, ownership, and policies with conditions.
+Copy from the example, [`orders`](orders/): private data, ownership, and policies with conditions.
 
 ## A module's layers
 
@@ -76,7 +76,7 @@ A module with users' data gives `server` an idempotent `kernel::UserEraser`, wit
 
 1. Implement the port in `infrastructure/src/<adapter>.rs`, and export it from `lib.rs` ([those that swap today](../docs/architecture.md#swapping-an-adapter)).
 2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
-3. Choose it in the module's file in `server/src/`, and read its settings there, with `host.settings("ORDERS")`; for a module of Bento's own, in `framework` (rule 5), with its settings in `platform::config`. Add them to `.env.example`.
+3. Choose it in the module's file in `server/src/`, and read its settings there, with `host.settings("ORDERS")`. Bento's own modules get theirs in `framework` (rule 5), with their settings in `platform::config`. Add the settings to `.env.example`.
 4. Keep nothing in a Postgres session: a pooler shares it ([ADR 0113](../docs/adr/0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 
 ## Cache something

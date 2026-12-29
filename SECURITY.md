@@ -51,6 +51,6 @@ Your report stays private until its advisory is published. GitHub makes the advi
 2. **A release follows, with the fix in it.**
 3. **The vulnerability is then published** as a [GitHub security advisory](https://github.com/nilesuan/bento-rs/security/advisories), which names the affected releases and the one that fixes it.
 
-A project built on Bento holds a copy of it, and receives no fix by itself, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+A project built on Bento receives no fix by itself, whether it takes Bento by a release's tag or holds a copy of it, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change. Nothing tells it either: Bento is not on crates.io, whose packages alone Dependabot and `cargo deny` look up. If you run one, watch [the releases](https://github.com/nilesuan/bento-rs/releases).
 
 Please keep the details private until the fix is public, or until a date we agree on. The advisory credits you by name, unless you would rather it did not. There is no bug bounty.

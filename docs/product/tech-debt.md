@@ -17,7 +17,7 @@
 Debt here is a condition of the code or the build that makes later work slower or riskier. Missing features are on the [roadmap](roadmap.md), and defects users would notice are in the [known issues](known-issues.md); an item can appear in both, linked.
 
 Priority weighs four things:
-- what a project built on Bento pays for the item, since every project holds a copy of it;
+- what a project built on Bento pays for the item, since every project gets it with Bento;
 - the security or operating risk;
 - how often the item gets in the way;
 - the effort and risk of the change.

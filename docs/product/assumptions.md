@@ -14,7 +14,7 @@
 
 ## Scope
 
-These are the beliefs that Bento's shape depends on. They were chosen by the maintainer, and most have not been tested beyond building Bento itself. The decisions that depend on them are the architecture (one binary, independent modules, ports and adapters), the default adapters, the two API styles, and how Bento reaches a project: as a copy, and later as packages.
+These are the beliefs that Bento's shape depends on. They were chosen by the maintainer, and most have not been tested beyond building Bento itself. The decisions that depend on them are the architecture (one binary, independent modules, ports and adapters), the default adapters, the two API styles, and how Bento reaches a project: as packages, or as a copy.
 
 ## Assumptions
 

@@ -1,0 +1,81 @@
+# {{name}}
+
+Say here what {{name}} is for, and who uses it.
+
+It is an API built on [Bento]({{address}}), a framework for Rust APIs: one program, which serves REST and GraphQL from the same use cases. Bento brings accounts and sessions, access policies, feature flags, email, files, background jobs and an audit log. This repository holds the rest: the project's own modules, in `modules/`, and the program that plugs them in, in `server/`.
+
+## Quick start
+
+You need [Rust](https://rustup.rs) and Docker. The first build takes a few minutes.
+
+```sh
+cp .env.example .env
+echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env       # signs access tokens
+echo "APP_ENCRYPTION_KEY=$(openssl rand -base64 48)" >> .env    # opens what the database holds encrypted
+docker compose up -d       # Postgres, a mailbox, S3, two queues and a cache, all on your machine
+SEED_PASSWORD='correct horse battery staple' cargo run -p server -- seed    # an admin and five customers
+cargo run -p server        # listens on http://localhost:8080
+```
+
+- **GraphQL**: <http://localhost:8080/graphql> opens GraphiQL, to try queries in. Sign in as `alice@example.com`, with that password.
+- **REST**: <http://localhost:8080/api/openapi.json> describes it.
+- **Emails** that the server sends arrive at <http://localhost:8025>.
+
+[Try the API](docs/guides/try-the-api.md) goes through it, one request after another: an account, a file, a policy, a feature. `.env.example` explains each setting.
+
+## Turn on what you use
+
+`app.toml` says which parts of Bento run, beside REST and the modules that always do: GraphQL, and `files`, for uploads. Both are off there, so what you deploy serves neither until a line turns it on. `.env.example` turns both on for the quick start, with `APP_GRAPHQL` and `FILES_ENABLED`, which win over the file. Once `app.toml` says what you use, delete the two from `.env.example` and `.env`, so that you develop against what you deploy. Without GraphQL, delete `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION` as well: the server does not start with them. [Switches](docs/architecture.md#switches) has the rest.
+
+## Write a module
+
+```sh
+cargo xtask new-module billing --entity invoice    # a module, from its table to its REST and GraphQL API
+cargo xtask new-use-case billing GetInvoice        # and one more thing that it can do
+```
+
+What these write compiles and passes its tests, for you to make yours: [add a module](docs/guides/add-a-module.md) says how, and [decide first](docs/decide-first.md) what to settle before.
+
+<!-- example:start -->
+`orders` is an example, which shows every pattern. To take it out, once you have a module of your own:
+
+1. Delete `modules/orders`, `server/src/orders.rs` and `server/tests/api/orders.rs`.
+2. Delete what names it in `Cargo.toml`, `server/Cargo.toml`, `server/src/lib.rs`, `server/tests/api/main.rs` and `server/tests/api/refusals.rs`.
+3. Name your own module as the example, in its place, in `AGENTS.md`, `modules/AGENTS.md` and `server/AGENTS.md`.
+4. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api`, then the checks.
+
+[The guide](docs/guides/new-project.md) says what it leaves in a database that has run it. Once a release of yours has, [removing it takes more than one](docs/guides/change-the-database-schema.md#common-changes).
+
+<!-- example:end -->
+## Check a change
+
+| Command | What it does |
+| --- | --- |
+| `cargo test --workspace` | Runs every test that needs no database, and the checks of the architecture |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lints |
+| `cargo fmt --all` | Formats the code |
+| `cargo xtask migrations` | Checks that new migrations keep the running release working |
+
+CI runs them for each pull request, with the tests that need a database, `cargo deny` and a build of the image. [AGENTS.md](AGENTS.md) has the other commands and the rules, for people and for coding agents.
+
+The tests compare the API with three files that describe it: `server/openapi.json`, `server/schema.graphql` and, for the policies, `server/built-ins.json`. Where one is missing, they write it, but in CI they fail: run them before you commit, and commit what they wrote. `UPDATE_SNAPSHOTS=1 cargo test -p server --test api` writes them again.
+
+## Deploy it
+
+`docker build -t {{name}} .` makes the image: [run it](docs/guides/run-the-image.md) with Docker or in Kubernetes. Before real users arrive, [settle](docs/guides/new-project.md) who keeps the accounts, how emails are sent and who the first admin is.
+
+## Take a new release of Bento
+
+This project is on {{source}}. Bento is not on crates.io yet, so Cargo takes it from its repository, and it lacks two things that crates from there have:
+
+- **Nothing warns you of a flaw in Bento itself.** The databases that `cargo deny` and Dependabot read hold the crates of crates.io alone. Watch [Bento's releases]({{repository}}/releases) and its [security advisories]({{repository}}/security/advisories).
+- **`cargo update` never moves it**, not even to a fix.
+
+To take one:
+
+1. Read what changed, in the [changelog]({{repository}}/blob/main/CHANGELOG.md): it marks each breaking change, and says what to do about it.
+2. In `Cargo.toml`, give each of Bento's packages the tag of the release, in place of a `rev` or a `path`. Under `[workspace.metadata.bento]`, write its version as `release`, and take out a `rev` or a `path`. Raise the crates that Bento uses too where the release does.
+3. Make the changes that the changelog asks for, in the files that the project started with too.
+4. Run the checks, then commit `Cargo.lock` with the rest.
+
+A command that does this, `cargo bento update`, is on its way.

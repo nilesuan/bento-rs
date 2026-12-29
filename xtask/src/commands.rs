@@ -20,9 +20,9 @@ commands:
                     (default: origin/main)
     --all           every package, whatever changed
     --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`,
-                    `msrv`, `fuzz` and `generators`, and the integration
-                    tests the change calls for: `integrations`, `services`
-                    and `runs` (xtask/src/integrations.rs)
+                    `msrv`, `fuzz`, `generators` and `project`, and the
+                    integration tests the change calls for: `integrations`,
+                    `services` and `runs` (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
@@ -537,6 +537,9 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 "are not"
             }
         );
+    }
+    if affected.project {
+        eprintln!("A new project is made and tried.");
     }
     if selection.everywhere {
         eprintln!("Every integration test runs, in every package.");
