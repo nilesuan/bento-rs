@@ -479,7 +479,7 @@ fn an_update_merges_the_release_into_the_copy() {
 
 /// The tags say which releases there are, and where to go is another matter.
 #[test]
-fn a_project_that_takes_bento_from_crates_io_stays_with_that() {
+fn a_project_that_takes_its_packages_from_crates_io_stays_with_that() {
     a_release_goes_into_the_copy(&["--crates-io", "9.8.7"], "9.9.0", "registry+");
 }
 

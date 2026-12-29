@@ -1203,7 +1203,7 @@ Nothing to do.
     /// What migrates its database, and so not the checks, nor what the project
     /// took over, whose version says nothing of the rest.
     #[test]
-    fn a_workspace_is_on_the_newest_bento_that_it_takes_from_outside() {
+    fn a_workspace_is_on_the_newest_release_that_it_takes_from_outside() {
         let on = |packages: Vec<Locked>| {
             let unused = Vec::new();
             let lockfile = Lockfile { packages, unused };

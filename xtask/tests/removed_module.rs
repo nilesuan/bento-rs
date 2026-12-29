@@ -226,15 +226,15 @@ fn the_repository_that_a_git_hook_is_for_is_not_read_in_place_of_the_projects() 
 /// Bento's own package runs in its place then, on databases that the copy has
 /// migrated.
 #[test]
-fn a_copy_goes_only_where_bentos_own_package_has_its_migrations() {
+fn a_copy_goes_only_where_the_package_it_came_from_has_its_migrations() {
     let project = Project::new("a-copy-goes");
     let (folder, name) = (
         "modules/access/infrastructure",
         "bento-access-infrastructure",
     );
-    let bento = tempfile::tempdir().expect("a folder");
+    let elsewhere = tempfile::tempdir().expect("a folder");
     let theirs = |file: &str, text: &str| {
-        let path = bento.path().join(file);
+        let path = elsewhere.path().join(file);
         fs::create_dir_all(path.parent().expect("a folder")).expect("the folder");
         fs::write(path, text).expect("the file");
     };
@@ -252,7 +252,7 @@ fn a_copy_goes_only_where_bentos_own_package_has_its_migrations() {
     };
     let uses = format!(
         "\n[dependencies]\n{name} = {{ path = {:?} }}\n",
-        bento.path()
+        elsewhere.path()
     );
     project.write("server/Cargo.toml", &(package("server") + &uses));
     project.write("server/src/lib.rs", "");
