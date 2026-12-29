@@ -169,7 +169,9 @@ impl From<&HttpConfig> for ConnectionLimits {
 /// a millisecond. `TcpListener::bind` leaves room for 128, whatever the cap,
 /// and a proxy that opens its connections again after a restart fills that.
 /// Linux takes the lower of this and `net.core.somaxconn`, 4,096 by default
-/// since Linux 5.4 ([ADR 0163]).
+/// since Linux 5.4 ([ADR 0163]). Each connection that waits holds
+/// [`MOST_UNREAD`] at most of what its client sent, from the first, as
+/// [`serve`] has it hold, whatever the system's default.
 ///
 /// # Errors
 ///
@@ -192,6 +194,9 @@ pub fn listen(addr: SocketAddr, max_connections: NonZeroUsize) -> std::io::Resul
     // it is left off there, as tokio leaves it.
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
+    // Before any connection comes, rather than once `serve` starts: what
+    // comes between holds the system's default, which may be far more.
+    hold_little_unread(SockRef::from(&socket));
     socket.bind(addr)?;
     socket.listen(waiting(max_connections))
 }
@@ -1543,6 +1548,24 @@ mod tests {
         drop(client);
         drop(listener);
         listen(addr, ONE).expect("listens there again at once");
+    }
+
+    /// A connection that comes before `serve` starts waits with the limit too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_listener_holds_little_unread_before_it_serves() {
+        use socket2::SockRef;
+
+        use super::MOST_UNREAD;
+
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0)), ONE).expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        let socket = SockRef::from(&listener);
+        assert_eq!(socket.recv_buffer_size().expect("its size"), MOST_UNREAD);
+        let _waiting = TcpStream::connect(addr).await.expect("connects");
+        let (accepted, _) = listener.accept().await.expect("accepts it");
+        let accepted = SockRef::from(&accepted);
+        assert_eq!(accepted.recv_buffer_size().expect("its size"), MOST_UNREAD);
     }
 
     /// Where this machine has IPv6.

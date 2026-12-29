@@ -14,7 +14,7 @@ More room lets in no flood that the cap stops: whoever can fill 128 places can f
 
 ## Decision
 
-- **`framework::listen` makes the listener of `serve`** as `TcpListener::bind` did, `SO_REUSEADDR` on Unix included, so that a server starts again at once on the port that it has just left. Only the room differs.
+- **`framework::listen` makes the listener of `serve`** as `TcpListener::bind` did, `SO_REUSEADDR` on Unix included, so that a server starts again at once on the port that it has just left. Only the room differs, and that it gives the listener [ADR 0153](0153-hold-little-of-what-the-server-has-not-read.md)'s limit before any connection comes, where `serve` gave it as it started. One that came between held the system's default: 128 KiB with Linux's own, but more where `net.ipv4.tcp_rmem` is raised.
 - **As many connections may wait to be accepted as are served at once, `APP_MAX_CONNECTIONS`, 128 at least and 512 at most.** So a server that serves 1,024 at once, the default, has 512 wait, and one that serves 64 has 128, as before. #480 proposed 512 for every server: that is 96 MiB more than the guide counts on for one that serves 64.
 - **No setting of its own.** The cap says how large a server is, and Linux keeps fewer where `net.core.somaxconn` is lower.
 - **The workers' probes keep tokio's listener** (`APP_HEALTH_PORT`): only the platform connects there.
