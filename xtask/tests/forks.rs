@@ -120,23 +120,20 @@ fn called(call: &Job) -> Vec<Job> {
 }
 
 /// Each check that `main` requires has the name of a job of a workflow that
-/// `ci.yml` calls: the workflow of each such name.
+/// `ci.yml` calls: the workflow of each such name. A job of `ci.yml`'s own, as
+/// a project may add, runs on no pull request, so `main` can't require it.
 fn required() -> BTreeMap<String, String> {
     let workflows = workflows();
-    let mut names = BTreeMap::new();
-    for call in workflows
-        .get(MAIN)
-        .map(|text| jobs(text))
-        .unwrap_or_default()
-    {
-        let workflow = call.calls().expect("ci.yml only calls").to_owned();
-        for job in jobs(&workflows[&workflow]) {
-            let name = job.name().to_owned();
-            let other = names.insert(name.clone(), workflow.clone());
-            assert_eq!(other, None, "{workflow}: a second job has the name {name}");
-        }
-    }
-    names
+    let main = workflows.get(MAIN).map(|text| jobs(text));
+    main.unwrap_or_default()
+        .iter()
+        .filter_map(Job::calls)
+        .flat_map(|name| {
+            jobs(&workflows[name])
+                .into_iter()
+                .map(|job| (job.name().to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
 #[test]
@@ -257,19 +254,23 @@ fn no_push_stops_a_scan_for_secrets() {
 /// The ruleset of `main` knows a check by its name alone, and takes a skipped
 /// one for one that passed.
 #[test]
-fn no_other_job_has_the_name_of_a_required_check() {
-    let required = required();
+fn each_required_check_has_the_name_of_one_job() {
+    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (workflow, text) in workflows() {
         for job in jobs(&text) {
-            if let Some(other) = required.get(job.name()) {
-                assert_eq!(
-                    *other, workflow,
-                    "{workflow}: the job {} has the name of a check that `main` requires, which \
-                     {other} gives: give it another.",
-                    job.id
-                );
-            }
+            let jobs = named.entry(job.name().to_owned()).or_default();
+            jobs.push(format!("{} of {workflow}", job.id));
         }
+    }
+    for name in required().keys() {
+        let jobs = &named[name];
+        assert_eq!(
+            jobs.len(),
+            1,
+            "{jobs:?} all have the name `{name}`. `main` requires that check by its name alone, \
+             so one of them could stand in for another that failed: give each a name of its own \
+             (ADR 0045)."
+        );
     }
 }
 
