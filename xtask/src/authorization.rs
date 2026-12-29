@@ -260,7 +260,7 @@ use std::{
 use syn::visit::Visit;
 
 use crate::{
-    architecture::{entries, file_name},
+    architecture::{file_name, modules_in},
     integrations::{self, Build, Condition, name_of, one_always, one_always_within},
 };
 
@@ -297,14 +297,29 @@ const USES: usize = 16;
 /// that a build without `test` compiles from a file that is not there, or that
 /// the check cannot name; each says how to fix it.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
+    check_with(root, &|_| Ok(None))
+}
+
+/// What [`check`] does, in a workspace that may lack some of the crates that
+/// its application crates use: the kernel, in a project that takes Bento as
+/// packages, and the crates of a module of Bento's of which it has taken over
+/// a part (ADR 0200). `outside` says where a package from elsewhere is.
+pub(crate) fn check_with(
+    root: &Path,
+    outside: &dyn Fn(&str) -> Result<Option<PathBuf>, String>,
+) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
-    let kernel = unread::kernel(root);
-    for module in entries(&root.join("modules"))? {
+    let modules = modules_in(root)?;
+    if modules.is_empty() {
+        return Ok(problems);
+    }
+    let kernel = unread::kernel(root, outside)?;
+    for module in modules {
         let module = Path::new("modules").join(file_name(&module));
         let application = module.join("application");
         let (lib, manifest) = (library(root, &application), application.join("Cargo.toml"));
         if root.join(&lib).is_file() {
-            let beside = unread::beside(root, &module);
+            let beside = unread::beside(root, &module, outside)?;
             problems.extend(check_crate(root, &lib, &beside, &kernel));
         } else if root.join(&manifest).is_file() {
             problems.push(format!(
@@ -350,8 +365,8 @@ fn library_path(manifest: &str) -> Option<&str> {
 
 /// The problems of the crate whose library starts at `lib`, relative to
 /// `root`, read as any build without `test` compiles it, with `beside` and
-/// `kernel` the syntax of the files of the crates of the workspace that it
-/// may use: those of its module, and the kernel.
+/// `kernel` the syntax of the files of the crates with a role that it may
+/// use: those of its module, and the kernel.
 fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::File]) -> Vec<String> {
     let build = Build::OutsideTests;
     let read = |path: &Path| fs::read_to_string(root.join(path)).ok();

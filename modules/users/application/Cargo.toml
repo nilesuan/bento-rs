@@ -1,5 +1,5 @@
 [package]
-name = "users-application"
+name = "bento-users-application"
 description = "Users use cases. Depends on the domain's ports, never on their implementations."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# What code calls it.
+[lib]
+name = "users_application"
 
 [dependencies]
 kernel.workspace = true

@@ -11,11 +11,11 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use xtask::integrations::{Build, Disk, INTEGRATIONS, declared, mispaired, test_roots};
+use checks::integrations::{Build, Disk, INTEGRATIONS, declared, mispaired, test_roots};
 
 #[test]
 fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
-    let root = xtask::workspace_root();
+    let root = checks::workspace_root();
     let roots = test_roots(&root).expect("could not list the workspace's targets");
     assert!(
         roots
@@ -48,7 +48,7 @@ fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
 
 #[test]
 fn each_service_is_one_of_docker_compose() {
-    let compose = fs::read_to_string(xtask::workspace_root().join("docker-compose.yml"))
+    let compose = fs::read_to_string(checks::workspace_root().join("docker-compose.yml"))
         .expect("could not read docker-compose.yml");
     for integration in INTEGRATIONS {
         for service in integration.services {
@@ -66,7 +66,7 @@ fn each_service_is_one_of_docker_compose() {
 /// A service without one counts as ready once it starts, before it answers.
 #[test]
 fn each_service_says_when_it_is_ready() {
-    let compose = fs::read_to_string(xtask::workspace_root().join("docker-compose.yml"))
+    let compose = fs::read_to_string(checks::workspace_root().join("docker-compose.yml"))
         .expect("could not read docker-compose.yml");
     let lines: Vec<&str> = compose.lines().collect();
     for integration in INTEGRATIONS {
@@ -370,7 +370,7 @@ fn a_health_check_says_when_a_service_is_ready_only_if_it_runs_a_command() {
 
 #[test]
 fn each_file_an_integration_names_is_there() {
-    let root = xtask::workspace_root();
+    let root = checks::workspace_root();
     for integration in INTEGRATIONS {
         for file in integration.files {
             let file = file.trim_start_matches('!');

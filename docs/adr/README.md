@@ -42,14 +42,14 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112 and 0124 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086 and 0112 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 |
-| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106 and 0141 |
+| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106, 0141 and 0200 |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
 | [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038, 0039 and 0165 |
 | [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099, 0131, 0144, 0155 and 0165 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted; amended by 0126 |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
-| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
+| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted; amended by 0117 |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0066, 0072, 0073, 0075 and 0145 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted; amended by 0139 |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040, 0126 and 0134 |
@@ -126,14 +126,14 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 and 0146 |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
 | [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
-| [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 |
+| [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 and 0200 |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
 | [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted; amended by 0154 |
 | [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md) | Measure the backlogs of jobs and of email, from every process that runs or queues them | accepted |
 | [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md) | Size each database pool by its own variable, and let a connection pooler stand in front of Postgres | accepted; amended by 0125 and 0136 |
 | [0114](0114-give-each-checkout-its-own-build-folder.md) | Give each checkout its own build folder, copy compiled dependencies between them with `cargo xtask copy-dependencies`, and trim the dependencies' debug info to line tables | accepted; amended by 0161 |
-| [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121 and 0134 |
+| [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121, 0134 and 0200 |
 | [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted |
 | [0120](0120-count-an-ask-only-when-its-answer-is-heeded.md) | Count an ask only when its answer is heeded, and refuse an entry point that the check cannot read (amends 0067, 0080 and 0092) | accepted |
 | [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md) | Let no upgrade of Bento's packages lose anything in silence, and try it before publishing | accepted |
@@ -149,7 +149,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |
 | [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md) | Check whether a token is revoked over a connection and a thread of its own (amends 0012 and 0084) | accepted |
 | [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137, 0155 and 0165 |
-| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted |
+| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0200 |
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
 | [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155 and 0165 |
@@ -179,7 +179,10 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0161](0161-count-only-the-versions-left-out-that-cargo-fetch-brings-back.md) | Count only the versions left out that `cargo fetch` brings back (amends 0114) | accepted |
 | [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md) | Refuse an upload that does not begin as files of its type do, for the types whose files begin in a way of their own, such as PNG images and PDFs (amends 0011 and 0150) | accepted |
 | [0163](0163-let-a-burst-of-connections-wait-to-be-accepted.md) | Let as many connections wait to be accepted as are served at once, 128 at least and 512 at most, so that a burst of them waits for the server and not a second (amends 0153) | accepted |
-| [0164](0164-sweep-the-contents-that-no-file-record-names.md) | Sweep the contents that no file record names, a day after they were stored: once a day, a page at a time, behind a feature that is off until an admin turns it on (amends 0011, 0039 and 0042) | accepted |
+| [0164](0164-sweep-the-contents-that-no-file-record-names.md) | Sweep the contents that no file record names, a day after they were stored: once a day, a page at a time, behind a feature that is off until an admin turns it on (amends 0011, 0039 and 0042) | accepted; amended by 0190 |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |
 | [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md) | Encrypt what must not be readable, with a key for each module, which a root key in the settings opens (amends 0010) | accepted |
+| [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md) | Count the whole store before the daily sweep removes anything, and remove only where the files database names at least as many of its contents as it does not, no more than the count found; keep the sweep's feature once it is on for everyone (amends 0164) | accepted |
+| [0200](0200-give-a-project-the-checks-as-a-package.md) | Give a project the checks as a package that its own `xtask` calls, and know the role of each of Bento's packages by its name there (amends 0022, 0106, 0117 and 0134) | accepted |
 | [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md) | Run the checks of a push on a pull request from a fork, with a token that can only read and no secret, and report them under the names that `main` requires (amends 0045, 0059, 0061 and 0068) | accepted |
+| [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted |

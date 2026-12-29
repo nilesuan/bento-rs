@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use xtask::migrations::{EXCEPTIONS, all, lint, lint_merged, modules};
+use checks::migrations::{EXCEPTIONS, all, lint, lint_merged, modules};
 
 #[test]
 fn every_migration_follows_the_rules() {
-    let root = xtask::workspace_root();
+    let root = checks::workspace_root();
     let modules = modules(&root).expect("the modules directory");
     let migrations = all(&root).expect("the migrations");
     assert!(!migrations.is_empty(), "found no migration");
@@ -30,7 +30,7 @@ fn every_migration_follows_the_rules() {
 /// is taken off the list.
 #[test]
 fn every_exception_is_for_a_finding_on_a_migration() {
-    let root = xtask::workspace_root();
+    let root = checks::workspace_root();
     let modules = modules(&root).expect("the modules directory");
     let migrations = all(&root).expect("the migrations");
     for exception in EXCEPTIONS {

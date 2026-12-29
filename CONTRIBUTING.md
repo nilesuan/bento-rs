@@ -28,7 +28,7 @@ This repository is AI-first: coding agents write most of its changes. The same r
    ```
 4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project built on Bento must change to get it.
 5. Open a pull request with the template and link the issue.
-6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A pull request from a fork gets the same checks. GitHub may hold them until the maintainer lets them run, and CodeQL's does not come there yet ([KI-85](docs/product/known-issues.md#known-issues)), so a check that waits is nothing you did wrong. Twelve of them show twice: `Format and lint`, for one, says how it ended, and `Commit checks / Format and lint` has its log.
+6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A pull request from a fork gets the same checks. GitHub may hold them until the maintainer lets them run, so a check that waits is nothing you did wrong. Twelve of them show twice: `Format and lint`, for one, says how it ended, and `Commit checks / Format and lint` has its log.
 7. Every pull request is reviewed before it merges, whoever wrote it. In this repository, coding agents have reviewed and merged since 2026-12-23, as the maintainer decided. The reviewer has not seen the reasoning behind the change, and reads it at its final commit. The change merges once every required check has passed.
 
 ## Work in more than one checkout
@@ -57,6 +57,7 @@ CI already checks formatting, lints, tests, proofs, the dependency rule, the Gra
 - Do the tests show the behaviour, or do they just execute the code?
 - Does each new or changed contract in a `verus!` block promise all that the function should do, and no less than before? A proof shows only that the code keeps its contract ([ADR 0091](docs/adr/0091-prove-what-tests-cannot-cover-with-verus.md)).
 - Is every new dependency needed, and is it in the right layer?
+- Does it change `.github/`, a `build.rs`, a procedural macro or `.cargo/`? Read that first. GitHub runs a pull request's own workflows, so one of them could leave out a check, or a part of CodeQL's scan. The others run wherever CI builds the code, and could change what a check says ([ADR 0141](docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences)).
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
 - Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`. The REST compatibility job does not catch every break, such as a deprecated route removed too soon ([ADR 0090](docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)); and is each line a change adds to `server/openapi-breaking.md` a break ADR 0037 allows, with its replacement, and in the changelog?
 - Are migrations only added, never edited, and deleted only with their whole module?

@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-29
+- Amended by [0211](0211-run-codeql-from-a-workflow.md): CodeQL scans a pull request from a fork too, so it can merge
 - Amends [0045](0045-test-in-tiers.md), [0059](0059-check-the-workflows-security-with-zizmor.md), [0061](0061-scan-every-commit-for-secrets-with-betterleaks.md) and [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md)
 
 ## Context

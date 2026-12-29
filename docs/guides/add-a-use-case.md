@@ -728,7 +728,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 docker compose up -d --wait postgres
-DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test -p users-infrastructure -- --include-ignored
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test -p bento-users-infrastructure -- --include-ignored
 ```
 
 `cargo test --workspace` skips what needs a database, so the last command is what runs the new SQL: the contract's four checks, on Postgres.

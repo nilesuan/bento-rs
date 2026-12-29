@@ -46,12 +46,12 @@ src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
 src/pools.rs           how many connections each database pool has, and may have, read then too (ADR 0113)
-src/retention.rs       the Sweeper: every hour, has each module delete what it keeps past its retention period; every minute, queues a job for each overdue email
+src/retention.rs       the Sweeper: every hour, has each module delete what it keeps past its retention period, and has the next day's sweep of the contents that no file names queued; every minute, queues a job for each overdue email
 src/testing.rs         what several modules' tests here use
 tests/hooks/           each hook, used by a small library program (library.rs) that a test runs in memory (app.rs)
 ```
 
-`cargo test -p framework` runs its own tests. Those that call the API end to end, or run the commands, are [the program's](../server/AGENTS.md), since they need one.
+`cargo test -p bento-framework` runs its own tests. Those that call the API end to end, or run the commands, are [the program's](../server/AGENTS.md), since they need one.
 
 ## Rules
 

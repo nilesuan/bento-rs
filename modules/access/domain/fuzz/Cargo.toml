@@ -15,8 +15,8 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-access-domain = { path = ".." }
-kernel = { path = "../../../../shared/kernel" }
+access-domain = { package = "bento-access-domain", path = ".." }
+kernel = { package = "bento-kernel", path = "../../../../shared/kernel" }
 # The JSON that `PolicyDocument::from_value` takes. The root's Cargo.lock
 # picks the version.
 serde_json = "1.0.157"

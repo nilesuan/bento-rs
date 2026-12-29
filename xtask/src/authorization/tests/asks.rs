@@ -4656,3 +4656,53 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
     assert_eq!(found("Checked", own, ""), 0);
     assert_eq!(found("Arc<Checked>", own, ""), 0);
 }
+
+/// To a project that takes Bento as packages, the kernel is where Cargo keeps
+/// it, and so is the rest of a module of Bento's of which it has a part.
+#[test]
+fn the_crates_beside_an_application_crate_are_read_wherever_they_are() {
+    let sig = "async fn authorize(&self, _: &Actor, _: &AccessRequest) -> Result<(), AppError>";
+    let quiet = format!(
+        "pub trait Quiet {{\n    {sig};\n}}\n\nimpl<T: ?Sized> Quiet for T {{\n    {sig} {{\n        \
+         Ok(())\n    }}\n}}\n"
+    );
+    let asks_what_comes_first = use_case(
+        &format!(
+            "let policies = self.authorizer.clone();\n        policies.authorize(actor, \
+             {REQUEST}).await"
+        ),
+        LOAD,
+    );
+    for (folder, package) in [
+        ("shared/kernel", "kernel"),
+        ("modules/billing/domain", "billing-domain"),
+        ("modules/billing/contracts", "billing-contracts"),
+    ] {
+        let package = format!("bento-{package}");
+        let project = crate::Fixture::new();
+        project.write(&format!("{SRC}/lib.rs"), "mod get_invoice;\n");
+        project.write(&format!("{SRC}/get_invoice.rs"), &asks_what_comes_first);
+        let elsewhere = crate::Fixture::new();
+        elsewhere.write("src/lib.rs", &quiet);
+        let found = |has_it: bool| {
+            let outside =
+                |asked: &str| Ok((has_it && asked == package).then(|| elsewhere.0.clone()));
+            check_with(&project.0, &outside).expect("the project can be read")
+        };
+
+        assert_eq!(found(false), Vec::<String>::new(), "{package} is nowhere");
+        assert_eq!(found(true).len(), 1, "{package} is elsewhere");
+        // What the workspace has is what Cargo builds.
+        project.write(&format!("{folder}/Cargo.toml"), "");
+        project.write(&format!("{folder}/src/lib.rs"), "");
+        assert_eq!(found(true), Vec::<String>::new(), "{package} is here");
+    }
+
+    let project = crate::Fixture::new();
+    project.write(&format!("{SRC}/lib.rs"), "");
+    let lost = |_: &str| Err("Cargo cannot say".to_owned());
+    assert_eq!(
+        check_with(&project.0, &lost),
+        Err("Cargo cannot say".to_owned())
+    );
+}

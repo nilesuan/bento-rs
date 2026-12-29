@@ -192,6 +192,13 @@ impl BlobKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is a key that an upload makes: a file's id, a UUID as it
+    /// is usually written. The sweep of the contents that no record names
+    /// removes no other (ADR 0164).
+    pub fn is_a_file_id(&self) -> bool {
+        self.0.len() == 36 && Uuid::try_parse(&self.0).is_ok()
+    }
 }
 
 impl fmt::Display for BlobKey {
@@ -426,6 +433,34 @@ mod tests {
             &"a".repeat(201),
         ] {
             assert_eq!(BlobKey::parse(key), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_keys_that_uploads_make_are_files_ids() {
+        let id = FileId::generate();
+        assert!(BlobKey::for_file(id).is_a_file_id());
+        // Of any version, as the random keys that #463 plans.
+        let random = Uuid::from_bytes([0x5a; 16]).to_string();
+        assert!(BlobKey::parse(&random).unwrap().is_a_file_id());
+
+        let simple = id.as_uuid().simple().to_string();
+        let longer = format!("{id}0");
+        let mut shorter = id.to_string();
+        shorter.pop();
+        let not_hex = id
+            .to_string()
+            .replacen(|c: char| c.is_ascii_hexdigit(), "g", 1);
+        for key in [
+            "index.html",
+            "robots.txt",
+            &simple,
+            &longer,
+            &shorter,
+            &not_hex,
+        ] {
+            let key = BlobKey::parse(key).unwrap();
+            assert!(!key.is_a_file_id(), "{key}");
         }
     }
 

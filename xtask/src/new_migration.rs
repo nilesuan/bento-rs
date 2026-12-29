@@ -16,6 +16,7 @@ use time::UtcDateTime;
 
 use crate::{
     architecture::{entries, file_name, is_migration_description},
+    documents::linked,
     migrations,
 };
 
@@ -47,11 +48,7 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let modules = migrations::modules(root)?;
     if !modules.iter().any(|known| known == module) {
-        return Err(format!(
-            "there is no module `{module}`. The modules are {}. To add one, follow \
-             docs/guides/add-a-module.md.",
-            modules.join(", ")
-        ));
+        return Err(migrations::no_module(module, &modules));
     }
     let folder = Path::new("modules")
         .join(module)
@@ -91,7 +88,7 @@ pub fn write(
     };
     // Never over a file that another run has written since.
     fs::File::create_new(root.join(&path))
-        .and_then(|mut file| file.write_all(start.as_bytes()))
+        .and_then(|mut file| file.write_all(linked(root, start).as_bytes()))
         .map_err(|err| format!("could not write {}: {err}", path.display()))?;
     Ok(path)
 }
@@ -213,6 +210,33 @@ mod tests {
         // A path to one is no name.
         refused("../modules/users", "add_phone");
         refused("", "add_phone");
+
+        let none = Fixture::new();
+        let message = write(&none.0, "invoices", "add_phone", at(NOON), false).unwrap_err();
+        assert!(
+            message.contains("`invoices`. There is none yet."),
+            "{message}"
+        );
+    }
+
+    /// A project that takes Bento as packages has no guide beside it.
+    #[test]
+    fn names_the_guide_where_it_can_be_read() {
+        const GUIDE: &str = "docs/guides/change-the-database-schema.md";
+        let root = workspace();
+        for no_transaction in [false, true] {
+            let version = NOON + i64::from(no_transaction);
+            let path = write(&root.0, "users", "add_phone", at(version), no_transaction)
+                .expect("a migration");
+            let text = read(&root, &path);
+            assert!(text.contains("https://") && text.contains(GUIDE), "{text}");
+            assert_eq!(findings(&root, &path), [], "a comment stays one");
+        }
+
+        root.write(GUIDE, "# Ours\n");
+        let path = write(&root.0, "users", "add_name", at(NOON + 2), false).expect("a migration");
+        let text = read(&root, &path);
+        assert!(text.contains(&format!(" {GUIDE}")), "{text}");
     }
 
     #[test]

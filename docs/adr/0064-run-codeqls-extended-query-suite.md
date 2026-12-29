@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0211](0211-run-codeql-from-a-workflow.md): a workflow runs CodeQL, with the same suite, and default setup is off. So the suite is in the repository, and a project takes it along
 
 ## Context
 

@@ -16,9 +16,10 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    generate::{At, Name, Names, Plan, Written, templates},
+    generate::{At, Name, Names, Plan, Written},
     migrations,
     new_module::{is_row_id, names_in_schema, operation_ids, row_ids, two_meanings},
+    templates,
 };
 
 /// What [`write()`] wrote, and what is left to do.
@@ -249,7 +250,7 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         short
     };
     let word = |text| Name::snake(text).expect("lower-case words");
-    let names = Names::of(root, &module, &entity)?
+    let names = Names::of(&module, &entity)
         .with(&word("buff_up"), &verb)
         .with(&word("buff_up").third_person(), &verb.third_person())
         .with_text("<row-id>", &row_id);
@@ -265,7 +266,7 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
              by hand, as docs/guides/add-a-use-case.md says."
         ));
     }
-    let files = templates(root, kind.folder)?;
+    let files = templates::under(kind.folder);
     if let Some((_, name)) = two_meanings(&files, &names)? {
         return Err(format!(
             "`{name}` would mean two things in the code of `{use_case}`: write this one by hand, \
@@ -298,10 +299,11 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
 
     let action = names.fill("warehouse:BuffUpTinyWidget");
     let new_action = !read(&names.fill(AUTHORIZATION)).contains(&format!("\"{action}\""));
-    let files: BTreeMap<String, String> = files.into_iter().collect();
+    let files: BTreeMap<&str, &str> = files.into_iter().collect();
     let template = |name: &str| {
         files
             .get(name)
+            .copied()
             .ok_or_else(|| format!("xtask/templates/{} has no {name}.tmpl", kind.folder))
     };
     let mut resolver = template("graphql.rs")?.trim_end().to_owned();
@@ -344,10 +346,15 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         At::After(&["const ASKS: &[Ask] = &["], "\"warehouse:"),
         kind.row,
     )?;
-    if new_path {
-        plan.raise(COUNTS, "const PATHS: usize =", 1);
+    // A project whose tests count nothing has neither number.
+    for (count, one_more) in [
+        ("const PATHS: usize =", new_path),
+        ("const OPERATIONS: usize =", true),
+    ] {
+        if one_more && read(COUNTS).contains(count) {
+            plan.raise(COUNTS, count, 1);
+        }
     }
-    plan.raise(COUNTS, "const OPERATIONS: usize =", 1);
     Ok(Made {
         action,
         new_action,
@@ -362,13 +369,7 @@ fn names(root: &Path, module: &str, use_case: &str) -> Result<(Name, Name, Name)
     let modules = migrations::modules(root)?;
     let name = Name::snake(module)
         .filter(|_| modules.iter().any(|known| known == module))
-        .ok_or_else(|| {
-            format!(
-                "there is no module `{module}`. The modules are {}. `cargo xtask new-module` \
-                 makes one.",
-                modules.join(", ")
-            )
-        })?;
+        .ok_or_else(|| migrations::no_module(module, &modules))?;
     let entities = entities(root, module);
     let verb_and_entity = Name::pascal(use_case).and_then(|use_case| {
         // The longest, for a module that keeps items and line items.
@@ -665,8 +666,7 @@ mod tests {
         );
         // Written by hand, a module may keep what `new-module` refuses.
         let word = |text| Name::snake(text).expect("a word");
-        let by_hand = Names::of(&copy.0, &word("vivarium"), &word("hidden"))
-            .expect("the project has a name")
+        let by_hand = Names::of(&word("vivarium"), &word("hidden"))
             .with_text("<row-id>", "<hidden>")
             .with_text("…", "id");
         copy.write(

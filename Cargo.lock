@@ -9,73 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
 
 [[package]]
-name = "access-api"
-version = "0.4.0"
-dependencies = [
- "access-application",
- "async-graphql",
- "axum",
- "kernel",
- "serde",
- "serde_json",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "access-application"
-version = "0.4.0"
-dependencies = [
- "access-contracts",
- "access-domain",
- "access-infrastructure",
- "async-trait",
- "kernel",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "access-contracts"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "uuid",
-]
-
-[[package]]
-name = "access-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "proptest",
- "serde_json",
- "sha2 0.11.3",
- "thiserror",
- "uuid",
- "vstd",
-]
-
-[[package]]
-name = "access-infrastructure"
-version = "0.4.0"
-dependencies = [
- "access-domain",
- "async-trait",
- "kernel",
- "platform",
- "serde_json",
- "sqlx",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,37 +406,6 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
-name = "audit-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "audit-application",
- "axum",
- "kernel",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "audit-application"
-version = "0.4.0"
-dependencies = [
- "audit-domain",
- "kernel",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "audit-domain"
-version = "0.4.0"
-dependencies = [
- "kernel",
-]
 
 [[package]]
 name = "autocfg"
@@ -1014,6 +916,639 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bento-access-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-access-application",
+ "bento-kernel",
+ "bento-web",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-access-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-access-contracts",
+ "bento-access-domain",
+ "bento-access-infrastructure",
+ "bento-kernel",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bento-access-contracts"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "uuid",
+]
+
+[[package]]
+name = "bento-access-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "proptest",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "uuid",
+ "vstd",
+]
+
+[[package]]
+name = "bento-access-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-access-domain",
+ "bento-kernel",
+ "bento-platform",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bento-audit-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-audit-application",
+ "bento-kernel",
+ "bento-web",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-audit-application"
+version = "0.4.0"
+dependencies = [
+ "bento-audit-domain",
+ "bento-kernel",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bento-audit-domain"
+version = "0.4.0"
+dependencies = [
+ "bento-kernel",
+]
+
+[[package]]
+name = "bento-checks"
+version = "0.4.0"
+dependencies = [
+ "proc-macro2",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syn 2.0.119",
+ "tempfile",
+ "time",
+ "unicode-properties",
+]
+
+[[package]]
+name = "bento-features-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-features-application",
+ "bento-kernel",
+ "bento-web",
+ "serde",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-features-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-features-domain",
+ "bento-features-infrastructure",
+ "bento-kernel",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-features-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "proptest",
+ "sha2 0.11.3",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bento-features-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-features-domain",
+ "bento-kernel",
+ "bento-platform",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bento-files-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "async-trait",
+ "axum",
+ "bento-files-application",
+ "bento-kernel",
+ "bento-web",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-files-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-files-domain",
+ "bento-files-infrastructure",
+ "bento-kernel",
+ "bytes",
+ "serde",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-files-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "bytes",
+ "proptest",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "vstd",
+]
+
+[[package]]
+name = "bento-files-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-files-domain",
+ "bento-kernel",
+ "bento-platform",
+ "bytes",
+ "futures-util",
+ "object_store",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-framework"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-graphql",
+ "async-graphql-value",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bento-access-api",
+ "bento-access-application",
+ "bento-access-contracts",
+ "bento-access-domain",
+ "bento-access-infrastructure",
+ "bento-audit-api",
+ "bento-audit-application",
+ "bento-audit-domain",
+ "bento-features-api",
+ "bento-features-application",
+ "bento-features-domain",
+ "bento-features-infrastructure",
+ "bento-files-api",
+ "bento-files-application",
+ "bento-files-domain",
+ "bento-files-infrastructure",
+ "bento-identity-api",
+ "bento-identity-application",
+ "bento-identity-contracts",
+ "bento-identity-domain",
+ "bento-identity-infrastructure",
+ "bento-jobs-api",
+ "bento-jobs-application",
+ "bento-jobs-domain",
+ "bento-jobs-infrastructure",
+ "bento-kernel",
+ "bento-notifications-application",
+ "bento-notifications-contracts",
+ "bento-notifications-domain",
+ "bento-notifications-infrastructure",
+ "bento-platform",
+ "bento-users-api",
+ "bento-users-application",
+ "bento-users-contracts",
+ "bento-users-domain",
+ "bento-users-infrastructure",
+ "bento-web",
+ "dotenvy",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-identity-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "base64 0.22.1",
+ "bento-identity-application",
+ "bento-kernel",
+ "bento-web",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-identity-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-identity-contracts",
+ "bento-identity-domain",
+ "bento-identity-infrastructure",
+ "bento-kernel",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-identity-contracts"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "uuid",
+]
+
+[[package]]
+name = "bento-identity-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bento-kernel",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "proptest",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "url",
+ "uuid",
+ "vstd",
+]
+
+[[package]]
+name = "bento-identity-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "base64 0.22.1",
+ "bento-identity-domain",
+ "bento-kernel",
+ "bento-platform",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "jsonwebtoken",
+ "redis",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "bento-jobs-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-jobs-application",
+ "bento-kernel",
+ "bento-web",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-jobs-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-jobs-domain",
+ "bento-jobs-infrastructure",
+ "bento-kernel",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-jobs-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "sha2 0.11.3",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bento-jobs-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-sqs",
+ "bento-jobs-application",
+ "bento-jobs-domain",
+ "bento-kernel",
+ "bento-platform",
+ "lapin",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-kernel"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "proptest",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-notifications-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "bento-notifications-contracts",
+ "bento-notifications-domain",
+ "bento-notifications-infrastructure",
+ "serde",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-notifications-contracts"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "uuid",
+]
+
+[[package]]
+name = "bento-notifications-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "proptest",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bento-notifications-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-sesv2",
+ "base64 0.22.1",
+ "bento-kernel",
+ "bento-notifications-domain",
+ "bento-platform",
+ "lettre",
+ "reqwest",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-platform"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "bento-kernel",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "redis",
+ "reqwest",
+ "sentry",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "bento-users-api"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-kernel",
+ "bento-users-application",
+ "bento-users-domain",
+ "bento-web",
+ "serde",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "bento-users-application"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "bento-users-contracts",
+ "bento-users-domain",
+ "bento-users-infrastructure",
+ "serde",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bento-users-contracts"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "uuid",
+]
+
+[[package]]
+name = "bento-users-domain"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "proptest",
+ "regex-syntax",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bento-users-infrastructure"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "bento-kernel",
+ "bento-platform",
+ "bento-users-domain",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bento-web"
+version = "0.4.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "bento-kernel",
+ "bytes",
+ "http-body-util",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "bitflags"
@@ -1780,59 +2315,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "features-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "axum",
- "features-application",
- "kernel",
- "serde",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "features-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "features-domain",
- "features-infrastructure",
- "kernel",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "features-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "proptest",
- "sha2 0.11.3",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "features-infrastructure"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "features-domain",
- "kernel",
- "platform",
- "sqlx",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1847,74 +2329,6 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
-
-[[package]]
-name = "files-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "async-trait",
- "axum",
- "files-application",
- "futures-util",
- "kernel",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "files-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "bytes",
- "files-domain",
- "files-infrastructure",
- "kernel",
- "serde",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "files-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "bytes",
- "kernel",
- "proptest",
- "thiserror",
- "tokio",
- "uuid",
- "vstd",
-]
-
-[[package]]
-name = "files-infrastructure"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "bytes",
- "files-domain",
- "futures-util",
- "kernel",
- "object_store",
- "platform",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1981,79 +2395,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "framework"
-version = "0.4.0"
-dependencies = [
- "access-api",
- "access-application",
- "access-contracts",
- "access-domain",
- "access-infrastructure",
- "anyhow",
- "async-graphql",
- "async-graphql-value",
- "async-trait",
- "audit-api",
- "audit-application",
- "audit-domain",
- "axum",
- "base64 0.22.1",
- "dotenvy",
- "features-api",
- "features-application",
- "features-domain",
- "features-infrastructure",
- "files-api",
- "files-application",
- "files-domain",
- "files-infrastructure",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "identity-api",
- "identity-application",
- "identity-contracts",
- "identity-domain",
- "identity-infrastructure",
- "jobs-api",
- "jobs-application",
- "jobs-domain",
- "jobs-infrastructure",
- "kernel",
- "notifications-application",
- "notifications-contracts",
- "notifications-domain",
- "notifications-infrastructure",
- "opentelemetry",
- "opentelemetry_sdk",
- "platform",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "socket2",
- "sqlx",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "users-api",
- "users-application",
- "users-contracts",
- "users-domain",
- "users-infrastructure",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
 ]
 
 [[package]]
@@ -2639,94 +2980,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
-name = "identity-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "axum",
- "base64 0.22.1",
- "identity-application",
- "kernel",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "tokio",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "identity-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "identity-contracts",
- "identity-domain",
- "identity-infrastructure",
- "kernel",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "identity-contracts"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "uuid",
-]
-
-[[package]]
-name = "identity-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "getrandom 0.4.3",
- "hmac 0.13.0",
- "kernel",
- "proptest",
- "regex-syntax",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror",
- "url",
- "uuid",
- "vstd",
-]
-
-[[package]]
-name = "identity-infrastructure"
-version = "0.4.0"
-dependencies = [
- "argon2",
- "async-trait",
- "base64 0.22.1",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "identity-domain",
- "jsonwebtoken",
- "kernel",
- "platform",
- "redis",
- "reqwest",
- "serde",
- "serde_json",
- "sqlx",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2856,66 +3109,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobs-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "axum",
- "jobs-application",
- "kernel",
- "serde",
- "serde_json",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "jobs-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "jobs-domain",
- "jobs-infrastructure",
- "kernel",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "jobs-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "sha2 0.11.3",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "jobs-infrastructure"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "aws-config",
- "aws-sdk-sqs",
- "jobs-application",
- "jobs-domain",
- "kernel",
- "lapin",
- "platform",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2955,21 +3148,6 @@ dependencies = [
  "sha2 0.11.3",
  "signature",
  "zeroize",
-]
-
-[[package]]
-name = "kernel"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "proptest",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3240,62 +3418,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "notifications-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "notifications-contracts",
- "notifications-domain",
- "notifications-infrastructure",
- "serde",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "notifications-contracts"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "uuid",
-]
-
-[[package]]
-name = "notifications-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "proptest",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "notifications-infrastructure"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "aws-config",
- "aws-sdk-sesv2",
- "base64 0.22.1",
- "kernel",
- "lettre",
- "notifications-domain",
- "platform",
- "reqwest",
- "serde_json",
- "sqlx",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3681,14 +3803,14 @@ version = "0.4.0"
 dependencies = [
  "async-graphql",
  "axum",
- "kernel",
+ "bento-kernel",
+ "bento-web",
  "orders-application",
  "serde",
  "tokio",
  "utoipa",
  "utoipa-axum",
  "uuid",
- "web",
 ]
 
 [[package]]
@@ -3696,7 +3818,7 @@ name = "orders-application"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "kernel",
+ "bento-kernel",
  "orders-domain",
  "orders-infrastructure",
  "tokio",
@@ -3708,7 +3830,7 @@ name = "orders-domain"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "kernel",
+ "bento-kernel",
  "thiserror",
  "uuid",
 ]
@@ -3718,9 +3840,9 @@ name = "orders-infrastructure"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "kernel",
+ "bento-kernel",
+ "bento-platform",
  "orders-domain",
- "platform",
  "sqlx",
  "tokio",
  "tracing",
@@ -4004,30 +4126,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "platform"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "aws-lc-rs",
- "kernel",
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "redis",
- "reqwest",
- "sentry",
- "sqlx",
- "thiserror",
- "time",
- "tokio",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "uuid",
-]
 
 [[package]]
 name = "polling"
@@ -4967,36 +5065,40 @@ dependencies = [
 name = "server"
 version = "0.4.0"
 dependencies = [
- "access-application",
- "access-domain",
  "anyhow",
  "async-graphql",
  "async-trait",
  "axum",
  "base64 0.22.1",
- "files-application",
- "files-domain",
- "files-infrastructure",
- "framework",
+ "bento-access-application",
+ "bento-access-domain",
+ "bento-files-application",
+ "bento-files-domain",
+ "bento-files-infrastructure",
+ "bento-framework",
+ "bento-identity-api",
+ "bento-identity-application",
+ "bento-identity-domain",
+ "bento-identity-infrastructure",
+ "bento-jobs-application",
+ "bento-jobs-infrastructure",
+ "bento-kernel",
+ "bento-notifications-application",
+ "bento-notifications-domain",
+ "bento-notifications-infrastructure",
+ "bento-platform",
+ "bento-users-application",
+ "bento-users-contracts",
+ "bento-users-domain",
+ "bento-users-infrastructure",
  "futures-util",
  "http-body-util",
- "identity-api",
- "identity-application",
- "identity-domain",
- "identity-infrastructure",
- "jobs-application",
- "jobs-infrastructure",
- "kernel",
- "notifications-application",
- "notifications-domain",
- "notifications-infrastructure",
  "opentelemetry",
  "opentelemetry_sdk",
  "orders-api",
  "orders-application",
  "orders-domain",
  "orders-infrastructure",
- "platform",
  "serde_json",
  "serde_urlencoded",
  "sha2 0.11.3",
@@ -5007,10 +5109,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "users-application",
- "users-contracts",
- "users-domain",
- "users-infrastructure",
  "uuid",
 ]
 
@@ -6016,71 +6114,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
-name = "users-api"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "axum",
- "kernel",
- "serde",
- "users-application",
- "users-domain",
- "utoipa",
- "utoipa-axum",
- "uuid",
- "web",
-]
-
-[[package]]
-name = "users-application"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "serde",
- "tokio",
- "tracing",
- "users-contracts",
- "users-domain",
- "users-infrastructure",
- "uuid",
-]
-
-[[package]]
-name = "users-contracts"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "uuid",
-]
-
-[[package]]
-name = "users-domain"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "proptest",
- "regex-syntax",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "users-infrastructure"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "kernel",
- "platform",
- "sqlx",
- "tokio",
- "users-domain",
- "uuid",
-]
-
-[[package]]
 name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6340,24 +6373,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "web"
-version = "0.4.0"
-dependencies = [
- "async-graphql",
- "axum",
- "bytes",
- "http-body-util",
- "kernel",
- "proptest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "utoipa",
- "uuid",
 ]
 
 [[package]]
@@ -6689,21 +6704,6 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
-
-[[package]]
-name = "xtask"
-version = "0.4.0"
-dependencies = [
- "proc-macro2",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "syn 2.0.119",
- "tempfile",
- "time",
- "unicode-properties",
-]
 
 [[package]]
 name = "xxhash-rust"

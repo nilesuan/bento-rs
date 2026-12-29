@@ -7,6 +7,9 @@
 //! that reports as GitHub does, and see that nothing that is skipped, as all of
 //! it is for a branch of this repository, has the name of a check that `main`
 //! requires: a skipped check counts as passed.
+//!
+//! `main` requires CodeQL's results too, which `codeql.yml` gives
+//! ([ADR 0211](../../docs/adr/0211-run-codeql-from-a-workflow.md)).
 #![cfg(unix)]
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -27,6 +30,16 @@ const FORK: &str = "fork.yml";
 /// The workflow that checks each push to `main`. It calls each one whose jobs
 /// `main` requires as checks.
 const MAIN: &str = "ci.yml";
+
+/// The workflow that runs CodeQL.
+const CODEQL: &str = "codeql.yml";
+
+/// The inputs of CodeQL's actions there. Others, such as `config` and
+/// `skip-queries`, can leave files or queries out of a scan.
+const CODEQL_INPUTS: &str = "tools languages build-mode queries output upload category sarif_file";
+
+/// The one condition in it: a private repository may have no code scanning.
+const IN_A_PUBLIC_REPOSITORY: &str = "${{ github.event.repository.visibility == 'public' }}";
 
 /// Whether the pull request is a fork's, for the jobs that call the others.
 const FROM_A_FORK: &str = "github.event.pull_request.head.repo.full_name != github.repository";
@@ -272,6 +285,176 @@ fn each_required_check_has_the_name_of_one_job() {
              (ADR 0045)."
         );
     }
+}
+
+/// Nobody here sees that a fork's is left out: its CodeQL check never comes.
+#[test]
+fn codeql_scans_each_pull_request_into_main_whoever_opened_it() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let on = lines.iter().position(|line| *line == "on:");
+    assert_eq!(
+        block(&lines, on.expect("`on:`")).trim_end(),
+        "push:\n  branches: [main]\npull_request:\n  branches: [main]",
+        "{CODEQL} must scan every pull request into `main`, and `main` itself, with which GitHub \
+         compares it (ADR 0211)."
+    );
+    let conditions = lines.iter().filter_map(|line| entry(line));
+    for (_, _, condition) in conditions.filter(|(_, key, _)| *key == "if") {
+        assert_eq!(
+            condition, IN_A_PUBLIC_REPOSITORY,
+            "{CODEQL}: see that this leaves out no pull request, a fork's least of all, then add \
+             it here (ADR 0211)."
+        );
+    }
+}
+
+/// A scan of less, or with fewer queries, finds less, and nothing says so.
+#[test]
+fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let all = |wanted: &str| -> Vec<&str> {
+        let entries = text.lines().filter_map(entry);
+        let wanted = entries.filter(|(_, key, _)| *key == wanted);
+        wanted.map(|(_, _, value)| value).collect()
+    };
+    let languages = all("languages");
+    assert!(
+        ["actions", "rust"].iter().all(|it| languages.contains(it)),
+        "{CODEQL} must scan the workflows and the Rust code (ADR 0211), not {languages:?} alone."
+    );
+    assert_eq!(
+        all("queries"),
+        vec!["security-extended"; languages.len()],
+        "{CODEQL}: each scan runs the extended query suite (ADR 0064)."
+    );
+    let categories: Vec<String> = languages.iter().map(|it| format!("codeql/{it}")).collect();
+    assert_eq!(
+        all("category"),
+        categories,
+        "{CODEQL}: each scan has a category of its own. GitHub looks for each that `main` had on \
+         every pull request, so a new name holds them all until an admin has deleted the old \
+         one's analyses (ADR 0211)."
+    );
+}
+
+#[test]
+fn codeql_leaves_nothing_out_of_its_scans() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for with in (1..lines.len()).filter(|&at| lines[at - 1].contains("/codeql-action/")) {
+        let inputs = block(&lines, with);
+        let mut inputs = inputs.lines().filter_map(entry).map(|(_, key, _)| key);
+        assert_eq!(lines[with].trim(), "with:", "{CODEQL}: {}", lines[with - 1]);
+        assert_eq!(
+            inputs.find(|input| !CODEQL_INPUTS.split(' ').any(|known| known == *input)),
+            None,
+            "{CODEQL}: see that this input leaves nothing out, then add it here (ADR 0211)."
+        );
+    }
+}
+
+/// To read the Rust code, CodeQL runs what each crate brings. That gets no
+/// token that can change an alert, and what it leaves is checked. A job that
+/// has the token says nothing but what is listed here, so that whoever adds to
+/// it, such as a `container`, sees this first.
+#[test]
+fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
+    // CodeQL only reads the files of these. To read another language, it may
+    // run what the code brings, such as a crate's build script.
+    const ONLY_READ: [&str; 4] = ["actions", "javascript-typescript", "python", "ruby"];
+    const CHECK: &str = r#"jq -e -s '[.[].runs[] | [.tool.driver.name, has("automationDetails")]] == [["CodeQL", false]]'"#;
+    const KEYS: &str = "name if needs runs-on timeout-minutes permissions contents actions \
+                        security-events steps with persist-credentials path";
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let entries = |text: &str| -> Vec<(String, String)> {
+        let found = text.lines().filter_map(|it| entry(it.split(" #").next()?));
+        found
+            .map(|(_, key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    };
+    let writes = |text: &str| entries(text).iter().any(|it| it.1.contains("write"));
+    let (top, _) = text.split_once("\njobs:\n").expect("`jobs:`");
+    assert!(
+        top.contains("\npermissions:\n") && !writes(top),
+        "{CODEQL}: a job that writes asks for it itself."
+    );
+    let mut uploads = 0;
+    for job in jobs(&text) {
+        let (name, steps) = (job.name(), &job.text);
+        let value = |key: &str| entries(steps).into_iter().find(|it| it.0 == key);
+        let only_reads = value("languages").is_some_and(|it| ONLY_READ.contains(&it.1.as_str()));
+        if steps.contains("github/codeql-action/init@") && !only_reads {
+            assert!(
+                !writes(steps) && value("upload").is_some_and(|it| it.1 == "never"),
+                "{CODEQL}: `{name}` runs what the code brings, such as each crate's build script, \
+                 so its token only reads, and another job uploads (ADR 0211)."
+            );
+        }
+        if !writes(steps) {
+            continue;
+        }
+        let results = value("sarif_file").map(|it| format!("{CHECK} {}", it.1));
+        let mut checked = false;
+        for line in steps.lines().map(str::trim) {
+            let known = match entry(line.split(" #").next().unwrap_or(line)) {
+                _ if line.is_empty() || line.starts_with('#') => true,
+                Some((_, "run", script)) => {
+                    checked = results.as_deref() == Some(script);
+                    checked
+                }
+                Some((_, "sarif_file", _)) => {
+                    uploads += 1;
+                    checked
+                }
+                Some((_, "uses", it)) => it.starts_with("actions/") || it.starts_with("github/"),
+                Some((_, key, value)) if value == "never" || value.contains("write") => {
+                    (key, value) == ("security-events", "write")
+                }
+                Some((_, key, _)) => format!("{KEYS} {CODEQL_INPUTS}")
+                    .split(' ')
+                    .any(|known| known == key),
+                None => false,
+            };
+            assert!(
+                known,
+                "{CODEQL}: `{name}` has a token that can change any alert. So it runs GitHub's own \
+                 actions alone, and checks what another job left before it uploads that (ADR \
+                 0211): `{line}`"
+            );
+        }
+    }
+    assert!(
+        uploads > 0,
+        "{CODEQL}: no job uploads the Rust scan's results."
+    );
+}
+
+/// The scan of the Rust code runs what each crate brings, as other jobs do,
+/// and that can save a cache under any key.
+#[test]
+fn no_job_that_uploads_for_codeql_restores_a_cache() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let modes = text.lines().filter_map(entry);
+    let modes: Vec<&str> = modes
+        .filter(|(_, key, _)| *key == "cache-mode")
+        .map(|(_, _, value)| value)
+        .collect();
+    assert!(
+        text.lines().any(|line| line == "cache-mode: none") && modes == ["none"],
+        "{CODEQL}: a job whose token can change any alert must restore no cache, which a crate's \
+         code could have left (ADR 0211), not {modes:?}."
+    );
 }
 
 /// What it says decides whether a pull request may merge.

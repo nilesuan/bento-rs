@@ -168,6 +168,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .migrations(&users_infrastructure::MIGRATOR),
         Manifest::new("files")
             .access(files_domain::authorization::MODULE_ACCESS)
+            .features(files_domain::features::FEATURES)
             .jobs(files_domain::jobs::JOBS)
             .migrations(&files_infrastructure::MIGRATOR),
         Manifest::new("features")
@@ -856,14 +857,22 @@ impl Program {
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // files: records and contents, each behind its own port; contents
-        // are removed by a job.
+        // are removed by a job, and those that no record names by a daily
+        // sweep, once a day has passed since the store took them, and the
+        // longest that an upload may take (ADR 0164).
+        let sweep_grace = TimeDelta::from_std(settings.request_timeout)
+            .ok()
+            .and_then(|timeout| timeout.checked_add(TimeDelta::days(1)))
+            .context("APP_REQUEST_TIMEOUT_SECS is too long")?;
         let files = FilesUseCases::new(
             authorizer.clone(),
             adapters.files,
             adapters.file_changes,
             adapters.blobs,
             queue.clone(),
+            features.flags.clone(),
             clock.clone(),
+            sweep_grace,
         );
 
         // identity: its accounts are the users module's users, its emails

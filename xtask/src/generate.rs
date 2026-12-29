@@ -1,18 +1,19 @@
 //! What `cargo xtask new-module` and `cargo xtask new-use-case` share: the
-//! templates in `xtask/templates/`, the names that go in place of theirs,
+//! names that go in place of those in the [`templates`](crate::templates),
 //! and the additions to files that are there already.
 //!
 //! A template is code as this repository writes it, for a module called
 //! `warehouse` that keeps tiny widgets. That is two words, so that each way
 //! of writing them (`tiny_widget`, `TinyWidget`, `tiny-widget`) differs, and
-//! a name written the same way can take its place. `<app>` is the project's
-//! name. A file's own path is written with them too, and ends in `.tmpl`, so
-//! that nothing else reads a template as code.
+//! a name written the same way can take its place. A file's own path is
+//! written with them too, and ends in `.tmpl`, so that nothing else reads a
+//! template as code.
 //!
 //! An addition goes where a text of the file says, inside the brackets that
 //! the text opens. The text is looked for in the file's tokens, so one in a
 //! comment is passed over, and brackets close where the compiler closes
-//! them. Everything is worked out before anything is written.
+//! them. In a manifest it goes in a table, or a list, by its lines.
+//! Everything is worked out before anything is written.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,13 +26,7 @@ use std::{
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::UseTree;
 
-use crate::{
-    architecture::{self, entries},
-    rename::binary_name,
-};
-
-/// Where the templates are.
-pub(crate) const TEMPLATES: &str = "xtask/templates";
+use crate::{architecture, documents::linked};
 
 /// A name in words, such as `line item`, to be written in every way that
 /// code writes one.
@@ -179,18 +174,11 @@ impl Names {
         Self::default().with(&warehouse, module)
     }
 
-    /// The names that every template has a stand-in for: the module's, the
-    /// entity's, of which the module keeps many, and the project's.
-    pub fn of(root: &Path, module: &Name, entity: &Name) -> Result<Self, String> {
-        let manifest = "server/Cargo.toml";
-        let text = fs::read_to_string(root.join(manifest))
-            .map_err(|err| format!("could not read {manifest}: {err}"))?;
-        let app = binary_name(&text)
-            .ok_or_else(|| format!("could not find the [[bin]] name in {manifest}"))?;
+    /// The names that every template has a stand-in for: the module's, and
+    /// the entity's, of which the module keeps many.
+    pub fn of(module: &Name, entity: &Name) -> Self {
         let tiny_widget = Name::snake("tiny_widget").expect("lower-case words");
-        Ok(Self::of_module(module)
-            .with_text("<app>", &app)
-            .with_noun(&tiny_widget, entity))
+        Self::of_module(module).with_noun(&tiny_widget, entity)
     }
 
     /// Puts `name` in place of `stand_in`, in every way of writing it.
@@ -280,9 +268,10 @@ pub(crate) enum At {
     Mods,
     /// At the end of the file, but above its tests.
     EndOfFile,
-    /// Below the last line that holds the text, in a file that is no Rust
-    /// code.
-    BelowLine(&'static str),
+    /// In the table of a manifest that the first text is the header of, or in
+    /// the list that it opens, whose entries have a line each: below the last
+    /// line that holds the second text, or first where none does.
+    Manifest(&'static str, &'static str),
 }
 
 /// A file's Rust code, read for where its brackets and its entries are.
@@ -389,6 +378,24 @@ impl<'a> Code<'a> {
     }
 }
 
+/// Where a line goes in `manifest`: in the table that the line `opening` is
+/// the header of, or in the list that it opens, below the last line that
+/// holds `holding`, or first where none does. `None` where no line is
+/// `opening`.
+fn in_manifest(manifest: &str, opening: &str, holding: &str) -> Option<usize> {
+    let closing = if opening.starts_with('[') { '[' } else { ']' };
+    let mut lines = manifest.split_inclusive('\n').scan(0, |end, line| {
+        *end += line.len();
+        Some((*end, line.trim_end()))
+    });
+    let (first, _) = lines.find(|(_, line)| *line == opening)?;
+    let below = lines
+        .take_while(|(_, line)| !line.trim_start().starts_with(closing))
+        .filter(|(_, line)| line.contains(holding))
+        .last();
+    Some(below.map_or(first, |(end, _)| end))
+}
+
 /// The start of the line that `at` is on.
 fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |end| end + 1)
@@ -413,9 +420,9 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
         format!("{before}{lines}{after}")
     };
     let lines = format!("{addition}\n");
-    if let At::BelowLine(holding) = at {
-        let found = text.rfind(&names.fill(holding));
-        return Ok(found.map(|at| insert(next_line(text, at), &lines)));
+    if let At::Manifest(opening, holding) = at {
+        let place = in_manifest(text, opening, &names.fill(holding));
+        return Ok(place.map(|place| insert(place, &lines)));
     }
     if at == At::Mods {
         return Ok(match add(text, At::After(&[], "mod "), addition, names)? {
@@ -426,7 +433,7 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
     }
     let code = Code::read(text)?;
     Ok(match at {
-        At::BelowLine(_) | At::Mods => None,
+        At::Manifest(..) | At::Mods => None,
         At::Start(texts) => code
             .inside(&fill(texts))
             .map(|inside| insert(inside.range.start, &format!("\n{addition}"))),
@@ -579,13 +586,14 @@ impl<'a> Plan<'a> {
         self.names.fill(text)
     }
 
-    /// Adds a new file: a template's path and text, filled in.
+    /// Adds a new file: a template's path and text, filled in, with a link
+    /// for each of Bento's documents that it names and the project lacks.
     pub fn create(&mut self, path: &str, template: &str) -> Result<(), String> {
         let path = PathBuf::from(self.fill(path));
         if self.files.contains_key(&path) || self.root.join(&path).exists() {
             return Err(format!("{} is there already", path.display()));
         }
-        let text = self.fill(template);
+        let text = linked(self.root, &self.fill(template));
         self.files.insert(path, Planned { text, before: None });
         Ok(())
     }
@@ -764,7 +772,11 @@ impl std::fmt::Display for At {
             Self::Above(texts) => write!(f, "above `{}`", last(texts)),
             Self::Mods => write!(f, "with its other modules, above its imports"),
             Self::EndOfFile => write!(f, "at the end"),
-            Self::BelowLine(holding) => write!(f, "below the last line with `{}`", holding.trim()),
+            Self::Manifest(opening, holding) => write!(
+                f,
+                "in `{opening}`, below the last line with `{}`, if there is one",
+                holding.trim()
+            ),
         }
     }
 }
@@ -775,31 +787,6 @@ fn indented(text: &str) -> String {
         .map(|line| format!("    {line}").trim_end().to_owned())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Every template under `folder`, by its path from there without `.tmpl`,
-/// with its text.
-pub(crate) fn templates(root: &Path, folder: &str) -> Result<Vec<(String, String)>, String> {
-    let folder = root.join(TEMPLATES).join(folder);
-    let mut found = Vec::new();
-    let mut folders = vec![folder.clone()];
-    while let Some(next) = folders.pop() {
-        for path in entries(&next)? {
-            if path.is_dir() {
-                folders.push(path);
-                continue;
-            }
-            let text = fs::read_to_string(&path)
-                .map_err(|err| format!("could not read {}: {err}", path.display()))?;
-            let name = path.strip_prefix(&folder).unwrap_or(&path);
-            let name = name.to_string_lossy().replace('\\', "/");
-            if let Some(name) = name.strip_suffix(".tmpl") {
-                found.push((name.to_owned(), text));
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
 }
 
 /// What is left once the files are written: formats `packages`, brings the
@@ -851,18 +838,17 @@ fn run_cargo(root: &Path, arguments: &[&str]) -> Result<(), String> {
 /// The first stand-in of a template that a command left in what it wrote into
 /// `copy`, a copy of this workspace, and the line that holds it.
 ///
-/// A project may be called `tiny-shop`, and have a `warehouse`: only the lines
-/// that its own files do not have count, without its name.
+/// A project may have a `warehouse`: only the lines that its own files do not
+/// have count.
 #[cfg(test)]
 pub(crate) fn stand_in_left(copy: &crate::Fixture, written: &Written) -> Option<String> {
-    let stand_ins = ["warehouse", "tiny", "buff", "<app>", "<tests>", "<row-id>"];
-    let app = binary_name(&copy.read("server/Cargo.toml")).expect("the project has a name");
+    let stand_ins = ["warehouse", "tiny", "buff", "<tests>", "<row-id>"];
     written.new.iter().chain(&written.changed).find_map(|path| {
         let known = fs::read_to_string(crate::workspace_root().join(path)).unwrap_or_default();
         let known: BTreeSet<&str> = known.lines().collect();
         let text = copy.read(path);
         let line = text.lines().find(|line| {
-            let written = line.replace(&app, "").to_lowercase();
+            let written = line.to_lowercase();
             !known.contains(line) && stand_ins.iter().any(|left| written.contains(left))
         })?;
         Some(format!("{}: {line}", path.display()))
@@ -879,11 +865,9 @@ mod tests {
     }
 
     /// What the templates of a module `module` that keeps `entity` are
-    /// filled with, in a project called `my-api`.
+    /// filled with.
     fn names(module: &str, entity: &str) -> Names {
-        let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
-        Names::of(&project.0, &name(module), &name(entity)).expect("the project has a name")
+        Names::of(&name(module), &name(entity))
     }
 
     #[test]
@@ -932,7 +916,7 @@ mod tests {
             ("Tiny widget TinyWidget", "Line item LineItem"),
             ("tinyWidget TinyWidgetId", "lineItem LineItemId"),
             ("tiny_widgets TinyWidgets", "line_items LineItems"),
-            ("urn:<app>::warehouse:é", "urn:my-api::billing:é"),
+            ("urn:bento::warehouse:é", "urn:bento::billing:é"),
         ] {
             assert_eq!(names.fill(template), filled);
         }
@@ -1115,14 +1099,49 @@ mod tests {
         );
     }
 
+    /// A line of another table, such as one that patches a dependency, may
+    /// hold the text too.
     #[test]
-    fn an_addition_to_a_manifest_goes_below_the_last_line_that_holds_a_text() {
-        let text = "a = 1\nb = 1\nc = 2\n";
+    fn an_addition_to_a_manifest_goes_in_its_table_or_its_list() {
+        let text =
+            "members = [\n    \"m/a\",\n    \"x\",\n]\n\n[a]\nb = 1\nc = 1\nd = 2\n\n[e]\nf = 1\n";
+        let mut with_it = Vec::new();
+        for (opening, holding, line) in [
+            ("[a]", " = 1", "z = 1"),
+            // First in it, where no line of its own holds the text.
+            ("[a]", " = 3", "z = 1"),
+            ("[e]", " = 2", "z = 1"),
+            ("members = [", "\"m/", "    \"m/z\","),
+            ("members = [", "\"n/", "    \"m/z\","),
+        ] {
+            with_it.push(added(text, At::Manifest(opening, holding), line));
+        }
         assert_eq!(
-            added(text, At::BelowLine(" = 1"), "z = 1").as_deref(),
-            Some("a = 1\nb = 1\nz = 1\nc = 2\n")
+            with_it,
+            [
+                text.replace("c = 1\n", "c = 1\nz = 1\n"),
+                text.replace("[a]\n", "[a]\nz = 1\n"),
+                text.replace("[e]\n", "[e]\nz = 1\n"),
+                text.replace("    \"m/a\",\n", "    \"m/a\",\n    \"m/z\",\n"),
+                text.replace("[\n    \"m/a", "[\n    \"m/z\",\n    \"m/a"),
+            ]
+            .map(Some)
         );
-        assert_eq!(added(text, At::BelowLine(" = 3"), "z = 3"), None);
+        // However far in the end of the list, or the next table, starts.
+        let indented = text.replace("\n]", "\n  ]").replace("[e]", "  [e]");
+        for (opening, holding, line) in [
+            ("[a]", " = 1", "z = 1"),
+            ("members = [", " = 1", "    \"m/z\","),
+        ] {
+            assert_eq!(
+                added(&indented, At::Manifest(opening, holding), line),
+                added(text, At::Manifest(opening, holding), line)
+                    .map(|added| added.replace("\n]", "\n  ]").replace("[e]", "  [e]"))
+            );
+        }
+        for gone in ["[g]", "exclude = ["] {
+            assert_eq!(added(text, At::Manifest(gone, " = 1"), "z = 1"), None);
+        }
     }
 
     #[test]
@@ -1222,12 +1241,11 @@ mod tests {
     #[test]
     fn what_has_no_place_is_left_to_add_by_hand() {
         let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
         project.write(
             "known.rs",
             "const ROUTES: usize = 9;\nconst SIZE: usize = N;\n",
         );
-        let names = Names::of(&project.0, &name("billing"), &name("invoice")).expect("names");
+        let names = names("billing", "invoice");
         let mut plan = Plan::new(&project.0, names);
 
         plan.add("gone.rs", At::EndOfFile, "fn warehouse() {\n    1\n}")
@@ -1363,9 +1381,8 @@ mod tests {
     #[test]
     fn a_name_that_has_no_place_is_left_to_import_by_hand() {
         let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
         project.write("modules/warehouses/rest.rs", "fn a() {}\n");
-        let names = Names::of(&project.0, &name("warehouses"), &name("crate")).expect("names");
+        let names = names("warehouses", "crate");
         let mut plan = Plan::new(&project.0, names);
         plan.import("modules/warehouse/rest.rs", "web", "Path")
             .expect("Rust code");

@@ -21,7 +21,7 @@ In short: bento-rs has one maintainer, who has the last word on everything in th
 - **What waits for the maintainer,** whoever wrote it:
   - a release: its version tag, its notes on GitHub, and its security advisories;
   - the repository's access, settings and secrets, and how releases are built and signed;
-  - a pull request from a fork: the maintainer reads it, its workflows first, before most checks run on it, since those that run then can use this repository's secrets;
+  - a pull request from a fork: the maintainer reads it, its workflows first, before its checks run where GitHub asks for an approval, and before it merges, since the checks are those that it defines itself;
   - any change to a [proved contract](AGENTS.md#rules) that is on `main`;
   - an exception for a security check, other than for a CodeQL alert in code that is compiled only for tests;
   - a crate under a license that no crate here has had yet;

@@ -7,12 +7,17 @@
 //! finds it. If the `origin` remote points somewhere new, the repository
 //! URL is rewritten to it too.
 //!
-//! Files in [`KEEP`] describe Bento itself and stay true in a project built
-//! on it, so they keep Bento's name. So do the migrations: Bento's are merged
-//! already, and a merged migration never changes. They hold the name in
-//! comments alone.
+//! What is Bento's own in every project keeps its name ([`Names`]). So do
+//! the files in [`KEEP`], which describe Bento itself, and the migrations:
+//! Bento's are merged already, and a merged migration never changes. They
+//! hold the name in comments alone.
+//!
+//! A project that is made from Bento's packages, not as a copy, gets its name
+//! by the same rules: [`check_name`] says whether it can have it, and
+//! [`Names::rename`] writes it into each file.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -35,8 +40,18 @@ const KEEP: &[&str] = &["docs/guides/new-project.md"];
 /// The most characters that a name may have.
 const LONGEST: usize = 64;
 
-/// Names a workspace package already uses; the binary must not take one.
-const RESERVED: &[&str] = &["framework", "kernel", "platform", "server", "web", "xtask"];
+/// Names that a crate of every project's has, or that its code calls one of
+/// Bento's packages; the binary must not take one.
+const RESERVED: &[&str] = &[
+    "checks",
+    "framework",
+    "kernel",
+    "platform",
+    "server",
+    "testing",
+    "web",
+    "xtask",
+];
 
 /// Names that Cargo refuses for a binary, since its build directory has
 /// folders called that. It would then run no command in the project, not
@@ -44,7 +59,7 @@ const RESERVED: &[&str] = &["framework", "kernel", "platform", "server", "web", 
 const FORBIDDEN: &[&str] = &["build", "deps", "examples", "incremental"];
 
 pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
-    validate(new_name)?;
+    check_name(new_name)?;
     let manifest = read(&root.join("server/Cargo.toml"))?;
     let current =
         binary_name(&manifest).ok_or("could not find the [[bin]] name in server/Cargo.toml")?;
@@ -63,11 +78,14 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
         _ => None,
     };
 
+    let packages = packages(root, &current)?;
+    let names = Names::new(&current, new_name, &packages);
+
     // Files move before any text changes, so that a rename that a move
     // stopped can run again: `server/Cargo.toml` holds the old name still.
     // Where the new name holds the old one, what had moved must go back
     // first, or its path would be renamed twice.
-    let moved = moves(root, &current, new_name)?;
+    let moved = moves(root, &names)?;
     for (from, to) in &moved {
         root.join(to)
             .parent()
@@ -88,7 +106,7 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let renamed = rename_text(&text, &current, new_name, urls);
+        let renamed = names.rename(&text, urls);
         if renamed != text {
             fs::write(&path, renamed)
                 .map_err(|err| format!("could not write {}: {err}", relative.display()))?;
@@ -109,11 +127,11 @@ fn is_kept(relative: &Path) -> bool {
 
 /// The files whose path holds the name, each with the path it gets. Refuses
 /// one that would replace another file.
-fn moves(root: &Path, current: &str, new: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+fn moves(root: &Path, names: &Names) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let exists = |path: &Path| fs::symlink_metadata(root.join(path)).is_ok();
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     for from in files_to_rename(root)? {
-        let to = PathBuf::from(rename_text(&from.to_string_lossy(), current, new, None));
+        let to = PathBuf::from(names.rename(&from.to_string_lossy(), None));
         // A file deleted but not yet committed has nothing to move.
         if to == from || !exists(&from) {
             continue;
@@ -130,7 +148,9 @@ fn moves(root: &Path, current: &str, new: &str) -> Result<Vec<(PathBuf, PathBuf)
     Ok(moves)
 }
 
-fn validate(name: &str) -> Result<(), String> {
+/// Whether a project may be called `name`, which names its binary, its
+/// database, its image and more: an error says what is wrong with it.
+pub fn check_name(name: &str) -> Result<(), String> {
     let well_formed = name.len() <= LONGEST
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.split('-').all(|part| {
@@ -146,7 +166,7 @@ fn validate(name: &str) -> Result<(), String> {
     }
     if RESERVED.contains(&name) {
         return Err(format!(
-            "{name:?} is already the name of a workspace crate; pick another"
+            "{name:?} is already the name of a crate that every project has; pick another"
         ));
     }
     if FORBIDDEN.contains(&name) {
@@ -157,40 +177,140 @@ fn validate(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Rewrites `urls.0` to `urls.1`, then every `<current>-rs` and `<current>`
-/// to `new`, in a single pass so a new name containing the old one is safe.
-fn rename_text(text: &str, current: &str, new: &str, urls: Option<(&str, &str)>) -> String {
-    // A placeholder that cannot occur in a text file, so the new URL is
-    // never itself renamed.
-    const URL: &str = "\u{0}repository-url\u{0}";
-    let text = match urls {
-        Some((old, _)) => text.replace(old, URL),
-        None => text.to_owned(),
-    };
+/// The name that a project goes by now, and the one that comes in its place.
+///
+/// While the first is Bento's, some of what holds it is Bento's own, the same
+/// in every project, and keeps it (ADR 0117, ADR 0200):
+///
+/// - each of its packages, such as the kernel's;
+/// - the start of each resource's name, `urn:<current>:`, which its built-in
+///   policies hold;
+/// - the command that makes and updates a project, `cargo <current>`, and its
+///   package, `cargo-<current>`;
+/// - its table in the root `Cargo.toml`, `[workspace.metadata.<current>]`,
+///   which that command and the checks read.
+pub struct Names<'a> {
+    current: &'a str,
+    new: &'a str,
+    packages: &'a BTreeSet<String>,
+}
 
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(index) = rest.find(current) {
-        out.push_str(&rest[..index]);
-        out.push_str(new);
-        let after = &rest[index + current.len()..];
-        rest = after.strip_prefix("-rs").unwrap_or(after);
+impl<'a> Names<'a> {
+    /// `new` takes the place of `current`, but in the names of `packages`,
+    /// Bento's, which [`packages()`] reads from a copy of its repository.
+    pub fn new(current: &'a str, new: &'a str, packages: &'a BTreeSet<String>) -> Self {
+        Self {
+            current,
+            new,
+            packages,
+        }
     }
-    out.push_str(rest);
 
-    match urls {
-        Some((_, new_url)) => out.replace(URL, new_url),
-        None => out,
+    /// `text`, a file's or its path, with the new name: rewrites `urls.0` to
+    /// `urls.1`, then every `<current>-rs` and `<current>` that is not
+    /// Bento's own to the new name, in a single pass, so that a new name
+    /// which holds the old one is safe. A URL given twice stays as it is.
+    pub fn rename(&self, text: &str, urls: Option<(&str, &str)>) -> String {
+        // A placeholder that cannot occur in a text file, so the new URL is
+        // never itself renamed.
+        const URL: &str = "\u{0}repository-url\u{0}";
+        let text = match urls {
+            Some((old, _)) => text.replace(old, URL),
+            None => text.to_owned(),
+        };
+
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(index) = rest.find(self.current) {
+            let (before, found) = rest.split_at(index);
+            out.push_str(before);
+            let kept = self.kept(before, found);
+            if kept > 0 {
+                out.push_str(&found[..kept]);
+                rest = &found[kept..];
+                continue;
+            }
+            out.push_str(self.new);
+            let after = &found[self.current.len()..];
+            rest = after.strip_prefix("-rs").unwrap_or(after);
+        }
+        out.push_str(rest);
+
+        match urls {
+            Some((_, new_url)) => out.replace(URL, new_url),
+            None => out,
+        }
+    }
+
+    /// How many bytes of `found`, which starts with the old name and follows
+    /// `before`, are the name of something of Bento's own.
+    fn kept(&self, before: &str, found: &str) -> usize {
+        let after = &found[self.current.len()..];
+        let whole = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_".contains(c));
+        let command_or_table = ["cargo ", "cargo-", "workspace.metadata."]
+            .iter()
+            .any(|start| before.ends_with(start));
+        if before.ends_with("urn:") && after.starts_with(':') || whole && command_or_table {
+            self.current.len()
+        } else {
+            self.package_at(found).map_or(0, str::len)
+        }
+    }
+
+    /// The package's name that `text` starts with, or the part of one that a
+    /// dash ends, as in `cargo test -p 'bento-users-*'`. Not a longer word
+    /// that starts with a package's name.
+    fn package_at<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let word = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map_or(text, |end| &text[..end]);
+        let names_one = if word.ends_with('-') {
+            self.packages
+                .iter()
+                .any(|package| package.starts_with(word))
+        } else {
+            self.packages.contains(word)
+        };
+        names_one.then_some(word)
     }
 }
 
+/// The names of the packages that start with `<current>-`: Bento's own, in a
+/// copy that still has its name. A project's have no such start. It reads the
+/// manifests that git tracks under `root`.
+pub fn packages(root: &Path, current: &str) -> Result<BTreeSet<String>, String> {
+    let start = format!("{current}-");
+    let mut packages = BTreeSet::new();
+    for path in files_to_rename(root)? {
+        if path.file_name().is_none_or(|name| name != "Cargo.toml") {
+            continue;
+        }
+        // One deleted but not yet committed names no package.
+        let Ok(manifest) = fs::read_to_string(root.join(&path)) else {
+            continue;
+        };
+        packages.extend(name_in(&manifest, "[package]").filter(|name| name.starts_with(&start)));
+    }
+    Ok(packages)
+}
+
+/// What the project at `root` is called: the name of its binary.
+pub(crate) fn name(root: &Path) -> Option<String> {
+    binary_name(&read(&root.join("server/Cargo.toml")).ok()?)
+}
+
 /// The `name` of the `[[bin]]` target in a Cargo manifest.
-pub(crate) fn binary_name(manifest: &str) -> Option<String> {
-    let mut in_bin = false;
+fn binary_name(manifest: &str) -> Option<String> {
+    name_in(manifest, "[[bin]]")
+}
+
+/// The `name` in the first `table` of a Cargo manifest that has one.
+fn name_in(manifest: &str, table: &str) -> Option<String> {
+    let mut inside = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
-            in_bin = line == "[[bin]]";
-        } else if in_bin && let Some(value) = toml_value(line, "name") {
+            inside = line == table;
+        } else if inside && let Some(value) = toml_value(line, "name") {
             return Some(value);
         }
     }
@@ -312,8 +432,8 @@ mod tests {
         binary_name(&manifest).as_deref() == Some(ORIGINAL)
     }
 
-    /// A project would keep Bento's name where SQL holds it: in the
-    /// `urn:…` of a policy, say, which would match none of its resources.
+    /// A project would keep Bento's name where SQL holds it: in the name of
+    /// a database role, say, which it does not have.
     #[test]
     fn the_originals_migrations_hold_its_name_in_comments_alone() {
         let root = crate::workspace_root();
@@ -344,12 +464,14 @@ mod tests {
             return; // A project's hold its own name, and `agents` counts them.
         }
         let longest = "x".repeat(LONGEST);
-        validate(&longest).expect("a name that a project may have");
+        check_name(&longest).expect("a name that a project may have");
         let (mut files, unreadable) = agents::read(&root);
         assert_eq!(unreadable, Vec::<String>::new());
         assert!(files.iter().any(|file| file.path == agents::AGENTS));
+        let packages = packages(&root, ORIGINAL).expect("the manifests");
+        let names = Names::new(ORIGINAL, &longest, &packages);
         for file in &mut files {
-            file.text = rename_text(&file.text, ORIGINAL, &longest, None);
+            file.text = names.rename(&file.text, None);
         }
 
         let problems = agents::problems(&files);
@@ -450,16 +572,123 @@ mod tests {
         assert_eq!(text(&project, "docs/shop.md"), "One\n");
     }
 
+    /// `text`, once a project called `alpha`, with two packages of its own
+    /// name, is called `new`.
+    fn renamed(text: &str, new: &str, urls: Option<(&str, &str)>) -> String {
+        let packages = ["alpha-kernel", "alpha-users-domain"]
+            .map(str::to_owned)
+            .into();
+        Names::new("alpha", new, &packages).rename(text, urls)
+    }
+
     #[test]
     fn renames_both_forms_in_one_pass() {
         assert_eq!(
-            rename_text("alpha-rs uses alpha; ALPHA stays", "alpha", "beta", None),
+            renamed("alpha-rs uses alpha; ALPHA stays", "beta", None),
             "beta uses beta; ALPHA stays"
         );
         // A new name that contains the old one is not renamed twice.
         assert_eq!(
-            rename_text("alpha alpha-rs", "alpha", "alpha-two", None),
+            renamed("alpha alpha-rs", "alpha-two", None),
             "alpha-two alpha-two"
+        );
+    }
+
+    #[test]
+    fn a_resources_name_starts_as_it_did() {
+        assert_eq!(
+            renamed("urn:alpha::orders:order/* of alpha", "beta", None),
+            "urn:alpha::orders:order/* of beta"
+        );
+        // Another scheme's name, or one that only starts the same way.
+        assert_eq!(
+            renamed("urn:alpha-rs: postgres:alpha: alpha:", "beta", None),
+            "urn:beta: postgres:beta: beta:"
+        );
+    }
+
+    /// A project has them whatever it is called, and its updates come by them.
+    #[test]
+    fn the_command_and_its_table_keep_their_names() {
+        assert_eq!(
+            renamed(
+                "`cargo alpha new alpha`, cargo-alpha/README.md, \"cargo-alpha\"",
+                "beta",
+                None
+            ),
+            "`cargo alpha new beta`, cargo-alpha/README.md, \"cargo-alpha\""
+        );
+        assert_eq!(
+            renamed(
+                "[workspace.metadata.alpha]\n[workspace.metadata.alpha.crates]\n",
+                "beta",
+                None
+            ),
+            "[workspace.metadata.alpha]\n[workspace.metadata.alpha.crates]\n"
+        );
+        assert_eq!(
+            renamed(
+                "cargo alphas, cargo-alpha-rs, metadata.alpha, cargo run -- alpha",
+                "beta",
+                None
+            ),
+            "cargo betas, cargo-beta, metadata.beta, cargo run -- beta"
+        );
+    }
+
+    #[test]
+    fn a_url_given_twice_stays() {
+        let url = "https://github.com/someone/alpha-rs";
+        assert_eq!(
+            renamed(
+                &format!("alpha is made with {url}"),
+                "shop",
+                Some((url, url))
+            ),
+            format!("shop is made with {url}")
+        );
+    }
+
+    #[test]
+    fn a_package_keeps_its_name_and_a_word_that_starts_with_one_does_not() {
+        assert_eq!(
+            renamed(
+                "`cargo test -p alpha-kernel`, \"alpha-kernel\"; alpha-kernels, alpha-kernel-2",
+                "beta",
+                None
+            ),
+            "`cargo test -p alpha-kernel`, \"alpha-kernel\"; beta-kernels, beta-kernel-2"
+        );
+        assert_eq!(
+            renamed(
+                "-p 'alpha-users-*', `alpha-<module>`; alpha-users, alpha-files-*, alpha",
+                "beta",
+                None
+            ),
+            "-p 'alpha-users-*', `alpha-<module>`; beta-users, beta-files-*, beta"
+        );
+    }
+
+    /// The lock file holds its packages in order, and `--locked` refuses one
+    /// that does not.
+    #[test]
+    fn the_packages_that_are_kept_are_those_of_the_manifests() {
+        let kernel = "[package]\nname = \"alpha-kernel\"\n\n[lib]\nname = \"kernel\"\n";
+        let lock = "[[package]]\nname = \"alpha-kernel\"\n\n[[package]]\nname = \"zeta\"\n";
+        let project = project(&[
+            ("kernel/Cargo.toml", kernel),
+            ("Cargo.lock", lock),
+            ("compose.yml", "bucket: alpha-files\n"),
+        ]);
+
+        run(&project.0, "shop").expect("a rename");
+
+        assert_eq!(text(&project, "kernel/Cargo.toml"), kernel);
+        assert_eq!(text(&project, "Cargo.lock"), lock);
+        assert_eq!(text(&project, "compose.yml"), "bucket: shop-files\n");
+        assert_eq!(
+            text(&project, "server/Cargo.toml"),
+            "[[bin]]\nname = \"shop\"\n"
         );
     }
 
@@ -470,9 +699,8 @@ mod tests {
             "https://github.com/me/shop",
         ));
         assert_eq!(
-            rename_text(
+            renamed(
                 "see https://github.com/someone/alpha-rs/issues, alpha",
-                "alpha",
                 "shop",
                 urls
             ),
@@ -525,7 +753,7 @@ mod tests {
     #[test]
     fn validates_names() {
         for good in ["shop", "acme-api", "app2"] {
-            assert!(validate(good).is_ok(), "{good}");
+            assert!(check_name(good).is_ok(), "{good}");
         }
         for bad in [
             "",
@@ -536,20 +764,21 @@ mod tests {
             "shop_api",
             "server",
             "framework",
+            "checks",
         ] {
-            assert!(validate(bad).is_err(), "{bad}");
+            assert!(check_name(bad).is_err(), "{bad}");
         }
-        assert!(validate(&"x".repeat(64)).is_ok());
-        assert!(validate(&"x".repeat(65)).is_err());
+        assert!(check_name(&"x".repeat(64)).is_ok());
+        assert!(check_name(&"x".repeat(65)).is_err());
     }
 
     #[test]
     fn refuses_what_cargo_forbids_a_binary_to_be_called() {
         for name in ["build", "deps", "examples", "incremental"] {
-            let refusal = validate(name).unwrap_err();
+            let refusal = check_name(name).unwrap_err();
             assert!(refusal.contains("Cargo refuses"), "{name}: {refusal}");
         }
         // Only the whole name is a folder's.
-        assert!(validate("build-api").is_ok());
+        assert!(check_name("build-api").is_ok());
     }
 }

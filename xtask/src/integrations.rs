@@ -8,7 +8,7 @@
 //! test's path: `credentials::postgres::stores_a_credential` in a port's
 //! contract, `rabbitmq::…` in a file of its own. A pull request runs the
 //! tests of the integrations its change calls for, and starts their services
-//! alone: `cargo test -p jobs-infrastructure -- --ignored rabbitmq::`. A push
+//! alone: `cargo test -p bento-jobs-infrastructure -- --ignored rabbitmq::`. A push
 //! to `main` runs every one.
 //!
 //! A change calls for an integration's tests when it changes one of the
@@ -224,10 +224,11 @@ impl Selection {
     /// The commands that run these tests on a developer's machine, as a pull
     /// request does: start the services, and wait until their health checks
     /// pass, then make each run, with the database of `docker-compose.yml`
-    /// when its tests need Postgres. As a pull request does, they stop if
-    /// the services do not start, make every run, and fail if any run fails.
-    /// None when no integration test is called for.
-    pub fn commands(&self) -> Option<String> {
+    /// when its tests need Postgres, which is called `project`, as its user
+    /// is. As a pull request does, they stop if the services do not start,
+    /// make every run, and fail if any run fails. None when no integration
+    /// test is called for.
+    pub fn commands(&self, project: &str) -> Option<String> {
         if self.names.is_empty() {
             return None;
         }
@@ -254,9 +255,9 @@ impl Selection {
         };
         for (cargo_args, filters, postgres) in runs {
             let database = if postgres {
-                "DATABASE_URL=postgres://bento:bento@localhost:5432/bento "
+                format!("DATABASE_URL=postgres://{project}:{project}@localhost:5432/{project} ")
             } else {
-                ""
+                String::new()
             };
             let mut test = vec!["cargo test".to_owned()];
             test.extend(cargo_args);
@@ -3361,7 +3362,7 @@ mod tests {
     fn commands_start_the_services_then_run_the_tests() {
         assert_eq!(
             changing(&["modules/jobs/infrastructure/src/rabbitmq.rs"])
-                .commands()
+                .commands("bento")
                 .as_deref(),
             Some(
                 "docker compose up -d --wait rabbitmq &&\n  \
@@ -3369,7 +3370,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Selection::everywhere().commands().as_deref(),
+            Selection::everywhere().commands("bento").as_deref(),
             Some(
                 "docker compose up -d --wait elasticmq postgres rabbitmq s3mock valkey &&\n  \
                  DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
@@ -3382,7 +3383,7 @@ mod tests {
                 "modules/jobs/infrastructure/src/rabbitmq.rs",
                 "modules/users/infrastructure/migrations/20261201000000_a.sql",
             ])
-            .commands()
+            .commands("bento")
             .as_deref(),
             Some(
                 "docker compose up -d --wait postgres rabbitmq && (\n  \
@@ -3395,7 +3396,7 @@ mod tests {
             "a run of its own for each package that calls for other integrations, each made \
              whatever the one before it gave"
         );
-        assert_eq!(Selection::default().commands(), None);
+        assert_eq!(Selection::default().commands("bento"), None);
     }
 
     /// The commands, as `sh` runs them, with stand-ins for docker and cargo:
@@ -3409,7 +3410,7 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let commands = selection.commands().expect("tests to run");
+            let commands = selection.commands("bento").expect("tests to run");
             let script = format!(
                 r#"
 docker() {{ [ "$*" = "compose up -d --wait {services}" ] || return 8; return {docker}; }}
