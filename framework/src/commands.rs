@@ -887,13 +887,13 @@ async fn serve(
         read_your_writes,
     };
     let addr = config.http.addr();
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding {addr}"))?;
+    let limits = ConnectionLimits::from(&config.http);
+    // With room for a burst of new connections (ADR 0163).
+    let listener =
+        crate::listen(addr, limits.max_connections).with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, "listening");
 
     let delay = config.http.shutdown_delay;
-    let limits = ConnectionLimits::from(&config.http);
     // Unlike `axum::serve`, this gives hyper a timer and a header-read
     // timeout, so a connection that sends its headers slowly or not at all is
     // dropped, and caps how many connections are served at once

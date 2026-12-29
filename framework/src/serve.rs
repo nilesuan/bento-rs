@@ -67,7 +67,7 @@ use hyper_util::{
 use platform::config::HttpConfig;
 use socket2::SockRef;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{Semaphore, oneshot},
     time::sleep,
 };
@@ -99,6 +99,17 @@ const MOST_UNREAD: usize = 256 * 1024;
 /// otherwise. A request whose headers have not ended by then gets a 431.
 const MOST_GATHERED: usize = 64 * 1024;
 
+/// The fewest connections that [`listen`] has wait for the server to accept
+/// them: as many as `TcpListener::bind` leaves room for.
+const FEWEST_WAITING: u32 = 128;
+
+/// The most connections that [`listen`] has wait for the server to accept
+/// them. Each may have sent [`MOST_UNREAD`] already, which nothing counts:
+/// 128 MiB for all of them ([ADR 0163]).
+///
+/// [ADR 0163]: ../../docs/adr/0163-let-a-burst-of-connections-wait-to-be-accepted.md
+const MOST_WAITING: u32 = 512;
+
 /// How [`serve`] bounds the connections it accepts.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionLimits {
@@ -123,10 +134,12 @@ pub struct ConnectionLimits {
     /// many run, no more are accepted until one ends. On Linux, one ends once
     /// its client has taken its answers, of which the kernel holds 0.25 MiB at
     /// most until then ([ADR 0152]), as it does of what the server has not read
-    /// ([ADR 0153]). So this also limits what it holds in all.
+    /// ([ADR 0153]). So this also limits what it holds in all. [`listen`] has
+    /// as many wait to be accepted, 128 at least and 512 at most ([ADR 0163]).
     ///
     /// [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
     /// [ADR 0153]: ../../docs/adr/0153-hold-little-of-what-the-server-has-not-read.md
+    /// [ADR 0163]: ../../docs/adr/0163-let-a-burst-of-connections-wait-to-be-accepted.md
     pub max_connections: NonZeroUsize,
     /// The longest that a request takes (`APP_REQUEST_TIMEOUT_SECS`), which
     /// is how long a stop gives clients to take their answers, and 10 seconds
@@ -146,6 +159,49 @@ impl From<&HttpConfig> for ConnectionLimits {
             stop_timeout: config.request_timeout,
         }
     }
+}
+
+/// Listens on `addr` for [`serve`], as `TcpListener::bind` does, with room for
+/// as many connections that the server has not accepted yet as it serves at
+/// once, `max_connections`, 128 at least and 512 at most. Past that room, Linux
+/// drops each new connection without a word, and its client tries again a
+/// second later, so a burst of them would wait a second for answers that take
+/// a millisecond. `TcpListener::bind` leaves room for 128, whatever the cap,
+/// and a proxy that opens its connections again after a restart fills that.
+/// Linux takes the lower of this and `net.core.somaxconn`, 4,096 by default
+/// since Linux 5.4 ([ADR 0163]).
+///
+/// # Errors
+///
+/// When the socket cannot be made or bound, as where another process listens
+/// on `addr`.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, as `TcpListener::bind` does.
+///
+/// [ADR 0163]: ../../docs/adr/0163-let-a-burst-of-connections-wait-to-be-accepted.md
+pub fn listen(addr: SocketAddr, max_connections: NonZeroUsize) -> std::io::Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    // As `TcpListener::bind` does, so that a server starts again at once on the
+    // port that it has just left, where the connections that it closed linger
+    // for a minute. On Windows it would let another process take the port, so
+    // it is left off there, as tokio leaves it.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(waiting(max_connections))
+}
+
+/// How many connections [`listen`] has wait to be accepted, for a server that
+/// serves `max_connections` at once.
+fn waiting(max_connections: NonZeroUsize) -> u32 {
+    u32::try_from(max_connections.get())
+        .unwrap_or(u32::MAX)
+        .clamp(FEWEST_WAITING, MOST_WAITING)
 }
 
 /// Serves HTTP on `listener` until `shutdown` resolves. From then on it
@@ -462,7 +518,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        net::SocketAddr,
+        net::{Ipv6Addr, SocketAddr},
         num::NonZeroUsize,
         sync::{Arc, Mutex},
         time::Duration,
@@ -482,7 +538,7 @@ mod tests {
         time::{Instant, timeout},
     };
 
-    use super::{ConnectionLimits, MOST_GATHERED, serve};
+    use super::{ConnectionLimits, MOST_GATHERED, listen, serve, waiting};
 
     /// Limits that no test here reaches, but for those that it changes.
     const LIMITS: ConnectionLimits = ConnectionLimits {
@@ -1420,5 +1476,86 @@ mod tests {
         let err = read.expect("the connection is gone").expect_err("a reset");
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         assert!(answer.len() < 100_000, "the whole answer came");
+    }
+
+    /// As many as are served at once, 128 at least, as `TcpListener::bind`
+    /// leaves room for, and 512 at most.
+    #[test]
+    fn as_many_wait_to_be_accepted_as_are_served_at_once_within_bounds() {
+        let waiting = |served| waiting(NonZeroUsize::new(served).expect("positive"));
+        assert_eq!(waiting(1), 128);
+        assert_eq!(waiting(64), 128);
+        assert_eq!(waiting(128), 128);
+        assert_eq!(waiting(300), 300);
+        assert_eq!(waiting(512), 512);
+        assert_eq!(waiting(1024), 512);
+        assert_eq!(waiting(usize::MAX), 512);
+    }
+
+    /// Where it has no room left, Linux drops a new connection without a word,
+    /// and its client tries again a second later. `TcpListener::bind` leaves
+    /// room for 128.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_burst_of_connections_waits_for_the_server_to_accept_it() {
+        // Linux takes the lower of the two: 4,096 by default since 5.4.
+        let most = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|most| most.trim().parse().ok())
+            .unwrap_or(usize::MAX);
+        let served = NonZeroUsize::new(1024).expect("positive");
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0)), served).expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        // None of them is accepted.
+        let mut waiting = Vec::new();
+        for made in 0..200.min(most) {
+            let connected = timeout(Duration::from_millis(500), TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| panic!("connection {made} had to try again"));
+            waiting.push(connected.expect("connects"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_is_not_listened_on() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let addr = taken.local_addr().expect("the bound address");
+        let error = listen(addr, ONE).expect_err("the port is taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    /// The server's side of a connection that it closed lingers on the port
+    /// for a minute.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_listens_again_at_once_on_the_port_that_it_has_just_left() {
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0)), ONE).expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let (served, _) = listener.accept().await.expect("accepts it");
+        // The server closes first, as it does as it stops.
+        drop(served);
+        let mut rest = Vec::new();
+        client
+            .read_to_end(&mut rest)
+            .await
+            .expect("the server closes it");
+        drop(client);
+        drop(listener);
+        listen(addr, ONE).expect("listens there again at once");
+    }
+
+    /// Where this machine has IPv6.
+    #[tokio::test]
+    async fn an_ipv6_address_is_listened_on_too() {
+        let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        if std::net::TcpListener::bind(loopback).is_err() {
+            return;
+        }
+        let listener = listen(loopback, ONE).expect("listens");
+        let addr = listener.local_addr().expect("the bound address");
+        let _client = TcpStream::connect(addr).await.expect("connects");
+        let (_, from) = listener.accept().await.expect("accepts it");
+        assert!(from.is_ipv6());
     }
 }

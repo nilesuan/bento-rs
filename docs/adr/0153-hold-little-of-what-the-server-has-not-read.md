@@ -4,6 +4,7 @@
 - Date: 2026-12-26
 - Amends [0098](0098-time-out-and-cap-connections-when-serving.md), [0149](0149-hear-out-a-client-that-is-answered-early.md) and [0152](0152-count-a-connection-until-its-client-has-its-answers.md)
 - Amended by [0154](0154-limit-what-large-answers-take.md): an answer of more than 64 KiB, which this left without a limit, has one
+- Amended by [0163](0163-let-a-burst-of-connections-wait-to-be-accepted.md): as many connections as are served at once, 128 at least and 512 at most, wait to be accepted, where 128 did, so they hold 128 MiB at most, not 32
 
 ## Context
 

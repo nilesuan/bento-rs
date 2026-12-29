@@ -81,7 +81,7 @@ pub use rate_limits::{
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
 pub use seed::seed;
-pub use serve::{ConnectionLimits, serve};
+pub use serve::{ConnectionLimits, listen, serve};
 pub use set_rollout::SetRollout;
 
 /// What a project may use of the users module: its contract, which
