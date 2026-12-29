@@ -21,7 +21,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::affected::{changed_files, git};
+use crate::{
+    affected::{changed_files, git},
+    architecture::{file_name, modules_in},
+};
 
 pub use constraints::{Unvalidated, unvalidated};
 
@@ -58,19 +61,29 @@ pub struct Changes {
     pub removed: BTreeSet<String>,
 }
 
-/// The modules: the directories under `modules/`.
+/// The modules: the directories under `modules/`, of which there is none in
+/// a project that has yet to write its first.
 pub fn modules(root: &Path) -> Result<Vec<String>, String> {
-    let dir = root.join("modules");
-    let entries = fs::read_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     let mut modules = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
-        if entry.path().is_dir() {
-            modules.push(entry.file_name().to_string_lossy().into_owned());
+    for entry in modules_in(root)? {
+        if entry.is_dir() {
+            modules.push(file_name(&entry));
         }
     }
-    modules.sort();
     Ok(modules)
+}
+
+/// That there is no module `module`, which are there, `known`, and what makes
+/// one: what the generators say of a name that no module has.
+pub(crate) fn no_module(module: &str, known: &[String]) -> String {
+    let known = match known {
+        [] => "There is none yet".to_owned(),
+        known => format!("The modules are {}", known.join(", ")),
+    };
+    format!(
+        "there is no module `{module}`. {known}. To add one, run `cargo xtask new-module`, or \
+         follow docs/guides/add-a-module.md."
+    )
 }
 
 /// Every migration of every module.
@@ -181,10 +194,10 @@ pub struct Exception {
     pub reason: &'static str,
 }
 
-/// The findings that [`lint_merged`] leaves out. A project lists its own
-/// here when it takes a rule that its merged migrations break. Listing a new
-/// migration changes nothing: [`lint`] checks it, so it is fixed, or says
-/// why it is safe.
+/// The findings that [`lint_merged`] leaves out: what a rule finds in one of
+/// Bento's own migrations that was merged before the rule was made. Listing
+/// a new migration changes nothing: [`lint`] checks it, so it is fixed, or
+/// says why it is safe.
 pub const EXCEPTIONS: &[Exception] = &[Exception {
     path: "modules/access/infrastructure/migrations/\
            20261205234439_record_which_revision_wrote_a_built_in.sql",

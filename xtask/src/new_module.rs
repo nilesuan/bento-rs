@@ -5,7 +5,9 @@
 //! The module is the one in `xtask/templates/module/`, under its own names,
 //! with the file of `server/src` that plugs it in. [`ADDITIONS`] and
 //! [`COUNTS`] are what it adds to the files that name every module: "Wire it
-//! into the server" of docs/guides/add-a-module.md, as data.
+//! into the server" of docs/guides/add-a-module.md, as data. It does the same
+//! in Bento's own repository and in a project that takes Bento as packages,
+//! whose first module it may be.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -14,9 +16,12 @@ use serde_json::Value;
 use time::UtcDateTime;
 
 use crate::{
-    generate::{At, Name, Names, Plan, Written, templates, with_s},
+    architecture::MODULES,
+    documents::released,
+    generate::{At, Name, Names, Plan, Written, with_s},
     migrations,
     new_migration::version,
+    templates,
 };
 
 /// What [`write()`] wrote, and what it called the thing that the module keeps.
@@ -40,7 +45,7 @@ const REFUSALS: &str = "server/tests/api/refusals.rs";
 const ADDITIONS: &[(&str, At, &str)] = &[
     (
         "Cargo.toml",
-        At::BelowLine("    \"modules/"),
+        At::Manifest("members = [", "\"modules/"),
         r#"    "modules/warehouse/domain",
     "modules/warehouse/application",
     "modules/warehouse/infrastructure",
@@ -49,7 +54,7 @@ const ADDITIONS: &[(&str, At, &str)] = &[
     (
         "Cargo.toml",
         // Bento's own modules have a `package` before it.
-        At::BelowLine("path = \"modules/"),
+        At::Manifest("[workspace.dependencies]", "path = \"modules/"),
         r#"warehouse-domain = { path = "modules/warehouse/domain" }
 warehouse-application = { path = "modules/warehouse/application" }
 warehouse-infrastructure = { path = "modules/warehouse/infrastructure" }
@@ -57,7 +62,7 @@ warehouse-api = { path = "modules/warehouse/api" }"#,
     ),
     (
         "server/Cargo.toml",
-        At::BelowLine("framework.workspace = true"),
+        At::Manifest("[dependencies]", "framework.workspace = true"),
         "warehouse-api.workspace = true
 warehouse-application.workspace = true
 warehouse-domain.workspace = true
@@ -123,7 +128,8 @@ warehouse-infrastructure.workspace = true",
 ];
 
 /// Each number that counts every module, or what the modules have, by the
-/// text before it, and how many more a new one makes.
+/// text before it, and how many more a new one makes. A project whose tests
+/// count nothing has none of them.
 const COUNTS: &[(&str, &str, u32)] = &[
     // One path, which lists and creates.
     ("server/tests/api/openapi.rs", "const PATHS: usize =", 1),
@@ -193,7 +199,7 @@ pub fn write(
             &format!("server/tests/api/{tests}.rs"),
         );
 
-    let files = templates(root, "module")?;
+    let files = templates::under("module");
     if let Some((path, twice)) = two_meanings(&files, &Names::of_module(&name))? {
         let path = names.fill(&path);
         let why = format!("`{twice}` would mean two things in {path}");
@@ -202,22 +208,106 @@ pub fn write(
     if let Some(why) = clash(root, &files, &names)? {
         return Err(not_called(&entity, &why));
     }
+    let workspace = read("Cargo.toml");
+    let missing = missing(&workspace, &files);
+    if !missing.is_empty() {
+        return Err(format!(
+            "a module's crates take {} from [workspace.dependencies] of the root Cargo.toml, \
+             which does not have {}. Write them there, each as {} has it, but for Bento's own, \
+             such as `web`, which come from where `framework` does. Then run this again",
+            missing.join(", "),
+            if missing.len() == 1 { "it" } else { "them" },
+            released("Cargo.toml"),
+        ));
+    }
 
     let mut plan = Plan::new(root, names);
     let version = version(now);
     for (path, text) in &files {
-        plan.create(&path.replace(VERSION, &version), text)?;
+        let path = path.replace(VERSION, &version);
+        if path.ends_with("/Cargo.toml") {
+            plan.create(&path, &inheriting(text, &workspace))?;
+        } else {
+            plan.create(&path, text)?;
+        }
     }
     for (path, at, addition) in ADDITIONS {
         plan.add(path, *at, addition)?;
     }
     for (path, text, by) in COUNTS {
-        plan.raise(path, text, *by);
+        if read(path).contains(text) {
+            plan.raise(path, text, *by);
+        }
     }
     Ok(Made {
         entity: entity.to_pascal(),
         written: plan.write()?,
     })
+}
+
+/// The dependencies that the crates of a module, whose templates are `files`,
+/// take from the root's manifest, `workspace`, and that it does not name, each
+/// in backquotes. A project that has no module yet may use none of them, and
+/// Cargo warns of those that nothing uses, so one may have taken them out.
+fn missing(workspace: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let mut table = "";
+    let mut given = BTreeSet::new();
+    for line in workspace.lines() {
+        if line.starts_with('[') {
+            table = line.trim_end();
+            // Or one has a table of its own.
+            given.extend(
+                table
+                    .strip_prefix("[workspace.dependencies.")
+                    .and_then(|name| name.strip_suffix(']')),
+            );
+        } else if table == "[workspace.dependencies]"
+            && let Some((name, _)) = line.split_once(['=', '.'])
+        {
+            given.insert(name.trim());
+        }
+    }
+    let taken: BTreeSet<&str> = files
+        .iter()
+        .filter(|(path, _)| path.ends_with("/Cargo.toml"))
+        .flat_map(|(_, manifest)| {
+            let (_, dependencies) = manifest.split_once("dependencies]\n").unwrap_or_default();
+            dependencies.lines()
+        })
+        .filter(|line| line.contains("workspace = true"))
+        .filter_map(|line| line.split(['.', ' ']).next())
+        .filter(|name| *name != "workspace" && !name.starts_with("warehouse-"))
+        .collect();
+    taken
+        .difference(&given)
+        .map(|name| format!("`{name}`"))
+        .collect()
+}
+
+/// What a crate of Bento's takes from the root's manifest, and one of a
+/// project's need not: who may use it, and where it comes from.
+const INHERITED: &[&str] = &["license", "repository", "publish"];
+
+/// `manifest`, a crate's, without the lines of [`INHERITED`] whose value
+/// `workspace`, the root's manifest, does not give. Cargo refuses one that
+/// asks for a value that is not there.
+fn inheriting(manifest: &str, workspace: &str) -> String {
+    let given: Vec<&str> = workspace
+        .lines()
+        .skip_while(|line| line.trim_end() != "[workspace.package]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, _)| key.trim())
+        .collect();
+    let asks_for_nothing = |line: &str| {
+        line.strip_suffix(".workspace = true")
+            .is_some_and(|key| INHERITED.contains(&key) && !given.contains(&key))
+    };
+    manifest
+        .split_inclusive('\n')
+        .filter(|line| !asks_for_nothing(line.trim_end()))
+        .collect()
 }
 
 fn module_name(root: &Path, text: &str) -> Result<Name, String> {
@@ -245,6 +335,9 @@ fn module_name(root: &Path, text: &str) -> Result<Name, String> {
         "Postgres reserves it, and the module's name is its schema's too".to_owned()
     } else if NOT_MODULES.contains(&text) {
         "something else in the workspace, or in every database, is called that".to_owned()
+    } else if MODULES.contains(&text) {
+        "Bento has a module of that name, whose schema, routes and actions every project has"
+            .to_owned()
     } else if let Some(path) = names_policy(root, &policy)? {
         format!(
             "its policy would be `{policy}`, which {path} names already. A policy has one module, \
@@ -383,7 +476,7 @@ pub(crate) fn is_row_id(refusals: &str, id: &str) -> bool {
 /// `files`, once `names` are in it, such as `request`, which some call a
 /// variable: what it would mean them in, and the name.
 pub(crate) fn two_meanings(
-    files: &[(String, String)],
+    files: &[(&str, &str)],
     names: &Names,
 ) -> Result<Option<(String, String)>, String> {
     for (path, text) in files.iter().filter(|(path, _)| path.ends_with(".rs")) {
@@ -401,11 +494,11 @@ pub(crate) fn two_meanings(
 /// Why the names cannot be used: the first thing found that would have two
 /// meanings, in the module's own code, in that of a use case that
 /// `new-use-case` adds to it, or in the server's API.
-fn clash(root: &Path, files: &[(String, String)], names: &Names) -> Result<Option<String>, String> {
+fn clash(root: &Path, files: &[(&str, &str)], names: &Names) -> Result<Option<String>, String> {
     if let Some((path, name)) = two_meanings(files, names)? {
         return Ok(Some(format!("`{name}` would mean two things in {path}")));
     }
-    if let Some((_, name)) = two_meanings(&templates(root, "use-case")?, names)? {
+    if let Some((_, name)) = two_meanings(&templates::under("use-case"), names)? {
         return Ok(Some(format!(
             "`{name}` would mean two things in what `cargo xtask new-use-case` writes for it"
         )));
@@ -573,8 +666,27 @@ mod tests {
     #[test]
     fn a_new_module_fits_this_workspace() {
         let copy = Fixture::of_workspace();
+        let counts = || -> Vec<u32> {
+            let count = |(path, text, _): &(&str, &str, u32)| {
+                let file = copy.read(path);
+                let (_, after) = file.split_once(text).unwrap_or_else(|| {
+                    panic!("{path} has no `{text}` to raise: say in COUNTS where it is")
+                });
+                let digits = after.trim_start().split(|c: char| !c.is_ascii_digit());
+                let number = digits.take(1).collect::<String>();
+                number.parse().expect("a number")
+            };
+            COUNTS.iter().map(count).collect()
+        };
+        let before = counts();
 
         let made = write(&copy.0, "menagerie", Some("arctic_fox"), noon()).expect("a module");
+
+        let raised = before
+            .iter()
+            .zip(COUNTS)
+            .map(|(count, (_, _, by))| count + by);
+        assert_eq!(counts(), raised.collect::<Vec<_>>());
 
         assert_eq!(made.entity, "ArcticFox");
         assert_eq!(
@@ -612,6 +724,76 @@ mod tests {
         let manifest = copy.read("Cargo.toml");
         let below = "\" }\nmenagerie-domain = { path = \"modules/menagerie/domain\" }\n";
         assert!(manifest.contains(below), "{manifest}");
+    }
+
+    /// Cargo reads no crate of a workspace where one asks for a dependency
+    /// that the root does not have, so nothing is written.
+    #[test]
+    fn a_root_that_lacks_what_a_module_takes_from_it_is_told_so() {
+        let copy = Fixture::of_workspace();
+        let manifest = copy.read("Cargo.toml");
+        let files = templates::under("module");
+        assert_eq!(missing(&manifest, &files), [""; 0]);
+        let every = missing("", &files);
+        for name in ["`kernel`", "`platform`", "`sqlx`", "`uuid`", "`web`"] {
+            assert!(every.contains(&name.to_owned()), "{every:?}");
+        }
+        assert!(
+            !every
+                .iter()
+                .any(|name| name.contains("warehouse") || name == "`workspace`"),
+            "{every:?}"
+        );
+
+        let without: String = manifest
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("web = ") && !line.starts_with("thiserror = "))
+            .collect();
+        copy.write("Cargo.toml", &without);
+        let said = write(&copy.0, "menagerie", Some("arctic_fox"), noon()).unwrap_err();
+        assert!(
+            said.starts_with("a module's crates take `thiserror`, `web` from")
+                && said.contains("/Cargo.toml has it"),
+            "{said}"
+        );
+        assert!(!copy.0.join("modules/menagerie").exists());
+
+        // Each may have a table of its own, or a key.
+        let tables = "\n[workspace.dependencies.web]\npath = \"shared/web\"\n";
+        let keyed = without.replace(
+            "[workspace.dependencies]\n",
+            "[workspace.dependencies]\nthiserror.version = \"2\"\n",
+        );
+        assert_eq!(missing(&(keyed + tables), &files), [""; 0]);
+    }
+
+    /// Bento's own root manifest gives them all, and a project's what it says
+    /// of itself.
+    #[test]
+    fn a_crate_asks_the_root_for_what_it_gives_alone() {
+        let manifest = "[package]\nname = \"menagerie-api\"\nversion.workspace = true\n\
+                        license.workspace = true\nrepository.workspace = true\n\
+                        publish.workspace = true\n\n[dependencies]\nkernel.workspace = true\n";
+        let root = |given: &str| {
+            format!(
+                "[workspace]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.1.0\"\n\
+                 {given}\n[workspace.dependencies]\nlicense = \"1\"\n"
+            )
+        };
+
+        let every = root("license = \"MIT\"\nrepository = \"https://x.y\"\npublish = false\n");
+        assert_eq!(inheriting(manifest, &every), manifest);
+        assert_eq!(
+            inheriting(manifest, &root("publish = false\n")),
+            manifest
+                .replace("license.workspace = true\n", "")
+                .replace("repository.workspace = true\n", "")
+        );
+        assert_eq!(
+            inheriting(manifest, &root("")),
+            "[package]\nname = \"menagerie-api\"\nversion.workspace = true\n\n\
+             [dependencies]\nkernel.workspace = true\n"
+        );
     }
 
     /// The program lists its modules in one place, and the new one is there

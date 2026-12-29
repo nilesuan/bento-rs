@@ -43,6 +43,11 @@ const SKIPPED: &[&str] = &[".git", "target", "node_modules"];
 /// read it, who need not be the one who runs the checks.
 const UPLOADS: &str = "data";
 
+/// The folder of the files that `cargo bento new` writes into a new project.
+/// What they say, and what they link to, is that project's, from its root:
+/// its own checks read it there, and the checks of this repository leave it.
+pub(crate) const NEW_PROJECT: &str = "cargo-bento/template";
+
 /// An instruction file: its path from the root, with `/` between folders,
 /// and its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +80,7 @@ pub(crate) fn read(root: &Path) -> (Vec<File>, Vec<String>) {
 /// Adds the instruction files in `dir`, relative to `root`, and in the
 /// folders below it, to `files`, and what it could not read to
 /// `unreadable`. A folder that has a `.git` of its own is another checkout,
-/// such as a worktree, and is skipped.
+/// such as a worktree, and is skipped, and so is [`NEW_PROJECT`].
 fn collect(root: &Path, dir: &Path, files: &mut Vec<File>, unreadable: &mut Vec<String>) {
     let full = root.join(dir);
     let entries = fs::read_dir(&full).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
@@ -99,7 +104,8 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<File>, unreadable: &mut Vec<
         };
         if kind.is_dir() {
             let another_checkout = entry.path().join(".git").exists();
-            if !skipped(&relative) && !another_checkout {
+            let a_new_projects = relative == Path::new(NEW_PROJECT);
+            if !skipped(&relative) && !a_new_projects && !another_checkout {
                 collect(root, &relative, files, unreadable);
             }
         } else if kind.is_file() && (name == AGENTS || name == CLAUDE) {
@@ -546,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_skips_build_output_uploads_and_other_checkouts() {
+    fn reading_skips_build_output_uploads_other_checkouts_and_a_new_projects_files() {
         let fixture = crate::Fixture::new();
         fixture.write("AGENTS.md", "root");
         fixture.write(".github/AGENTS.md", "workflows");
@@ -556,6 +562,7 @@ mod tests {
         fixture.write("data/files/AGENTS.md", "an upload");
         fixture.write(".claude/worktrees/other/.git", "gitdir: elsewhere");
         fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
+        fixture.write("cargo-bento/template/AGENTS.md", "a new project's");
         fixture.write("modules/notes.md", "not an instruction file");
 
         let (files, unreadable) = read(&fixture.0);
