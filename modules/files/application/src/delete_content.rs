@@ -65,7 +65,7 @@ impl JobHandler for DeleteContent {
             )
         })?;
         if let Some(whereabouts) = &self.whereabouts {
-            match whereabouts.look(&key, None).await? {
+            match whereabouts.look(&key).await? {
                 Store::Right => {}
                 Store::Another => return Err(not_there(&key)),
                 Store::Unknown => tracing::warn!(

@@ -112,19 +112,11 @@ impl FileRepository for InMemoryFileRepository {
             .collect())
     }
 
-    async fn newest_besides(
-        &self,
-        owner: Option<OwnerId>,
-        limit: u32,
-    ) -> Result<Vec<BlobKey>, AppError> {
+    async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let mut others: Vec<&File> = state
-            .files
-            .iter()
-            .filter(|file| Some(file.owner_id()) != owner)
-            .collect();
-        others.sort_by_key(|file| Reverse(file.id().as_uuid()));
-        Ok(others
+        let mut newest: Vec<&File> = state.files.iter().collect();
+        newest.sort_by_key(|file| Reverse(file.id().as_uuid()));
+        Ok(newest
             .into_iter()
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .map(|file| file.blob_key().clone())

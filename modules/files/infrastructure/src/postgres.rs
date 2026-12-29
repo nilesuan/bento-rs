@@ -186,21 +186,14 @@ impl FileRepository for PgFileRepository {
         parse_keys(&named)
     }
 
-    async fn newest_besides(
-        &self,
-        owner: Option<OwnerId>,
-        limit: u32,
-    ) -> Result<Vec<BlobKey>, AppError> {
+    async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
         // By the primary key, whose UUIDs are in the order of their time.
-        let newest: Vec<String> = sqlx::query_scalar(
-            "SELECT blob_key FROM files.files WHERE owner_id IS DISTINCT FROM $1 \
-             ORDER BY id DESC LIMIT $2",
-        )
-        .bind(owner.map(|owner| owner.as_uuid()))
-        .bind(i64::from(limit))
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
+        let newest: Vec<String> =
+            sqlx::query_scalar("SELECT blob_key FROM files.files ORDER BY id DESC LIMIT $1")
+                .bind(i64::from(limit))
+                .fetch_all(self.db.writer())
+                .await
+                .map_err(AppError::internal)?;
         parse_keys(&newest)
     }
 }

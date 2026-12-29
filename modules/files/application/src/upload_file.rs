@@ -631,11 +631,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn newest_besides(
-            &self,
-            _: Option<OwnerId>,
-            _: u32,
-        ) -> Result<Vec<BlobKey>, AppError> {
+        async fn newest_keys(&self, _: u32) -> Result<Vec<BlobKey>, AppError> {
             Ok(Vec::new())
         }
     }

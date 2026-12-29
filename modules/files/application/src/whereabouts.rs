@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use files_domain::{BlobKey, BlobStore, FileRepository, OwnerId};
+use files_domain::{BlobKey, BlobStore, FileRepository};
 use kernel::AppError;
 
 /// How many of the newest files it looks for in the store.
@@ -46,14 +46,16 @@ impl Whereabouts {
     /// has a record: for those of the newest 10, and then among the first
     /// 1,000 that the store lists, which are the oldest. Neither would do
     /// alone: the first may all be contents that no record names any more,
-    /// and a store that was put back from a backup lacks the newest. It
-    /// counts as other files those that are not `owner`'s, where one is
-    /// given: a job that deletes the last ones may have removed their
-    /// contents already.
-    pub async fn look(&self, key: &BlobKey, owner: Option<OwnerId>) -> Result<Store, AppError> {
-        let newest = self.files.newest_besides(None, LOOKS_FOR).await?;
+    /// and a store that was put back from a backup lacks the newest.
+    ///
+    /// The file that `key` is of does not count as another one: a try that
+    /// stopped after it had the content removed leaves the record, which may
+    /// be the last of all.
+    pub async fn look(&self, key: &BlobKey) -> Result<Store, AppError> {
+        let mut others = self.files.newest_keys(LOOKS_FOR).await?;
+        others.retain(|other| other != key);
         let mut unread = None;
-        for known in std::iter::once(key).chain(&newest) {
+        for known in std::iter::once(key).chain(&others) {
             match self.blobs.get(known).await {
                 Ok(Some(_)) => return Ok(Store::Right),
                 Ok(None) => {}
@@ -69,7 +71,6 @@ impl Whereabouts {
         if let Some(err) = unread {
             return Err(err);
         }
-        let others = self.files.newest_besides(owner, 1).await?;
         Ok(if others.is_empty() {
             Store::Unknown
         } else {
@@ -105,10 +106,9 @@ mod tests {
         files: &InMemoryFileRepository,
         blobs: impl BlobStore + 'static,
         file: &File,
-        owner: Option<OwnerId>,
     ) -> Result<Store, AppError> {
         Whereabouts::new(Arc::new(files.clone()), Arc::new(blobs))
-            .look(file.blob_key(), owner)
+            .look(file.blob_key())
             .await
     }
 
@@ -128,9 +128,9 @@ mod tests {
         stored_file(&files, &blobs, Uuid::now_v7()).await;
         let deleted = deleted_file(&blobs).await;
 
-        let its_own = seen_from(&no_files, blobs.clone(), &deleted, None).await;
+        let its_own = seen_from(&no_files, blobs.clone(), &deleted).await;
         blobs.delete(deleted.blob_key()).await.unwrap();
-        let that_of_another = seen_from(&files, blobs, &deleted, None).await;
+        let that_of_another = seen_from(&files, blobs, &deleted).await;
 
         assert_eq!(its_own.unwrap(), Store::Right);
         assert_eq!(that_of_another.unwrap(), Store::Right);
@@ -140,20 +140,20 @@ mod tests {
     async fn the_store_is_another_one_where_it_holds_no_content_of_the_files_that_are_left() {
         let files = InMemoryFileRepository::default();
         let (blobs, elsewhere) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
-        let ada = Uuid::now_v7();
-        let hers = stored_file(&files, &blobs, ada).await;
-        let her = Some(OwnerId::from_uuid(ada));
         // As where another deployment keeps its files.
         deleted_file(&elsewhere).await;
+        let ada = Uuid::now_v7();
+        let hers = stored_file(&files, &blobs, ada).await;
+        let deleted = deleted_file(&blobs).await;
 
-        let counting_hers = seen_from(&files, elsewhere.clone(), &hers, None).await;
-        let but_hers = seen_from(&files, elsewhere.clone(), &hers, her).await;
-        stored_file(&files, &blobs, Uuid::now_v7()).await;
-        let with_his = seen_from(&files, elsewhere, &hers, her).await;
+        let the_last = seen_from(&files, elsewhere.clone(), &hers).await;
+        let with_hers_left = seen_from(&files, elsewhere.clone(), &deleted).await;
+        stored_file(&files, &blobs, ada).await;
+        let one_of_two = seen_from(&files, elsewhere, &hers).await;
 
-        assert_eq!(counting_hers.unwrap(), Store::Another);
-        assert_eq!(but_hers.unwrap(), Store::Unknown, "nothing else to go by");
-        assert_eq!(with_his.unwrap(), Store::Another);
+        assert_eq!(the_last.unwrap(), Store::Unknown, "nothing else to go by");
+        assert_eq!(with_hers_left.unwrap(), Store::Another);
+        assert_eq!(one_of_two.unwrap(), Store::Another);
     }
 
     /// As where the removals of contents failed for long, and left more than
@@ -166,18 +166,15 @@ mod tests {
             deleted_file(&blobs).await;
             deleted_file(&elsewhere).await;
         }
-        let ada = Uuid::now_v7();
-        stored_file(&files, &blobs, ada).await;
-        // One of hers whose content is gone, and its record not yet.
-        let lost = InMemoryBlobStore::default();
-        let hers = stored_file(&files, &lost, ada).await;
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        // Its content is removed, and its record not yet.
+        let cut_short = stored_file(&files, &blobs, Uuid::now_v7()).await;
+        blobs.delete(cut_short.blob_key()).await.unwrap();
 
-        let seen = seen_from(&files, blobs.clone(), &hers, None).await;
-        let but_hers = seen_from(&files, blobs, &hers, Some(OwnerId::from_uuid(ada))).await;
-        let another = seen_from(&files, elsewhere, &hers, None).await;
+        let seen = seen_from(&files, blobs, &cut_short).await;
+        let another = seen_from(&files, elsewhere, &cut_short).await;
 
         assert_eq!(seen.unwrap(), Store::Right);
-        assert_eq!(but_hers.unwrap(), Store::Right, "her other file shows it");
         assert_eq!(another.unwrap(), Store::Another);
     }
 
@@ -192,7 +189,7 @@ mod tests {
         }
         let deleted = deleted_file(&lost).await;
 
-        let seen = seen_from(&files, blobs, &deleted, None).await;
+        let seen = seen_from(&files, blobs, &deleted).await;
 
         assert_eq!(seen.unwrap(), Store::Right);
     }
@@ -233,11 +230,11 @@ mod tests {
         let blobs = InMemoryBlobStore::default();
         let deleted = deleted_file(&blobs).await;
 
-        let listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted, None).await;
+        let listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted).await;
         blobs.delete(deleted.blob_key()).await.unwrap();
-        let not_listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted, None).await;
+        let not_listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted).await;
         stored_file(&files, &blobs, Uuid::now_v7()).await;
-        let that_of_another = seen_from(&files, Unreadable(blobs), &deleted, None).await;
+        let that_of_another = seen_from(&files, Unreadable(blobs), &deleted).await;
 
         assert_eq!(listed.unwrap(), Store::Right);
         assert_eq!(that_of_another.unwrap(), Store::Right);

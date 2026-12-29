@@ -152,7 +152,7 @@ impl EraseOwnerFiles {
         let Some(file) = self.files.some_of_owner(owner, until, 1).await?.pop() else {
             return Ok(());
         };
-        match whereabouts.look(file.blob_key(), Some(owner)).await? {
+        match whereabouts.look(file.blob_key()).await? {
             Store::Right => self.queue_the_rest(owner, until).await,
             Store::Another | Store::Unknown => Err(not_there(file.blob_key())),
         }
@@ -164,7 +164,7 @@ impl EraseOwnerFiles {
         let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
         // The store was found, and the settings may have changed since.
         if let (Some(whereabouts), Some(file)) = (&self.whereabouts, files.first())
-            && whereabouts.look(file.blob_key(), Some(owner)).await? == Store::Another
+            && whereabouts.look(file.blob_key()).await? == Store::Another
         {
             return Err(not_there(file.blob_key()));
         }
@@ -369,12 +369,8 @@ mod tests {
             self.inner.existing_keys(keys).await
         }
 
-        async fn newest_besides(
-            &self,
-            owner: Option<OwnerId>,
-            limit: u32,
-        ) -> Result<Vec<BlobKey>, AppError> {
-            self.inner.newest_besides(owner, limit).await
+        async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
+            self.inner.newest_keys(limit).await
         }
     }
 
@@ -475,10 +471,10 @@ mod tests {
         let (elsewhere, blobs) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
         let jobs = Arc::new(FakeJobs::new());
         let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        // Hers are the only files so far, and show that it is another store.
         for _ in 0..(BATCH + 5) {
             stored_file(&files, &blobs, ada).await;
         }
-        let bobs = stored_file(&files, &blobs, bob).await;
         // Queued for the rest before the module was turned off.
         let earlier = job(ERASE_OWNER_FILES_UNTIL, &rest_of(ada, UNTIL));
         // Queued by what found the store, whose settings are lost since.
@@ -495,6 +491,7 @@ mod tests {
         assert_eq!(left(&files, ada).await, BATCH as usize + 5);
         assert!(jobs.enqueued().is_empty(), "nor is a content removed");
 
+        let bobs = stored_file(&files, &blobs, bob).await;
         let right = while_off(files.clone(), &blobs, &jobs);
         right.erase_user(&erased(ada)).await.unwrap();
         right.handle(&earlier).await.unwrap();
