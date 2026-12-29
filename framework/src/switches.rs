@@ -23,7 +23,8 @@ use crate::{Program, invoked_as::invoked_as};
 pub enum Off {
     /// Nothing: it never ran on its database. It is not built, so it needs
     /// none of its settings, and no schema is made for it. A module without
-    /// migrations keeps nothing there, so it counts as one that never ran.
+    /// migrations counts as one that never ran, since nothing tells, unless
+    /// it says [`built_while_off`](crate::Manifest::built_while_off).
     NeverRan,
     /// What it kept from when it ran, and what looks after that. Its tables
     /// are still migrated, its jobs still run, what it keeps for a while
@@ -91,7 +92,8 @@ impl Program {
             if switches.module(module) {
                 continue;
             }
-            let ran = manifest.migrations.is_some() && has_run(module, resources).await?;
+            let ran = manifest.built_while_off
+                || manifest.migrations.is_some() && has_run(module, resources).await?;
             off = off.and(module, if ran { Off::RanBefore } else { Off::NeverRan });
         }
         Ok(off)
@@ -107,7 +109,15 @@ impl Program {
     ) -> anyhow::Result<()> {
         let mut missing = Vec::new();
         for (module, _) in self.migrations() {
-            if off.is_on(module) && !has_run(module, resources).await? {
+            if !off.is_on(module) {
+                continue;
+            }
+            // Not its tables, which a module's migrations need not leave.
+            let database = resources.module(module)?.database;
+            let migrated = database::has_migrated(database.writer(), module)
+                .await
+                .with_context(|| asking(module))?;
+            if !migrated {
                 missing.push(module);
             }
         }
@@ -137,9 +147,13 @@ impl Program {
 }
 
 async fn has_run(module: &str, resources: &Resources) -> anyhow::Result<bool> {
-    database::has_migrated(resources.module(module)?.database.writer(), module)
+    database::has_tables(resources.module(module)?.database.writer(), module)
         .await
-        .with_context(|| format!("asking the {module} module's database whether it ran there"))
+        .with_context(|| asking(module))
+}
+
+fn asking(module: &str) -> String {
+    format!("asking the {module} module's database whether it ran there")
 }
 
 /// What stands in for the eraser of `module`, which is off and never ran on
@@ -191,7 +205,7 @@ struct NotBuilt {
 impl UserEraser for NotBuilt {
     async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
         let module = self.module;
-        if !database::has_migrated(self.database.writer(), module)
+        if !database::has_tables(self.database.writer(), module)
             .await
             .map_err(AppError::internal)?
         {
@@ -202,5 +216,65 @@ impl UserEraser for NotBuilt {
              process again, with {} as the other processes have it",
             module_variable(module)
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use platform::resources::Opening;
+    use utoipa_axum::router::OpenApiRouter;
+
+    use super::*;
+    use crate::{
+        Host, Manifest, Module, NoFields, Parts,
+        testing::{config, program},
+    };
+
+    /// A module that is only what it declares, and has no migrations.
+    struct Declared(fn() -> Manifest);
+
+    impl Module for Declared {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            (self.0)()
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    /// Nothing answers at the database, so neither asks it.
+    #[tokio::test]
+    async fn a_module_without_migrations_counts_as_one_that_ran_only_if_it_says_so() {
+        let program = program()
+            .module(Declared(|| Manifest::new("maps")))
+            .module(Declared(|| Manifest::new("crm").built_while_off()))
+            .build();
+        let variables = [
+            ("MAPS_ENABLED", "false"),
+            ("CRM_ENABLED", "false"),
+            ("FILES_ENABLED", "true"),
+        ];
+        let lookup = |name: &str| {
+            let set = variables.iter().find(|(variable, _)| *variable == name);
+            set.map(|(_, value)| (*value).to_owned())
+        };
+        // It holds no file of switches.
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let switches = Switches::from_lookup(program.runs(), lookup, dir).unwrap();
+        let config = config(&[]).unwrap();
+        let resources = Resources::new(&config, Opening::OnFirstUse).unwrap();
+
+        let off = program.off(&switches, &resources).await.unwrap();
+
+        let expected = OffModules::default()
+            .and("maps", Off::NeverRan)
+            .and("crm", Off::RanBefore);
+        assert_eq!(off, expected);
     }
 }

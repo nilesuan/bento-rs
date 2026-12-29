@@ -553,6 +553,20 @@ async fn modules(
              deleted user's data is still erased from it"
         );
     }
+    for module in off.that(Off::NeverRan) {
+        match asked_of(program, config, module) {
+            Some(variable) => tracing::info!(
+                module,
+                variable,
+                "this module is off, and has no tables on the database that this variable names: \
+                 nothing of it runs"
+            ),
+            None => tracing::info!(
+                module,
+                "this module is off, and has no migrations to tell that it ran: nothing of it runs"
+            ),
+        }
+    }
     let blobs = match configured.files.as_ref().or(left.as_ref()) {
         Some(files) => Some(blob_store(program, files).await?),
         None => None,
@@ -575,6 +589,17 @@ async fn modules(
         clock,
     );
     modules.await
+}
+
+/// The variable of the database that was asked whether `module` ever ran,
+/// for the log: one whose own database is no longer named looks as if it
+/// never did, and nothing then erases a deleted user's data there. `None`
+/// for a module without migrations, of which no database can tell.
+fn asked_of<'a>(program: &Program, config: &'a Config, module: &str) -> Option<&'a str> {
+    let migrations = program.migrations().into_iter();
+    let asked = migrations.map(|(name, _)| name).any(|name| name == module);
+    let database = &config.modules.get(module)?.database.writer;
+    asked.then_some(&database.endpoint.variable)
 }
 
 /// The settings of the files module where it is off and ran before: it still
@@ -1459,6 +1484,23 @@ mod tests {
         assert!(while_on.to_string().contains("FILES_STORAGE"), "{while_on}");
         assert!(while_off.files.is_none());
         assert!(works.starts_with("connecting to the databases"), "{works}");
+    }
+
+    /// The module's own, for as long as it is named.
+    #[test]
+    fn a_start_names_the_database_that_has_no_tables_of_a_module_that_is_off() {
+        let program = program().module(Keyed).build();
+        let asked = |variables: &[(&str, &str)], module: &str| {
+            let variables = [&[("DATABASE_URL", "postgres://db/app")], variables].concat();
+            let modules = program.module_names();
+            let config = Config::from_lookup("my-api", &modules, set(&variables)).unwrap();
+            asked_of(&program, &config, module).map(str::to_owned)
+        };
+        let own = ("FILES_DATABASE_URL", "postgres://files/app");
+
+        assert_eq!(asked(&[], FILES).as_deref(), Some("DATABASE_URL"));
+        assert_eq!(asked(&[own], FILES).as_deref(), Some("FILES_DATABASE_URL"));
+        assert_eq!(asked(&[], "keyed"), None, "it has no migrations");
     }
 
     /// A module that is not built without its key.

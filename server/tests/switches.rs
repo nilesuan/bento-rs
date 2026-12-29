@@ -159,7 +159,10 @@ mod binary {
         for (text, says) in [
             ("[modules]\nfile = true\n", "[modules] names `file`"),
             ("[modules]\nidentity = true\n", "the identity module"),
-            ("[modules]\nfiles = \"true\"\n", "`files` is \"true\""),
+            (
+                "[modules]\nfiles = \"true\"\n",
+                "[modules] gives `files` another value",
+            ),
             // No file turns a feature on (ADR 0128).
             (
                 "[modules]\n\"identity:ConnectedApps\" = true\n",
@@ -453,8 +456,17 @@ mod binary {
         }
         serving.assert_unknown("POST /api/v1/files?name=notes.txt", Some(&ada));
         assert_eq!(first(&database, SCHEMA), None);
-        let on = on(&serving.stop());
+        let lines = serving.stop();
+        let on = on(&lines);
         assert!(!on.contains("graphql") && !on.contains("files"), "{on}");
+        // Which database it asked, for whoever has lost the module's own.
+        let off = logged(
+            &lines,
+            "this module is off, and has no tables on the database that this variable names: \
+             nothing of it runs",
+        );
+        assert_eq!(off["fields"]["module"], "files");
+        assert_eq!(off["fields"]["variable"], "DATABASE_URL");
     }
 
     /// Everything of the module's that a user keeps.

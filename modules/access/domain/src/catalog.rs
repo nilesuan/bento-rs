@@ -18,6 +18,9 @@ pub struct Catalog {
     modules: Vec<ModuleAccess>,
     /// Those of modules that are gone ([`Catalog::retiring`]).
     retired_policies: Vec<&'static str>,
+    /// Modules whose policies are not installed
+    /// ([`Catalog::without_installing`]).
+    not_installed: Vec<&'static str>,
 }
 
 /// Later than any revision that a module ever has.
@@ -79,6 +82,7 @@ impl Catalog {
         let catalog = Self {
             modules,
             retired_policies: Vec::new(),
+            not_installed: Vec::new(),
         };
         catalog.check_not_shipped(&retired)?;
         Ok(catalog)
@@ -91,6 +95,21 @@ impl Catalog {
         self.check_not_shipped(names)?;
         self.retired_policies = names.to_vec();
         Ok(self)
+    }
+
+    /// The same catalog, for a process that runs without `modules`:
+    /// `InstallBuiltIns` installs none of the policies that ship with them.
+    /// What they declare stays, since another process may run them: their
+    /// names are names that a policy may use, and those of their policies
+    /// that are stored are known.
+    pub fn without_installing(mut self, modules: impl IntoIterator<Item = &'static str>) -> Self {
+        self.not_installed = modules.into_iter().collect();
+        self
+    }
+
+    /// Whether the policies that ship with `module` are installed.
+    pub fn installs(&self, module: &str) -> bool {
+        !self.not_installed.contains(&module)
     }
 
     fn check_not_shipped(&self, retired: &[&'static str]) -> Result<(), String> {
@@ -540,6 +559,35 @@ mod tests {
             let both = both.unwrap_err();
             assert!(both.contains("both shipped and retired"), "{both}");
         }
+    }
+
+    /// Another process may run the module.
+    #[test]
+    fn a_policy_may_name_what_is_of_a_module_whose_policies_are_not_installed() {
+        let users = ModuleAccess {
+            module: "users",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: &[],
+            revision: 1,
+            retired_policies: &[],
+        };
+        let statement = json!({
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "urn:bento::orders:order/*",
+            "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+        });
+        let document = PolicyDocument::from_value(&json!({ "Statement": statement })).unwrap();
+
+        let catalog = Catalog::new([users, ORDERS])
+            .unwrap()
+            .without_installing(["orders"]);
+
+        assert!(!catalog.installs("orders"));
+        assert!(catalog.installs("users"));
+        assert_eq!(catalog.validate(&document), Ok(()));
     }
 
     /// A module's own at its revision, so that one it ships again later

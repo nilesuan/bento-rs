@@ -1197,9 +1197,10 @@ pub async fn migration_status(
     Ok(statuses)
 }
 
-/// Whether `module` has ever migrated this database: whether its history,
-/// `<module>._sqlx_migrations`, is there. It reads Postgres's catalogs, so
-/// it answers a login that may use nothing in the module's schema, too.
+/// Whether [`migrate`] has ever run for `module` on this database: whether
+/// the module's schema holds its history, `_sqlx_migrations`. This reads
+/// Postgres's catalogs, so it answers a login that may use nothing in the
+/// module's schema, too, as [`has_tables`] does.
 pub async fn has_migrated(pool: &PgPool, module: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
@@ -1207,6 +1208,25 @@ pub async fn has_migrated(pool: &PgPool, module: &str) -> Result<bool, sqlx::Err
              JOIN pg_catalog.pg_namespace AS schema ON schema.oid = history.relnamespace
              WHERE schema.nspname = $1 AND history.relname = '_sqlx_migrations'
          )",
+    )
+    .bind(module)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a migration of `module` has left anything in this database that
+/// may hold data: whether the module's schema holds its history, and a table,
+/// a view or a sequence besides. [`migrate`] makes the history before it runs
+/// the first migration, so once that one has failed, it is there alone, and
+/// [`has_migrated`].
+pub async fn has_tables(pool: &PgPool, module: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        // An index is no sign: the history has one.
+        "SELECT count(*) FILTER (WHERE relation.relname = '_sqlx_migrations') > 0
+             AND count(*) FILTER (WHERE relation.relname <> '_sqlx_migrations') > 0
+         FROM pg_catalog.pg_class AS relation
+         JOIN pg_catalog.pg_namespace AS schema ON schema.oid = relation.relnamespace
+         WHERE schema.nspname = $1 AND relation.relkind <> 'i'",
     )
     .bind(module)
     .fetch_one(pool)

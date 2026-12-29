@@ -42,7 +42,7 @@ Option 5. An API or a module has a **switch**, `true` or `false`, which the serv
 - **The file is `app.toml`**, in the directory that the server starts in, or the one that `APP_CONFIG_FILE` names. A program without a file goes by the variables and the defaults. One that `APP_CONFIG_FILE` names has to be there. The Docker image carries the project's, at `/app.toml`, so that `serve`, `work` and `migrate` agree.
 - **A variable wins over the file, and the file over the default**, both ways: `APP_GRAPHQL=false` turns off what the file turns on.
 - **The file holds switches and nothing else.** Every other setting stays a variable, so that no secret ends up in a file that is committed. No feature is in it: [ADR 0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md) stands, and nothing in configuration turns a feature on.
-- **A mistake stops every command before it reaches anything, with an error that names it**: a name that the program does not have, a switch for what always runs, a value other than `true` or `false`, a blank one included, or a file that cannot be read. A line that is not TOML is named by its number and not quoted, since it may hold what does not belong there.
+- **A mistake stops every command before it reaches anything, with an error that names it**: a name that the program does not have, a switch for what always runs, a value other than `true` or `false`, a blank one included, or a file that cannot be read. The error quotes neither a wrong value nor a line that is not TOML, which it names by its number, since either may hold what does not belong there.
 - **Each start logs what is on**, and whether the file, a variable or the default said so. A misspelt variable shows there, since the server cannot tell it from another program's.
 - **The repository's `app.toml` lists what is off by default**, for a project to change, and not `orders`, so that removing or adding a module takes no step more. `.env.example` turns GraphQL and `files` on, so that development and the quick start have them.
 
@@ -50,27 +50,28 @@ Option 5. An API or a module has a **switch**, `true` or `false`, which the serv
 
 An API that is off is not there: its path answers 404 `request.unknown_route`, as one that no route has. Nor is anything that a caller could see of a module that is off: its routes, its GraphQL fields and the types that only they use, its features, which no admin sees or changes, and what it adds to the seed. `bento routes` and `GET /api/openapi.json` leave them out too.
 
-Behind that, it depends on whether the module ever ran on its database, which its history of migrations there tells:
+Behind that, it depends on whether the module ever ran on its database, which tells by what the module's migrations left there, such as a table:
 
 | | It never ran there | It ran there before |
 | --- | --- | --- |
 | Its tables | Not made | Kept, and still migrated, so that it can be turned on again |
 | Its settings, such as `FILES_LOCAL_DIR` | Not read | Still needed |
-| Its built-in policies | Not installed | Kept as they were. Nothing asks for what they allow |
+| Its built-in policies | Not installed | Still installed. Nothing asks for what they allow |
 | Its background jobs | None | Still run, or they would die after a day ([ADR 0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)) |
 | What it deletes after a while | None | Still deleted |
 | A deleted user's data | None | Still erased ([ADR 0042](0042-erase-a-user-in-every-module.md)) |
 | Its records of changes | None | Still in the admins' list |
 
-- **A module without migrations counts as one that never ran**, since nothing tells. It keeps nothing on its database either.
+- **A module without migrations counts as one that never ran**, since nothing tells, and the jobs that it left waiting die after a day, unless its `Manifest` says `built_while_off()`: then it counts as one that ran. One that gives an eraser, a sweep or records of changes keeps data all the same, somewhere else, such as with another service. It has to say that, or `always_on()`: otherwise the program does not start while the module is on, rather than leave a deleted user's data behind once it is off.
+- **What a process does for everyone goes by every module, on or off**, since another process may run what is off here. A policy that ships, or that an admin writes, may name what such a module has. A new built-in role gets the policies of such a module that are stored, since no start attaches them later. A dead job that only such a module can finish is never swept. The last pass over a deleted user's data waits for the longest job of any module.
 - **A project's own module learns whether it is on**, from `Host::on`, for a job that has nothing to do meanwhile.
 - **A deleted user is never said to be erased where a module was turned on elsewhere.** A process that started before that has none of the module. Its step for the module fails once the module's tables are there, so that the job is tried again, and then waits for an admin, rather than end with the user's data left. The error says to start that process again with the switch.
-- **Each start logs a module that is off and ran before**, with where it still keeps files.
+- **Each start logs each module that is off**: with where it still keeps files, if it ran before, and otherwise with the variable of the database that has no tables of it.
 
 ### What needs what
 
 - `serve` refuses GraphiQL or introspection without GraphQL.
-- A module that asks for a contract of one that is off stops the start, with an error that names both. One that can do without it goes on with `host.contract::<…>().ok()`.
+- A module that asks for a contract of one that is off stops the start, with an error that names both. One that can do without it goes on with `host.contract::<…>().ok()`. A module that is off, and is built for what it kept, gets the contract of another that is off as long as that one is built too.
 - With `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` stop while a module that is on has no tables, rather than answer each of its calls with an internal error.
 
 ### In the code
@@ -81,7 +82,7 @@ Behind that, it depends on whether the module ever ran on its database, which it
 
 - **Breaking for every deployment that uses GraphQL or uploads**: both answer 404 after the upgrade. Set `APP_GRAPHQL=true` and `FILES_ENABLED=true` before it, which the release before ignores, or turn them on in `app.toml`. Breaking changes are allowed before 1.0.0.
 - **Turning a module on for the first time is like deploying a release that adds it**: `migrate` runs first, with the same switches. Every process of a deployment needs the same ones. A worker without a module passes over its jobs, as over those of a newer release.
-- **The settings of a module that is off have to stay until its data is gone.** A server that has lost those of its bucket goes by the defaults, a directory. It then deletes the records of a deleted user's files, and leaves the files in the bucket, since deleting a file that is not there counts as done. So the line in the log at each start names the storage in use.
+- **The settings of a module that is off have to stay until its data is gone.** A server that has lost those of its bucket goes by the defaults, a directory. It then deletes the records of a deleted user's files, and leaves the files in the bucket, since deleting a file that is not there counts as done. One that has lost `FILES_DATABASE_URL`, where the module had a database of its own, asks the central one, and takes the module for one that never ran. So the lines in the log at each start name the storage, or the variable of the database.
 - **To be rid of a module's data for good**, a project follows the steps of [removing a module](../guides/change-the-database-schema.md#common-changes), which drop its schema.
 - Each command that connects asks the database of each module that is off whether it ran there: one query for each.
 - The code of what is off stays in the program, and in its image. Bento's packages will let a project leave it out.

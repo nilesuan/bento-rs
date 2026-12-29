@@ -5,14 +5,15 @@ use std::{
     marker::PhantomData,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use framework::{Host, Manifest, Module, NoFields, Off, OffModules, Parts, Program, build_schema};
 use kernel::{
-    Actor, AppError, Clock as _, Feature, FeatureFlags, Job, JobHandler, JobKind, NewJob,
-    SystemClock, TimeDelta,
+    Action, Actor, AppError, BuiltInPolicy, Clock as _, Feature, FeatureFlags, Job, JobHandler,
+    JobKind, ModuleAccess, NewJob, Sweep, SweptBatch, SystemClock, TimeDelta,
 };
 use platform::switches::Switches;
 use serde_json::json;
@@ -172,6 +173,55 @@ async fn a_module_that_is_off_seeds_nothing() {
     }
 }
 
+/// The module that sorts the returned books, in one long job.
+struct Sorting;
+
+impl Module for Sorting {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        const SORT: JobKind =
+            JobKind::new("sorting:Sort").with_timeout(Duration::from_secs(8 * 60 * 60));
+        Manifest::new("sorting").jobs(&[SORT])
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        anyhow::bail!("it is off")
+    }
+}
+
+/// Another process may run it, and be at it as the user is deleted.
+#[tokio::test]
+async fn an_erasure_waits_for_the_longest_job_of_a_module_that_is_off_too() {
+    let shelf = Arc::new(Shelf::default());
+    let loans = Loans {
+        shelf: shelf.clone(),
+    };
+    let program = a_program().module(loans).module(Sorting).build();
+    let app = start_without(&program, "sorting", Off::NeverRan).await;
+    let admin = app.admin().await;
+    let ada = app.sign_up("ada").await;
+    let user = format!("/api/v1/users/{}", ada.id);
+    let deleted = app.send(Method::DELETE, &user, Some(&admin), None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    app.run_jobs().await;
+
+    // What was still running wrote something about the user.
+    shelf.loans().push(Loan {
+        borrower: ada.id,
+        title: "Emma".to_owned(),
+        since: SystemClock.now(),
+    });
+    app.advance(TimeDelta::hours(7));
+    app.run_jobs().await;
+    assert_eq!(shelf.loans().len(), 1, "the last pass waits for it");
+    app.advance(TimeDelta::hours(2));
+    app.run_jobs().await;
+
+    assert!(shelf.loans().is_empty(), "nothing can write any more");
+}
+
 const RING: JobKind = JobKind::new("bells:Ring");
 const LOUDER: Feature = Feature::new("bells:Louder", "Ring louder.");
 
@@ -251,6 +301,123 @@ async fn a_module_that_uses_one_that_is_off_stops_the_start_and_names_both() {
     // One that is not built asks for nothing.
     let neither = off(&[("loans", Off::NeverRan), ("counter", Off::NeverRan)]);
     assert!(try_start_without(&program, neither, &[]).await.is_ok());
+    // Nor does it offer anything, to one that is off too, but built.
+    let one = [("loans", Off::NeverRan), ("counter", Off::RanBefore)];
+    assert_eq!(
+        refusal(&program, &one).await,
+        "building the counter module, which is off, but ran before, and still erases a deleted \
+         user's data, so that it needs its settings: no module that is listed before this one \
+         offers dyn hooks::library::BooksOnLoan: list the one that does first, or turn it on, or \
+         have its manifest say built_while_off(), if it is one of those that are off and never \
+         ran: loans (LOANS_ENABLED)"
+    );
+}
+
+/// Adds what looks after what is on the shelf.
+type LooksAfter = fn(Parts<NoFields, NoFields>, Arc<Shelf>) -> Parts<NoFields, NoFields>;
+
+/// A module that only looks after data, which it keeps where no migration
+/// tells of it.
+struct Elsewhere {
+    manifest: fn() -> Manifest,
+    gives: LooksAfter,
+}
+
+impl Module for Elsewhere {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        (self.manifest)()
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+        Ok((self.gives)(parts, Arc::default()))
+    }
+}
+
+/// Said while the module is on, before anyone turns it off and leaves what
+/// it keeps behind.
+#[tokio::test]
+async fn a_module_that_keeps_data_and_has_no_migrations_says_what_becomes_of_it() {
+    let each: [LooksAfter; 3] = [
+        |parts, shelf| parts.user_eraser(shelf),
+        |parts, shelf| parts.change_records(shelf),
+        |parts, _| parts.sweep("cards", Arc::new(NothingLeft)),
+    ];
+    let start = async |module: Elsewhere| {
+        let program = a_program().module(module).build();
+        try_start_without(&program, off(&[]), &[]).await.map(drop)
+    };
+
+    for gives in each {
+        let silent = Elsewhere {
+            manifest: || Manifest::new("cards"),
+            gives,
+        };
+        let refused = start(silent).await.expect_err("it does not say");
+        assert_eq!(
+            refused.to_string(),
+            "the cards module gives an eraser, a sweep or records of changes, so it keeps data, \
+             but it has no migrations, which would tell that it ran: nothing would look after \
+             that data once the module is turned off. Have its manifest say built_while_off(), \
+             or always_on()"
+        );
+        for manifest in [
+            || Manifest::new("cards").built_while_off(),
+            || Manifest::new("cards").always_on(),
+        ] {
+            assert!(start(Elsewhere { manifest, gives }).await.is_ok());
+        }
+    }
+}
+
+/// A sweep that finds nothing to delete.
+struct NothingLeft;
+
+#[async_trait]
+impl Sweep for NothingLeft {
+    async fn sweep(&self) -> Result<SweptBatch, AppError> {
+        Ok(SweptBatch::new(0, 100))
+    }
+}
+
+const REVIEW: Action = Action::new("desk:Review");
+
+/// What the desk may do, files included.
+const DESK: ModuleAccess = ModuleAccess {
+    module: "desk",
+    actions: &[REVIEW],
+    resource_types: &["review"],
+    condition_keys: &[],
+    policies: &[BuiltInPolicy {
+        name: "DeskReadsFiles",
+        description: "Read any file.",
+        document: r#"{ "Statement": {
+            "Effect": "Allow", "Action": ["desk:Review", "files:GetFile"], "Resource": "*"
+        } }"#,
+        attach_to: &["support"],
+    }],
+    revision: 1,
+    retired_policies: &[],
+};
+
+#[tokio::test]
+async fn a_policy_that_ships_may_name_an_action_of_a_module_that_is_off() {
+    let desk = Declared(|| Manifest::new("desk").access(DESK));
+    let program = a_program().module(desk).build();
+
+    let app = start_without(&program, "files", Off::NeverRan).await;
+
+    let admin = app.admin().await;
+    let status = async |policy: &str| {
+        let policy = format!("/api/v1/policies/{policy}");
+        app.get(&policy, Some(&admin)).await.status
+    };
+    assert_eq!(status("DeskReadsFiles").await, StatusCode::OK);
+    let of_files = "FilesSelfService";
+    assert_eq!(status(of_files).await, StatusCode::NOT_FOUND, "it is off");
 }
 
 /// Two that offer the same trait may be in one program, with one of them on.

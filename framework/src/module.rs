@@ -70,6 +70,7 @@ pub trait Module: Send + Sync + 'static {
 pub struct Manifest {
     pub(crate) name: &'static str,
     pub(crate) runs: Runs,
+    pub(crate) built_while_off: bool,
     pub(crate) access: Option<ModuleAccess>,
     pub(crate) features: Vec<Feature>,
     pub(crate) jobs: Vec<JobKind>,
@@ -86,6 +87,7 @@ impl Manifest {
         Self {
             name,
             runs: Runs::UnlessTurnedOff,
+            built_while_off: false,
             access: None,
             features: Vec::new(),
             jobs: Vec::new(),
@@ -106,6 +108,21 @@ impl Manifest {
     /// environment has, or not yet.
     pub fn off_until_turned_on(mut self) -> Self {
         self.runs = Runs::OnceTurnedOn;
+        self
+    }
+
+    /// The module is built while it is off too, as one that ran before is,
+    /// whatever its database says of it ([`Off::RanBefore`](crate::Off)): its
+    /// jobs still run, and what it keeps is still erased and swept. So it
+    /// needs its settings while it is off.
+    ///
+    /// For a module without [`migrations`](Self::migrations), which nothing
+    /// tells of that it ran: one that keeps data all the same, such as with
+    /// another service, has to say this, or [`always_on`](Self::always_on),
+    /// or the program does not start. So does one whose
+    /// [`contract`](Parts::contract) another module needs while both are off.
+    pub fn built_while_off(mut self) -> Self {
+        self.built_while_off = true;
         self
     }
 
@@ -134,13 +151,20 @@ impl Manifest {
     /// The module's migrations, in its own schema: its `MIGRATOR`. They run
     /// after the framework's, and after those of the modules listed before.
     ///
-    /// What they leave there tells that the module ran, once it is turned
-    /// off: its jobs then still run, and a deleted user's data is still
-    /// erased. Nothing tells that of a module without any: turned off, it is
-    /// not built.
+    /// What they leave there, such as a table, tells that the module ran,
+    /// once it is turned off: its jobs then still run, and a deleted user's
+    /// data is still erased. Nothing tells that of a module without any:
+    /// turned off, it is not built, unless it says
+    /// [`built_while_off`](Self::built_while_off).
     pub fn migrations(mut self, migrations: &'static Migrator) -> Self {
         self.migrations = Some(migrations);
         self
+    }
+
+    /// Whether what looks after the module's data runs for as long as there
+    /// may be any.
+    fn tells_that_it_ran(&self) -> bool {
+        self.migrations.is_some() || self.built_while_off || self.runs == Runs::Always
     }
 }
 
@@ -177,9 +201,10 @@ pub struct Host {
     /// meanwhile, such as one that sends reminders, asks this.
     pub on: bool,
     pub(crate) environment: Environment,
-    /// Those of the project's modules that are listed before this one.
+    /// What those of the project's modules that are listed before this one
+    /// offer it.
     pub(crate) contracts: Vec<Offer>,
-    /// Which of those are off.
+    /// Which of those would, if they were not off.
     pub(crate) off: Vec<&'static str>,
 }
 
@@ -188,8 +213,9 @@ impl Host {
     /// ([`Parts::contract`]), such as
     /// `host.contract::<dyn InvoiceTotals>()?`: a trait of its `contracts`
     /// crate. Fails, and stops the program's start, unless a module that is
-    /// listed before this one offers it, and is on. A module that can do
-    /// without goes on with `.ok()`.
+    /// listed before this one offers it, and is on. While this one is off
+    /// too, that one has to be built, no more. A module that can do without
+    /// goes on with `.ok()`.
     pub fn contract<Contract>(&self) -> anyhow::Result<Arc<Contract>>
     where
         Contract: ?Sized + Send + Sync + 'static,
@@ -199,10 +225,15 @@ impl Host {
             .find_map(|offer| offer.contract.downcast_ref::<Arc<Contract>>())
             .cloned()
             .with_context(|| {
-                let turn_on = match self.off.as_slice() {
-                    [] => String::new(),
-                    off => format!(
+                let turn_on = match (self.off.as_slice(), self.on) {
+                    ([], _) => String::new(),
+                    (off, true) => format!(
                         ", or turn it on, if it is one of those that are off: {}",
+                        turned_on_by(off)
+                    ),
+                    (off, false) => format!(
+                        ", or turn it on, or have its manifest say built_while_off(), if it is \
+                         one of those that are off and never ran: {}",
                         turned_on_by(off)
                     ),
                 };
@@ -251,6 +282,13 @@ struct Plugs {
     sweeps: Vec<(&'static str, Arc<dyn Sweep>)>,
     seeds: Vec<Arc<dyn Seed>>,
     contracts: Vec<Offer>,
+}
+
+impl Plugs {
+    /// Whether the module keeps data: it gives what looks after some.
+    fn keeps_data(&self) -> bool {
+        !(self.user_erasers.is_empty() && self.change_records.is_empty() && self.sweeps.is_empty())
+    }
 }
 
 /// What a module offers the project's others.
@@ -458,12 +496,14 @@ impl Project {
         // that are off, which offer it to one another alone.
         let mut offered: Vec<Offer> = Vec::new();
         let mut offered_off: Vec<Offer> = Vec::new();
-        let mut names_off = Vec::new();
+        let mut names_off: Vec<&str> = Vec::new();
         for (place, module) in self.modules.iter().enumerate() {
-            let name = module.manifest().name;
+            let manifest = module.manifest();
+            let name = manifest.name;
             let on = off.is_on(name);
-            let turned_off = names_off.clone();
+            let mut turned_off = names_off.clone();
             if !on {
+                turned_off.retain(|before| !off.is_built(before));
                 plugged.off.push(place);
                 names_off.push(name);
             }
@@ -494,6 +534,15 @@ impl Project {
                 };
                 format!("building the {name} module{why}")
             })?;
+            // Said while the module is on, to whoever writes it: once it is
+            // off, it is not built, and nothing could tell.
+            ensure!(
+                !plugs.keeps_data() || manifest.tells_that_it_ran(),
+                "the {name} module gives an eraser, a sweep or records of changes, so it keeps \
+                 data, but it has no migrations, which would tell that it ran: nothing would look \
+                 after that data once the module is turned off. Have its manifest say \
+                 built_while_off(), or always_on()"
+            );
             if on {
                 for offer in plugs.contracts {
                     ensure!(

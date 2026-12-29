@@ -141,8 +141,10 @@ pub enum SwitchError {
     NamedUnreadable { file: PathBuf, cause: io::Error },
     #[error("{}: {reason}", file.display())]
     File { file: PathBuf, reason: String },
-    #[error("invalid value {value:?} for {variable}: a switch is `true` or `false`")]
-    Value { variable: String, value: String },
+    /// The value is left out: whatever was set there by mistake, no log
+    /// keeps it.
+    #[error("invalid value for {variable}: a switch is `true` or `false`")]
+    Value { variable: String },
     #[error("{variable} is set, but {part} always runs, and has no switch: unset {variable}")]
     AlwaysOn { variable: String, part: String },
 }
@@ -191,7 +193,7 @@ impl Switches {
             .map(|part| {
                 let (on, said_by) = match lookup(&part.variable) {
                     Some(value) => {
-                        let on = of_variable(&part, value)?;
+                        let on = of_variable(&part, &value)?;
                         (on, SaidBy::Variable(part.variable.clone()))
                     }
                     None => match file.says(&part) {
@@ -234,7 +236,7 @@ impl Switches {
 }
 
 /// What the variable of `part` says.
-fn of_variable(part: &Part, value: String) -> Result<bool, SwitchError> {
+fn of_variable(part: &Part, value: &str) -> Result<bool, SwitchError> {
     if part.runs == Runs::Always {
         return Err(SwitchError::AlwaysOn {
             variable: part.variable.clone(),
@@ -243,7 +245,6 @@ fn of_variable(part: &Part, value: String) -> Result<bool, SwitchError> {
     }
     value.parse().map_err(|_| SwitchError::Value {
         variable: part.variable.clone(),
-        value,
     })
 }
 
@@ -334,7 +335,7 @@ fn switch(table: Table, name: &str, value: &toml::Value, parts: &[Part]) -> Resu
             switched()
         )),
         Some(_) => value.as_bool().ok_or_else(|| {
-            format!("`{name}` is {value} in {table}, where a switch is true or false")
+            format!("{table} gives `{name}` another value than true or false, which a switch is")
         }),
     }
 }
@@ -513,20 +514,21 @@ mod tests {
     }
 
     #[test]
-    fn a_value_other_than_true_or_false_is_refused_and_named() {
-        for (value, shown) in [("\"true\"", "\"true\""), ("1", "1"), ("[true]", "[true]")] {
+    fn a_value_other_than_true_or_false_is_refused_by_the_name_of_its_switch_alone() {
+        for value in ["\"true\"", "1", "[true]", "\"hunter2\""] {
             let text = format!("[modules]\nfiles = {value}\n");
             assert_eq!(
                 refusal(&[], &[("app.toml", &text)]),
-                format!(
-                    "app.toml: `files` is {shown} in [modules], where a switch is true or false"
-                )
+                "app.toml: [modules] gives `files` another value than true or false, which a \
+                 switch is",
+                "{value}"
             );
         }
-        for value in ["yes", "1", "TRUE", " true", ""] {
+        for value in ["yes", "1", "TRUE", " true", "", "hunter2"] {
             assert_eq!(
                 refusal(&[("FILES_ENABLED", value)], &[]),
-                format!("invalid value {value:?} for FILES_ENABLED: a switch is `true` or `false`")
+                "invalid value for FILES_ENABLED: a switch is `true` or `false`",
+                "{value:?}"
             );
         }
     }

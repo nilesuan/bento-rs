@@ -215,7 +215,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 
 **Each project adds**, before it faces the internet:
 - limits on the requests that the attempt limits leave out, `/graphql` included, which runs one costly field per request ([ADR 0038](../adr/0038-limit-attempts.md)): `APP_RATE_LIMIT_PER_PRINCIPAL` and `APP_RATE_LIMIT_PER_ADDRESS`, since #213, or a gateway's ([ADR 0084](../adr/0084-limit-requests-to-every-route.md));
-- GraphQL and the files module on only where it uses them, in `app.toml` or with `APP_GRAPHQL` and `FILES_ENABLED`, whose settings then have to stay for as long as the module has data ([switches](../architecture.md#switches));
+- GraphQL and the files module on only where it uses them, in `app.toml` or with `APP_GRAPHQL` and `FILES_ENABLED`; the settings of a module that it turns off, its database's among them, for as long as the module has data ([switches](../architecture.md#switches));
 - `APP_CORS_ALLOWED_ORIGINS` with the exact origins of its web apps, if any; `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION` unset, or `false`, unless anyone may read its schema, as `.env.example` sets both `true`, for development;
 - its own `AUTH_JWT_SECRET` and `AUTH_ATTEMPTS_KEY` per environment, the secret rotated as the [new project guide](../guides/new-project.md#rotate-auth_jwt_secret) says;
 - TLS at the proxy and in URLs (`sslmode=verify-full`, `rediss://`, `amqps://`, `smtps://`), which the server requires, since #146, of an SMTP or AMQP URL that holds a password for another machine, and, since #402, of a Postgres on another machine whose URL names no `sslmode`;

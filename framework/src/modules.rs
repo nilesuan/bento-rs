@@ -3,7 +3,7 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases, PolicyAuthorizer};
 use access_domain::{
     ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository, PolicySource,
-    RoleRepository, authorization,
+    RoleRepository,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
@@ -831,10 +831,12 @@ impl Program {
             settings.request_timeout,
         ));
         // The erasure runs again once whatever was running when the account
-        // went has ended: the longest request, or the longest try of a job;
-        // and its user's id stays refused for as long after it has ended,
-        // while a copy of its last pass may still be erasing (ADR 0094).
-        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
+        // went has ended: the longest request, or the longest try of a job,
+        // of a module that another process runs too; and its user's id stays
+        // refused for as long after it has ended, while a copy of its last
+        // pass may still be erasing (ADR 0094).
+        let longest_try = self.job_catalog()?.longest_timeout();
+        let longest_run = settings.request_timeout.max(longest_try);
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
@@ -1026,8 +1028,10 @@ impl Program {
         erasers.extend(files.iter().map(|files| (FILES, files.user_eraser())));
         erasers.push(("notifications", notifications.user_eraser()));
         erasers.extend(project.erasers);
-        for module in off.that(Off::NeverRan) {
-            if let (Some(database), _) = stores(module)? {
+        for (module, _) in self.migrations() {
+            if !off.is_built(module)
+                && let (Some(database), _) = stores(module)?
+            {
                 erasers.push((module, not_built(module, database)));
             }
         }
@@ -1072,7 +1076,7 @@ impl Program {
 
         // Last, once nothing above can stop the start any more: the release
         // that serves meanwhile goes by the same roles and policies.
-        install_built_ins(&access, &self.policies_not_built(off)).await?;
+        install_built_ins(&access).await?;
 
         Ok(Modules {
             users,
@@ -1090,22 +1094,6 @@ impl Program {
             service: self.service(),
             outermost: self.hooks.router.clone(),
         })
-    }
-
-    /// The built-in policies, by URN, of the modules that are off and never
-    /// ran, their retired ones too. One may be stored all the same: a module
-    /// without migrations ran and nothing tells, or another process runs it.
-    fn policies_not_built(&self, off: &OffModules) -> Vec<String> {
-        let manifests = self.manifests().into_iter();
-        manifests
-            .filter(|manifest| !off.is_built(manifest.name))
-            .filter_map(|manifest| manifest.access)
-            .flat_map(|access| {
-                let shipped = access.policies.iter().map(|policy| policy.name);
-                shipped.chain(access.retired_policies.iter().copied())
-            })
-            .map(authorization::policy)
-            .collect()
     }
 
     /// What writes the emails that verify an address and reset a password:
@@ -1131,15 +1119,13 @@ impl Program {
 }
 
 /// Brings the stored built-in roles and policies in step with the code, and
-/// logs what that changed, and what it left as it is, but for the policies in
-/// `not_built`, whose modules are off.
-async fn install_built_ins(access: &AccessUseCases, not_built: &[String]) -> anyhow::Result<()> {
-    let mut installed = access
+/// logs what that changed, and what it left as it is.
+async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
+    let installed = access
         .install_built_ins
         .execute()
         .await
         .context("installing the built-in roles and policies")?;
-    installed.unknown.retain(|urn| !not_built.contains(urn));
     if !installed.is_empty() {
         tracing::info!(
             created = ?installed.created,
@@ -1171,8 +1157,7 @@ async fn install_built_ins(access: &AccessUseCases, not_built: &[String]) -> any
         tracing::warn!(
             stale = ?installed.stale,
             "stored policies name actions, resources or keys that no module declares any \
-             more, so a statement in them may never apply: fix or delete them, unless they \
-             are for a module that is off here"
+             more, so a statement in them may never apply: fix or delete them"
         );
     }
     for (role, policy) in &installed.unattached {
@@ -1343,23 +1328,6 @@ mod tests {
         Module, NoFields, Parts,
         testing::{config, program},
     };
-
-    /// The start warns of a stored policy that no module ships any more.
-    /// Those of a module that is off are its own, wherever they come from.
-    #[test]
-    fn the_policies_of_a_module_that_is_not_built_are_not_unknown() {
-        let program = program().build();
-        let not_built = |off| program.policies_not_built(&OffModules::default().and(FILES, off));
-        let shipped = files_domain::authorization::MODULE_ACCESS.policies;
-        let shipped: Vec<String> = shipped
-            .iter()
-            .map(|policy| format!("urn:bento::access:policy/{}", policy.name))
-            .collect();
-
-        assert!(!shipped.is_empty());
-        assert_eq!(not_built(Off::NeverRan), shipped);
-        assert!(not_built(Off::RanBefore).is_empty(), "the build ships them");
-    }
 
     /// A step of the erasure that never returns.
     struct Stalled;
