@@ -187,7 +187,7 @@ fn manifests(root: &Path) -> Result<Vec<(String, String)>, String> {
     paths
         .filter_map(|path| match fs::read_to_string(root.join(&path)) {
             Ok(text) => Some(Ok((path, text))),
-            // Git has it until the change is committed.
+            // A link to nothing.
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => Some(Err(format!("could not read {path}: {err}"))),
         })
@@ -547,7 +547,8 @@ mod tests {
         assert_eq!(with(10..12), format!("{ten}\n  and 2 more"));
     }
 
-    /// What a release has no more is still git's until that is committed.
+    /// What a release took away is still git's until that is committed, and a
+    /// link of the project's may have led there.
     #[test]
     fn a_manifest_that_is_gone_is_passed_over_and_one_that_is_no_text_is_not() {
         let folder = tempfile::tempdir().expect("a temporary folder");
@@ -561,6 +562,9 @@ mod tests {
             crate::git::git(root, words).expect("git does it");
         }
         fs::remove_file(gone).expect("remove the file");
+        fs::create_dir(root.join("link")).expect("make the folder");
+        std::os::unix::fs::symlink("../gone/Cargo.toml", root.join("link/Cargo.toml"))
+            .expect("make a link");
         let found = manifests(root).expect("the manifests");
         assert_eq!(
             found,
