@@ -31,20 +31,19 @@ const DAY: i64 = 86_400;
 /// them a file record names. A content whose key is not a file's id is left
 /// alone. One that a record names is used. One that no record names is
 /// young while it was stored less than the grace period ago, and unused
-/// after. Once `files:SweepUnusedContent` is on for the system, which only
-/// a rollout to everyone includes, the page removes the unused ones,
-/// [`REMOVALS`] at most, and while it is off only counts them. It then
-/// queues the next page, with the last key it looked at and what the pass
-/// has counted. An empty page ends the pass, which logs what it counted:
-/// numbers, never a key (ADR 0164).
+/// after. The page then queues the next, with the last key it looked at
+/// and what the pass has counted. An empty page ends the pass, which logs
+/// what it counted: numbers, never a key (ADR 0164).
 ///
-/// A pass removes nothing until it has found a record for a content that
-/// it listed: a database that names none of the store's contents, such as
-/// a new one or another deployment's, would have every content taken for
-/// unused. The page that finds the first record starts the pass over from
-/// the first key, if the pages before it passed over unused contents, so
-/// that those are removed too (ADR 0190). A pass that ends with unused
-/// contents and no record found warns.
+/// Each day's pass counts the whole store first, and removes nothing. Then,
+/// if it counted unused contents, `files:SweepUnusedContent` is on for the
+/// system, which only a rollout to everyone includes, and the files
+/// database names at least as many of the store's files' contents as it
+/// does not, a second pass goes through the store and removes the unused
+/// ones: [`REMOVALS`] at most for each page, no more in all than the count
+/// found, and none once the feature is off. Where the database names fewer,
+/// as a new one or another deployment's would, the count warns, and nothing
+/// is removed (ADR 0190).
 ///
 /// A page that fails, a removal included, is tried again as any job, from
 /// where it began: the contents that it had removed are not listed again,
@@ -90,15 +89,23 @@ impl SweepUnusedContent {
         let day = date_of(midnight);
         let first = Pass {
             day: day.clone(),
+            to_remove: None,
             after: None,
             counts: Counts::default(),
-            found_a_record: false,
         };
         let job = NewJob::new(SWEEP_UNUSED_CONTENT, &first)?
             .at(midnight)
             .unique_by(day);
         self.jobs.enqueue(job).await?;
         Ok(())
+    }
+
+    /// Whether the system may remove contents: only a rollout to everyone
+    /// includes it.
+    async fn removing(&self) -> bool {
+        self.features
+            .is_on(&Actor::system(), features::SWEEP_UNUSED_CONTENT)
+            .await
     }
 
     /// The keys of `listed` that a file record names.
@@ -119,15 +126,44 @@ impl SweepUnusedContent {
             .collect())
     }
 
-    /// Queues `pass`'s next page, unique by its day, whether it has found a
-    /// record, and where the page starts: a page that runs twice queues the
-    /// next once while it waits or runs. A pass that starts over goes
-    /// through the same keys again, with jobs unique by keys of their own.
+    /// Queues `pass`'s next page, unique by its day, which pass it is, and
+    /// where the page starts: a page that runs twice queues the next once
+    /// while it waits or runs.
     async fn queue(&self, pass: &Pass) -> Result<(), AppError> {
+        let which = if pass.to_remove.is_some() {
+            "removal"
+        } else {
+            "count"
+        };
         let after = pass.after.as_deref().unwrap_or_default();
-        let key = format!("{}/{}/{after}", pass.day, pass.found_a_record);
+        let key = format!("{}/{which}/{after}", pass.day);
         let job = NewJob::new(SWEEP_UNUSED_CONTENT, pass)?.unique_by(key);
         self.jobs.enqueue(job).await?;
+        Ok(())
+    }
+
+    /// Ends `pass`, which has gone through the store. Once it has counted,
+    /// queues the pass that removes, where it may. Then logs what it
+    /// counted.
+    async fn end(&self, pass: Pass) -> Result<(), AppError> {
+        let removing = self.removing().await;
+        let Counts { used, unused, .. } = pass.counts;
+        if pass.to_remove.is_some() {
+            pass.removed(removing);
+        } else if used < unused {
+            pass.refused(removing);
+        } else {
+            if removing && unused > 0 {
+                let removal = Pass {
+                    day: pass.day.clone(),
+                    to_remove: Some(unused),
+                    after: None,
+                    counts: Counts::default(),
+                };
+                self.queue(&removal).await?;
+            }
+            pass.counted(removing);
+        }
         Ok(())
     }
 }
@@ -137,29 +173,17 @@ impl JobHandler for SweepUnusedContent {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
         let pass: Pass = job.payload()?;
         let after = pass.after.as_deref().map(key_of).transpose()?;
-        let removing = self
-            .features
-            .is_on(&Actor::system(), features::SWEEP_UNUSED_CONTENT)
-            .await;
         let listed = self.blobs.list(after.as_ref(), PAGE).await?;
         let Some(last) = listed.last() else {
-            pass.end(removing);
-            return Ok(());
+            return self.end(pass).await;
+        };
+        // The pass that removes asks for the feature at each page: once it
+        // is off, the next page removes nothing.
+        let mut may_remove = match pass.to_remove {
+            Some(most) if self.removing().await => most.saturating_sub(pass.counts.removed),
+            _ => 0,
         };
         let named = self.named(&listed).await?;
-        let found_a_record = pass.found_a_record || !named.is_empty();
-        if removing && !pass.found_a_record && found_a_record && pass.counts.unused > 0 {
-            // The pages before this one passed over unused contents, which
-            // the pass may now remove: it starts over, counting afresh.
-            let over = Pass {
-                day: pass.day,
-                after: None,
-                counts: Counts::default(),
-                found_a_record,
-            };
-            return self.queue(&over).await;
-        }
-
         let now = self.clock.now();
         let mut counts = pass.counts;
         let mut looked_at = &last.key;
@@ -174,9 +198,10 @@ impl JobHandler for SweepUnusedContent {
                 counts.young += 1;
             } else {
                 counts.unused += 1;
-                if removing && found_a_record {
+                if may_remove > 0 {
                     self.blobs.delete(&blob.key).await?;
                     counts.removed += 1;
+                    may_remove -= 1;
                     removed += 1;
                     if removed == REMOVALS {
                         looked_at = &blob.key;
@@ -186,10 +211,9 @@ impl JobHandler for SweepUnusedContent {
             }
         }
         let next = Pass {
-            day: pass.day,
             after: Some(looked_at.to_string()),
             counts,
-            found_a_record,
+            ..pass
         };
         self.queue(&next).await
     }
@@ -202,19 +226,18 @@ impl JobHandler for SweepUnusedContent {
 pub(crate) struct Pass {
     /// The day of the pass, as `2026-12-30`.
     day: String,
-    /// The last key that the pass has looked at: none on its first page,
-    /// and on the page that starts it over.
+    /// None on the pass that counts. On the pass that removes, how many
+    /// unused contents the count found: it removes no more.
+    to_remove: Option<u64>,
+    /// The last key that the pass has looked at: none on its first page.
     after: Option<String>,
     counts: Counts,
-    /// Whether the pass has found a record for a content that it listed:
-    /// until it has, it removes nothing.
-    found_a_record: bool,
 }
 
 impl Pass {
-    /// Logs what the pass counted, once it has gone through the store; a
-    /// warning when it found unused contents and no record.
-    fn end(&self, removing: bool) {
+    /// Logs what the pass that counts found, where the pass that removes
+    /// follows if `removing` and it found unused contents.
+    fn counted(&self, removing: bool) {
         let Counts {
             listed,
             not_files,
@@ -223,32 +246,67 @@ impl Pass {
             unused,
             removed,
         } = self.counts;
-        if unused > 0 && !self.found_a_record {
-            tracing::warn!(
-                day = %self.day,
-                listed,
-                not_files,
-                used,
-                young,
-                unused,
-                removed,
-                removing,
-                "the sweep of the contents that no file record names removed nothing: the files \
-                 database names none of the contents in the store, so it may not be the store's"
-            );
-        } else {
-            tracing::info!(
-                day = %self.day,
-                listed,
-                not_files,
-                used,
-                young,
-                unused,
-                removed,
-                removing,
-                "the sweep of the contents that no file record names went through the store"
-            );
-        }
+        tracing::info!(
+            day = %self.day,
+            listed,
+            not_files,
+            used,
+            young,
+            unused,
+            removed,
+            removing,
+            "the sweep of the contents that no file record names counted the store"
+        );
+    }
+
+    /// Warns that the pass that counts found more unused contents than
+    /// used ones, so that none is removed.
+    fn refused(&self, removing: bool) {
+        let Counts {
+            listed,
+            not_files,
+            used,
+            young,
+            unused,
+            removed,
+        } = self.counts;
+        tracing::warn!(
+            day = %self.day,
+            listed,
+            not_files,
+            used,
+            young,
+            unused,
+            removed,
+            removing,
+            "the sweep of the contents that no file record names removes nothing: the files \
+             database names fewer of the contents in the store than it does not, so it may not \
+             be the store's"
+        );
+    }
+
+    /// Logs what the pass that removes found and removed.
+    fn removed(&self, removing: bool) {
+        let Counts {
+            listed,
+            not_files,
+            used,
+            young,
+            unused,
+            removed,
+        } = self.counts;
+        tracing::info!(
+            day = %self.day,
+            listed,
+            not_files,
+            used,
+            young,
+            unused,
+            removed,
+            removing,
+            "the sweep of the contents that no file record names went through the store again, \
+             and removed those that it may"
+        );
     }
 }
 
@@ -433,6 +491,15 @@ mod tests {
             file.blob_key().clone()
         }
 
+        /// `count` files: the keys of their contents.
+        async fn files(&self, count: usize) -> Vec<BlobKey> {
+            let mut keys = Vec::new();
+            for _ in 0..count {
+                keys.push(self.file().await);
+            }
+            keys
+        }
+
         async fn holds(&self, key: &BlobKey) -> bool {
             self.blobs.get(key).await.unwrap().is_some()
         }
@@ -487,11 +554,28 @@ mod tests {
         }
 
         /// The line that the pass logged once it had gone through the
-        /// store, which it logs once.
+        /// store, where the count was all of it.
         fn ended(&self) -> Event {
             let mut ended = self.logged.events();
             assert_eq!(ended.len(), 1, "{ended:?}");
             ended.remove(0)
+        }
+
+        /// The lines that the pass logged once it had counted the store,
+        /// and once it had gone through it again to remove.
+        fn counted_and_removed(&self) -> (Event, Event) {
+            let lines = self.logged.events();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            let [counted, removed] = [0, 1].map(|line| lines[line].clone());
+            assert!(
+                counted.message.ends_with("counted the store"),
+                "{counted:?}"
+            );
+            assert!(
+                removed.message.ends_with("removed those that it may"),
+                "{removed:?}"
+            );
+            (counted, removed)
         }
     }
 
@@ -516,9 +600,9 @@ mod tests {
             .collect();
         let first = |day: &str| Pass {
             day: day.to_owned(),
+            to_remove: None,
             after: None,
             counts: Counts::default(),
-            found_a_record: false,
         };
         assert_eq!(
             queued,
@@ -558,6 +642,7 @@ mod tests {
         }
         let ended = harness.ended();
         assert_eq!(ended.level, tracing::Level::INFO);
+        assert!(ended.message.ends_with("counted the store"), "{ended:?}");
         assert_eq!(
             ended.counts(),
             "listed=5 not_files=2 used=1 young=1 unused=1 removed=0 removing=false"
@@ -565,9 +650,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn once_the_feature_is_on_a_pass_removes_the_contents_that_no_record_names_a_day_after() {
+    async fn once_the_feature_is_on_a_pass_counts_then_removes_what_no_record_names_a_day_after() {
         let harness = Harness::new();
-        let used = harness.file().await;
+        let used = harness.files(2).await;
         let unused = harness.unused().await;
         let page = harness.content("index.html").await;
         harness.clock.advance(TimeDelta::days(2) - grace());
@@ -578,7 +663,7 @@ mod tests {
 
         harness.pass(&harness.sweep(true)).await;
 
-        assert!(harness.holds(&used).await);
+        assert_eq!(harness.held(&used).await, 2);
         assert!(harness.holds(&page).await, "not a file's: left alone");
         assert!(harness.holds(&young).await, "a second short of the grace");
         assert!(!harness.holds(&unused).await);
@@ -586,24 +671,31 @@ mod tests {
             !harness.holds(&just_old_enough).await,
             "the grace has passed"
         );
+        let (counted, removed) = harness.counted_and_removed();
+        assert_eq!(counted.level, tracing::Level::INFO);
         assert_eq!(
-            harness.ended().counts(),
-            "listed=5 not_files=1 used=1 young=1 unused=2 removed=2 removing=true"
+            counted.counts(),
+            "listed=6 not_files=1 used=2 young=1 unused=2 removed=0 removing=true",
+            "as many used as unused: the database is the store's"
+        );
+        assert_eq!(
+            removed.counts(),
+            "listed=6 not_files=1 used=2 young=1 unused=2 removed=2 removing=true"
         );
     }
 
     #[tokio::test]
     async fn a_pass_goes_through_the_store_a_page_at_a_time() {
         let harness = Harness::new();
-        harness.file().await;
-        harness.unused_ones(2_499).await;
+        harness.files(1_300).await;
+        harness.unused_ones(1_200).await;
 
         let pages = harness.pass(&harness.sweep(false)).await;
 
         assert_eq!(pages, 4, "1,000, 1,000 and 500 contents, then none");
         assert_eq!(
             harness.ended().counts(),
-            "listed=2500 not_files=0 used=1 young=0 unused=2499 removed=0 removing=false"
+            "listed=2500 not_files=0 used=1300 young=0 unused=1200 removed=0 removing=false"
         );
         let keys: Vec<_> = harness
             .jobs
@@ -621,89 +713,83 @@ mod tests {
     async fn a_page_removes_100_contents_at_most_and_the_next_goes_on_from_the_last() {
         let harness = Harness::new();
         let unused = harness.unused_ones(250).await;
-        let used = harness.file().await;
+        let used = harness.files(260).await;
         let sweep = harness.sweep(true);
         harness.clock.advance(TimeDelta::days(2));
         sweep.schedule().await.unwrap();
 
+        // The count: a page of 510 contents, then none.
+        harness.run_next(&sweep).await.unwrap().unwrap();
+        harness.run_next(&sweep).await.unwrap().unwrap();
+        assert_eq!(harness.held(&unused).await, 250, "a count removes nothing");
+        // The first page of the removal.
         harness.run_next(&sweep).await.unwrap().unwrap();
 
-        assert_eq!(
-            harness.held(&unused).await,
-            150,
-            "the record after them lets the page remove its first 100"
-        );
-        let next = pass_of(&harness.jobs.enqueued()[1]);
+        assert_eq!(harness.held(&unused).await, 150);
+        let next = pass_of(&harness.jobs.enqueued()[3]);
         assert_eq!(next.after, Some(unused[99].to_string()));
-        assert!(next.found_a_record);
+        assert_eq!(next.to_remove, Some(250), "what the count found");
 
         harness.run(&sweep).await;
 
         assert_eq!(harness.held(&unused).await, 0);
-        assert!(harness.holds(&used).await);
+        assert_eq!(harness.held(&used).await, 260);
+        let (_, removed) = harness.counted_and_removed();
         assert_eq!(
-            harness.ended().counts(),
-            "listed=251 not_files=0 used=1 young=0 unused=250 removed=250 removing=true",
+            removed.counts(),
+            "listed=510 not_files=0 used=260 young=0 unused=250 removed=250 removing=true",
             "each content counted once"
         );
     }
 
     #[tokio::test]
-    async fn a_pass_removes_nothing_until_it_finds_a_record_and_then_starts_over() {
-        let harness = Harness::new();
-        let unused = harness.unused_ones(1_200).await;
-        let used = harness.file().await;
-        let sweep = harness.sweep(true);
-        harness.clock.advance(TimeDelta::days(2));
-        sweep.schedule().await.unwrap();
+    async fn a_pass_removes_nothing_where_the_database_names_fewer_contents_than_it_does_not() {
+        // A database that names none of the store's contents.
+        let none = Harness::new();
+        let all = none.unused_ones(1_500).await;
+        // A new database, through which one file was uploaded since: its
+        // record comes after all of the store's older contents.
+        let new = Harness::new();
+        let old = new.unused_ones(1_200).await;
+        new.file().await;
+        // The least that it takes: three unused, and two used.
+        let fewer = Harness::new();
+        let three = fewer.unused_ones(3).await;
+        fewer.files(2).await;
 
-        harness.run_next(&sweep).await.unwrap().unwrap();
-        harness.run_next(&sweep).await.unwrap().unwrap();
+        for (harness, unused, counts) in [
+            (
+                &none,
+                &all,
+                "listed=1500 not_files=0 used=0 young=0 unused=1500 removed=0 removing=true",
+            ),
+            (
+                &new,
+                &old,
+                "listed=1201 not_files=0 used=1 young=0 unused=1200 removed=0 removing=true",
+            ),
+            (
+                &fewer,
+                &three,
+                "listed=5 not_files=0 used=2 young=0 unused=3 removed=0 removing=true",
+            ),
+        ] {
+            harness.pass(&harness.sweep(true)).await;
 
-        assert_eq!(
-            harness.held(&unused).await,
-            1_200,
-            "no record on the first page, nor removals on the page that finds one"
-        );
-        let over = pass_of(&harness.jobs.enqueued()[2]);
-        assert_eq!(
-            over,
-            Pass {
-                day: "2027-01-01".to_owned(),
-                after: None,
-                counts: Counts::default(),
-                found_a_record: true,
-            }
-        );
-
-        harness.run(&sweep).await;
-
-        assert_eq!(harness.held(&unused).await, 0);
-        assert!(harness.holds(&used).await);
-        assert_eq!(
-            harness.ended().counts(),
-            "listed=1201 not_files=0 used=1 young=0 unused=1200 removed=1200 removing=true"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_pass_that_finds_no_record_removes_nothing_and_warns() {
-        let harness = Harness::new();
-        let unused = harness.unused_ones(1_500).await;
-
-        harness.pass(&harness.sweep(true)).await;
-
-        assert_eq!(harness.held(&unused).await, 1_500);
-        let ended = harness.ended();
-        assert_eq!(ended.level, tracing::Level::WARN);
-        assert_eq!(
-            ended.counts(),
-            "listed=1500 not_files=0 used=0 young=0 unused=1500 removed=0 removing=true"
-        );
-        assert!(
-            !ended.text().contains(unused[0].as_str()),
-            "no key is logged: {ended:?}"
-        );
+            assert_eq!(harness.held(unused).await, unused.len());
+            let ended = harness.ended();
+            assert_eq!(ended.level, tracing::Level::WARN);
+            assert_eq!(ended.counts(), counts);
+            assert!(
+                !ended.text().contains(unused[0].as_str()),
+                "no key is logged: {ended:?}"
+            );
+            let removals = harness.jobs.enqueued();
+            assert!(
+                removals.iter().all(|job| pass_of(job).to_remove.is_none()),
+                "no removal is queued"
+            );
+        }
     }
 
     #[tokio::test]
@@ -723,24 +809,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removal_removes_no_more_than_its_count_found() {
+        let harness = Harness::new();
+        let unused = harness.unused_ones(300).await;
+        harness.files(300).await;
+        harness.clock.advance(TimeDelta::days(2));
+        // A removal whose count found 150 unused contents, as where 150
+        // more files have lost their records since.
+        let removal = Pass {
+            day: "2026-12-31".to_owned(),
+            to_remove: Some(150),
+            after: None,
+            counts: Counts::default(),
+        };
+        let job = NewJob::new(SWEEP_UNUSED_CONTENT, &removal).unwrap();
+        harness.jobs.enqueue(job).await.unwrap();
+
+        harness.run(&harness.sweep(true)).await;
+
+        assert_eq!(harness.held(&unused).await, 150);
+        assert_eq!(
+            harness.held(&unused[..150]).await,
+            0,
+            "the first in the store"
+        );
+        assert_eq!(
+            harness.ended().counts(),
+            "listed=600 not_files=0 used=300 young=0 unused=300 removed=150 removing=true",
+            "100 on the first page, and 50 on the next"
+        );
+    }
+
+    #[tokio::test]
     async fn once_the_feature_is_turned_off_the_next_page_removes_nothing() {
         let harness = Harness::new();
         let unused = harness.unused_ones(300).await;
-        harness.file().await;
+        harness.files(300).await;
         harness.clock.advance(TimeDelta::days(2));
-        harness.sweep(true).schedule().await.unwrap();
+        let on = harness.sweep(true);
+        on.schedule().await.unwrap();
 
-        harness
-            .run_next(&harness.sweep(true))
-            .await
-            .unwrap()
-            .unwrap();
+        // The count, and the first page of the removal.
+        for _ in 0..3 {
+            harness.run_next(&on).await.unwrap().unwrap();
+        }
+        assert_eq!(harness.held(&unused).await, 200);
         harness.run(&harness.sweep(false)).await;
 
         assert_eq!(harness.held(&unused).await, 200);
+        let (_, removed) = harness.counted_and_removed();
         assert_eq!(
-            harness.ended().counts(),
-            "listed=301 not_files=0 used=1 young=0 unused=300 removed=100 removing=false"
+            removed.counts(),
+            "listed=600 not_files=0 used=300 young=0 unused=300 removed=100 removing=false"
         );
     }
 
@@ -778,20 +898,27 @@ mod tests {
         let sweep = harness.sweep_of(Arc::new(CannotRemove(harness.blobs.clone())), true);
         harness.clock.advance(TimeDelta::days(2));
         sweep.schedule().await.unwrap();
+        // The count.
+        harness.run_next(&sweep).await.unwrap().unwrap();
+        harness.run_next(&sweep).await.unwrap().unwrap();
 
         let err = harness.run_next(&sweep).await.unwrap().unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
-        assert_eq!(harness.jobs.enqueued().len(), 1, "no next page");
+        assert_eq!(harness.jobs.enqueued().len(), 3, "no next page");
         assert!(harness.holds(&unused).await);
-        assert!(harness.logged.events().is_empty());
+        let ended = harness.ended();
+        assert!(
+            ended.message.ends_with("counted the store"),
+            "the removal logged nothing: {ended:?}"
+        );
     }
 
     #[tokio::test]
     async fn a_page_whose_cursor_is_not_a_key_fails_for_good() {
         let harness = Harness::new();
         let sweep = harness.sweep(true);
-        let pass = r#"{"day":"2026-12-30","after":"Not a key","counts":{"listed":0,"not_files":0,"used":0,"young":0,"unused":0,"removed":0},"found_a_record":false}"#;
+        let pass = r#"{"day":"2026-12-30","to_remove":null,"after":"Not a key","counts":{"listed":0,"not_files":0,"used":0,"young":0,"unused":0,"removed":0}}"#;
         let job = Job::new(Uuid::now_v7(), SWEEP_UNUSED_CONTENT, pass, 1, at(STORED));
 
         let err = sweep.handle(&job).await.unwrap_err();

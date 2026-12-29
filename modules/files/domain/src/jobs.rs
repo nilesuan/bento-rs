@@ -33,12 +33,14 @@ pub const ERASE_OWNER_FILES_UNTIL: JobKind =
 pub const ERASE_OWNER_FILES: JobKind = JobKind::new("files:EraseOwnerFiles").never_swept();
 
 /// A page of the daily sweep of the contents that no file record names
-/// (ADR 0164): it lists the next 1,000 contents in the store, removes those
-/// that are unused, once [`SWEEP_UNUSED_CONTENT`] is on, 100 at most, and
-/// queues itself again for the rest. Its payload carries the day of its
-/// pass, the last key that the pass looked at, and what the pass has counted
-/// so far. The sweeper queues the first page of each day's pass, for 00:00
-/// UTC. One that dies ends that day's pass: the next day's starts over.
+/// (ADR 0164, ADR 0190): it lists the next 1,000 contents in the store and
+/// counts them. On the pass that follows a count, while
+/// [`SWEEP_UNUSED_CONTENT`] is on, it also removes the unused ones, 100 at
+/// most. It then queues itself again for the rest. Its payload carries the
+/// day of its pass, how many the count found on the pass that removes, the
+/// last key that the pass looked at, and what the pass has counted so far.
+/// The sweeper queues the first page of each day's count, for 00:00 UTC.
+/// One that dies ends that day's pass: the next day's starts over.
 ///
 /// [`SWEEP_UNUSED_CONTENT`]: crate::features::SWEEP_UNUSED_CONTENT
 pub const SWEEP_UNUSED_CONTENT: JobKind = JobKind::new("files:SweepUnusedContent");

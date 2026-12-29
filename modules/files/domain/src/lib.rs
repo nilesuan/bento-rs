@@ -15,7 +15,9 @@
 //!
 //! A content that no record names, which a failure can leave in the store,
 //! is removed by a daily sweep a day after it was stored, once an admin
-//! turns [`features::SWEEP_UNUSED_CONTENT`] on (ADR 0164).
+//! turns [`features::SWEEP_UNUSED_CONTENT`] on, where the records name at
+//! least as many of the store's contents as they do not (ADR 0164,
+//! ADR 0190).
 
 pub mod authorization;
 mod content;
