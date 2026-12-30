@@ -52,8 +52,10 @@
 //! anything, and does not print what it refuses. `migrations` lists every
 //! module's migrations, and which have run, whatever `DATABASE_RUN_MIGRATIONS`
 //! says, runs none, needs no JWT secret, and fails where `migrate` would.
-//! `routes` runs with no configuration at all. Both, and `migrate`, refuse an
-//! argument before they reach anything. `dead-jobs` never migrates, whatever
+//! `routes` runs with no configuration at all. So do `--version` and `--help`,
+//! which lists the commands, and after any of them says how to use that one
+//! and starts nothing. A command that takes no argument refuses one before it
+//! reaches anything. `dead-jobs` never migrates, whatever
 //! `DATABASE_RUN_MIGRATIONS` says, and runs while the identity provider and
 //! RabbitMQ are down, but for `retry`, which queues a job and says that it
 //! cannot. Its errors start with their code, and a call that is not whole gets
@@ -360,15 +362,92 @@ mod binary {
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
         // `migrate --status` is what Laravel calls `migrations`: it must
-        // not migrate.
-        for command in ["migrate", "migrations", "routes", "seed"] {
-            let output = run_binary(&[command, "--status"], nowhere, dir.path(), dir.path());
+        // not migrate. Nor may a server start on a port that nobody chose.
+        for args in [
+            &["serve", "--port", "9000"][..],
+            &["work", "--status"],
+            &["migrate", "--status"],
+            &["migrations", "--status"],
+            &["routes", "--status"],
+            &["admins", "--status"],
+            &["seed", "--status"],
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
             let stderr = String::from_utf8_lossy(&output.stderr);
 
-            assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
-            let usage = format!("usage: bento {command}");
-            assert!(stderr.contains(&usage), "{command}: {stderr}");
-            assert!(output.stdout.is_empty(), "{command} printed something");
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            let usage = format!("Error: usage: bento {}", args[0]);
+            assert!(stderr.starts_with(&usage), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{args:?} printed something");
+        }
+    }
+
+    /// What the binary prints for `args`, in an empty directory and with no
+    /// setting at all: it succeeds, and says nothing else.
+    fn says(args: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a new directory");
+        let output = Command::new(env!("CARGO_BIN_EXE_bento"))
+            .env_clear()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+        stdout_lines(&output)
+    }
+
+    #[test]
+    fn help_lists_every_command_and_version_names_the_build() {
+        let help = says(&["--help"]);
+        assert_eq!(help[0], "usage: bento [<command>]");
+        // Below the program's name, which a project chooses.
+        assert!(help[1..].iter().all(|line| line.len() <= 80), "{help:#?}");
+        assert_eq!(says(&["-h"]), help);
+        assert_eq!(says(&["help"]), help);
+
+        let service = server::program().service();
+        let version = says(&["--version"]);
+        assert_eq!(version.len(), 1, "{version:?}");
+        let build = format!("{} {} (commit ", service.name, service.version);
+        assert!(version[0].starts_with(&build), "{version:?}");
+        assert_eq!(says(&["-V"]), version);
+        assert_eq!(says(&["version"]), version);
+    }
+
+    /// `serve --help` used to start the server, which migrated its database.
+    #[test]
+    fn help_after_a_command_says_how_it_is_used_and_starts_nothing() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there, so a command that starts fails.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let help = says(&["--help"]);
+        let commands: Vec<&str> = help
+            .iter()
+            .skip_while(|line| *line != "commands:")
+            .skip(1)
+            .map_while(|line| line.split_whitespace().next())
+            .collect();
+        assert!(
+            commands.starts_with(&["serve", "work", "migrate"]),
+            "{help:#?}"
+        );
+
+        for command in commands {
+            let used = says(&[command, "--help"]);
+            assert!(
+                used[0].starts_with(&format!("usage: bento {command}")),
+                "{command}: {used:?}"
+            );
+            // Nor with all that it needs to start, or after another word.
+            for args in [&[command, "--help"][..], &[command, "--status", "-h"]] {
+                let output = run_binary(args, nowhere, dir.path(), dir.path());
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{args:?}: {stderr}");
+                assert_eq!(stdout_lines(&output), used, "{args:?}");
+                assert_eq!(stderr, "", "{args:?}");
+            }
         }
     }
 
