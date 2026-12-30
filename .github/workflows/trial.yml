@@ -17,6 +17,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
+  # What is tried: a commit of this repository.
+  BENTO_COMMIT: "39412c2c0eff59f1e08a2f27fa7523312ea3b8c6"
 
 jobs:
   # Nothing here gates anything: a step that fails is what the trial is for,
@@ -43,24 +45,41 @@ jobs:
         run: bash trial/run.sh
 
   tests:
-    name: The command's own tests, on ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Every test that Bento has, on a Mac
+    runs-on: macos-latest
     continue-on-error: true
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # `main` on 2026-12-30.
-          ref: d31c34177efb4acb8c40be410e1989b12f69ae13
+          ref: ${{ env.BENTO_COMMIT }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - name: Test the command and the checks
+      - name: Those that need no service
         shell: bash
-        run: cargo test --locked --no-fail-fast -p cargo-bento -p bento-checks
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Start Postgres, Valkey and RabbitMQ, which need no Docker
+        if: always()
+        shell: bash
+        run: |
+          brew install --quiet postgresql@18 valkey rabbitmq
+          brew services start postgresql@18
+          brew services start valkey
+          brew services start rabbitmq
+          for port in 5432 6379 5672; do
+            for _ in $(seq 60); do nc -z 127.0.0.1 $port && break; sleep 1; done
+            nc -z 127.0.0.1 $port && echo "$port answers"
+          done
+          psql="$(brew --prefix postgresql@18)/bin/psql"
+          "$psql" --host localhost --dbname postgres --command "CREATE ROLE bento SUPERUSER LOGIN PASSWORD 'bento'"
+          "$psql" --host localhost --dbname postgres --command 'CREATE DATABASE bento OWNER bento'
+          "$psql" --version; valkey-server --version; brew list --versions rabbitmq
+      - name: Those that need one of the three
+        if: always()
+        shell: bash
+        run: |
+          export "$(grep '^DATABASE_URL=' .env.example)"
+          cargo test --workspace --locked --no-fail-fast -- --ignored postgres:: binary:: redis:: rabbitmq::

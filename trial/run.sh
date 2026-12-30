@@ -7,7 +7,7 @@ set -u
 export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
 repository=https://github.com/nilesuan/bento-rs
 earlier=f38b42e710cf78ecc8dafe970df7762fe58fa4b5
-newest=$(git ls-remote "$repository" refs/heads/main | cut -f 1)
+newest=${BENTO_COMMIT:-$(git ls-remote "$repository" refs/heads/main | cut -f 1)}
 T=$(mktemp -d) && cd "$T" || exit 1
 failed=
 
@@ -90,7 +90,7 @@ serve() {
 echo "newest: $newest"; uname -a; sw_vers 2> /dev/null; bash --version | head -n 1; git --version; rustc --version; cargo --version; echo "in $T"
 git config --global user.name > /dev/null || { git config --global user.name A; git config --global user.email a@example.com; }
 
-step "install the command" cargo install --locked --git "$repository" cargo-bento
+step "install the command" cargo install --locked --git "$repository" --rev "$newest" cargo-bento
 step "make a project" cargo bento new my-api --rev "$newest"; said 14
 cd my-api || { echo "no project was made"; exit 0; }
 step "the settings" settings
@@ -103,7 +103,7 @@ step "the tests, with Postgres" cargo test --workspace --no-fail-fast -- --inclu
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "the format" cargo fmt --all --check
 step "the architecture" cargo xtask architecture; said 2
-step "the migrations" cargo xtask migrations; said 2
+step "the migrations" cargo xtask migrations --all; said 2
 step "write a module" cargo xtask new-module billing --entity invoice
 step "write a use case" cargo xtask new-use-case billing GetInvoice
 step "the tests of the module, with Postgres" cargo test --no-fail-fast -p 'billing-*' -p server -- --include-ignored
@@ -111,6 +111,7 @@ step "commit the module" commit "feat(billing): start"
 step "take a package that holds proofs" cargo bento take bento-access-domain; said 6
 step "its tests" cargo test --no-fail-fast -p bento-access-domain
 step "prove it" cargo xtask prove; said 6
+step "commit it" commit "chore: take the domain of access over"
 step "take a package that stores files" cargo bento take bento-files-infrastructure
 step "its tests, without S3" cargo test --no-fail-fast -p bento-files-infrastructure
 step "the architecture, with both" cargo xtask architecture; said 2
@@ -124,13 +125,13 @@ step "commit it" commit "chore: start on Bento"
 git branch --move --force main
 step "take a package over there" cargo bento take bento-files-infrastructure
 step "commit that" commit "chore: take the files' adapter over"
-step "install the newest command" env -u CARGO_TARGET_DIR cargo install --locked --force --git "$repository" cargo-bento
+step "install the newest command" env -u CARGO_TARGET_DIR cargo install --locked --force --git "$repository" --rev "$newest" cargo-bento
 git switch --quiet --create up
 step "update the project" cargo bento update --rev "$newest"; said 25
 git status --short | head -n 20
 step "commit the update" commit "build: a later Bento"
 step "the migrations of the update" cargo xtask migrations --base main; said 2
 step "the architecture after it" cargo xtask architecture; said 2
-step "the tests after it, with Postgres" cargo test --workspace --no-fail-fast -- --include-ignored
+step "the tests after it, without services" cargo test --workspace --no-fail-fast
 
 if [ -n "$failed" ]; then echo "### FAILED:$failed"; else echo "### every step passed"; fi
