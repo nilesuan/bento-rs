@@ -1,11 +1,11 @@
 use axum::{
-    Router,
+    Extension, Router,
     extract::{FromRef, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use identity_application::{IdentityUseCases, Session};
+use identity_application::{IdentityUseCases, Session, SessionId};
 use kernel::PageRequest;
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -402,12 +402,14 @@ async fn reset_password(
 async fn change_password(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
+    asking: Option<Extension<SessionId>>,
     Json(request): Json<ChangePasswordRequest>,
 ) -> ApiResult<Response> {
+    let asking = asking.map(|Extension(session)| session);
     let session = use_cases
         .accounts()?
         .change_password
-        .execute(&actor, request.into())
+        .execute(&actor, asking, request.into())
         .await?;
     Ok(tokens(StatusCode::OK, session))
 }

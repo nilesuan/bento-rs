@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, CredentialRepository, IdentityError, OneTimeTokenRepository, Password,
-    PasswordHasher, SessionId, UserAccounts,
+    PasswordChange, PasswordHasher, SessionId, UserAccounts,
     authorization::{self, CHANGE_PASSWORD},
     jobs::RevocationFlow,
 };
@@ -73,6 +73,12 @@ impl fmt::Debug for ChangePasswordInput {
 /// writes nothing, and is refused as a wrong password is, which the current
 /// one is by then.
 ///
+/// Nor does it write anything once `asking`, the session whose access token
+/// the caller sent, has ended, as when an operator corrects the user's
+/// address meanwhile (ADR 0186): it must not go on as a new one. Its caller
+/// gets `authentication.required`, as they do for what they ask next. So does
+/// one whose token names no session.
+///
 /// A deleted user is refused too, though their password stays until their
 /// data is erased. The new session is issued as of just before the check of
 /// the account, so that an access token issued as the user is deleted
@@ -114,6 +120,7 @@ impl ChangePassword {
     pub async fn execute(
         &self,
         actor: &Actor,
+        asking: Option<SessionId>,
         input: ChangePasswordInput,
     ) -> Result<Session, AppError> {
         let user_id = actor.require_user()?;
@@ -121,6 +128,7 @@ impl ChangePassword {
         self.authorizer
             .authorize(actor, &CHANGE_PASSWORD.on(own))
             .await?;
+        let asking = asking.ok_or_else(signed_out)?;
         let password = Password::parse(&input.new_password)?;
         if input.new_password == input.current_password {
             return Err(IdentityError::SamePassword.into());
@@ -155,15 +163,19 @@ impl ChangePassword {
         for _ in 0..MAX_WRITES {
             // It returns the sessions that issued an access token that may
             // still work, revoked before or not, as a reset's write does.
-            let ended = self
+            let change = self
                 .one_time_tokens
-                .change_password(&checked, new.clone(), &first, now - REVOCATION_TTL)
+                .change_password(asking, &checked, new.clone(), &first, now - REVOCATION_TTL)
                 .await?;
-            if let Some(ended) = ended {
-                self.revocations
-                    .revoke(RevocationFlow::PasswordChange, user_id, &ended)
-                    .await?;
-                return Ok(session);
+            match change {
+                PasswordChange::Done { ended } => {
+                    self.revocations
+                        .revoke(RevocationFlow::PasswordChange, user_id, &ended)
+                        .await?;
+                    return Ok(session);
+                }
+                PasswordChange::SignedOut => return Err(signed_out()),
+                PasswordChange::OtherHash => {}
             }
             let stored = find_if_still_opened_by(
                 &input.current_password,
@@ -201,6 +213,12 @@ impl ChangePassword {
         }
         IdentityError::WrongPassword.into()
     }
+}
+
+/// What whoever is not signed in gets (`authentication.required`).
+fn signed_out() -> AppError {
+    let nobody = Actor::anonymous().require_user();
+    nobody.expect_err("an anonymous caller is no user")
 }
 
 #[cfg(test)]
@@ -302,7 +320,9 @@ mod tests {
         let new = new_password();
 
         let change = &harness.accounts.change_password;
-        let session = change.execute(&ada, input(PASSWORD, &new)).await.unwrap();
+        let asking = harness.in_session(&here);
+        let changed = change.execute(&ada, asking, input(PASSWORD, &new)).await;
+        let session = changed.unwrap();
 
         assert_eq!(session.user_id, here.user_id);
         assert!(!session.email_verified, "as it was");
@@ -326,8 +346,9 @@ mod tests {
         let checked = harness.password_work();
 
         let change = &harness.accounts.change_password;
+        let (user, wrong) = (Actor::user(ada.user_id), input(&new_password(), &new));
         let refused = change
-            .execute(&Actor::user(ada.user_id), input(&new_password(), &new))
+            .execute(&user, harness.in_session(&ada), wrong)
             .await
             .unwrap_err();
 
@@ -356,14 +377,18 @@ mod tests {
 
         let user = Actor::user(ada.user_id);
         for ask in [ask(), input(PASSWORD, too_short())] {
-            let refused = denying.execute(&user, ask).await.unwrap_err();
-            assert_eq!(refused.code(), "authorization.denied");
+            let refused = denying.execute(&user, harness.in_session(&ada), ask).await;
+            assert_eq!(refused.unwrap_err().code(), "authorization.denied");
         }
         let service = Actor::service_account(Uuid::now_v7());
-        let refused = change.execute(&service, ask()).await.unwrap_err();
+        let refused = change.execute(&service, None, ask()).await.unwrap_err();
         assert_eq!(refused.code(), "authorization.denied");
-        let refused = change.execute(&Actor::anonymous(), ask()).await;
-        assert_eq!(refused.unwrap_err().code(), "authentication.required");
+        // A token that names no session is none that a change can go by.
+        for nobody in [Actor::anonymous(), user] {
+            let refused = change.execute(&nobody, None, ask()).await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Unauthorized);
+            assert_eq!(refused.code(), "authentication.required");
+        }
 
         assert_eq!(harness.password_work(), checked);
         assert!(goes_on(&harness, &ada).await);
@@ -377,8 +402,9 @@ mod tests {
         let id = harness.users.add("ada@example.com");
 
         let change = &harness.accounts.change_password;
+        let (user, asking) = (Actor::user(id), Some(SessionId::new()));
         let refused = change
-            .execute(&Actor::user(id), input(PASSWORD, &new_password()))
+            .execute(&user, asking, input(PASSWORD, &new_password()))
             .await;
 
         assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
@@ -398,6 +424,7 @@ mod tests {
             ..harness.limits()
         };
         let change = harness.accounts_limited(&limits).change_password;
+        let here = harness.in_session(&ada);
         let ada = |ip| Actor::user(ada.user_id).with_source_ip(ip);
 
         // Neither is an attempt: nothing costly comes of it.
@@ -406,26 +433,29 @@ mod tests {
             (PASSWORD, "identity.same_password"),
         ] {
             let useless = input(PASSWORD, new);
-            let refused = change.execute(&ada(ADDRESS), useless).await.unwrap_err();
+            let refused = change.execute(&ada(ADDRESS), here, useless).await;
+            let refused = refused.unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::Validation);
             assert_eq!(refused.code(), code);
         }
         for ip in [ADDRESS, OTHER_ADDRESS] {
             let guess = input(&new_password(), &new_password());
-            let wrong = change.execute(&ada(ip), guess).await.unwrap_err();
+            let wrong = change.execute(&ada(ip), here, guess).await.unwrap_err();
             assert_eq!(wrong.code(), "identity.wrong_password");
         }
         let checked = harness.password_work();
         let right = input(PASSWORD, &new_password());
-        let refused = change.execute(&ada(ADDRESS), right).await.unwrap_err();
+        let refused = change.execute(&ada(ADDRESS), here, right).await;
+        let refused = refused.unwrap_err();
 
         assert_eq!(refused.kind(), ErrorKind::TooManyRequests);
         assert_eq!(refused.code(), "identity.too_many_attempts");
         assert!(refused.retry_after().is_some());
         assert_eq!(harness.password_work(), checked, "no password checked");
+        let hers = harness.in_session(&grace);
         let grace = Actor::user(grace.user_id).with_source_ip(ADDRESS);
         let right = input(PASSWORD, &new_password());
-        assert!(change.execute(&grace, right).await.is_ok());
+        assert!(change.execute(&grace, hers, right).await.is_ok());
         assert!(
             signs_in(&harness, PASSWORD).await,
             "signing in counts apart"
@@ -447,15 +477,17 @@ mod tests {
 
         for _ in 0..2 {
             let someone = Actor::user(Uuid::now_v7()).with_source_ip(ADDRESS);
-            let wrong = change.execute(&someone, input(PASSWORD, &new_password()));
-            assert_eq!(wrong.await.unwrap_err().code(), "identity.wrong_password");
+            let (asking, guess) = (Some(SessionId::new()), input(PASSWORD, &new_password()));
+            let wrong = change.execute(&someone, asking, guess).await;
+            assert_eq!(wrong.unwrap_err().code(), "identity.wrong_password");
         }
+        let here = harness.in_session(&ada);
         let from = |ip| Actor::user(ada.user_id).with_source_ip(ip);
         let right = || input(PASSWORD, &new_password());
-        let refused = change.execute(&from(ADDRESS), right()).await.unwrap_err();
+        let refused = change.execute(&from(ADDRESS), here, right()).await;
 
-        assert_eq!(refused.code(), "identity.too_many_attempts");
-        let elsewhere = change.execute(&from(OTHER_ADDRESS), right()).await;
+        assert_eq!(refused.unwrap_err().code(), "identity.too_many_attempts");
+        let elsewhere = change.execute(&from(OTHER_ADDRESS), here, right()).await;
         assert!(elsewhere.is_ok());
     }
 
@@ -467,8 +499,9 @@ mod tests {
 
         let use_cases = harness.with_attempts_unreachable();
         let change = &use_cases.accounts().unwrap().change_password;
+        let (user, right) = (Actor::user(ada.user_id), input(PASSWORD, &new_password()));
         let failed = change
-            .execute(&Actor::user(ada.user_id), input(PASSWORD, &new_password()))
+            .execute(&user, harness.in_session(&ada), right)
             .await
             .unwrap_err();
 
@@ -493,7 +526,8 @@ mod tests {
         // As many clones as transports have one.
         let refuse = async |id: Uuid| {
             let from = Actor::user(id).with_source_ip(ADDRESS);
-            let refused = change.clone().execute(&from, input(&guess, &new)).await;
+            let (asking, wrong) = (Some(SessionId::new()), input(&guess, &new));
+            let refused = change.clone().execute(&from, asking, wrong).await;
             assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
         };
         let (without, deleted) = (harness.users.add("grace@example.com"), Uuid::now_v7());
@@ -523,12 +557,15 @@ mod tests {
     #[tokio::test]
     async fn the_users_reset_links_go_with_the_old_password_and_no_other_link() {
         let harness = Harness::new();
-        let ada = Actor::user(harness.sign_up("ada@example.com").await.user_id);
+        let session = harness.sign_up("ada@example.com").await;
+        let ada = Actor::user(session.user_id);
         let link = reset_link(&harness).await;
         let new = new_password();
 
         let change = &harness.accounts.change_password;
-        change.execute(&ada, input(PASSWORD, &new)).await.unwrap();
+        let asking = harness.in_session(&session);
+        let changed = change.execute(&ada, asking, input(PASSWORD, &new)).await;
+        let session = changed.unwrap();
 
         let reset = &harness.accounts.reset_password;
         let refused = reset
@@ -543,7 +580,8 @@ mod tests {
         let confirm = &harness.accounts.verify_email;
         let confirmed = confirm.execute(&verify.unwrap()).await;
         assert!(confirmed.is_ok(), "the link that confirms her address");
-        let again = change.execute(&ada, input(&new, &new_password())).await;
+        let (asking, again) = (harness.in_session(&session), input(&new, &new_password()));
+        let again = change.execute(&ada, asking, again).await;
         assert!(again.unwrap().email_verified, "as it is by then");
     }
 
@@ -575,8 +613,8 @@ mod tests {
 
         let ada = Actor::user(now.user_id);
         let change = change_on(&harness, &noted);
-        let right = input(PASSWORD, &new_password());
-        change.execute(&ada, right).await.unwrap();
+        let (asking, right) = (harness.in_session(&now), input(PASSWORD, &new_password()));
+        change.execute(&ada, asking, right).await.unwrap();
 
         let mut listed: Vec<Uuid> = revoked_tokens
             .sessions()
@@ -601,10 +639,10 @@ mod tests {
         let (new, from_reset) = (new_password(), new_password());
         let ports = harness.ports();
         let change = harness.accounts.change_password.clone();
-        let changed = input(PASSWORD, &new);
+        let (asking, changed) = (harness.in_session(&ada), input(PASSWORD, &new));
         let passwords = InterruptedPasswords::at(1, ports.passwords.clone(), async move {
             let ada = Actor::user(ada.user_id);
-            change.execute(&ada, changed).await.unwrap();
+            change.execute(&ada, asking, changed).await.unwrap();
         });
         let reset = crate::ResetPassword::new(&IdentityPorts { passwords, ..ports });
 
@@ -636,10 +674,11 @@ mod tests {
             let change = interrupted(&harness, nth, async move {
                 reset.execute(followed).await.unwrap();
             });
+            let user = Actor::user(ada.user_id);
             let traced = TracedWarnings::start();
 
             let refused = change
-                .execute(&Actor::user(ada.user_id), input(PASSWORD, &new))
+                .execute(&user, harness.in_session(&ada), input(PASSWORD, &new))
                 .await
                 .unwrap_err();
 
@@ -657,14 +696,69 @@ mod tests {
         }
     }
 
+    /// An operator corrects the address meanwhile, which ends the session
+    /// that asks: it must not go on as a new one, whoever has signed in since.
+    /// The same correction once more leaves the address as it was, and ends
+    /// the sessions all the same.
+    #[tokio::test]
+    async fn a_change_that_its_session_ends_during_changes_nothing() {
+        let mistyped = "ada@exmaple.com";
+        // Before the change checks the current password, and before it
+        // hashes the new one.
+        for (nth, corrected) in [
+            (1, "ada@example.com"),
+            (2, "ada@example.com"),
+            (2, mistyped),
+        ] {
+            let harness = Harness::new();
+            let before = harness.sign_up(mistyped).await;
+            let ada = before.user_id;
+            let correction = harness.correction_of(ada, corrected);
+            let sign_in = harness.accounts.sign_in.clone();
+            let (signed_in, since) = tokio::sync::oneshot::channel();
+            let change = interrupted(&harness, nth, async move {
+                correction.await;
+                let right = SignInInput {
+                    email: corrected.to_owned(),
+                    password: PASSWORD.to_owned(),
+                };
+                let session = sign_in.execute(&Actor::anonymous(), right).await;
+                signed_in.send(session.unwrap()).unwrap();
+            });
+            let new = new_password();
+
+            let refused = change
+                .execute(
+                    &Actor::user(ada),
+                    harness.in_session(&before),
+                    input(PASSWORD, &new),
+                )
+                .await
+                .unwrap_err();
+
+            assert_eq!(refused.kind(), ErrorKind::Unauthorized, "to sign in again");
+            assert_eq!(refused.code(), "authentication.required");
+            assert!(harness.sign_in(corrected, &new).await.is_err());
+            let since = since.await.expect("whoever signed in since");
+            assert!(goes_on(&harness, &since).await);
+            let keep = harness.in_session(&since).unwrap();
+            let (at, lately) = (harness.now(), harness.now() - REVOCATION_TTL);
+            let sessions = harness.ports().refresh_tokens;
+            let others = sessions.revoke_others(ada, keep, at, lately).await;
+            let others = others.unwrap().expect("a session to keep");
+            assert_eq!(others.ended, [], "none but theirs goes on");
+            assert_eq!(others.ended_before, [harness.in_session(&before).unwrap()]);
+        }
+    }
+
     /// The hash that the change checked is not the one stored any more, but
     /// the password is.
     #[tokio::test]
     async fn a_sign_in_that_hashes_the_password_again_during_a_change_does_not_stop_it() {
         let harness = Harness::new();
-        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let ada = harness.sign_up("ada@example.com").await;
         harness
-            .put_password_hash(ada, HASH_WITH_OTHER_SETTINGS)
+            .put_password_hash(ada.user_id, HASH_WITH_OTHER_SETTINGS)
             .await;
         let new = new_password();
         let sign_in = harness.accounts.sign_in.clone();
@@ -676,12 +770,10 @@ mod tests {
             sign_in.execute(&Actor::anonymous(), right).await.unwrap();
         });
 
-        let session = change
-            .execute(&Actor::user(ada), input(PASSWORD, &new))
-            .await
-            .unwrap();
+        let (user, asking) = (Actor::user(ada.user_id), harness.in_session(&ada));
+        let changed = change.execute(&user, asking, input(PASSWORD, &new)).await;
 
-        assert!(goes_on(&harness, &session).await);
+        assert!(goes_on(&harness, &changed.unwrap()).await);
         assert!(signs_in(&harness, &new).await);
         assert!(!signs_in(&harness, PASSWORD).await);
     }
@@ -690,7 +782,8 @@ mod tests {
     async fn a_change_during_the_users_erasure_leaves_no_password() {
         for nth in [1, 2] {
             let harness = Harness::new();
-            let ada = harness.sign_up("ada@example.com").await.user_id;
+            let session = harness.sign_up("ada@example.com").await;
+            let (ada, asking) = (session.user_id, harness.in_session(&session));
             let credentials = harness.ports().credentials;
             let issued = harness.ports().refresh_tokens;
             let change = interrupted(&harness, nth, async move {
@@ -699,7 +792,7 @@ mod tests {
             });
 
             let refused = change
-                .execute(&Actor::user(ada), input(PASSWORD, &new_password()))
+                .execute(&Actor::user(ada), asking, input(PASSWORD, &new_password()))
                 .await;
 
             assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
@@ -713,13 +806,14 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_user_begins_no_session_while_their_password_is_still_stored() {
         let harness = Harness::new();
-        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let session = harness.sign_up("ada@example.com").await;
+        let (ada, asking) = (session.user_id, harness.in_session(&session));
         let (stored, checked) = (harness.password_hash(ada).await, harness.password_work());
         harness.users.remove(ada);
 
         let change = &harness.accounts.change_password;
         let refused = change
-            .execute(&Actor::user(ada), input(PASSWORD, &new_password()))
+            .execute(&Actor::user(ada), asking, input(PASSWORD, &new_password()))
             .await;
 
         assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
@@ -733,7 +827,8 @@ mod tests {
     #[tokio::test]
     async fn a_token_from_a_change_as_its_user_is_deleted_expires_before_their_entry() {
         let harness = Harness::new();
-        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let session = harness.sign_up("ada@example.com").await;
+        let (ada, asking) = (session.user_id, harness.in_session(&session));
         let deletion = Arc::new(DeletedWhileUnderWay::new(
             &harness,
             std::time::Duration::from_secs(30),
@@ -742,7 +837,11 @@ mod tests {
         let ports = harness.ports();
         let change = ChangePassword::new(
             &IdentityPorts {
-                accounts: Arc::new(FoundThenDeleted(ports.accounts.clone(), deletion.clone())),
+                accounts: Arc::new(FoundThenDeleted::at(
+                    1,
+                    ports.accounts.clone(),
+                    deletion.clone(),
+                )),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },
@@ -754,7 +853,7 @@ mod tests {
         );
 
         let late = change
-            .execute(&Actor::user(ada), input(PASSWORD, &new_password()))
+            .execute(&Actor::user(ada), asking, input(PASSWORD, &new_password()))
             .await
             .unwrap();
 
@@ -779,8 +878,9 @@ mod tests {
         let traced = TracedWarnings::start();
 
         let change = &refusing.accounts().unwrap().change_password;
+        let (user, asking) = (Actor::user(first.user_id), harness.in_session(&first));
         let failed = change
-            .execute(&Actor::user(first.user_id), input(PASSWORD, &new))
+            .execute(&user, asking, input(PASSWORD, &new))
             .await
             .unwrap_err();
 
@@ -850,13 +950,23 @@ mod tests {
 
         async fn change_password(
             &self,
+            _: SessionId,
             _: &PasswordHash,
             _: PasswordHash,
             _: &RefreshToken,
             _: Timestamp,
-        ) -> Result<Option<Vec<SessionId>>, AppError> {
+        ) -> Result<PasswordChange, AppError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
+            Ok(PasswordChange::OtherHash)
+        }
+
+        async fn delete_all_and_end_sessions(
+            &self,
+            _: Uuid,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Vec<SessionId>, AppError> {
+            unreachable!("a change only changes the password")
         }
 
         async fn invalidate_all(
@@ -890,8 +1000,9 @@ mod tests {
             },
         );
 
+        let (user, right) = (Actor::user(ada.user_id), input(PASSWORD, &new_password()));
         let failed = change
-            .execute(&Actor::user(ada.user_id), input(PASSWORD, &new_password()))
+            .execute(&user, harness.in_session(&ada), right)
             .await
             .unwrap_err();
 

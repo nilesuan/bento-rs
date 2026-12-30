@@ -6,6 +6,7 @@
 - Amends [0026](0026-revoke-access-tokens.md) and [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): it ends sessions, and lists them as a password reset does
 - Amends [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md): it begins a session, as of just before it checked the account
 - Amends [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) and [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): a wrong current password is logged as a refused sign-in is, and its flow's refused attempts as the other flows' are
+- Amended by [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): a change is made only while the session that asked for it goes on, and the use case is told which one that is
 
 ## Context
 

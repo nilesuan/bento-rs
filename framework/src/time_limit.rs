@@ -13,13 +13,23 @@ pub(crate) async fn within<T>(
     limit: Duration,
     call: impl Future<Output = Result<T, AppError>>,
 ) -> Result<T, AppError> {
+    let left = "what it wrote before then may have been saved";
+    within_or_say(limit, left, call).await
+}
+
+/// As [`within`], where `left` says what a call that was stopped may leave
+/// behind, for whoever has to put it right.
+pub(crate) async fn within_or_say<T>(
+    limit: Duration,
+    left: &str,
+    call: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
     tokio::time::timeout(limit, call).await.map_err(|_| {
         AppError::new(
             ErrorKind::Internal,
             "request.timeout",
             format!(
-                "it took longer than {} seconds, and was stopped; what it wrote before then may \
-                 have been saved",
+                "it took longer than {} seconds, and was stopped; {left}",
                 limit.as_secs_f64()
             ),
         )

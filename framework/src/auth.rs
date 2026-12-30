@@ -41,7 +41,9 @@ struct WithoutAccount(Arc<AppError>);
 
 /// Works out who is calling from the `Authorization: Bearer <access token>`
 /// header, and from where, and stores the [`Actor`] in the request, where
-/// `web::CurrentActor` and the GraphQL handler find it.
+/// `web::CurrentActor` and the GraphQL handler find it. Beside it, it stores
+/// the `SessionId` of the user's session that the token belongs to, which
+/// identity's own API looks for (ADR 0186).
 ///
 /// A request without the header is anonymous. So is one whose token is
 /// invalid or expired, instead of failing outright: public operations such
@@ -63,6 +65,7 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
     let mut token_refused = false;
     let mut other_credentials = false;
     let mut without_account = None;
+    let mut session = None;
     let actor = match request.headers().get(header::AUTHORIZATION) {
         None => Actor::anonymous(),
         Some(value) => match bearer_token(value) {
@@ -71,7 +74,10 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
                 Actor::anonymous()
             }
             Some(token) => match auth.authenticate.execute(token).await {
-                Ok(actor) => actor,
+                Ok(caller) => {
+                    session = caller.session;
+                    caller.actor
+                }
                 Err(err) if err.kind() == ErrorKind::Unauthorized => {
                     tracing::debug!(
                         reason = err.code(),
@@ -95,6 +101,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         None => actor,
     };
     request.extensions_mut().insert(actor);
+    if let Some(session) = session {
+        request.extensions_mut().insert(session);
+    }
     if let Some(without_account) = without_account {
         request.extensions_mut().insert(without_account);
     }

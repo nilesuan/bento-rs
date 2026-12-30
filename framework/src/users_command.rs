@@ -1,16 +1,29 @@
 //! What the `users` command does: it finds a person's account, and puts a
 //! mistyped address or name right, called as the system. An operator cannot
-//! do either with SQL, since both are encrypted in the table (ADR 0184).
+//! do either with SQL, since both are encrypted in the table (ADR 0184). Once
+//! somebody has another address, the sessions that they had end, and so do the
+//! links in the emails that they got (ADR 0186): those of this server, not of
+//! an identity provider.
 
 use std::time::Duration;
 
 use kernel::{Actor, AppError, SecondsFormat};
-use users_application::{CorrectUserInput, UsersUseCases};
-use users_contracts::UserDirectory;
+use users_application::CorrectUserInput;
 use users_domain::{Corrected, UserError};
 use uuid::Uuid;
 
-use crate::{commands::spelled_out, standard_input::read_line, time_limit::within};
+use crate::{
+    Modules,
+    commands::spelled_out,
+    standard_input::read_line,
+    time_limit::{within, within_or_say},
+};
+
+/// What the correction of an address that was stopped may leave: it saves the
+/// address first.
+const MAY_BE_CORRECTED: &str = "the address may be corrected, but the sessions and the links in \
+                                emails from before may still work. Correct it once more, to the \
+                                same address";
 
 /// What to do about a person's account.
 ///
@@ -23,7 +36,8 @@ pub enum UsersCommand {
     Find,
     /// The address and the name of the user with this id.
     Show(Uuid),
-    /// Gives the user with this id the address that standard input holds.
+    /// Gives the user with this id the address that standard input holds, and
+    /// ends their sessions, and the links in the emails that they got.
     CorrectEmail(Uuid, Sure),
     /// Gives the user with this id the name that standard input holds.
     CorrectName(Uuid, Sure),
@@ -97,22 +111,21 @@ impl UsersCommand {
     pub async fn run(
         &self,
         typed: String,
-        users: &UsersUseCases,
-        directory: &dyn UserDirectory,
+        modules: &Modules,
         limit: Duration,
     ) -> Result<String, AppError> {
-        within(limit, self.answer(typed, users, directory)).await
+        let answer = self.answer(typed, modules);
+        match self {
+            Self::CorrectEmail(..) => within_or_say(limit, MAY_BE_CORRECTED, answer).await,
+            _ => within(limit, answer).await,
+        }
     }
 
-    async fn answer(
-        &self,
-        typed: String,
-        users: &UsersUseCases,
-        directory: &dyn UserDirectory,
-    ) -> Result<String, AppError> {
-        let system = Actor::system();
+    async fn answer(&self, typed: String, modules: &Modules) -> Result<String, AppError> {
+        let (system, users) = (Actor::system(), &modules.users);
         match *self {
             Self::Find => {
+                let directory = &modules.user_directory;
                 let found = directory.find_user_by_email(&typed).await?;
                 let id = found.ok_or(UserError::NotFound)?.id;
                 let user = users.get_user.execute(&system, id).await?;
@@ -129,19 +142,8 @@ impl UsersCommand {
                 let is_a_person = sure == Sure::IsAPerson;
                 let correct = &users.correct_user;
                 let corrected = correct.execute(&system, id, &input, is_a_person).await?;
-                Ok(match corrected {
-                    Corrected::Whole => format!(
-                        "{id} has the new address. Their password, their roles and their sessions \
-                         stay. If somebody else may read the old address, have them ask for a new \
-                         password at the new one: it ends the sessions, and the links to set a \
-                         password that the old one got.\n"
-                    ),
-                    Corrected::NameUnreadable => format!(
-                        "{id} has the new address, and nobody can read its name either, so \
-                         nobody signs in with it yet: give it a name too, with `users correct \
-                         {id} --name`.\n"
-                    ),
-                })
+                let by_a_provider = modules.identity.accounts().is_err();
+                Ok(has_the_address(id, corrected, by_a_provider))
             }
             Self::CorrectName(id, sure) => {
                 let input = CorrectUserInput::Name(typed);
@@ -154,8 +156,39 @@ impl UsersCommand {
     }
 }
 
+/// What to print of the user with this id once they have another address,
+/// where an identity provider keeps the accounts, or this server does.
+fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> String {
+    let give_it_one = format!("give it a name too, with `users correct {id} --name`.");
+    match (corrected, by_a_provider) {
+        (Corrected::Whole, false) => format!(
+            "{id} has the new address. The sessions that they had have ended, and so have the \
+             links in the emails that they got. Without a cache server (CACHE_URL), an access \
+             token that they already have works until it expires. Their password and their roles \
+             stay: if somebody else may have set that password, have them ask for a new one at \
+             the new address.\n"
+        ),
+        (Corrected::NameUnreadable, false) => format!(
+            "{id} has the new address. The sessions that it had have ended, and so have the \
+             links in the emails that it got. Nobody can read its name either, so nobody signs in \
+             with it yet: {give_it_one}\n"
+        ),
+        (Corrected::Whole, true) => format!(
+            "{id} has the new address here. Their sessions go on, since they are the identity \
+             provider's, as their password is. Correct the address there too, and end the \
+             sessions there.\n"
+        ),
+        (Corrected::NameUnreadable, true) => format!(
+            "{id} has the new address here. Nobody can read its name either: {give_it_one} Its \
+             sessions go on, since they are the identity provider's. Correct the address there \
+             too, and end the sessions there.\n"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use identity_application::{SignInInput, SignUpInput};
     use kernel::{Author, ChangeFilter, PageRequest};
     use users_application::RegisterUserInput;
 
@@ -231,9 +264,25 @@ mod tests {
     /// What `users <call>` prints on `modules`, with `typed` on standard input.
     async fn run(modules: &Modules, call: UsersCommand, typed: &str) -> Result<String, AppError> {
         let limit = Duration::from_secs(30);
-        let directory = &*modules.user_directory;
-        call.run(typed.to_owned(), &modules.users, directory, limit)
-            .await
+        call.run(typed.to_owned(), modules, limit).await
+    }
+
+    #[test]
+    fn behind_an_identity_provider_it_says_that_the_sessions_go_on() {
+        let id = Uuid::now_v7();
+        for corrected in [Corrected::Whole, Corrected::NameUnreadable] {
+            for (by_a_provider, says) in [(true, "sessions go on"), (false, "have ended")] {
+                let said = has_the_address(id, corrected, by_a_provider);
+                assert!(said.starts_with(&format!("{id} has the new address")));
+                assert!(said.contains(says), "{said}");
+                assert_eq!(said.contains("have ended"), !by_a_provider, "{said}");
+                let unreadable = corrected == Corrected::NameUnreadable;
+                assert_eq!(said.contains("--name"), unreadable, "{said}");
+                // The provider's token opens the account, whatever its name.
+                let shut_out = unreadable && !by_a_provider;
+                assert_eq!(said.contains("nobody signs in"), shut_out, "{said}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -307,6 +356,51 @@ mod tests {
             shown.expect("the user stays as it was"),
             "email\tmistyped@example.com\nname\tMallory\n"
         );
+    }
+
+    /// Whoever reads the address that somebody had may be signed in as them.
+    #[tokio::test]
+    async fn another_address_ends_the_sessions_that_they_had_and_another_name_ends_none() {
+        let modules = modules().await;
+        let accounts = modules.identity.accounts().expect("built in");
+        let password = Uuid::now_v7().to_string();
+        let input = SignUpInput {
+            email: "ada@exmaple.com".to_owned(),
+            name: "Ada".to_owned(),
+            password: password.clone(),
+        };
+        let session = accounts.sign_up.execute(&Actor::system(), input).await;
+        let session = session.expect("an account");
+        let ada = session.user_id;
+        let (authenticate, refresh) = (&modules.identity.authenticate, &accounts.refresh_session);
+
+        let call = UsersCommand::CorrectName(ada, Sure::No);
+        run(&modules, call, "Ada Lovelace")
+            .await
+            .expect("corrected");
+        let session = refresh.execute(&session.refresh_token).await;
+        let session = session.expect("another name ends nothing");
+        let works = authenticate.execute(&session.access_token).await;
+        assert!(works.is_ok());
+
+        let call = UsersCommand::CorrectEmail(ada, Sure::No);
+        let said = run(&modules, call, "ada@example.com").await;
+        let said = said.expect("corrected");
+        assert!(said.contains("have ended"), "{said}");
+        let refused = authenticate.execute(&session.access_token).await;
+        assert_eq!(refused.unwrap_err().code(), "identity.invalid_token");
+        let refused = refresh.execute(&session.refresh_token).await;
+        let refused = refused.expect_err("the session has ended").code();
+        assert_eq!(refused, "identity.invalid_refresh_token");
+
+        for (email, signs_in) in [("ada@exmaple.com", false), ("ada@example.com", true)] {
+            let input = SignInInput {
+                email: email.to_owned(),
+                password: password.clone(),
+            };
+            let session = accounts.sign_in.execute(&Actor::system(), input).await;
+            assert_eq!(session.is_ok(), signs_in, "{email}");
+        }
     }
 
     #[tokio::test]

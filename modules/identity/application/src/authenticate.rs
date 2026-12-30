@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, IdentityError, RevokedTokens, Subject, features::CONNECTED_APPS,
+    AccessTokens, IdentityError, RevokedTokens, SessionId, Subject, features::CONNECTED_APPS,
 };
 use kernel::{Actor, AppError, Clock, FeatureFlags};
 
@@ -9,6 +9,18 @@ use crate::{
     AppSettings, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, ProviderSettings,
     provider::ProviderSignIn,
 };
+
+/// Who sent a request, by the access token that it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// What use cases check.
+    pub actor: Actor,
+    /// The user's session that the token belongs to, which only this module
+    /// knows of (ADR 0131): [`ChangePassword`](crate::ChangePassword) needs
+    /// one that goes on (ADR 0186). `None` for a service account, and for a
+    /// user whose sessions are an identity provider's.
+    pub session: Option<SessionId>,
+}
 
 /// Turns the access token a request carries into the [`Actor`] that use
 /// cases check. Fails with `identity.invalid_token` (401) for a token that
@@ -72,8 +84,8 @@ impl Authenticate {
 
     /// The caller of REST and GraphQL, which take only a token for the
     /// whole API: one that is for a part of it alone is no token there.
-    pub async fn execute(&self, access_token: &str) -> Result<Actor, AppError> {
-        self.actor(access_token, None).await
+    pub async fn execute(&self, access_token: &str) -> Result<Caller, AppError> {
+        self.caller(access_token, None).await
     }
 
     /// The caller of the part of the API at `resource`, one of
@@ -91,10 +103,11 @@ impl Authenticate {
         access_token: &str,
         resource: &str,
     ) -> Result<Actor, AppError> {
-        self.actor(access_token, Some(resource)).await
+        let caller = self.caller(access_token, Some(resource)).await?;
+        Ok(caller.actor)
     }
 
-    async fn actor(&self, access_token: &str, resource: Option<&str>) -> Result<Actor, AppError> {
+    async fn caller(&self, access_token: &str, resource: Option<&str>) -> Result<Caller, AppError> {
         match &self.0 {
             Tokens::Own {
                 access_tokens,
@@ -124,16 +137,20 @@ impl Authenticate {
                 {
                     return Err(IdentityError::InvalidToken.into());
                 }
-                let caller = match claims.subject {
-                    Subject::User(id) => Actor::user(id),
-                    Subject::ServiceAccount(id) => Actor::service_account(id),
+                // A service account's token names its client secret there.
+                let (actor, session) = match claims.subject {
+                    Subject::User(id) => (Actor::user(id), claims.session),
+                    Subject::ServiceAccount(id) => (Actor::service_account(id), None),
                 };
-                if claims.app.is_some() && !features.is_on(&caller, CONNECTED_APPS).await {
+                if claims.app.is_some() && !features.is_on(&actor, CONNECTED_APPS).await {
                     return Err(IdentityError::InvalidToken.into());
                 }
-                Ok(caller)
+                Ok(Caller { actor, session })
             }
-            Tokens::Provider(provider) => Ok(Actor::user(provider.user_id(access_token).await?)),
+            Tokens::Provider(provider) => Ok(Caller {
+                actor: Actor::user(provider.user_id(access_token).await?),
+                session: None,
+            }),
         }
     }
 }
@@ -148,22 +165,24 @@ mod tests {
     use super::*;
     use crate::{
         AppSignInSettings,
-        testing::{APP, Harness, ISSUER, OTHER_RESOURCE, RESOURCE, app_settings},
+        testing::{APP, Harness, ISSUER, OTHER_RESOURCE, PASSWORD, RESOURCE, app_settings},
     };
 
     #[tokio::test]
-    async fn the_actor_is_the_signed_in_user() {
+    async fn the_caller_is_the_signed_in_user_in_the_session_of_the_token() {
         let harness = Harness::new();
-        let session = harness.sign_up("ada@example.com").await;
+        let here = harness.sign_up("ada@example.com").await;
+        let there = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        let authenticate = &harness.use_cases.authenticate;
 
-        let actor = harness
-            .use_cases
-            .authenticate
-            .execute(&session.access_token)
-            .await
-            .unwrap();
+        for session in [&here, &there] {
+            let caller = authenticate.execute(&session.access_token).await;
+            let Caller { actor, session: id } = caller.unwrap();
 
-        assert_eq!(actor.user_id(), Some(session.user_id));
+            assert_eq!(actor.user_id(), Some(here.user_id));
+            assert_eq!(id, harness.in_session(session));
+        }
+        assert_ne!(harness.in_session(&here), harness.in_session(&there));
     }
 
     #[tokio::test]
@@ -235,9 +254,11 @@ mod tests {
             expires_at: harness.now() + TimeDelta::minutes(15),
         });
 
-        let actor = harness.use_cases.authenticate.execute(&token).await;
+        let caller = harness.use_cases.authenticate.execute(&token).await;
 
-        assert_eq!(actor.unwrap().user_id(), Some(user));
+        let Caller { actor, session } = caller.unwrap();
+        assert_eq!(actor.user_id(), Some(user));
+        assert_eq!(session, None);
     }
 
     /// A token from a configuration that let tokens live longer: its
@@ -290,7 +311,10 @@ mod tests {
             for asked_at in all {
                 let authenticate = &harness.use_cases.authenticate;
                 let actor = match asked_at {
-                    None => authenticate.execute(&token).await,
+                    None => {
+                        let caller = authenticate.execute(&token).await;
+                        caller.map(|caller| caller.actor)
+                    }
                     Some(resource) => authenticate.for_resource(&token, resource).await,
                 };
                 let opened = actor.map(|actor| actor.user_id());
@@ -394,7 +418,7 @@ mod tests {
         };
         let authenticate = Authenticate::new(&ports, &app_settings());
 
-        let person = authenticate.execute(&ada.access_token).await.unwrap();
+        let person = authenticate.execute(&ada.access_token).await.unwrap().actor;
         let program = authenticate.for_resource(&robots, RESOURCE).await.unwrap();
 
         assert_eq!(person.user_id(), Some(ada.user_id));

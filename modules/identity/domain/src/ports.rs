@@ -234,23 +234,27 @@ pub trait OneTimeTokenRepository: Send + Sync {
         issued_since: Timestamp,
     ) -> Result<Option<Vec<SessionId>>, AppError>;
 
-    /// Changes the password of a user who gave the one they have, and begins
-    /// a session of theirs, in one transaction, and only while `current`, the
-    /// hash that their password matched, is still the one stored: sets `new`,
-    /// deletes the user's reset links, claimed or not, revokes every token of
-    /// every session of theirs, then stores `first`, the first refresh token
-    /// of the new session, whose user and time of issue are the change's
-    /// (ADR 0155). Returns the sessions that issued a token at or after
-    /// `issued_since`, all but the new one, whether this call revoked them or
-    /// an earlier one did, for the caller to list, as
-    /// [`complete_reset`](Self::complete_reset) does.
+    /// Changes the password of a user who gave the one they have, in their
+    /// session `asking`, and begins a new one, in one transaction, and only
+    /// while `asking` goes on and `current`, the hash that their password
+    /// matched, is still the one stored: sets `new`, deletes the user's reset
+    /// links, claimed or not, revokes every token of every session of theirs,
+    /// then stores `first`, the first refresh token of the new session, whose
+    /// user and time of issue are the change's (ADR 0155). Returns the
+    /// sessions that issued a token at or after `issued_since`, all but the
+    /// new one, whether this call revoked them or an earlier one did, for the
+    /// caller to list, as [`complete_reset`](Self::complete_reset) does.
     ///
-    /// `None`, having changed nothing, when another hash is stored: after a
-    /// reset or another change, whose password must stay, or after a sign-in
-    /// that hashed the same password again
+    /// [`PasswordChange::OtherHash`], having changed nothing, when another
+    /// hash is stored: after a reset or another change, whose password must
+    /// stay, or after a sign-in that hashed the same password again
     /// ([`CredentialRepository::replace_password_hash`]), which only the
-    /// password tells apart. `None` too without a credential: one that the
+    /// password tells apart. So too without a credential: one that the
     /// user's erasure deleted must not come back.
+    ///
+    /// [`PasswordChange::SignedOut`], having changed nothing, when `asking` is
+    /// no session of the user that goes on: one that has ended must not go on
+    /// as a new one (ADR 0186).
     ///
     /// Changes and resets of one user take turns. So of a change and a reset
     /// at once, the first to complete sets the password, and the other
@@ -259,11 +263,30 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// writes the same three stores.
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
         issued_since: Timestamp,
-    ) -> Result<Option<Vec<SessionId>>, AppError>;
+    ) -> Result<PasswordChange, AppError>;
+
+    /// Deletes every token of the user, used or not, for any purpose, and
+    /// revokes every token of every session of theirs, an app's included, in
+    /// one transaction: they have another address, and whoever reads the old
+    /// one may hold any of those (ADR 0186). Returns the sessions that issued
+    /// a token at or after `issued_since`, whether this call revoked them or
+    /// an earlier one did, for the caller to list, as
+    /// [`complete_reset`](Self::complete_reset) does.
+    ///
+    /// The password stays, so a session that begins afterwards goes on. It
+    /// takes turns with the resets and the changes of the user's password: a
+    /// reset whose link was claimed finds it gone, and writes nothing.
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.
@@ -283,6 +306,19 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// deleted. Callers that run at once delete different tokens, and none
     /// waits for a token another holds.
     async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+}
+
+/// What became of the change of a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// The password is the new one, and the new session goes on. Of the
+    /// others, which have ended, these issued a token lately.
+    Done { ended: Vec<SessionId> },
+    /// Another hash is stored, or none. Nothing changed.
+    OtherHash,
+    /// The session that asked has ended, or is not the user's. Nothing
+    /// changed.
+    SignedOut,
 }
 
 /// Hashes and checks passwords: Argon2id, slow on purpose.

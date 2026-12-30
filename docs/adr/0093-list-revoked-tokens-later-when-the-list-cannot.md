@@ -7,6 +7,7 @@
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session lists its sessions so too, those that had ended before it included, and queues jobs for those as well, each unique by the sessions that it lists
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in lists its sessions so too, and queues its job for all of them, as a password reset does
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): disconnecting an app lists its session so too
+- Amended by [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): correcting a user's address lists their sessions so too, and queues its job for all of them, as a password reset does
 
 ## Context
 

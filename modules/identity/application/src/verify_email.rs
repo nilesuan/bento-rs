@@ -8,9 +8,8 @@ use kernel::{Actor, AppError, Clock};
 
 use crate::{
     AttemptLimits, IdentityPorts,
-    accounts::find_account,
     attempts::{Attempts, Target},
-    links::issue_link_token,
+    links::issue_link,
 };
 
 /// Confirms a user's email address with the token from the link that
@@ -99,17 +98,16 @@ impl ResendEmailVerification {
         if nothing_to_verify {
             return Ok(());
         }
-        let Some(account) = find_account(&*self.accounts, user_id).await? else {
-            return Ok(());
-        };
-
-        let token = issue_link_token(
+        let link = issue_link(
+            &*self.accounts,
             &*self.one_time_tokens,
             &*self.clock,
             user_id,
             TokenPurpose::VerifyEmail,
-        )
-        .await?;
+        );
+        let Some((account, token)) = link.await? else {
+            return Ok(());
+        };
         self.mailer.send_email_verification(&account, &token).await
     }
 }
