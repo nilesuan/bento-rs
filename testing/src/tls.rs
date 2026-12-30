@@ -45,8 +45,8 @@ fn refusal(asked: &[NamedGroup]) -> Option<String> {
              post-quantum one: whoever records a connection today could read it with a quantum \
              computer. sqlx asks for others where any crate of the program wants its feature \
              `tls-rustls`, one with `ring` in its name, or `tls-native-tls`. `cargo tree --edges \
-             features --invert sqlx --depth 2` shows which crate does: have it want \
-             `tls-rustls-aws-lc-rs` instead"
+             features --invert sqlx --depth 2` shows which crate does: have it want the one with \
+             `aws-lc-rs` in its name instead"
         )
     })
 }

@@ -45,11 +45,14 @@ allow = [
 multiple-versions = "warn"
 # ring has no post-quantum key exchange, and sqlx makes every connection to
 # Postgres with it once any crate asks for sqlx's `tls-rustls`, or for one of
-# its features with `ring` in the name (ADR 0213). A crate that uses ring
-# itself, and cannot do without, goes in `wrappers = ["<crate>"]`, beside the
-# reason. For one that has rustls use it, that takes "rustls" and
-# "rustls-webpki", which lets sqlx have it too: then nothing but the test in
-# server/tests/api/tls.rs watches the connections to Postgres.
+# its features with `ring` in the name (ADR 0213). Where a crate has rustls use
+# ring, `cargo tree --target all --edges features --invert rustls` names it,
+# right under `rustls feature "ring"`. Most have a feature for aws-lc-rs too.
+#
+# A crate that uses ring itself, and cannot do without, goes in `wrappers =
+# ["<crate>"]`, beside the reason. For one that has rustls use it, that takes
+# "rustls" and "rustls-webpki", which lets sqlx have it too: then nothing but
+# the test in server/tests/api/tls.rs watches the connections to Postgres.
 deny = [
     { crate = "ring", use-instead = "aws-lc-rs", reason = "it has no post-quantum key exchange" },
 ]
