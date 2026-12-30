@@ -54,7 +54,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Built-in** | A role or a policy that comes with the code, such as `admin` or `AdministratorAccess`. Over the API, nobody can edit or delete one, but a system admin can attach policies to a built-in role, and detach them. A newer release brings each up to date as it starts. |
 | **`authenticated`**, **`service`**, **`anonymous`** | Three built-in roles that nobody has to be given, also called **implicit**. Every signed-in user has the first, every service account the second, and every caller without a token the third. |
 | **Default policy** | A built-in policy that comes attached to one of those three, such as the one that lets people change their own password. A system admin can [change what applies](guides/change-the-default-policies.md), for everybody or for some. |
-| **Record of a change** | Who did what to which resource, and when. There is one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**. |
+| **Record of a change** | Who did what to which resource, and when. Bento's own modules leave one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. In a module of yours, [that is yours to write](guides/add-a-module.md#7-record-who-changes-what). Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**. |
 
 ## What is on, and for whom
 
@@ -65,7 +65,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Switch** | Turns an API, such as GraphQL, or a whole module, such as `files`, on or off. The operator sets it, in `app.toml` or in a variable, and the server reads it as it starts. |
 | **Feature**, or **feature flag** | A new or an optional part of a module, such as `orders:Reorder`, that a system admin or an operator turns on and off while the server runs. It is off until then, and does not exist for a caller it is off for. It says what is released. Who may use it is for policies to say. |
 | **Rollout** | Who a feature is on for: everyone, a share of the users, or the users that it names. |
-| **Lasting** | A lasting feature keeps its flag for good, because some projects never want it, or because a system admin must be able to stop it at once. Any other loses its flag, and stays on, once it is on for everyone and has proved itself. |
+| **Lasting** | A lasting feature keeps its flag for good, because some projects never want it, or because a system admin must be able to stop it at once. The flag of any other is deleted from the code once the feature is on for everyone and has proved itself, and the feature stays on. |
 | **All or nothing** | Such a feature is on for everyone or for nobody, because the server itself does the work. |
 | **Setting** | A variable that the server reads as it starts, such as `DATABASE_URL` ([all of them](architecture.md#configuration)). No setting turns a feature on. |
 
@@ -80,7 +80,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Queue** | Where jobs wait: in Postgres, SQS or RabbitMQ. |
 | **Worker** | What takes jobs from the queue and runs them. It runs beside the API in each server, or alone, as `bento work`. |
 | **Try** | One run of a job. After each that fails, the wait for the next is longer. By default, a job has 10 tries. |
-| **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job runs again once the lease is over. |
+| **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job runs again, once the lease is over at the latest. |
 | **Put off**, **passed over** | The job goes back to wait, and loses no try. It is put off when what it needs asks it to wait, and passed over by a worker that does not know its kind, such as one that only a newer release has. |
 | **Dead job** | A job that was given up on: after its last try, after an error that no other try would change, or after a day of being passed over. It is kept for a system admin or an operator to retry or delete, for 90 days by default. One that erases a user is kept until they do. |
 | **Outbox** | The table where each email waits until it is sent or given up on. An email is tried 8 times, over 16 to 32 minutes, so a short outage of the mail server loses none, and a longer one may. |
@@ -89,7 +89,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 
 ## Data, files and keys
 
-[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details.
+[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details. The last three of these words are as described while `APP_ENCRYPTION` is `on`, as by default. With `off`, everything is stored readable, and nothing is signed. With `both`, which is for the time of a change between the two, everything is stored readable too, and every row counts, whoever wrote it.
 
 | Word | What it means |
 | --- | --- |
@@ -104,7 +104,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Rotate**, **relock** | To rotate a module's key is to make a new version of it, and to write the module's rows anew with that. To relock the keys is to lock them with a new root key. |
 | **Encrypted** | Nobody can read it who has only the database, or a backup of it. The hashes of passwords are encrypted, and so is the text of each email that waits. |
 | **Signed** | Anybody with the database can read it, but what they change or make up there does not count. Policies are signed, and so are roles, and who holds them. |
-| **Counts** | Of what is encrypted or signed, only what Bento itself wrote counts, unless `APP_ENCRYPTION` says otherwise. A row of it that somebody made up or changed gives nobody anything, and the log names it. Whoever can write to the database can still [do harm](guides/decide-who-is-an-admin.md#1-let-few-write-to-the-database), such as by putting back a row that was right once, or by changing what is not signed, such as a user's address. |
+| **Counts** | Of what is encrypted or signed, only what Bento itself wrote counts. A row of it that somebody made up or changed gives nobody anything, and the log names it. Whoever can write to the database can still [do harm](guides/decide-who-is-an-admin.md#1-let-few-write-to-the-database), such as by putting back a row that was right once, or by changing what is not signed, such as a user's address. |
 
 ## How the code is put together
 
@@ -123,7 +123,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Bridge** | Code that answers one module's port with another module's contract, so that neither has to know the other. |
 | **Program** | The binary that you build and deploy: your modules, plugged into the framework. Its code is in `server/`. |
 | **Framework** | Bento itself, as what modules plug into. It is also the name of one crate, which puts Bento's own modules together and runs the program. |
-| **Kernel** | The crate `shared/kernel`: what every module needs, without any I/O, such as who is calling. Beside it, `shared/platform` has what talks to databases and caches, and `shared/web` what every API shares. |
+| **Kernel** | The crate `shared/kernel`: what every module needs, such as the type that says who is calling. It does no I/O. Beside it, `shared/platform` has what talks to databases and caches, and `shared/web` what every API shares. |
 | **Composition root** | The one place that chooses an adapter for each port: `server` for your modules, `framework` for Bento's own. |
 | **Manifest**, **host**, **parts** | How a module plugs in. Its manifest says what it is, such as its name and its features. The host is what the framework hands it, such as its database. Its parts are what it gives back, such as its routes. |
 | **Wire type** | The shape in which the API takes or gives something, such as `OrderDto`. REST and GraphQL share it. |
@@ -136,9 +136,9 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | Word | What it means |
 | --- | --- |
 | **Project** | What somebody builds on Bento, in a repository of their own. |
-| **Package** | One of the crates that Bento is released as, such as `bento-kernel`. `cargo bento new` makes [a project that takes them](guides/new-project.md), and `cargo bento update` brings it to a newer release. 0.5.0 is the first release that a project can take this way. Cargo gets it from Bento's repository, since the packages are not on crates.io yet. |
+| **Package** | One of the crates that Bento is released as, such as `bento-kernel`. `cargo bento new` makes [a project that takes them](guides/new-project.md), and `cargo bento update` brings it to a newer release. 0.5.0 is the first release that a project can take this way: until it is out, a project takes a commit. Cargo gets either from Bento's repository, since the packages are not on crates.io yet. |
 | **`bento`**, **`cargo bento`**, **`cargo xtask`** | The commands. `bento` is the program itself, which an operator runs, such as `bento migrate`. In a project, it has the project's name. `cargo bento` makes a project, and takes it to a newer release. `cargo xtask` checks the code, and writes new modules, use cases and migrations. |
-| **Copy** | A project that began as [a copy of Bento's whole repository](guides/new-project.md#or-copy-the-whole-repository) instead. Somebody carries each release's changes over by hand. |
+| **Copy** | A project that began as [a copy of Bento's whole repository](guides/new-project.md#or-copy-the-whole-repository), and takes no packages. Somebody carries each release's changes over by hand. |
 | **Deployment** | One installation of a program, with its settings, its databases and its users. Production is one, and a test environment is another. |
 | **Instance** | One running process of a deployment. Several can serve side by side. |
 | **Probe** | An address that says how an instance is, for the machine that runs it: `/health/live` whether it is alive, and `/health/ready` whether to send it requests. |
@@ -150,7 +150,7 @@ Where a sentence could be read both ways, say which one you mean.
 
 | Word | Mostly | But also |
 | --- | --- | --- |
-| Admin | A system admin | Once there are tenants, a tenant admin. An **administrator** is neither, but whoever runs a Postgres server, or a company's identity provider, though the policy of a system admin is called `AdministratorAccess` |
+| Admin | A system admin | Once there are tenants, a tenant admin. On GitHub, whoever manages a repository. An **administrator** mostly runs a Postgres server, or a company's identity provider, but the role `admin` and its policy, `AdministratorAccess`, use that word for a system admin |
 | Claim | What a token says about whoever it was made for | To claim a job or an email is to take it, so that no other worker does |
 | Client | Whatever calls the API, such as a web page | In "client secret", a service account |
 | Contract | What a module offers to other modules | What all adapters of a port are tested for; what a function is [proved to do](guides/prove-a-function.md); and what the API promises its clients |
@@ -196,7 +196,7 @@ The documents number what they hold, so that others can point to it.
 | T-01, DEF-01, GAP-01 | A test and its result, a defect that was found, and what was not tested | [Test report](product/test-report.md) |
 | E-1, S-1, T-1 | What one review found: a letter, and a number without a zero. Another review may use the same ones | Where the review is, such as the [threat model](product/threat-model.md#verification-and-security-review) |
 | SLI-01 | Something to measure how well the service does (service level indicator) | [Observability plan](product/observability-plan.md#candidate-service-level-indicators) |
-| S-PG, REL-01 | A part of the system in the architecture's drawings, and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
+| C-WORK, S-PG, REL-01 | A part of the system in the architecture's drawings, whose code begins with P, S, C, K or M; and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
 | ADR 0001 | A decision, and why it was made (architecture decision record) | [Decision records](adr/README.md) |
 | Rule 1 | A rule that all code follows | [AGENTS.md](../AGENTS.md#rules) |
 | #88 | An issue or a pull request on GitHub | [Issues](https://github.com/nilesuan/bento-rs/issues) |

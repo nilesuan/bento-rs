@@ -6,7 +6,7 @@ Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 
 ## Naming
 
-The [glossary](glossary.md) says what a port, an adapter, a bridge and the others are.
+The [glossary](glossary.md) says what a port, an adapter, a bridge and most of the others are.
 
 | Thing | Convention | Example |
 | --- | --- | --- |
