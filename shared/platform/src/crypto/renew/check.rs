@@ -97,42 +97,71 @@ impl EncryptedTable {
             .map(|(name, value)| (*name, value.as_deref()))
             .collect();
         let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        // No command starts because of such a row, whatever it holds, and the
+        // error of the start says that this names it.
+        if let Some(column) = self.columns.first() {
+            held.names_no_lost_version(column)?;
+        }
         let is_on = mode == EncryptionMode::On;
         let is_encrypted = stored.version.is_some_and(|version| version > 0);
         let mut is_readable = false;
-        for (column, (sealed, readable)) in self.columns.iter().zip(&stored.values) {
+        for (column, stored) in self.columns.iter().zip(&stored.values) {
+            let sealed = stored.sealed.as_deref();
+            let readable = column
+                .replaces
+                .and_then(|found| found.value(stored.readable.as_deref()));
+            if sealed.is_none() && stored.fingerprint.is_some() {
+                return Err(held.unopened(column, Why::OtherFingerprint));
+            }
             is_readable |= match sealed {
-                None if readable.is_empty() => false,
+                None if readable.is_none() => false,
                 None if is_on => return Err(held.unopened(column, Why::Readable)),
                 None => true,
-                Some(_) if !is_on && !is_encrypted => true,
                 Some(sealed) if column.replaces.is_none() => {
-                    held.open(column, sealed)?;
-                    false
+                    let is_readable = !is_on && !is_encrypted;
+                    if !is_readable {
+                        held.open(column, sealed)?;
+                    }
+                    is_readable
                 }
                 Some(sealed) => {
-                    let is_the_same = held.open_text(column, sealed)? == *readable;
-                    if is_on && !readable.is_empty() && !is_the_same {
+                    let text = held.open_text(column, sealed)?;
+                    if readable.is_some_and(|readable| readable != text) {
                         return Err(held.unopened(column, Why::Differs));
                     }
-                    // `both` writes the value to each. Where they differ, an
-                    // instance that knows of no other has changed the
-                    // readable one, which counts then.
-                    !readable.is_empty() && is_on == is_the_same
+                    let own = held.fingerprint(column, text.as_bytes());
+                    let lacks_one = own.is_some() && stored.fingerprint.is_none();
+                    if lacks_one && (is_on || readable.is_none()) {
+                        return Err(held.unopened(column, Why::NoFingerprint));
+                    }
+                    if !lacks_one && own != stored.fingerprint {
+                        return Err(held.unopened(column, Why::OtherFingerprint));
+                    }
+                    // `both` writes the value to each. The readable one also
+                    // finds a row without a fingerprint, and does so alone.
+                    readable.is_some() && (is_on || lacks_one)
                 }
             };
-            // Here goes the look at the fingerprint of a value, once a column
-            // can have one: whether it is that of the value just opened.
         }
         Ok(is_readable)
     }
 
-    /// Whether each value of `stored` has a readable copy, which is what
-    /// counts until `APP_ENCRYPTION` is `on`.
-    fn has_readable_copies(&self, stored: &StoredValues) -> bool {
+    /// Whether each value of `stored` that is encrypted has a readable copy,
+    /// and counts as `opener` has it: whatever else is not as it was, the row
+    /// is found by those copies until `APP_ENCRYPTION` is `on`.
+    fn counts_by_its_copies(&self, stored: &StoredValues, opener: &Opener) -> bool {
+        let ties: Vec<Tie<'_>> = stored
+            .ties
+            .iter()
+            .map(|(name, value)| (*name, value.as_deref()))
+            .collect();
+        let held = opener.row(stored.id, stored.version).tied_to(&ties);
         let values = self.columns.iter().zip(&stored.values);
-        values.into_iter().all(|(column, (sealed, readable))| {
-            sealed.is_none() || (column.replaces.is_some() && !readable.is_empty())
+        values.into_iter().all(|(column, stored)| {
+            let (sealed, readable) = (stored.sealed.as_deref(), stored.readable.as_deref());
+            let copy = column.replaces.and_then(|found| found.value(readable));
+            sealed.is_none()
+                || (copy.is_some() && held.open_in_place(column, sealed, readable).is_ok())
         })
     }
 }
@@ -148,9 +177,11 @@ impl ModuleKeys {
     /// - While it is `both` or `off`, what nothing has encrypted or signed
     ///   counts, and is only counted. What was encrypted or signed and is
     ///   not as it was is named as before: something other than this release
-    ///   has changed the row, as an instance of the release before does
-    ///   during a rollout. A signed one [counts until
-    ///   then](LeftOut::counts_until_on) all the same.
+    ///   has changed the row, as an instance of the release before does with a
+    ///   signed one during a rollout. That one [counts until
+    ///   then](LeftOut::counts_until_on) all the same, and so does a value with
+    ///   a readable copy: with `off` whatever is encrypted beside that, and
+    ///   with `both` if it is the same.
     ///
     /// It fails, and names nothing more, where it could not tell: without
     /// the root key that locks a version in use which a row names, and where
@@ -337,7 +368,7 @@ impl ModuleKeys {
                         Ok(is_readable) => looked.add(is_readable),
                         Err(unopened) => looked.broken.push(LeftOut {
                             counts_until_on: mode != EncryptionMode::On
-                                && table.has_readable_copies(row),
+                                && table.counts_by_its_copies(row, &opener.in_mode(mode)),
                             ..LeftOut::new(table.name, row.id, unopened)
                         }),
                     }

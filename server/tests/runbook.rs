@@ -80,13 +80,16 @@ mod postgres {
     async fn the_search_for_a_database_that_lies_shows_what_somebody_put_there(pool: PgPool) {
         migrated(&pool).await;
 
-        // On a new database it shows what the runbook says is Bento's, and
-        // nothing else. A setting may be one of this server's, for a role.
+        // On a new database it shows what the runbook says is Bento's, by the
+        // end of its name, and nothing else. A setting may be one of this
+        // server's, for a role.
         let shipped = [
             "changes_refuse_edits",
-            "credentials_drop_the_hash_before",
+            "_drop_the_hash_before",
+            "_drop_the_value_before",
             "refuse_change_edits()",
-            "identity.drop_the_hash_before()",
+            "drop_the_hash_before()",
+            "drop_the_value_before()",
         ];
         let lines = what_can_stand_in_the_way(&pool).await;
         for name in shipped {

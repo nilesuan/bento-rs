@@ -449,9 +449,11 @@ mod binary {
         let alone = [ada.clone(), format!("service account {robot}\t-\t{way}")];
         assert_eq!(printed(&admins()), alone);
 
+        // A readable address would keep every command from starting (ADR 0184).
         let added = format!(
-            "INSERT INTO users.users (id, email, name, created_at) \
-             VALUES ('{robot}', 'mallory@example.com', 'Mallory', now())"
+            "INSERT INTO users.users (id, encrypted_email, encrypted_name, email_fingerprint, \
+                 key_version, created_at) \
+             VALUES ('{robot}', '\\x01', '\\x01', '\\x01', 1, now())"
         );
         block_on(change(&database, &added));
         let marked = admins();

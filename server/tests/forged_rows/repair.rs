@@ -28,8 +28,8 @@ impl Reader {
         world.sql(&format!(
             "DROP ROLE IF EXISTS {name};
              CREATE ROLE {name} LOGIN PASSWORD 'reader';
-             GRANT USAGE ON SCHEMA access, identity, notifications TO {name};
-             GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, notifications TO {name}"
+             GRANT USAGE ON SCHEMA access, identity, notifications, users TO {name};
+             GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, notifications, users TO {name}"
         ));
         let (_, server) = world.database.url.split_once('@').expect("a login");
         format!("postgres://{name}:reader@{server}")
@@ -108,7 +108,7 @@ mod binary {
             world.set("DATABASE_URL", Some(&read_only));
             world.set("FILES_ENABLED", Some(files));
             let said = world.done(&["keys", "check"]);
-            assert_eq!(said.matches("that do not count: 0").count(), 3, "{said}");
+            assert_eq!(said.matches("that do not count: 0").count(), 4, "{said}");
         }
 
         world.sql(&format!(

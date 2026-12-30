@@ -5,6 +5,7 @@
 - Amends [0010](0010-notifications-module.md): the outbox keeps an email's body encrypted until it is sent or given up on
 - Amended by [0181](0181-change-the-keys-while-the-server-runs.md): a command and the workers go over the rows that a table has, so a key can be changed, and a column that holds readable values can be encrypted
 - Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a module's key also signs the rows that say who someone is or what they may do
+- Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): personal data is encrypted too, and a value that is encrypted can be looked for, and kept unique. With `both`, a readable value and an encrypted one in one row must be the same, and a trigger sees to it
 
 ## Context
 
@@ -35,8 +36,8 @@ Not taken:
 | | Written | Counts when read |
 | --- | --- | --- |
 | `on`, the default | Encrypted | What a version in use encrypted, and nothing else |
-| `both` | Encrypted, and readable as well in the column of the release before | Either, and the readable one first: an instance of the release before may have changed it |
-| `off` | Readable, under version 0 | Either, as with `both` |
+| `both` | Encrypted, and readable as well in the column of the release before | Either. Where a row has both, they must be the same, which a trigger sees to when an instance of the release before changes the readable one ([ADR 0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)) |
+| `off` | Readable, under version 0 | The readable one, or the encrypted one where there is no other |
 
 `both` is for the time between the other two, and between a release without encryption and this one. Each start with `both` or `off` logs a warning. Nothing goes over the rows that a table has already, so until something does (#461), a column can take the place of a readable one only for values that go by themselves, as an email's body does.
 
@@ -62,5 +63,5 @@ The settings alone show most of this, so a command that lacks the root key stops
 - **Breaking: every deployment needs a root key**, or `APP_ENCRYPTION=off`. One that upgrades goes through `both`: the [guide](../guides/encrypt-sensitive-data.md) has the steps. To go back to 0.4.0, `both` has to be set first, for as long as emails may wait: 0.4.0 does not send one that was written with `on`.
 - **Whoever loses the root key loses what is encrypted**, for good. Today that is the emails that wait. A copy of it belongs apart from the backups of the database.
 - Each value takes 40 bytes more. Nothing can search or sort by it.
-- An encrypted column needs a table with an `id UUID PRIMARY KEY` and a `key_version`, which has an index, so that a start finds what it looks for without reading the table. One that takes a readable column's place needs an index of the rows whose readable column holds something, too. Its module needs a `data_keys`. `platform::testing::encrypted_columns_are_there` checks all this in the module's Postgres tests.
+- An encrypted column needs a table with an `id UUID PRIMARY KEY` and a `key_version`, which has an index, so that a start finds what it looks for without reading the table. One that takes a readable column's place needs an index of the rows whose readable column holds something, too, and a trigger that empties it where a release from before changes the readable one alone ([ADR 0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)). Its module needs a `data_keys`. `platform::testing::encrypted_columns_are_there` checks all this in the module's Postgres tests.
 - Changing a module's key, and the root key, while Bento runs is the next step of #211. The table and the rows are ready for it: a new version works beside the old one.

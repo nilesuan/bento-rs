@@ -20,6 +20,10 @@ pub trait ServiceAccountDirectory: Send + Sync {
     /// Whether a service account has this id.
     async fn service_account_exists(&self, id: Uuid) -> Result<bool, AppError>;
 
+    /// Whether the row of one has this id, also of one that does not count,
+    /// since somebody changed or added it in the database.
+    async fn service_account_is_there(&self, id: Uuid) -> Result<bool, AppError>;
+
     /// Those of `ids` that service accounts have, in any order: one call for
     /// many. Fails if one of them cannot be read.
     async fn service_accounts_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;

@@ -1,10 +1,12 @@
 //! Users use cases, one file each, the handlers of the module's jobs, and
-//! the records of the users that were deleted, for the audit module.
+//! the records of the users that were deleted or corrected, for the audit
+//! module.
 //!
 //! A use case takes its ports as `Arc<dyn Trait>` and is built once, by the
 //! composition root (`framework`), which decides what implements each port.
 
 mod change_records;
+mod correct_user;
 mod delete_ended_erasures;
 mod delete_user;
 mod directory;
@@ -17,10 +19,13 @@ mod view;
 use std::{sync::Arc, time::Duration};
 
 use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs};
-use users_domain::{ChangeLog, Erasures, UserRepository, UserSessions, jobs::ERASE_USER_DATA};
+use users_domain::{
+    ChangeLog, Erasures, ServiceAccounts, UserRepository, UserSessions, jobs::ERASE_USER_DATA,
+};
 
 use crate::change_records::Records;
 
+pub use correct_user::{CorrectUser, CorrectUserInput};
 pub use delete_ended_erasures::DeleteEndedErasures;
 pub use delete_user::DeleteUser;
 pub use directory::{UserDirectoryService, UserRegistryService};
@@ -34,6 +39,7 @@ pub use view::UserView;
 ///
 /// `register_user` is not exposed by the users api: people sign up through
 /// the identity module, which calls it through [`UserRegistryService`].
+/// Nor is `correct_user`, which `framework`'s `users correct` command calls.
 /// `delete_ended_erasures` is the system's: `framework`'s sweep runs it.
 #[derive(Clone)]
 pub struct UsersUseCases {
@@ -41,6 +47,7 @@ pub struct UsersUseCases {
     pub get_user: GetUser,
     pub list_users: ListUsers,
     pub delete_user: DeleteUser,
+    pub correct_user: CorrectUser,
     pub delete_ended_erasures: DeleteEndedErasures,
     users: Arc<dyn UserRepository>,
     changes: Arc<dyn ChangeLog>,
@@ -54,12 +61,14 @@ pub struct UsersUseCases {
 impl UsersUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `changes` reads the records that `users` saves with
-    /// each deletion. `erasures` keeps the users' erasures, under whose ids
-    /// no account is made until a while after they have ended (ADR 0094):
-    /// the same store as `users`, in the server. `sessions` ends a deleted
-    /// user's sessions, in the request and in the erasure's job: the
-    /// identity module's, in the server, through a bridge. `jobs` queues the
-    /// module's jobs: the jobs module's, in the
+    /// each deletion and each correction. `erasures` keeps the users'
+    /// erasures, under whose ids no account is made until a while after they
+    /// have ended (ADR 0094): the same store as `users`, in the server.
+    /// `service_accounts` tells the ids of programs, which are no person's:
+    /// the identity module's, in the server, through a bridge.
+    /// `sessions` ends a deleted user's sessions, in the request and in the
+    /// erasure's job: the identity module's, in the server, through a
+    /// bridge. `jobs` queues the module's jobs: the jobs module's, in the
     /// server. `longest_run` is the longest a request or a job may run: the
     /// erasure runs again once what was running when the account went has
     /// ended (ADR 0042), and the id stays refused as long after the erasure
@@ -71,6 +80,7 @@ impl UsersUseCases {
         users: Arc<dyn UserRepository>,
         changes: Arc<dyn ChangeLog>,
         erasures: Arc<dyn Erasures>,
+        service_accounts: Arc<dyn ServiceAccounts>,
         sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
@@ -85,10 +95,17 @@ impl UsersUseCases {
             ),
             get_user: GetUser::new(authorizer.clone(), users.clone()),
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
+            correct_user: CorrectUser::new(
+                authorizer.clone(),
+                users.clone(),
+                service_accounts.clone(),
+                clock.clone(),
+            ),
             delete_user: DeleteUser::new(
                 authorizer,
                 users.clone(),
                 erasures.clone(),
+                service_accounts,
                 sessions.clone(),
                 jobs.clone(),
                 clock.clone(),
@@ -104,8 +121,9 @@ impl UsersUseCases {
         }
     }
 
-    /// The records of the users that were deleted: `framework` gives them to
-    /// the audit module, for admins' one list of changes (ADR 0047).
+    /// The records of the users that were deleted or corrected: `framework`
+    /// gives them to the audit module, for admins' one list of changes
+    /// (ADR 0047).
     pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))
     }
@@ -149,11 +167,11 @@ impl UsersUseCases {
 /// Test doubles shared by the use-case tests.
 #[cfg(test)]
 mod testing {
-    use std::sync::Mutex;
+    use std::{collections::HashMap, sync::Mutex};
 
     use async_trait::async_trait;
     use kernel::{AppError, Clock, TimeDelta, Timestamp};
-    use users_domain::{UserId, UserSessions};
+    use users_domain::{OfServiceAccount, ServiceAccounts, UserId, UserSessions};
     use uuid::Uuid;
 
     /// A clock that stands still until a test moves it on.
@@ -206,6 +224,24 @@ mod testing {
             }
             self.ended.lock().unwrap().push(id.as_uuid());
             Ok(())
+        }
+    }
+
+    /// What there is of the service accounts with some ids, as a test has it.
+    #[derive(Default)]
+    pub struct Programs(Mutex<HashMap<Uuid, OfServiceAccount>>);
+
+    impl Programs {
+        pub fn set(&self, id: Uuid, there_is: OfServiceAccount) {
+            self.0.lock().unwrap().insert(id, there_is);
+        }
+    }
+
+    #[async_trait]
+    impl ServiceAccounts for Programs {
+        async fn with_id(&self, id: UserId) -> Result<OfServiceAccount, AppError> {
+            let there_is = self.0.lock().unwrap().get(&id.as_uuid()).copied();
+            Ok(there_is.unwrap_or(OfServiceAccount::Nothing))
         }
     }
 }

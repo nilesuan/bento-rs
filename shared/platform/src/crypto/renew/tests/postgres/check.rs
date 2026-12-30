@@ -73,12 +73,19 @@ async fn each_row_that_does_not_count_is_named_with_the_reason(pool: PgPool) {
     );
 
     let note = async |text| save_note(&pool, &keys, text, Some(b"4711")).await;
-    let (moved, retold, half, beside) = (
+    let (moved, retold, half, beside, over, nameless) = (
         note("moved").await,
         note("retold").await,
         note("half").await,
         note("beside").await,
+        note("over").await,
+        note("nameless").await,
     );
+    forge(
+        &pool,
+        format!("UPDATE things.notes SET text = 'forged' WHERE id = '{beside}'"),
+    )
+    .await;
     let copied = save_phone(&pool, &keys, "+63").await;
     let renamed = save_team(&pool, &keys, "Blues", &[]).await;
     let joined = save_team(&pool, &keys, "Greens", &[]).await;
@@ -95,7 +102,8 @@ async fn each_row_that_does_not_count_is_named_with_the_reason(pool: PgPool) {
         ),
         format!("UPDATE things.notes SET reader = 'mallory' WHERE id = '{retold}'"),
         format!("UPDATE things.notes SET code = '\\x00' WHERE id = '{half}'"),
-        format!("UPDATE things.notes SET text = 'forged' WHERE id = '{beside}'"),
+        format!("UPDATE things.notes SET text = 'forged' WHERE id = '{over}'"),
+        format!("UPDATE things.notes SET key_version = NULL WHERE id = '{nameless}'"),
         format!(
             "UPDATE things.phones SET phone = \
                  (SELECT phone FROM things.phones WHERE user_id = '{}') WHERE user_id = '{copied}'",
@@ -146,6 +154,8 @@ async fn each_row_that_does_not_count_is_named_with_the_reason(pool: PgPool) {
         (retold, changed),
         (half, changed),
         (beside, "is not the text that the readable column holds"),
+        (over, "is stored readable"),
+        (nameless, "is encrypted, and its row names no version"),
         (copied, changed),
         (readable, "is stored readable"),
         (no_version, "is stored readable"),
@@ -178,8 +188,8 @@ async fn each_row_that_does_not_count_is_named_with_the_reason(pool: PgPool) {
 }
 
 /// What nothing has encrypted or signed counts there, and is only counted.
-/// What was, and is not as it was, shows that something else changed it. It
-/// counts too, but for a value that has no readable copy and does not open.
+/// What was, and is not as it was, shows that something else changed it.
+/// Whether it counts all the same is said too.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn while_both_or_off_what_is_from_before_is_counted_and_what_was_changed_is_named(
@@ -214,6 +224,15 @@ async fn while_both_or_off_what_is_from_before_is_counted_and_what_was_changed_i
         save_phone(&pool, &both, "+63").await,
         save_team(&pool, &both, "Blues", &[]).await,
     );
+    let planted = save_note(&pool, &both, "hers", None).await;
+    let nameless = save_note(&pool, &both, "alone", None).await;
+    for forged in [
+        format!("text = 'mine' WHERE id = '{planted}'"),
+        // As `on` writes it, and then its version was taken away.
+        format!("text = '', key_version = 0 WHERE id = '{nameless}'"),
+    ] {
+        forge(&pool, format!("UPDATE things.notes SET {forged}")).await;
+    }
     for changed in [
         // By an instance that knows of no encrypted column.
         format!("UPDATE things.notes SET text = 'as it is' WHERE id = '{retyped}'"),
@@ -237,15 +256,23 @@ async fn while_both_or_off_what_is_from_before_is_counted_and_what_was_changed_i
 
         let found = checked.broken.iter();
         let found: BTreeMap<_, _> = found.map(|row| (row.row, row.counts_until_on)).collect();
-        let expected = [(moved, true), (copied, false), (renamed, true)];
+        let expected = [
+            // Where it is encrypted too, that has to open and to be the same,
+            // but for `off`.
+            (moved, mode == OFF),
+            (planted, mode == OFF),
+            (copied, false),
+            (nameless, false),
+            (renamed, true),
+        ];
         assert_eq!(found, BTreeMap::from(expected), "{mode:?}");
-        assert_eq!(checked.rows, 5 + OfEach::ROWS + 4, "{mode:?}");
+        assert_eq!(checked.rows, 5 + OfEach::ROWS + 6, "{mode:?}");
         assert_eq!(checked.unprotected, 4 + 1, "the retyped one too");
     }
     // The next step, which signs and encrypts what is there. What `both` left
     // readable beside its encrypted value is no finding, but says so.
     for broken in [
-        format!("DELETE FROM things.notes WHERE id = '{moved}'"),
+        format!("DELETE FROM things.notes WHERE id IN ('{moved}', '{planted}', '{nameless}')"),
         format!("DELETE FROM things.phones WHERE user_id = '{copied}'"),
     ] {
         run(&pool, broken).await;
@@ -256,6 +283,37 @@ async fn while_both_or_off_what_is_from_before_is_counted_and_what_was_changed_i
     assert_eq!(checked.unprotected, 3, "the old, the saved and the retyped");
     assert_eq!(rotate(&instance(&pool, ON).await).await.left_out(), 0);
     assert_eq!(check_with(&pool, ON).await.unprotected, 0);
+}
+
+/// No command starts because of such a row, and what the start says sends an
+/// operator to the check: also where nothing in the row needs the version.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_row_whose_version_is_not_there_is_named_whatever_it_holds(pool: PgPool) {
+    migrate(&pool).await;
+    let [readable, empty] = std::array::from_fn(|_| Uuid::now_v7());
+    for changed in [
+        format!("(id, text, key_version) VALUES ('{readable}', 'as it was', 99)"),
+        format!("(id, key_version) VALUES ('{empty}', 99)"),
+    ] {
+        run(&pool, format!("INSERT INTO things.notes {changed}")).await;
+    }
+    for mode in [ON, BOTH, OFF] {
+        let encryption = Encryption::for_tests().with_mode(mode);
+        let database = with_read_only_reader(pool.clone());
+        let started = ModuleKeys::start("things", database, ALL, &encryption).await;
+        let lost = matches!(started, Err(KeysError::LostKey { .. }));
+        assert!(lost, "{mode:?}");
+
+        let found = named(&check_with(&pool, mode).await);
+
+        assert_eq!(found.len(), 2, "{mode:?}: {found:?}");
+        for id in [readable, empty] {
+            let why = found.get(&id).expect("each is named");
+            let needs = "needs version 99 of the module's key, which is not in its data_keys";
+            assert!(why.contains(needs), "{mode:?}: {why}");
+        }
+    }
 }
 
 /// Without the right root key, every row would look broken, and with the
