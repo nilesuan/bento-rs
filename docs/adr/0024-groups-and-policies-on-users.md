@@ -2,6 +2,7 @@
 
 - Status: accepted; who is a principal is widened by [0025](0025-service-accounts.md): service accounts too, which `KnownPrincipals` finds in place of `KnownUsers`
 - Amended by [0028](0028-uuid-primary-keys.md): groups have UUID keys, and the tables that link them hold ids, not names
+- Amended by [0032](0032-retire-built-ins-by-name.md): only a built-in policy that the code names as retired is detached and deleted; one that the code no longer ships is left as it is, and reported
 - Date: 2026-12-05
 
 ## Context

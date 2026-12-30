@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0031](0031-instructions-per-folder.md): each folder with rules of its own has an AGENTS.md too, which adds to the root's, and a check keeps the files paired, linked and within Codex's budget
+- Amended by [0045](0045-test-in-tiers.md): CI runs every Postgres test on `main`; a pull request runs those that its change calls for, and a push to a branch none
 
 ## Context
 
