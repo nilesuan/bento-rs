@@ -12,8 +12,9 @@ use kernel::Clock;
 use lapin::{Connection, ConnectionProperties, options::QueueDeleteOptions};
 use uuid::Uuid;
 
-/// The RabbitMQ of `docker-compose.yml`.
-pub const RABBITMQ: &str = "amqp://bento:bento@localhost:5672";
+/// The RabbitMQ of `docker-compose.yml`, as the user that it has in every
+/// project: `guest`, which a URL that names none signs in as.
+pub const RABBITMQ: &str = "amqp://localhost:5672";
 
 /// A queue of its own on the RabbitMQ of `docker-compose.yml`, named after
 /// `test`, and what deletes it.

@@ -343,6 +343,36 @@ fn a_project_starts_with_the_versions_that_the_release_was_tested_with() {
     assert!(others.is_empty(), "{others:?}");
 }
 
+/// `cargo bento take` copies a package with its tests, which know no
+/// project's name, while a project's `docker-compose.yml` has its own where
+/// Bento's has Bento's. So what they ask of the services there goes by the
+/// same name in every project.
+#[test]
+fn the_tests_of_a_package_find_what_they_need_in_the_services_of_a_project() {
+    let (here, project) = (checkout(), Project::new(WITH));
+    let services = read(&project.root, "docker-compose.yml");
+    let between = |text: &str, before: &str, after: char| {
+        let (_, rest) = text.split_once(before).expect(before);
+        let (value, _) = rest.split_once(after).expect("its end");
+        value.to_owned()
+    };
+
+    let tests = read(&here, "modules/files/infrastructure/tests/contract.rs");
+    let bucket = between(&tests, "bucket: \"", '"');
+    let buckets = between(&services, "STORE_INITIAL_BUCKETS: ", '\n');
+    assert!(
+        buckets.split(',').any(|there| there == bucket),
+        "{bucket}: {buckets}"
+    );
+
+    // An address without a user signs in as the one that RabbitMQ has, unless
+    // its environment names another.
+    let tests = read(&here, "modules/jobs/infrastructure/tests/support/mod.rs");
+    let broker = between(&tests, "RABBITMQ: &str = \"", '"');
+    assert!(!broker.contains('@'), "{broker}");
+    assert!(!services.contains("RABBITMQ_DEFAULT_"), "{services}");
+}
+
 /// Where a person takes Bento from, unless they say otherwise: a tag of its
 /// repository, which Cargo fetches. A small repository stands in for it.
 #[test]
