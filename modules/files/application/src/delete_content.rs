@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use files_domain::{BlobKey, BlobStore, File, jobs::DELETE_CONTENT};
+use files_domain::{BlobKey, BlobStore, jobs::DELETE_CONTENT};
 use kernel::{AppError, Job, JobHandler, NewJob};
 use serde::{Deserialize, Serialize};
 
@@ -14,12 +14,12 @@ pub(crate) struct ContentToDelete {
     pub key: String,
 }
 
-/// The `files:DeleteContent` job that removes `file`'s content.
-pub(crate) fn removal_of(file: &File) -> Result<NewJob, AppError> {
+/// The `files:DeleteContent` job that removes the content under `key`.
+pub(crate) fn removal_of(key: &BlobKey) -> Result<NewJob, AppError> {
     NewJob::new(
         DELETE_CONTENT,
         &ContentToDelete {
-            key: file.blob_key().to_string(),
+            key: key.to_string(),
         },
     )
 }

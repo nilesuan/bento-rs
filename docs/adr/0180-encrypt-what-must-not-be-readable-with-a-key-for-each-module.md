@@ -29,7 +29,7 @@ Not taken:
 
 **How a value is stored.** As 24 random bytes, the encrypted value, and 16 bytes that prove it: [XAES-256-GCM](https://c2sp.org/XAES-256-GCM), which is AES-256-GCM with a key for each value, made from the module's and half of the random bytes. One key is good for 2^80 values. A secret is locked in the same way with the root key. Each key is used for one thing only: HKDF-SHA256 makes one for each use from the secret, and from the root key. The arithmetic is that of `aws-lc-rs`, which Bento's TLS uses already.
 
-**Each value is tied to its place**: its table, column and row. Put anywhere else, it does not open. A list can tie a column to others of its row too. An email's body is tied to its recipient and its subject, so whoever changes the address in the database does not get somebody else's link. A module's secret is tied to its module, its version, and whether that version is still in use, so changing the table does not change any of them.
+**Each value is tied to its place**: its table, column and row. Put anywhere else, it does not open. A list can tie a column to others of its row too. An email's body is tied to its recipient and its subject, so whoever changes the address in the database does not get somebody else's link. (Since [ADR 0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md) those are encrypted themselves, and the body is tied to what they say.) A module's secret is tied to its module, its version, and whether that version is still in use, so changing the table does not change any of them.
 
 **`APP_ENCRYPTION` says how values are stored, and which ones count:**
 
@@ -59,7 +59,7 @@ The settings alone show most of this, so a command that lacks the root key stops
 ## Consequences
 
 - Someone who gets the database, or a backup of it, reads no waiting email's body. They still read its recipient and its subject. Whoever has the settings too, or the running server, reads it all.
-- Someone who can change the database cannot have Bento send a text of theirs, nor one email's text to another address. They can still delete emails, or make themselves an admin (#462).
+- Someone who can change the database cannot have Bento send a text of theirs, nor one email's text to another address, unless `APP_ENCRYPTION` is `both` or `off`. They can still delete emails, or make themselves an admin (#462).
 - **Breaking: every deployment needs a root key**, or `APP_ENCRYPTION=off`. One that upgrades goes through `both`: the [guide](../guides/encrypt-sensitive-data.md) has the steps. To go back to 0.4.0, `both` has to be set first, for as long as emails may wait: 0.4.0 does not send one that was written with `on`.
 - **Whoever loses the root key loses what is encrypted**, for good. Today that is the emails that wait. A copy of it belongs apart from the backups of the database.
 - Each value takes 40 bytes more. Nothing can search or sort by it.

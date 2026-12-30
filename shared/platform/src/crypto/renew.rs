@@ -179,7 +179,8 @@ pub struct KeyStatus {
 pub struct VersionStatus {
     pub version: i32,
     pub standing: VersionStanding,
-    /// `None` for one that `data_keys` does not hold.
+    /// `None` for one that `data_keys` does not hold, or where it holds a time
+    /// that nobody could have meant.
     pub made_at: Option<Timestamp>,
     /// How many rows name it.
     pub rows: u64,
@@ -198,6 +199,9 @@ pub enum VersionStanding {
     Retired { at: Option<Timestamp> },
     /// No root key in the settings opens it, so how it stands is not known.
     Locked,
+    /// It does not open under the number that it has, but as this version:
+    /// somebody has changed the number, and no version that opens has it now.
+    Renumbered { own: i32 },
     /// Rows name it, and `data_keys` does not hold it.
     Missing,
 }
@@ -246,8 +250,9 @@ pub(super) struct Tending {
 struct Kept {
     version: i32,
     locked_key: Vec<u8>,
-    #[sqlx(try_from = "PgTimestamp")]
-    created_at: Timestamp,
+    /// These are for reading alone. `None` too for a time that nobody could
+    /// have meant, such as `infinity`.
+    created_at: Option<PgTimestamp>,
     unused_since: Option<PgTimestamp>,
     retired_at: Option<PgTimestamp>,
 }
@@ -272,7 +277,19 @@ struct StoredValues {
     version: Option<i32>,
     /// For each encrypted column.
     values: Vec<StoredValue>,
-    ties: Vec<(&'static str, Option<Vec<u8>>)>,
+    /// What the readable columns hold that values are tied to, but for those
+    /// whose place an encrypted one takes.
+    ties: Vec<HeldTie>,
+}
+
+/// A [`Tie`] that holds its own bytes.
+type HeldTie = (&'static str, Option<Vec<u8>>);
+
+/// `ties` as [`RowOpener::tied_to`] takes them.
+fn borrowed(ties: &[HeldTie]) -> Vec<Tie<'_>> {
+    let ties = ties.iter();
+    ties.map(|(name, value)| (*name, value.as_deref()))
+        .collect()
 }
 
 /// What an encrypted column holds, and those that belong to it: nothing,
@@ -590,10 +607,34 @@ impl EncryptedTable {
         })
     }
 
-    /// The columns that values are tied to, each once.
+    /// The columns that values are tied to, each once, but for those whose
+    /// place an encrypted one takes: [`ties_of`](Self::ties_of) opens that.
     fn ties(&self) -> BTreeSet<&'static str> {
-        let columns = self.columns.iter();
-        columns.flat_map(|column| column.ties).copied().collect()
+        let ties = self.columns.iter().flat_map(|column| column.ties).copied();
+        ties.filter(|tie| !self.columns.iter().any(|column| column.stands_for(tie)))
+            .collect()
+    }
+
+    /// What the values of `stored` are tied to. Of what an encrypted column
+    /// takes the place of, it is what `value` makes of the two: that one has
+    /// no ties, so that it opens first
+    /// ([`EncryptedColumn::tied_to`]). Where they hold no value, it is what
+    /// the readable one holds then, an empty text or a null.
+    fn ties_of(
+        &self,
+        stored: &StoredValues,
+        value: impl Fn(&EncryptedColumn, &StoredValue) -> Result<Option<Vec<u8>>, Unopened>,
+    ) -> Result<Vec<HeldTie>, Unopened> {
+        let mut ties = stored.ties.clone();
+        for (column, stored) in self.columns.iter().zip(&stored.values) {
+            let tied = self.columns.iter().flat_map(|column| column.ties);
+            if let Some(tie) = tied.copied().find(|tie| column.stands_for(tie)) {
+                let emptied = column.replaces.and_then(Replaced::emptied);
+                let emptied = || emptied.map(|text| text.as_bytes().to_vec());
+                ties.push((tie, value(column, stored)?.or_else(emptied)));
+            }
+        }
+        Ok(ties)
     }
 
     /// Reads the rows with the ids bound as `$1` for which `condition` holds,
@@ -653,20 +694,24 @@ impl EncryptedTable {
         sealer: &Sealer,
         by: By,
     ) -> Result<Result<Option<StoredValues>, Unopened>, AppError> {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
+        let counts = |held: &RowOpener<'_>, column: &EncryptedColumn, stored: &StoredValue| {
+            let (sealed, readable) = (stored.sealed.as_deref(), stored.readable.as_deref());
+            value(held, column, sealed, readable, opener.mode, by)
+        };
+        let ties = match self.ties_of(stored, |column, stored| counts(&held, column, stored)) {
+            Ok(ties) => ties,
+            Err(unopened) => return Ok(Err(unopened)),
+        };
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let anew = sealer.row_anew(stored.id).tied_to(&ties);
         let row = stored.id;
         let mut values = Vec::new();
         let mut is_done = stored.version == Some(anew.version());
         for (column, stored) in self.columns.iter().zip(&stored.values) {
             let sealed = stored.sealed.as_deref();
-            let readable = stored.readable.as_deref();
-            let value = match value(&held, column, sealed, readable, opener.mode, by) {
+            let value = match counts(&held, column, stored) {
                 Ok(value) => value,
                 Err(unopened) => return Ok(Err(unopened)),
             };
@@ -1897,7 +1942,8 @@ impl ModuleKeys {
         let since = *unused.entry(version).or_insert_with(Instant::now);
         self.note(
             version,
-            "unused_since = now() WHERE version = $1 AND unused_since IS NULL",
+            "unused_since = now() WHERE version = $1 \
+             AND (unused_since IS NULL OR unused_since > now())",
         )
         .await?;
         if since.elapsed() < UNUSED_FOR {
@@ -1974,10 +2020,18 @@ impl ModuleKeys {
     /// Every version, as `data_keys` holds it now, the newest first.
     async fn kept(&self) -> Result<Vec<Kept>, KeysError> {
         let module = self.0.module;
-        // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
+        // Somebody may have written a time there that no `Timestamp` holds,
+        // which is no reason to say nothing of the versions.
+        let told = |time: &str| {
+            format!("CASE WHEN {time} > '-infinity' AND {time} < '10000-01-01' THEN {time} END")
+        };
+        // ast-grep-ignore: no-formatted-sql (the names are from code)
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "SELECT version, locked_key, created_at, unused_since, retired_at \
-             FROM {module}.data_keys ORDER BY version DESC"
+            "SELECT version, locked_key, {} AS created_at, {} AS unused_since, \
+             {} AS retired_at FROM {module}.data_keys ORDER BY version DESC",
+            told("created_at"),
+            told("unused_since"),
+            told("retired_at")
         ));
         let mut tx = self.begin(BEGIN_LOOK).await?;
         let kept = query.build_query_as().fetch_all(&mut *tx).await;
@@ -2071,6 +2125,13 @@ impl ModuleKeys {
         Some((RootKey::numbered(unlocked.previous), unlocked.standing))
     }
 
+    /// The number that the server gave a version which does not open under the
+    /// one that it has. `named` are those that rows name.
+    fn own_number(&self, kept: &Kept, named: &[i32]) -> Option<i32> {
+        let root = self.0.encryption.root.as_deref()?;
+        root.own_number(self.0.module, &kept.locked_key, named)
+    }
+
     /// Each version of the module's key, and how many rows are on it. It only
     /// reads, and does so where [`start`](Self::start) would not start.
     pub async fn status(&self) -> Result<KeyStatus, KeysError> {
@@ -2083,13 +2144,25 @@ impl ModuleKeys {
             }
             without += on_none;
         }
+        let named: Vec<i32> = rows.keys().copied().collect();
         let mut versions = Vec::new();
         let mut has_newer = false;
-        for kept in self.kept().await? {
+        let kept = self.kept().await?;
+        let open: BTreeSet<i32> = kept
+            .iter()
+            .filter(|kept| self.root_key(kept).is_some())
+            .map(|kept| kept.version)
+            .collect();
+        for kept in kept {
             let root_key = self.root_key(&kept);
             let retired_at = kept.retired_at.map(Timestamp::from);
             let standing = match root_key {
-                None => VersionStanding::Locked,
+                None => self
+                    .own_number(&kept, &named)
+                    .filter(|own| !open.contains(own))
+                    .map_or(VersionStanding::Locked, |own| VersionStanding::Renumbered {
+                        own,
+                    }),
                 Some((_, Standing::Retired)) => VersionStanding::Retired { at: retired_at },
                 Some((_, Standing::Live)) if has_newer => VersionStanding::Older {
                     unused_since: kept.unused_since.map(Timestamp::from),
@@ -2102,7 +2175,7 @@ impl ModuleKeys {
             versions.push(VersionStatus {
                 version: kept.version,
                 standing,
-                made_at: Some(kept.created_at),
+                made_at: kept.created_at.map(Timestamp::from),
                 rows: rows.remove(&kept.version).unwrap_or_default(),
                 root_key: root_key.map(|(root_key, _)| root_key),
             });
@@ -2206,12 +2279,20 @@ impl Renewed {
 impl EncryptedTable {
     /// Whether one of the values of `stored` opens.
     fn opens_any(&self, stored: &StoredValues, opener: &Opener) -> bool {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
+        // One that is tied to an encrypted value which does not open may still
+        // open beside the readable one.
+        let ties = self.ties_of(stored, |column, stored| {
+            let sealed = stored.sealed.as_deref();
+            let opened = sealed.and_then(|sealed| held.open(column, sealed).ok());
+            let readable = column
+                .replaces
+                .and_then(|found| found.value(stored.readable.as_deref()));
+            Ok(opened.or_else(|| readable.map(|readable| readable.as_bytes().to_vec())))
+        });
+        let ties = ties.unwrap_or_default();
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let mut values = self.columns.iter().zip(&stored.values);
         values.any(|(column, stored)| {
             let sealed = stored.sealed.as_deref();

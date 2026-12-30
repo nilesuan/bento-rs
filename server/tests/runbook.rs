@@ -93,6 +93,7 @@ mod postgres {
             "refuse_change_edits()",
             "drop_the_hash_before()",
             "drop_the_value_before()",
+            "drop_the_dead_value_before()",
         ];
         let lines = what_can_stand_in_the_way(&pool).await;
         for name in shipped {

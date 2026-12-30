@@ -1,6 +1,7 @@
 //! On Postgres: what goes over the rows is mostly SQL.
 
 mod check;
+mod tied;
 
 use std::{
     slice,
@@ -1654,6 +1655,134 @@ async fn the_status_counts_the_rows_on_each_version_and_on_none(pool: PgPool) {
     assert_eq!(locked.count(), 3);
 }
 
+/// Each version, how it stands, and how many rows are on it.
+async fn standings(keys: &ModuleKeys) -> Vec<(i32, VersionStanding, u64)> {
+    let KeyStatus { versions, .. } = keys.status().await.expect("read");
+    let versions = versions.iter();
+    versions
+        .map(|found| (found.version, found.standing, found.rows))
+        .collect()
+}
+
+/// As where somebody has written other numbers into the table.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn the_status_says_as_which_version_one_opens_whose_number_was_changed(pool: PgPool) {
+    use VersionStanding::{Locked, Missing, Newest, Older, Renumbered};
+    migrate(&pool).await;
+    let keys = instance(&pool, ON).await;
+    keys.new_version().await.expect("made");
+    save_note(&pool, &keys, "a note", None).await;
+    let older = Older { unused_since: None };
+    let whole = [(2, Newest, 1), (1, older, 0)];
+    assert_eq!(standings(&keys).await, whole);
+
+    run(&pool, "UPDATE things.data_keys SET version = version + 6").await;
+    let (first, second) = (Renumbered { own: 1 }, Renumbered { own: 2 });
+    let found = [(8, second, 0), (7, first, 0), (2, Missing, 1)];
+    assert_eq!(standings(&keys).await, found);
+
+    // A copy of one that is there is not said to be another.
+    let copy = "INSERT INTO things.data_keys (id, version, locked_key, created_at) \
+                SELECT gen_random_uuid(), 5, locked_key, created_at \
+                FROM things.data_keys WHERE version = 7";
+    run(&pool, copy).await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 1 WHERE version = 7",
+    )
+    .await;
+    let found = [
+        (8, second, 0),
+        (5, Locked, 0),
+        (2, Missing, 1),
+        (1, Newest, 0),
+    ];
+    assert_eq!(standings(&keys).await, found);
+
+    // Two that have each other's number.
+    run(&pool, "DELETE FROM things.data_keys WHERE version = 5").await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 9 WHERE version = 1",
+    )
+    .await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 1 WHERE version = 8",
+    )
+    .await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 2 WHERE version = 9",
+    )
+    .await;
+    let found = [(2, first, 1), (1, second, 0)];
+    assert_eq!(standings(&keys).await, found);
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 9 WHERE version = 2",
+    )
+    .await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 2 WHERE version = 1",
+    )
+    .await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 1 WHERE version = 9",
+    )
+    .await;
+    assert_eq!(standings(&keys).await, whole);
+
+    // The next after one far above the others that somebody added.
+    let garbled = "INSERT INTO things.data_keys (id, version, locked_key, created_at, retired_at) \
+                   VALUES (gen_random_uuid(), 5000, '\\x00', now(), now())";
+    run(&pool, garbled).await;
+    keys.new_version().await.expect("made");
+    save_note(&pool, &keys, "a later one", None).await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 7 WHERE version = 5001",
+    )
+    .await;
+    let found = [
+        (5001, Missing, 1),
+        (5000, Locked, 0),
+        (7, Renumbered { own: 5001 }, 0),
+        (2, Newest, 1),
+        (1, older, 0),
+    ];
+    assert_eq!(standings(&keys).await, found);
+}
+
+/// The times in the table are for reading alone, and somebody may have
+/// written any there.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_time_that_nobody_meant_is_none_and_holds_nothing_up(pool: PgPool) {
+    migrate(&pool).await;
+    let keys = instance(&pool, ON).await;
+    keys.new_version().await.expect("made");
+    let written = "UPDATE things.data_keys SET created_at = 'infinity', \
+                   unused_since = '294000-01-01', retired_at = '-infinity' WHERE version = 1";
+    run(&pool, written).await;
+
+    let KeyStatus { versions, .. } = keys.status().await.expect("read all the same");
+    let older = VersionStanding::Older { unused_since: None };
+    let first = versions.last().expect("the first");
+    assert_eq!((first.standing, first.made_at), (older, None));
+    assert_eq!(keys.relock().await.expect("all of them").already, [2, 1]);
+
+    // A time that has yet to come says nothing of when a row last used it.
+    run(&pool, "UPDATE things.data_keys SET retired_at = NULL").await;
+    tend(&keys).await;
+    an_hour_later(&pool).await;
+    tend(&keys).await;
+    assert!(versions_retired(&pool, 1).await);
+}
+
 /// What the release before lists: one table less, and one column less.
 const BEFORE_A_TABLE: Protected = Protected {
     encrypted: &[TEXT, CODE],
@@ -1839,7 +1968,7 @@ async fn a_login_that_may_not_read_the_history_is_told_what_to_grant(pool: PgPoo
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_list_that_cannot_work_ends_it_before_anything_is_written(pool: PgPool) {
-    const TIED: &[EncryptedColumn] = &[TITLE, CODE.tied_to(&["title"])];
+    const TIED: &[EncryptedColumn] = &[TITLE, CODE.tied_to(&["encrypted_title"])];
     migrate(&pool).await;
     let from_before = "INSERT INTO things.notes (id, title) VALUES (gen_random_uuid(), 'old')";
     run(&pool, from_before).await;
@@ -1858,7 +1987,7 @@ async fn a_list_that_cannot_work_ends_it_before_anything_is_written(pool: PgPool
         for (index, refused) in refused.iter().enumerate() {
             let why = refused.as_ref().and_then(|error| error.source());
             let why = why.map(ToString::to_string).unwrap_or_default();
-            let is_refused = why.contains("code is tied to title");
+            let is_refused = why.contains("code is tied to encrypted_title");
             assert!(is_refused || (mode, index) == (OFF, 2), "{mode:?}: {why}");
         }
     }

@@ -2,19 +2,15 @@
 //! mistyped address or name right, called as the system. An operator cannot
 //! do either with SQL, since both are encrypted in the table (ADR 0184).
 
-use std::{
-    io::{self, BufRead, IsTerminal, Write as _},
-    time::Duration,
-};
+use std::time::Duration;
 
-use anyhow::{Context, bail};
 use kernel::{Actor, AppError, SecondsFormat};
 use users_application::{CorrectUserInput, UsersUseCases};
 use users_contracts::UserDirectory;
 use users_domain::{Corrected, UserError};
 use uuid::Uuid;
 
-use crate::{commands::spelled_out, time_limit::within};
+use crate::{commands::spelled_out, standard_input::read_line, time_limit::within};
 
 /// What to do about a person's account.
 ///
@@ -87,14 +83,7 @@ impl UsersCommand {
             Self::CorrectEmail(..) => "new address",
             Self::CorrectName(..) => "new name",
         };
-        let input = io::stdin();
-        let is_typed = input.is_terminal();
-        if is_typed {
-            eprint!("The {wanted}: ");
-            io::stderr().flush().context("asking for it")?;
-        }
-        only_line(&mut input.lock(), !is_typed)
-            .with_context(|| format!("reading the {wanted} from standard input"))
+        read_line(wanted)
     }
 
     /// Does it with `typed`, what [`read`](Self::read) gave, as the system,
@@ -165,26 +154,6 @@ impl UsersCommand {
     }
 }
 
-/// The one line that `input` holds, without its end. Where `to_the_end`, it
-/// makes sure that nothing follows: a second address that was passed over
-/// would look as if something had been done about it.
-fn only_line(input: &mut impl BufRead, to_the_end: bool) -> anyhow::Result<String> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    let line = line.trim();
-    if line.is_empty() {
-        bail!("it is empty. In a container, it needs `-i`");
-    }
-    if to_the_end {
-        let mut rest = String::new();
-        input.read_to_string(&mut rest)?;
-        if !rest.trim().is_empty() {
-            bail!("it has more than one line");
-        }
-    }
-    Ok(line.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use kernel::{Author, ChangeFilter, PageRequest};
@@ -241,28 +210,6 @@ mod tests {
         ] {
             assert_eq!(read(line), None, "{line:?}");
         }
-    }
-
-    #[test]
-    fn standard_input_holds_one_line() {
-        let line = |typed: &str| only_line(&mut typed.as_bytes(), true);
-        assert_eq!(line("Ada Lovelace").unwrap(), "Ada Lovelace");
-        assert_eq!(line(" ada@example.com \r\n\n").unwrap(), "ada@example.com");
-
-        for (typed, why) in [
-            ("", "it is empty"),
-            ("\nada@example.com\n", "it is empty"),
-            (
-                "ada@example.com\nbob@example.com\n",
-                "it has more than one line",
-            ),
-        ] {
-            let refused = line(typed).expect_err("not one line").to_string();
-            assert!(refused.starts_with(why), "{typed:?}: {refused}");
-        }
-        // Somebody who types ends it with a line, not with the end of input.
-        let mut typed = "Ada\nmore".as_bytes();
-        assert_eq!(only_line(&mut typed, false).unwrap(), "Ada");
     }
 
     async fn modules() -> Modules {

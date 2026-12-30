@@ -19,6 +19,7 @@ jobs-domain.workspace = true
 async-trait.workspace = true
 aws-config.workspace = true
 aws-sdk-sqs.workspace = true
+base64.workspace = true
 lapin.workspace = true
 serde.workspace = true
 serde_json.workspace = true

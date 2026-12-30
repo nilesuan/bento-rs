@@ -30,6 +30,6 @@ mod signature;
 
 pub use content::{Content, Pieces, buffer};
 pub use error::{FileError, FileInsertNotSaved};
-pub use file::{BlobKey, ContentType, File, FileId, FileName, OwnerId};
+pub use file::{BlobKey, ContentType, File, FileId, FileName, FileToErase, OwnerId};
 pub use ports::{BlobStore, ChangeLog, FileRepository, StoredBlob};
 pub use signature::{LONGEST_SIGNATURE, Signatures};

@@ -9,19 +9,23 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use files_domain::{
-    BlobKey, BlobStore, ChangeLog, ContentType, File, FileId, FileName, FileRepository, OwnerId,
+    BlobKey, BlobStore, ChangeLog, ContentType, File, FileId, FileName, FileRepository,
+    FileToErase, OwnerId,
     authorization::{self, DELETE_FILE},
 };
 use files_infrastructure::{
-    InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository, S3BlobStore,
-    S3Settings,
+    ENCRYPTED, InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository,
+    S3BlobStore, S3Settings,
 };
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, Page, PageRequest, SystemClock,
     TimeAndId, TimeDelta, Timestamp,
 };
 use object_store::aws::AmazonS3Builder;
-use platform::testing::with_read_only_reader;
+use platform::{
+    config::EncryptionMode,
+    testing::{module_keys, with_read_only_reader},
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -52,7 +56,57 @@ mod records {
 
         #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgFileRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => postgres_files(pool, EncryptionMode::On).await;
+    }
+
+    /// The files in `pool`'s database, with `APP_ENCRYPTION` set to `mode`.
+    async fn postgres_files(pool: PgPool, mode: EncryptionMode) -> PgFileRepository {
+        let keys = module_keys(&pool, "files", ENCRYPTED, mode).await;
+        PgFileRepository::new(with_read_only_reader(pool), keys)
+    }
+
+    /// What is kept of the files themselves, with `APP_ENCRYPTION` set to
+    /// `both`: their names are stored encrypted and readable.
+    mod both {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                stores_and_finds_files,
+                lists_an_owners_files_newest_first,
+                pages_through_an_owners_files_both_ways,
+                deletes_files,
+                finds_some_of_an_owners_files_up_to_a_limit,
+                a_duplicate_record_leaves_the_file_as_it_was,
+                gives_the_keys_of_the_newest_files,
+            ];
+
+            #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_files(pool, EncryptionMode::Both).await;
+        }
+    }
+
+    /// As [`both`], with `APP_ENCRYPTION` set to `off`: they are stored
+    /// readable.
+    mod off {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                stores_and_finds_files,
+                lists_an_owners_files_newest_first,
+                pages_through_an_owners_files_both_ways,
+                deletes_files,
+                finds_some_of_an_owners_files_up_to_a_limit,
+                a_duplicate_record_leaves_the_file_as_it_was,
+                gives_the_keys_of_the_newest_files,
+            ];
+
+            #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_files(pool, EncryptionMode::Off).await;
+        }
     }
 
     fn file_at(owner: OwnerId, name: &str, at: Timestamp) -> File {
@@ -82,10 +136,16 @@ mod records {
     }
 
     async fn recorded(files: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
-        ChangeLog::list(files, filter, PageRequest::first(100).expect("a page"))
-            .await
-            .expect("the changes")
-            .into_items()
+        let changes = ChangeLog::list(files, filter, PageRequest::first(100).expect("a page"));
+        without_the_key(changes.await.expect("the changes"))
+    }
+
+    /// The records in `page`, but for the one that the module got its key,
+    /// which is recorded there too in Postgres.
+    fn without_the_key(page: Page<Change>) -> Vec<Change> {
+        let mut changes = page.into_items();
+        changes.retain(|change| change.action != "files:MakeKey");
+        changes
     }
 
     async fn stores_and_finds_files(files: &dyn FileRepository) {
@@ -280,11 +340,12 @@ mod records {
             .insert(&file_at(owner(), "b.txt", now))
             .await
             .expect("insert another owner's");
-        let by_id = |mut found: Vec<File>| {
-            found.sort_by_key(|file| file.id().as_uuid());
+        let by_id = |mut found: Vec<FileToErase>| {
+            found.sort_by_key(|file| file.id);
             found
         };
-        adas.sort_by_key(|file| file.id().as_uuid());
+        adas.sort_by_key(File::id);
+        let adas: Vec<FileToErase> = adas.iter().map(FileToErase::from).collect();
 
         let two = files.some_of_owner(ada, now, 2).await.expect("some");
         let all = files.some_of_owner(ada, now, 10).await.expect("all");
@@ -312,13 +373,11 @@ mod records {
         for file in [&earlier, &then, &later] {
             files.insert(file).await.expect("insert");
         }
-        let names = |found: Vec<File>| {
-            let mut names: Vec<String> = found
-                .iter()
-                .map(|file| file.name().as_str().to_owned())
-                .collect();
-            names.sort();
-            names
+        // As they were made: their ids are in the order of their time.
+        let ids = |found: Vec<FileToErase>| {
+            let mut ids: Vec<FileId> = found.iter().map(|file| file.id).collect();
+            ids.sort();
+            ids
         };
 
         let until_then = files.some_of_owner(ada, until, 10).await.expect("some");
@@ -335,8 +394,8 @@ mod records {
             .await
             .expect("none, of a time Postgres does not hold");
 
-        assert_eq!(names(until_then), ["earlier.txt", "then.txt"]);
-        assert_eq!(names(any), ["earlier.txt", "later.txt", "then.txt"]);
+        assert_eq!(ids(until_then), [earlier.id(), then.id()]);
+        assert_eq!(ids(any), [earlier.id(), then.id(), later.id()]);
         assert!(before.is_empty());
         assert!(earliest.is_empty());
     }
@@ -405,7 +464,7 @@ mod records {
         .await
         .expect("a page");
         assert_eq!(first.items(), &records[..2]);
-        assert_eq!(rest.items(), &records[2..]);
+        assert_eq!(without_the_key(rest), &records[2..]);
     }
 
     async fn a_duplicate_record_leaves_the_file_as_it_was(files: &dyn Store) {

@@ -340,12 +340,15 @@ async fn all_rows_are_found_in_any_letter_case_page_by_page(pool: PgPool) {
         assert_eq!(letters_to(&keys, "Eve@example.com").await.len(), hers.len());
         assert!(letters_to(&keys, "ada@example").await.is_empty());
         // What is tied to its value counts here too, unless none has to open.
-        let moved = format!(
-            "UPDATE things.letters SET kind = 'x' WHERE id = '{}'",
-            hers[0]
-        );
-        run(&pool, moved).await;
+        let moved =
+            |letter: Uuid| format!("UPDATE things.letters SET kind = 'x' WHERE id = '{letter}'");
+        forge(&pool, "things.letters", moved(hers[0])).await;
         let left = if mode == OFF { &hers } else { &hers[1..] };
+        assert_eq!(letters_to(&keys, ADA).await, left, "{mode:?}");
+        // Where a release from before changes it, one that is readable too
+        // is found by that.
+        run(&pool, moved(hers[1])).await;
+        let left = if mode == ON { &hers[2..] } else { left };
         assert_eq!(letters_to(&keys, ADA).await, left, "{mode:?}");
     }
 }

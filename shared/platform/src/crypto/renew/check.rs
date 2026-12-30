@@ -91,18 +91,31 @@ impl EncryptedTable {
         opener: &Opener,
         mode: EncryptionMode,
     ) -> Result<bool, Unopened> {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
         // No command starts because of such a row, whatever it holds, and the
         // error of the start says that this names it.
         if let Some(column) = self.columns.first() {
             held.names_no_lost_version(column)?;
         }
         let is_on = mode == EncryptionMode::On;
+        let ties = self.ties_of(stored, |column, stored| {
+            let readable = column
+                .replaces
+                .and_then(|found| found.value(stored.readable.as_deref()));
+            match (stored.sealed.as_deref(), readable) {
+                (Some(sealed), readable) => {
+                    let value = held.open(column, sealed)?;
+                    if readable.is_some_and(|readable| readable.as_bytes() != value) {
+                        return Err(held.unopened(column, Why::Differs));
+                    }
+                    Ok(Some(value))
+                }
+                (None, Some(_)) if is_on => Err(held.unopened(column, Why::Readable)),
+                (None, readable) => Ok(readable.map(|readable| readable.as_bytes().to_vec())),
+            }
+        })?;
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let is_encrypted = stored.version.is_some_and(|version| version > 0);
         let mut is_readable = false;
         for (column, stored) in self.columns.iter().zip(&stored.values) {
@@ -150,12 +163,17 @@ impl EncryptedTable {
     /// and counts as `opener` has it: whatever else is not as it was, the row
     /// is found by those copies until `APP_ENCRYPTION` is `on`.
     fn counts_by_its_copies(&self, stored: &StoredValues, opener: &Opener) -> bool {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
+        let ties = self.ties_of(stored, |column, stored| {
+            let (sealed, readable) = (stored.sealed.as_deref(), stored.readable.as_deref());
+            let value = held.open_in_place(column, sealed, readable)?;
+            Ok(value.map(String::into_bytes))
+        });
+        let Ok(ties) = ties else {
+            return false;
+        };
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let values = self.columns.iter().zip(&stored.values);
         values.into_iter().all(|(column, stored)| {
             let (sealed, readable) = (stored.sealed.as_deref(), stored.readable.as_deref());

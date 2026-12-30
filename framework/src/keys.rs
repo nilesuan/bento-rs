@@ -134,6 +134,7 @@ async fn list(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Resu
                 VersionStanding::Retired { at: None } => "retired".to_owned(),
                 VersionStanding::Retired { at: Some(at) } => format!("retired {}", spelled(at)),
                 VersionStanding::Locked => "locked".to_owned(),
+                VersionStanding::Renumbered { own } => format!("opens as {own}"),
                 VersionStanding::Missing => "missing".to_owned(),
             };
             let made_at = version.made_at.map_or_else(|| "-".to_owned(), spelled);
@@ -228,7 +229,7 @@ async fn relock(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Re
         ));
         for version in &relocked.unopened {
             say(format!(
-                "{module}: version {version} is locked with a root key that is not in the settings"
+                "{module}: version {version} does not open with any root key in the settings"
             ));
         }
         unopened += relocked.unopened.len();
@@ -238,8 +239,9 @@ async fn relock(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Re
             ErrorKind::Conflict,
             "keys.versions_unopened",
             format!(
-                "versions that stay as they are: {unopened}. Add the root key that locked them to \
-                 APP_ENCRYPTION_PREVIOUS_KEYS, and run this again"
+                "versions that stay as they are: {unopened}. If the root key that locked them is \
+                 missing in the settings, add it to APP_ENCRYPTION_PREVIOUS_KEYS, and run this \
+                 again. If it is not, `keys list` says more, and docs/product/runbook.md what to do"
             ),
         ));
     }

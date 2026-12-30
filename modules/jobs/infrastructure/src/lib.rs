@@ -7,16 +7,22 @@
 //! [`UniqueKeys`](jobs_domain::UniqueKeys). Dead jobs and unique keys stay
 //! in Postgres whatever the queue.
 //!
+//! What a job carries, and why it failed, is encrypted with the module's own
+//! key in the tables and in a broker's messages ([`ENCRYPTED`], ADR 0184).
+//!
 //! `tests/contract.rs` runs the same checks against each: passing them is
 //! what lets one replace another.
 
+mod keys;
 mod memory;
 mod message;
+mod patience;
 mod postgres;
 mod rabbitmq;
 mod sqs;
 mod wait;
 
+pub use keys::ENCRYPTED;
 pub use memory::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
 pub use postgres::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
 pub use rabbitmq::RabbitJobQueue;

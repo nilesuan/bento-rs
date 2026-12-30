@@ -111,7 +111,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 - **Queue the same job whatever the request found, where the difference would tell something.** A request for a password reset may not tell whether the address has an account, by its answer or by how long it takes. So it queues one job for every address, and the job, which nobody waits for, does what only an account takes ([ADR 0146](../adr/0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md)).
 - **Do not wait for the queue where the work is safe without it.** `self.jobs.enqueue_without_waiting(job, Box::new(|err| …))` returns at once, and gives the error to the closure, to log, if queuing fails. The job is lost if the process is killed first, so something must find the work that has none, as the sweeper finds each email of the outbox whose job is missing.
 - **Put ids in the payload, not records.** The job then reads what is current when it runs. A payload may be 64 KiB at most, whatever the queue: queuing a larger one fails.
-- **Never put a secret in a payload.** Payloads wait in the queue, and admins read those of the jobs that die.
+- **Never put a secret in a payload.** Payloads are encrypted in every queue, and among the dead jobs ([ADR 0184](../adr/0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)), but admins read those of the jobs that die.
 - **For later**, queue `NewJob::new(KIND, &payload)?.at(when)`. A job never runs before its time, and runs as soon after it as a worker is free.
 - **Once at a time**, queue `NewJob::new(KIND, &payload)?.unique_by(key)`: see below.
 
@@ -126,11 +126,11 @@ let id = self.jobs.enqueue(job).await?;
 
 While a job of the same kind with the same key waits, runs, or waits to be tried again, `enqueue` queues nothing and returns that job's id: the caller cannot tell the two apart, and needs not. The key is free again once the job succeeds, fails for good or dies, so the next dispatch queues a new job ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md)).
 
-- **Build the key from what makes two jobs the same work**, such as the id of the report it rebuilds, and from ids rather than emails: the jobs module keeps only a hash of the key, never the key, and never logs it, but a hash of a guessable value can be matched. For one job of a kind at a time, give every job the same key.
+- **Build the key from what makes two jobs the same work**, such as the id of the report it rebuilds, and from ids rather than emails. The jobs module never keeps or logs the key, only a code of it that its own encryption key makes. But while `APP_ENCRYPTION` is `both` or `off` it keeps a hash, and a hash of a guessable value can be matched. For one job of a kind at a time, give every job the same key.
 - **Keys are per kind**: two kinds may use the same key.
 - **A dispatch while the job runs is dropped.** If the job must see a change made while it runs, do not make it unique, or have it check again before it ends.
 - **A job queued for later, with `.at(when)`, holds its key while it waits for its time**: until it has run, a dispatch with that key queues nothing, even one for now.
-- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's hash with it. On SQS alone, a worker whose lease ran out, or the first of two that SQS handed the job to at once, releases the key when its try ends the job, while the other may still run it.
+- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's code with it. On SQS alone, a worker whose lease ran out, or the first of two that SQS handed the job to at once, releases the key when its try ends the job, while the other may still run it.
 - **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses the job's message or an instance stops before it releases the key, holds back its dispatches until then. A job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
 - **The id that `enqueue` returns is always that of a job that was queued.** While another dispatch is still queuing the job that holds the key, `enqueue` waits for that. If queuing it fails, `enqueue` queues its own job. If it takes more than 5 seconds, `enqueue` fails, and can be called again.
 - **Queuing the job goes on when its request ends**, as when the client goes away or the request runs out of time, and when `enqueue` fails because the queue has not answered in time, for a minute at most, as for any job. Only an instance that stops cuts it short, once it has waited 6 seconds for the jobs it is queuing. If the job was not queued yet, the key holds for a minute, and dispatches with it fail meanwhile. If it just was, the key may expire in a minute while the job waits, and a dispatch can then queue a second one.
@@ -227,8 +227,8 @@ What every queue promises is less than Postgres keeps, so code must not count on
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
 3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:GetQueueAttributes` on the queue: the API instances send, the workers do the first three, and both ask how many jobs wait, where metrics are exported. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
-4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 with Bento's own. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
-5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
+4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. It never takes [a job that does not open](../product/runbook.md#rb-05-handle-dead-jobs), which a worker sends again each time. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 with Bento's own. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
+5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries, long waits, and each look at a job that does not open, as while the jobs module's database is away, send new messages, so only jobs that no worker reaches are at risk.
 
 Locally, `docker compose up -d` runs ElasticMQ, an SQS API, with a queue:
 
@@ -241,7 +241,7 @@ AWS_REGION=elasticmq AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x
 
 What differs from Postgres:
 - **Tries.** They come from SQS's count of how often it has handed a message out, which SQS calls approximate.
-- **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
+- **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries. So is a job that does not open: a minute later where its key may still come back, then after twice as long each time, up to 15 minutes; and a minute later each time where only this worker lacks the key.
 - **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
 - **Watching.** `jobs.due.count` is SQS's own count, approximate and perhaps a minute or more behind. While no worker runs, a job due more than 15 minutes ahead counts too once those have passed. There is no `jobs.due.longest_wait`: CloudWatch has `ApproximateAgeOfOldestMessage`.
 
@@ -278,7 +278,7 @@ JOBS_RABBITMQ_URL=amqp://localhost:5672
 
 What differs from Postgres:
 - **Leases live in the worker's process.** RabbitMQ has none. A worker holds each message it claimed, unacknowledged, and gives it back when its lease runs out. A worker that stops gives back all it held when its connection closes.
-- **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header.
+- **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header. A job that does not open is sent again with the tries it had. Only while the broker takes no message, as when it is short of memory or the queue is full, the worker holds it for a lease instead, which counts.
 - **Polling.** A worker takes jobs one message at a time, and asks about once a second when the queue is empty.
 - **Outages.** When the connection drops, a worker opens another at its next claim, and the jobs it held go back in the queue. Until the broker answers, lapin, the AMQP client, logs errors of its own beside the worker's.
 - **Silence.** A broker that hangs, or that the network cuts off without a word, counts as gone after 20 to 25 seconds, by the connection's heartbeat of 10 seconds. RabbitMQ gives up on a worker that stands still after about as long, and the jobs it held run again. `?heartbeat=<seconds>` at the end of `JOBS_RABBITMQ_URL` asks for another heartbeat, which holds unless the broker's own, 60 by default, is shorter; 0 takes the broker's. Keep it from 5 to 20, which RabbitMQ calls optimal ([heartbeats](https://www.rabbitmq.com/docs/heartbeats)): with less, a broker that is only slow may count as gone, and with more, a worker can count as stuck before its claim gives up on a broker that hangs, so that Kubernetes restarts it for nothing.
@@ -289,7 +289,7 @@ What differs from Postgres:
 Jobs are not moved from one queue to another. To switch:
 
 1. Deploy with the new `JOBS_QUEUE`. From then on, jobs are queued there and its workers run them.
-2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0, and RabbitMQ's queue holds no messages, ready, unacknowledged or waiting for their time. Jobs queued to run later, and retries, keep it busy until their time.
+2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0, and RabbitMQ's queue holds no messages, ready, unacknowledged or waiting for their time. Jobs queued to run later, and retries, keep it busy until their time. With the files module on, one may always wait there, the next day's [sweep](../product/runbook.md#rb-11-sweep-the-contents-that-no-file-names): leave it, since the day after has its own.
 3. Stop it. Rolling back is the same, the other way round.
 
 ## When a job dies

@@ -266,12 +266,15 @@ impl Notification {
                     .then(|| now + waited.clamp(Self::SOONEST_FOR_SENDER, Self::LATEST_FOR_SENDER))
             }
         };
+        // A provider may answer with anything, such as a compressed page, and
+        // no text in Postgres can hold a NUL.
+        let reason = error.reason.replace('\0', "\u{fffd}");
         match due_at {
             Some(due_at) => {
-                self.last_error = Some(error.reason.clone());
+                self.last_error = Some(reason);
                 self.next_attempt_at = due_at;
             }
-            None => self.give_up(&error.reason),
+            None => self.give_up(&reason),
         }
     }
 
@@ -545,6 +548,23 @@ mod tests {
         assert_eq!(failed.attempts(), Notification::MAX_ATTEMPTS);
         assert_eq!(failed.last_error(), Some("connection refused"));
         assert_eq!(body(&failed), "", "given up on, it keeps no body");
+    }
+
+    #[test]
+    fn why_it_failed_holds_nothing_that_the_database_cannot() {
+        let answer = "502: \u{1f}\u{8b}\0\0";
+        for error in [
+            DeliveryError::temporary(answer),
+            DeliveryError::permanent(answer),
+        ] {
+            let mut notification = notification();
+            assert!(notification.start_try());
+
+            notification.record_failure(&error, now());
+
+            let kept = "502: \u{1f}\u{8b}\u{fffd}\u{fffd}";
+            assert_eq!(notification.last_error(), Some(kept));
+        }
     }
 
     #[test]

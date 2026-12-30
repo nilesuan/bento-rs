@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read as _, Write as _},
     net::{Ipv4Addr, TcpStream},
@@ -26,7 +27,38 @@ use crate::{
 pub const ROOT_KEY: &str = "forged-rows-root-key-0123456789abcdef";
 
 /// How long anything may take that a test waits for.
-const PATIENCE: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How the commands begin that are there to show an operator whom something
+/// is about. What another prints, anyone may keep.
+const SHOWS_PEOPLE: [&[&str]; 3] = [
+    &["dead-jobs", "show"],
+    &["emails", "list"],
+    &["users", "find"],
+];
+
+/// The types that show all that they hold once Postgres writes them as text:
+/// bytes as hexadecimal digits. An array shows what it holds, and a domain
+/// what it is of. Others do not: a `tsvector` keeps the stem of each word,
+/// and an `oid` may name a large object, which is in no table.
+const SHOWS_ALL: [&str; 16] = [
+    "bigint",
+    "boolean",
+    "bytea",
+    "character varying",
+    "date",
+    "double precision",
+    "inet",
+    "integer",
+    "interval",
+    "jsonb",
+    "json",
+    "numeric",
+    "smallint",
+    "text",
+    "timestamp with time zone",
+    "uuid",
+];
 
 pub struct World {
     pub database: Database,
@@ -34,6 +66,11 @@ pub struct World {
     /// What each process runs with, but for its port.
     env: Vec<(String, String)>,
     server: Option<Server>,
+    worker: Option<Worker>,
+    /// How many of either have started.
+    started: usize,
+    /// What the commands have said that ran to their end.
+    said: RefCell<String>,
     runtime: Runtime,
     /// The one of whoever writes to the database.
     connection: RefCell<PgConnection>,
@@ -49,6 +86,16 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+    }
+}
+
+/// `bento work`, until it is dropped.
+struct Worker(Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -119,6 +166,9 @@ impl World {
             dir,
             env: env.into(),
             server: None,
+            worker: None,
+            started: 0,
+            said: RefCell::default(),
             runtime,
             connection: RefCell::new(connection.expect("the new database")),
             database,
@@ -150,14 +200,9 @@ impl World {
     pub fn start(&mut self) {
         self.stop();
         let port = free_port();
-        let log = self.dir.path().join(format!("{port}.log"));
-        let process = self
-            .command(&["serve"])
-            .env("APP_PORT", port.to_string())
-            .stdout(File::create(&log).expect("a log"))
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the binary starts");
+        let mut command = self.command(&["serve"]);
+        command.env("APP_PORT", port.to_string());
+        let (process, log) = self.keep_running("serve", command);
         let mut server = Server { process, port, log };
         let deadline = Instant::now() + PATIENCE;
         while get(port, "/health/ready", deadline) != Some(200) {
@@ -165,7 +210,7 @@ impl World {
             assert!(
                 ended.is_none() && Instant::now() < deadline,
                 "it did not start: {}",
-                fs::read_to_string(&server.log).unwrap_or_default()
+                self.logged()
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -179,9 +224,56 @@ impl World {
         self.server = None;
     }
 
+    /// Runs the jobs in a process of their own, in place of the one that ran:
+    /// the server leaves them alone where `APP_RUN_WORKERS` says so.
+    pub fn start_worker(&mut self) {
+        self.worker = None;
+        let command = self.command(&["work"]);
+        let (process, _) = self.keep_running("work", command);
+        self.worker = Some(Worker(process));
+    }
+
+    /// Starts `command`, which goes on, and has it write what it logs to the
+    /// file that this returns, and what it says on standard error, such as
+    /// why it panicked, to another beside it. No two get the same.
+    fn keep_running(&mut self, name: &str, mut command: Command) -> (Child, PathBuf) {
+        self.started += 1;
+        let [log, errors] = ["log", "err.log"].map(|end| {
+            let file = format!("{name}-{}.{end}", self.started);
+            self.dir.path().join(file)
+        });
+        let process = command
+            .stdout(File::create(&log).expect("a log"))
+            .stderr(File::create(errors).expect("a log"))
+            .spawn();
+        (process.expect("the binary starts"), log)
+    }
+
+    /// All that each server and each worker has said, and each command that
+    /// has run to its end, but for the answers of those that
+    /// [show people](SHOWS_PEOPLE).
+    pub fn logged(&self) -> String {
+        let files = fs::read_dir(self.dir.path()).expect("the directory");
+        let files = files.map(|file| file.expect("a file").path());
+        let logs = files.filter(|file| file.extension().is_some_and(|end| end == "log"));
+        let logs = logs.map(|log| fs::read_to_string(log).expect("a log"));
+        logs.chain([self.said.borrow().clone()]).collect()
+    }
+
     /// Runs a command to its end, with the server's settings.
     pub fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("the binary runs")
+        let output = self.command(args).output().expect("the binary runs");
+        self.keep(args, &output);
+        output
+    }
+
+    /// Keeps what a command said, for [`logged`](Self::logged).
+    fn keep(&self, args: &[&str], output: &Output) {
+        let mut said = self.said.borrow_mut();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !SHOWS_PEOPLE.iter().any(|shows| args.starts_with(shows)) {
+            said.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
     }
 
     /// Starts a command, for a test that does something else meanwhile.
@@ -194,6 +286,20 @@ impl World {
     /// Runs a command that has to end well. What it printed.
     pub fn done(&self, args: &[&str]) -> String {
         printed(args, &self.run(args))
+    }
+
+    /// As [`done`](Self::done), for a command that reads `typed`. All that it
+    /// printed and logged.
+    pub fn typed(&self, args: &[&str], typed: &str) -> String {
+        let mut command = self.command(args);
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().expect("it starts");
+        let mut input = child.stdin.take().expect("its input");
+        writeln!(input, "{typed}").expect("it reads");
+        drop(input);
+        let output = child.wait_with_output().expect("it ends");
+        self.keep(args, &output);
+        printed(args, &output) + &String::from_utf8_lossy(&output.stderr)
     }
 
     /// Where to send requests, from any thread.
@@ -265,6 +371,63 @@ impl World {
         tables.map(ToOwned::to_owned).collect()
     }
 
+    /// In which columns the database holds each of `words`, in any letter
+    /// case, as text or as bytes: every column of every table of every schema
+    /// that is not Postgres's own. A column of a type that
+    /// [does not show](SHOWS_ALL) what it holds fails the test, since a word
+    /// in it would not be found.
+    pub fn columns_with<'w>(&self, words: &[&'w str]) -> BTreeMap<&'w str, Vec<String>> {
+        // Each column with its type, or, of an array or a domain, with the
+        // one that it is made of in the end.
+        let columns = self.read(
+            "WITH RECURSIVE made AS ( \
+                 SELECT format('%I.%I|%I', space.nspname, held.relname, kept.attname) AS name, \
+                        row_number() OVER (ORDER BY space.nspname, held.relname, kept.attnum), \
+                        kept.atttypid AS type \
+                 FROM pg_attribute AS kept \
+                 JOIN pg_class AS held ON held.oid = kept.attrelid \
+                 JOIN pg_namespace AS space ON space.oid = held.relnamespace \
+                 WHERE held.relkind IN ('r', 'p', 'm') AND kept.attnum > 0 \
+                   AND NOT kept.attisdropped AND left(space.nspname, 3) <> 'pg_' \
+                   AND space.nspname <> 'information_schema' \
+                 UNION ALL \
+                 SELECT name, row_number, CASE typtype WHEN 'd' THEN typbasetype ELSE typelem END \
+                 FROM made JOIN pg_type ON oid = type \
+                 WHERE typtype = 'd' OR typcategory = 'A' \
+             ) \
+             SELECT string_agg(name || '|' || format_type(type, NULL), E'\n' ORDER BY row_number) \
+             FROM made JOIN pg_type ON oid = type \
+             WHERE NOT (typtype = 'd' OR typcategory = 'A')",
+        );
+        let bytes: Vec<_> = words.iter().map(|word| in_digits(word)).collect();
+        let mut found: BTreeMap<_, _> = words.iter().map(|word| (*word, Vec::new())).collect();
+        for column in columns.lines() {
+            let [table, name, type_] = column.split('|').collect::<Vec<_>>()[..] else {
+                panic!("a column: {column}");
+            };
+            assert!(
+                SHOWS_ALL.contains(&type_),
+                "{table}.{name} holds {type_}, which may not show all that it holds: look at how \
+                 Postgres writes it, and list it in SHOWS_ALL, or look into it here"
+            );
+            let held = self.read(&format!(
+                "SELECT string_agg(word, '|') \
+                 FROM unnest(string_to_array('{}', '|'), string_to_array('{}', ' ')) \
+                     AS given (word, bytes) \
+                 WHERE EXISTS (SELECT 1 FROM {table} WHERE {name}::text ILIKE '%' || word || '%' \
+                     OR {name}::text ~* bytes)",
+                words.join("|"),
+                bytes.join(" ")
+            ));
+            for (word, columns) in &mut found {
+                if held.split('|').any(|held| held == *word) {
+                    columns.push(format!("{table}.{name}"));
+                }
+            }
+        }
+        found
+    }
+
     /// Signs up each of `names`, and signs each in.
     pub fn people<const N: usize>(&self, names: [&str; N]) -> [Person; N] {
         let api = self.api();
@@ -279,6 +442,22 @@ impl World {
     pub fn grant_admin(&self, person: &Person) {
         self.done(&["grant-role", &person.id, "admin"]);
     }
+}
+
+/// A pattern that finds the bytes of `word` where they are written as
+/// hexadecimal digits, each of its letters in either case.
+fn in_digits(word: &str) -> String {
+    let digits = |letter: String| -> String {
+        let digits = letter.bytes().map(|byte| format!("{byte:02x}"));
+        digits.collect()
+    };
+    word.chars()
+        .map(|c| {
+            let (lower, upper) = (c.to_lowercase(), c.to_uppercase());
+            let (lower, upper) = (digits(lower.collect()), digits(upper.collect()));
+            format!("({lower}|{upper})")
+        })
+        .collect()
 }
 
 /// What a command printed that has to have ended well.

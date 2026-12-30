@@ -2,6 +2,7 @@
 //! what was right once.
 
 use std::{
+    fs,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
@@ -160,6 +161,44 @@ fn retire_the_first_versions(world: &World) {
     }
 }
 
+/// Each version of the key of `users`, the newest first, and how it stands.
+/// An older one that no row needs is no more than that: a worker may have
+/// noted since when.
+fn versions_of_users(world: &World) -> Vec<(String, String)> {
+    let listed = world.done(&["keys", "list"]);
+    let mut versions = Vec::new();
+    for line in listed.lines() {
+        let mut fields = line.split('\t');
+        if let (Some("users"), Some(version), Some(standing)) =
+            (fields.next(), fields.next(), fields.next())
+            && version != "none"
+        {
+            let is_unused = standing.starts_with("unused since ");
+            let standing = if is_unused { "older" } else { standing };
+            versions.push((version.to_owned(), standing.to_owned()));
+        }
+    }
+    versions
+}
+
+/// Runs the statement of the runbook's entry on a version that does not open
+/// that begins with `begins`, with what `names` says in place of each name.
+fn as_the_entry_says(world: &World, begins: &str, names: &[(&str, &str)]) {
+    let runbook = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/product/runbook.md"
+    ));
+    let runbook = runbook.expect("the runbook can be read");
+    let mut statements = runbook.split('`').filter(|code| code.starts_with(begins));
+    let mut statement = statements.next().expect("the runbook has it").to_owned();
+    assert!(statements.next().is_none(), "it has two that begin so");
+    for (name, value) in names {
+        statement = statement.replace(&format!("<{name}>"), value);
+    }
+    assert!(!statement.contains('<'), "a name is left: {statement}");
+    world.sql(&statement);
+}
+
 /// Uses the API as people do, and fails if anybody is refused, until `stop`.
 /// How often.
 fn go_on(api: Api, mut person: Person, stop: &AtomicBool) -> u32 {
@@ -264,6 +303,85 @@ mod binary {
         assert_eq!(former.gets_in(world.api()), (403, 401));
     }
 
+    /// Whoever can write to the database can change the table of the versions
+    /// too, and which one a row names, so that nothing starts any more. The
+    /// runbook's statements bring back all that the server wrote, but for what
+    /// is gone for good, and leave nothing in the way of new keys.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_runbook_puts_a_keys_versions_right() {
+        const RENUMBER: &str = "UPDATE <module>.data_keys SET version = ";
+        const GIVE_UP: &str = "UPDATE <module>.data_keys SET retired_at = ";
+        const PUT_ON_ANOTHER: &str = "UPDATE <table> SET key_version = ";
+        const DELETE: &str = "DELETE FROM <module>.data_keys WHERE version = <locked>";
+        let mut world = World::new("versions", "on");
+        let [ada, bob] = world.people(["ada", "bob"]);
+        world.done(&["keys", "rotate", "users"]);
+        world.stop();
+        let of = |stands: &[(&str, &str)]| -> Vec<_> {
+            let stands = stands.iter();
+            stands
+                .map(|(version, standing)| ((*version).to_owned(), (*standing).to_owned()))
+                .collect()
+        };
+        let whole = of(&[("2", "newest"), ("1", "older")]);
+        assert_eq!(versions_of_users(&world), whole);
+
+        // Two versions have each other's number, and a row names a third.
+        for (from, to) in [(1, 3), (2, 1), (3, 2)] {
+            world.sql(&format!(
+                "UPDATE users.data_keys SET version = {to} WHERE version = {from}"
+            ));
+        }
+        world.sql(&format!(
+            "UPDATE users.users SET key_version = 9 WHERE id = '{}'",
+            bob.id
+        ));
+        assert_eq!(world.run(&["admins"]).status.code(), Some(1));
+        let found = of(&[("9", "missing"), ("2", "opens as 1"), ("1", "opens as 2")]);
+        assert_eq!(versions_of_users(&world), found);
+        for (changed, own) in [("2", "10"), ("1", "2"), ("10", "1")] {
+            let names = [("module", "users"), ("n", own), ("changed", changed)];
+            as_the_entry_says(&world, RENUMBER, &names);
+        }
+        let names = [("table", "users.users"), ("newest", "2"), ("missing", "9")];
+        as_the_entry_says(&world, PUT_ON_ANOTHER, &names);
+        assert_eq!(versions_of_users(&world), whole);
+        world.done(&["keys", "check"]);
+        world.start();
+        for person in [&ada, &bob] {
+            let session = world.api().sign_in(&person.email, &person.password);
+            assert_eq!(session.status, 200);
+        }
+
+        // One that nothing opens any more takes with it what is on it.
+        world.done(&["keys", "rotate", "users"]);
+        world.stop();
+        world.sql("UPDATE users.data_keys SET locked_key = '\\x00' WHERE version = 3");
+        assert_eq!(world.run(&["admins"]).status.code(), Some(1));
+        let locked = [("module", "users"), ("locked", "3")];
+        as_the_entry_says(&world, GIVE_UP, &locked);
+        let found = of(&[("3", "locked"), ("2", "newest"), ("1", "older")]);
+        assert_eq!(versions_of_users(&world), found);
+        world.done(&["admins"]);
+        let checked = world.run(&["keys", "check", "users"]);
+        let checked = String::from_utf8_lossy(&checked.stdout).into_owned();
+        assert!(
+            [&ada, &bob]
+                .iter()
+                .all(|person| checked.contains(&person.id))
+        );
+        world.sql("DELETE FROM users.users");
+        as_the_entry_says(&world, DELETE, &locked);
+        for args in [
+            &["keys", "rotate", "--all"][..],
+            &["keys", "relock"],
+            &["keys", "check"],
+        ] {
+            world.done(args);
+        }
+    }
+
     /// The same without signatures: nothing ends what was right once.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
@@ -336,13 +454,20 @@ mod binary {
 
         // Whichever version the server wrote with meanwhile, it all counts.
         let said = world.done(&["keys", "check"]);
-        for module in ["notifications", "access", "identity", "users"] {
+        for module in [
+            "users",
+            "files",
+            "notifications",
+            "access",
+            "identity",
+            "jobs",
+        ] {
             assert!(
                 said.contains(&format!("{module}: rows looked at: ")),
                 "{said}"
             );
         }
-        assert_eq!(said.matches("that do not count: 0").count(), 4, "{said}");
+        assert_eq!(said.matches("that do not count: 0").count(), 6, "{said}");
         assert!(world.errors(0).is_empty(), "{:?}", world.errors(0));
     }
 }

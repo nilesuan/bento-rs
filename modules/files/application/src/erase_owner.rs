@@ -152,9 +152,9 @@ impl EraseOwnerFiles {
         let Some(file) = self.files.some_of_owner(owner, until, 1).await?.pop() else {
             return Ok(());
         };
-        match whereabouts.look(file.blob_key()).await? {
+        match whereabouts.look(&file.blob_key).await? {
             Store::Right => self.queue_the_rest(owner, until).await,
-            Store::Another | Store::Unknown => Err(not_there(file.blob_key())),
+            Store::Another | Store::Unknown => Err(not_there(&file.blob_key)),
         }
     }
 
@@ -164,19 +164,19 @@ impl EraseOwnerFiles {
         let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
         // The store was found, and the settings may have changed since.
         if let (Some(whereabouts), Some(file)) = (&self.whereabouts, files.first())
-            && whereabouts.look(file.blob_key()).await? == Store::Another
+            && whereabouts.look(&file.blob_key).await? == Store::Another
         {
-            return Err(not_there(file.blob_key()));
+            return Err(not_there(&file.blob_key));
         }
         let more = files.len() > BATCH as usize;
         if more && rest == Rest::First {
             self.queue_the_rest(owner, until).await?;
         }
         for file in files.into_iter().take(BATCH as usize) {
-            self.jobs.enqueue(removal_of(&file)?).await?;
+            self.jobs.enqueue(removal_of(&file.blob_key)?).await?;
             // No record: the users module records the deletion of the user
             // that this erasure follows (ADR 0049).
-            match self.files.delete(file.id(), None).await {
+            match self.files.delete(file.id, None).await {
                 Ok(()) => {}
                 // Gone already: another try of the job got there first.
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -206,7 +206,9 @@ impl EraseOwnerFiles {
 
 #[cfg(test)]
 mod tests {
-    use files_domain::{BlobKey, BlobStore, ChangeLog, File, FileId, jobs::DELETE_CONTENT};
+    use files_domain::{
+        BlobKey, BlobStore, ChangeLog, File, FileId, FileToErase, jobs::DELETE_CONTENT,
+    };
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{Change, ChangeFilter, Page, PageRequest, Timestamp, testing::FakeJobs};
     use uuid::Uuid;
@@ -361,7 +363,7 @@ mod tests {
             owner_id: OwnerId,
             until: Timestamp,
             limit: u32,
-        ) -> Result<Vec<File>, AppError> {
+        ) -> Result<Vec<FileToErase>, AppError> {
             self.inner.some_of_owner(owner_id, until, limit).await
         }
 

@@ -37,6 +37,11 @@ const RECENT: Duration = Duration::from_secs(60);
 /// last row used it, so nothing is encrypted with a retired one.
 const USABLE: Duration = Duration::from_secs(10 * 60);
 
+/// How long nobody asks the database for the versions again after it did not
+/// give them, while those at hand are usable. Whoever opens one value after
+/// another, such as a claim on a broker, would wait for it each time.
+const NOT_ASKED_AGAIN_FOR: Duration = Duration::from_secs(10);
+
 /// How long a [`Sealer`] encrypts and signs after the versions that it goes
 /// by were read. A task that kept one for longer, or that was held up, would
 /// go on with a version that may be retired by the time its rows are saved,
@@ -225,10 +230,9 @@ pub enum KeysError {
     },
     #[error(
         "{table} has rows that name a version of the {module} module's key which \
-         {module}.data_keys does not hold. `keys check` names them. If a backup of that table \
-         has the version, put its row back beside those that are there. If none has, somebody \
-         may have changed the rows' key_version: put them right. RB-12 of \
-         docs/product/runbook.md says how to do both for a person's"
+         {module}.data_keys does not hold. `keys check` names them. Somebody may have taken the \
+         version out, or changed the rows' key_version: docs/product/runbook.md says what to do, \
+         and when to put the version back from a backup"
     )]
     LostKey {
         module: &'static str,
@@ -350,8 +354,9 @@ pub enum KeysError {
     },
     #[error(
         "{column} is tied to {tie}, which is written anew whenever the module's key is: the value \
-         would no longer open. Tie it to what only the module's own code changes: what is \
-         encrypted in the same row needs no tie"
+         would no longer open. Tie it to what only the module's own code changes, or, if it has \
+         no fingerprint, to a readable column whose place an encrypted one takes that is tied to \
+         nothing itself"
     )]
     WronglyTied {
         column: ColumnName,
@@ -936,6 +941,7 @@ impl ModuleKeys {
             mode: self.mode(),
             versions: Arc::clone(versions),
             refused: Some(self.0.refused.clone()),
+            retired_count: false,
         }
     }
 
@@ -960,6 +966,7 @@ impl ModuleKeys {
             mode: self.mode(),
             versions,
             refused: None,
+            retired_count: false,
         };
         Ok((opener, sealer))
     }
@@ -977,6 +984,7 @@ impl ModuleKeys {
             mode: EncryptionMode::On,
             versions: self.with(&needed(versions), Some(conn)).await?,
             refused: None,
+            retired_count: false,
         })
     }
 
@@ -1020,8 +1028,14 @@ impl ModuleKeys {
         if age < RECENT {
             return Ok(at_hand);
         }
-        // Another task reads them for all, and nobody has to wait for it.
-        if age < USABLE && self.0.reading.try_lock().is_err() {
+        // Another task reads them for all, or has just done so in vain, and
+        // nobody has to wait for it.
+        let in_vain = |(at, _): &(Instant, KeysError)| at.elapsed() < NOT_ASKED_AGAIN_FOR;
+        let not_now = match self.0.reading.try_lock() {
+            Ok(last) => last.as_ref().is_some_and(in_vain),
+            Err(_) => true,
+        };
+        if age < USABLE && not_now {
             return Ok(at_hand);
         }
         let in_a_transaction = on.is_some();
@@ -1192,7 +1206,9 @@ pub(super) fn error_chain(error: &dyn std::error::Error) -> String {
 
 /// What another column of a value's row holds, by its name: `None` for a
 /// null. The bytes are those that Postgres sends for it: a text's, or the 16
-/// of a UUID.
+/// of a UUID. Where an encrypted column takes its place, it is what
+/// [`RowOpener::open_in_place`] gives for the two; and where that is `None`,
+/// an empty text if the column may not be null.
 pub type Tie<'v> = (&'static str, Option<&'v [u8]>);
 
 /// The place of a value of `column` in the row `row`, whose `ties` hold what
@@ -1437,12 +1453,27 @@ pub struct Opener {
     pub(super) versions: Arc<Versions>,
     /// `None` for who goes over the rows again and again.
     refused: Option<Counter<u64>>,
+    /// Whether what a retired version encrypted counts, though only encrypted
+    /// values do.
+    retired_count: bool,
 }
 
 impl Opener {
     /// Whether `table` is on the module's list.
     pub(super) fn lists(&self, table: &SignedTable) -> Result<(), KeysError> {
         self.protected.signs(self.module, table)
+    }
+
+    /// The same, for values that nobody encrypts anew when the key changes,
+    /// such as those of a message that waits in a broker: what a version
+    /// encrypted that is retired since counts too. In a table it would not,
+    /// where every row has been written anew by then.
+    #[must_use]
+    pub fn with_retired(self) -> Self {
+        Self {
+            retired_count: true,
+            ..self
+        }
     }
 
     /// The same versions, while `APP_ENCRYPTION` is `mode`.
@@ -1508,7 +1539,9 @@ impl<'o> RowOpener<'o> {
             };
         };
         let key = match self.opener.versions.found.get(&version) {
-            Some(Version::Open(Standing::Retired, _)) if self.only_encrypted_values_count() => {
+            Some(Version::Open(Standing::Retired, _))
+                if self.only_encrypted_values_count() && !self.opener.retired_count =>
+            {
                 return Err(self.unopened(column, Why::RetiredVersion(version)));
             }
             Some(Version::Open(_, key)) => key,
@@ -1616,6 +1649,73 @@ impl<'o> RowOpener<'o> {
     }
 }
 
+/// For the tests of what encrypts with a module's key and has no database,
+/// such as a queue on a broker ([`crate::testing`]).
+#[cfg(any(test, feature = "testing"))]
+impl ModuleKeys {
+    /// With one more version of the key than it has at hand, which no
+    /// database holds, and each before it retired. They serve for ten
+    /// minutes, as where the database is away.
+    pub(crate) fn changed_in_memory(&self) -> Self {
+        let Inner {
+            module, encryption, ..
+        } = &*self.0;
+        let at_hand = self.at_hand();
+        let earlier = at_hand.found.iter().map(|(number, version)| match version {
+            Version::Open(_, key) => (*number, Version::Open(Standing::Retired, Arc::clone(key))),
+            Version::Locked { .. } => (*number, Version::Locked { retired: true }),
+        });
+        let mut found: BTreeMap<i32, Version> = earlier.collect();
+        let root = encryption.root.as_deref().expect("a root key for tests");
+        let number = at_hand.next_number().expect("a number is left");
+        let locked = root.lock(module, number, Standing::Live, &DataSecret::random());
+        let opened = root.unlock(module, number, &locked);
+        let (standing, key) = opened.expect("what it has just locked");
+        found.insert(number, Version::Open(standing, key));
+        self.holding(encryption, found)
+    }
+
+    /// The same versions, each locked with a root key that the settings lack:
+    /// those of an instance that was left out when the root key was changed.
+    pub(crate) fn locked_in_memory(&self) -> Self {
+        let at_hand = self.at_hand();
+        let found = at_hand.found.iter().map(|(number, version)| {
+            let retired = match version {
+                Version::Open(standing, _) => *standing == Standing::Retired,
+                Version::Locked { retired } => *retired,
+            };
+            (*number, Version::Locked { retired })
+        });
+        self.holding(&self.0.encryption, found.collect())
+    }
+
+    /// The same versions, with `APP_ENCRYPTION` set to `mode`: another
+    /// instance's.
+    pub(crate) fn in_mode(&self, mode: EncryptionMode) -> Self {
+        let at_hand = self.at_hand();
+        let found = at_hand.found.iter().map(|(number, version)| match version {
+            Version::Open(standing, key) => (*number, Version::Open(*standing, Arc::clone(key))),
+            Version::Locked { retired } => (*number, Version::Locked { retired: *retired }),
+        });
+        let encryption = self.0.encryption.clone().with_mode(mode);
+        self.holding(&encryption, found.collect())
+    }
+
+    fn holding(&self, encryption: &Encryption, found: BTreeMap<i32, Version>) -> Self {
+        let Inner {
+            module,
+            database,
+            protected,
+            ..
+        } = &*self.0;
+        let other = Self::unread(module, database.clone(), *protected, encryption);
+        let read_at = Instant::now();
+        *other.0.at_hand.write().expect("nothing has failed there") =
+            Arc::new(Versions { read_at, found });
+        other
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use opentelemetry::metrics::MeterProvider as _;
@@ -1672,6 +1772,7 @@ pub(super) mod tests {
                 found: found.into_iter().collect(),
             }),
             refused: Some(refused(meter)),
+            retired_count: false,
         }
     }
 
@@ -1776,6 +1877,26 @@ pub(super) mod tests {
         ] {
             assert_eq!(why(open(version, sealed, "mine")), Some(found));
         }
+    }
+
+    /// A message is written anew by nobody, so what a retired version
+    /// encrypted counts there. Nothing else that would not count does.
+    #[test]
+    fn a_retired_versions_values_count_for_who_asks_for_them() {
+        let root = RootKeys::random();
+        let row = Uuid::now_v7();
+        let retired = version(&root, 1, Standing::Retired);
+        let old = sealed(&retired, &NOTE, row, "old");
+        let keys = opener(EncryptionMode::On, [(1, retired)]);
+        let open = |keys: &Opener, sealed: &[u8], readable| {
+            keys.row(row, 1)
+                .open_in_place(&NOTE, Some(sealed), Some(readable))
+        };
+
+        assert_eq!(why(open(&keys, &old, "")), Some(Why::RetiredVersion(1)));
+        let keys = keys.with_retired();
+        assert_eq!(open(&keys, &old, "mine"), Ok(Some("old".to_owned())));
+        assert_eq!(why(open(&keys, b"mine", "mine")), Some(Why::Changed(1)));
     }
 
     #[test]
@@ -1925,6 +2046,14 @@ pub(super) mod tests {
         }
         let opened = keys.row(row, 1).open_text(&NOTE, &note);
         assert_eq!(opened.as_deref(), Ok("hers"));
+    }
+
+    /// The second list would take the place of the first, and the value count
+    /// beside anything that this one names.
+    #[test]
+    #[should_panic(expected = "name all of it at once")]
+    fn what_a_columns_values_are_tied_to_is_named_once() {
+        let _ = LINK.tied_to(&["name"]);
     }
 
     #[test]
@@ -2699,6 +2828,14 @@ pub(super) mod tests {
                 "without a wait: {waited:?}"
             );
 
+            // Nor does it ask again for a while: ten more take no time.
+            for _ in 0..10 {
+                keys.to_write().await.expect("the version at hand");
+                keys.to_read([1]).await.expect("the version at hand");
+            }
+            let waited = asked.elapsed();
+            assert!(waited < Duration::from_secs(4), "for one read: {waited:?}");
+
             let shortly = Duration::from_secs(20);
             pass(USABLE - RECENT - shortly).await;
             keys.to_write()
@@ -2711,6 +2848,40 @@ pub(super) mod tests {
             );
             locking.rollback().await.expect("rollback");
             keys.to_write().await.expect("once they can be read again");
+        }
+
+        /// Else an instance would go on for longer than it says with a version
+        /// that was retired or replaced.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn asks_again_ten_seconds_after_the_versions_could_not_be_read(pool: PgPool) {
+            migrate(&pool).await;
+            let keys = start(&pool, &Encryption::for_tests()).await.expect("start");
+            let newest = || async {
+                keys.to_write()
+                    .await
+                    .expect("a key")
+                    .row(Uuid::nil())
+                    .version()
+            };
+            run(
+                &pool,
+                "ALTER TABLE things.data_keys RENAME TO data_keys_away",
+            )
+            .await;
+            pass(RECENT).await;
+            assert_eq!(newest().await, 1, "the one at hand");
+            run(
+                &pool,
+                "ALTER TABLE things.data_keys_away RENAME TO data_keys",
+            )
+            .await;
+            keys.make(2).await.expect("a new version");
+
+            pass(NOT_ASKED_AGAIN_FOR - Duration::from_secs(5)).await;
+            assert_eq!(newest().await, 1, "it has just asked in vain");
+            pass(Duration::from_secs(5)).await;
+            assert_eq!(newest().await, 2);
         }
 
         /// Else each would wait for the database in its turn, the last for
@@ -2988,7 +3159,7 @@ pub(super) mod tests {
             const NAMED: [(&str, EncryptedColumn); 4] = [
                 ("user", EncryptedColumn::new("things.things", "user")),
                 ("Things", EncryptedColumn::new("things.Things", "name")),
-                ("end", LINK.tied_to(&["address", "end"])),
+                ("end", NAME.tied_to(&["address", "end"])),
                 ("select", NOTE.in_place_of("select")),
             ];
             migrate(&pool).await;
@@ -3064,23 +3235,39 @@ pub(super) mod tests {
                 encrypted: "encrypted",
             };
             const MARKED: EncryptedColumn = NOTE.marked(&MARK);
-            const LISTS: [&[EncryptedColumn]; 5] = [
-                &[NICK, NAME.tied_to(&["address", "nick"])],
-                &[NICK, NAME.tied_to(&["encrypted_nick"])],
-                &[NAME.tied_to(&["name"])],
-                &[NAME.tied_to(&["owner_id", "key_version"])],
-                &[NAME.tied_to(&["form"]), MARKED],
+            const FOUND: EncryptedColumn =
+                NOTE.found_by("note_fingerprint", crate::crypto::Same::Exact);
+            const LISTS: [(&[EncryptedColumn], &str); 8] = [
+                (&[NICK, NAME.tied_to(&["encrypted_nick"])], "encrypted_nick"),
+                (
+                    &[FOUND, NAME.tied_to(&["note_fingerprint"])],
+                    "note_fingerprint",
+                ),
+                (&[NAME.tied_to(&["name"])], "name"),
+                (&[NAME.tied_to(&["owner_id", "key_version"])], "key_version"),
+                (&[NAME.tied_to(&["form"]), MARKED], "form"),
+                // What it says is what counts, but not beside its own ties.
+                (
+                    &[NICK.tied_to(&["address"]), NAME.tied_to(&["nick"])],
+                    "nick",
+                ),
+                (&[NOTE.tied_to(&["note"])], "note"),
+                // What finds a row by a fingerprint opens no other value.
+                (&[NICK, FOUND.tied_to(&["address", "nick"])], "nick"),
+            ];
+            const SAID_BY_ANOTHER: &[EncryptedColumn] = &[
+                NOTE.tied_to(&["nick"]),
+                NICK,
+                NAME.tied_to(&["address", "nick"]),
             ];
             const ELSEWHERE: &[EncryptedColumn] = &[
                 NAME.tied_to(&["address", "owner_id"]),
                 EncryptedColumn::new("things.others", "sealed").in_place_of("address"),
             ];
             migrate(&pool).await;
-            for (list, tie) in
-                LISTS
-                    .into_iter()
-                    .zip(["nick", "encrypted_nick", "name", "key_version", "form"])
-            {
+            for (list, tie) in LISTS {
+                let tied = list.iter().rfind(|column| column.ties.contains(&tie));
+                let name = tied.expect("one of them").name;
                 for mode in MODES {
                     let encryption = Encryption::for_tests().with_mode(mode);
                     let started =
@@ -3088,13 +3275,13 @@ pub(super) mod tests {
                     let error = started.expect_err(tie);
                     assert!(
                         matches!(&error, KeysError::WronglyTied { column, tie: found }
-                            if column.name == "name" && *found == tie),
+                            if column.name == name && *found == tie),
                         "{error}"
                     );
                 }
             }
             assert!(versions(&pool).await.is_empty(), "and has made no key");
-            for fine in [LISTED, ELSEWHERE] {
+            for fine in [LISTED, SAID_BY_ANOTHER, ELSEWHERE] {
                 let mistake = Protected::from(fine).mistake();
                 assert!(mistake.is_none(), "{mistake:?}");
             }
