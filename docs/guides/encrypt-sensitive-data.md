@@ -39,7 +39,7 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
 
      ```sh
      psql "$DATABASE_URL" --single-transaction \
-       -c "DELETE FROM notifications.notifications WHERE key_version > 0" \
+       -c "DELETE FROM notifications.notifications WHERE key_version > 0 OR encrypted_body IS NOT NULL" \
        -c "DELETE FROM notifications.data_keys"
      ```
 
@@ -62,7 +62,7 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
 
      ```sh
      psql "$DATABASE_URL" --single-transaction \
-       -c "UPDATE users.users SET email = COALESCE(email, gen_random_uuid() || '@lost.invalid'), name = COALESCE(name, 'Lost'), encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL WHERE key_version > 0" \
+       -c "UPDATE users.users SET email = COALESCE(email, gen_random_uuid() || '@lost.invalid'), name = COALESCE(name, 'Lost'), encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL" \
        -c "DELETE FROM users.data_keys"
      ```
 
@@ -91,7 +91,24 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
        -c "DELETE FROM access.data_keys"
      ```
 
-  6. Look at what is there, since it is signed as it is, whoever wrote it: who is an admin, which `bento admins` lists, with a new root key as `APP_ENCRYPTION_KEY` and with `APP_ENCRYPTION=both` ([what it prints](decide-who-is-an-admin.md#2-see-who-is-an-admin)), and that the address of each admin's account is theirs, or nobody's, which `bento users find <id>` prints, since the link for a new password goes there; which user of the identity provider signs in as whom, in `identity.external_identities`; what the policies say; and which service accounts there are, in `identity.service_accounts`. Put right what is not as it should be.
+  6. Look at what is there, since step 7 signs it as it is, whoever wrote it. What does not belong there, take out with SQL, which needs no signature yet:
+
+     - **Who may do what.** `bento admins` lists who is an admin, with a new root key as `APP_ENCRYPTION_KEY`, and with `APP_ENCRYPTION=both` ([what it prints](decide-who-is-an-admin.md#2-see-who-is-an-admin)). These list what every user and every service account has been given, what each role and each group gives, and what the policies say:
+
+       ```sh
+       psql "$DATABASE_URL" \
+         -c "SELECT principal_id, name AS role FROM access.role_assignments JOIN access.roles ON id = role_id ORDER BY 1, 2" \
+         -c "SELECT principal_id, name AS member_of FROM access.group_members JOIN access.groups ON id = group_id ORDER BY 1, 2" \
+         -c "SELECT principal_id, name AS policy FROM access.principal_policies JOIN access.policies ON id = policy_id ORDER BY 1, 2" \
+         -c "SELECT roles.name AS role, policies.name AS policy FROM access.role_policies JOIN access.roles ON roles.id = role_id JOIN access.policies ON policies.id = policy_id ORDER BY 1, 2" \
+         -c "SELECT groups.name AS members_of, roles.name AS role FROM access.group_roles JOIN access.groups ON groups.id = group_id JOIN access.roles ON roles.id = role_id ORDER BY 1, 2" \
+         -c "SELECT groups.name AS members_of, policies.name AS policy FROM access.group_policies JOIN access.groups ON groups.id = group_id JOIN access.policies ON policies.id = policy_id ORDER BY 1, 2" \
+         -c "SELECT name, document FROM access.policies ORDER BY 1"
+       ```
+
+     - **The address of each account that these list**, which `bento users find <id>` prints, with the same two settings. It must be the person's, or nobody's, since the link for a new password goes there. Where it is neither, make it nobody's, such as `<id>@lost.invalid`, with `bento users correct <id> --email`.
+     - **Who signs in as whom** through the identity provider, in `identity.external_identities`, and which service accounts there are, in `identity.service_accounts`.
+
   7. Run `bento keys rotate --all` with the same two settings, which encrypts these addresses and names, and signs what is there. Then start every instance with the new root key, and without `APP_ENCRYPTION=both`.
   8. Where you know whose an id is, such as an admin's, give the account its address and its name back, with [`bento users correct <id>`](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name). Where somebody says that an id is theirs, make sure first that you know who they are, and that what the account may do fits them: whoever has read the database knows every id, and with an address of their own on an admin's account they would be that admin. Then they ask for a password reset, and set a new password with the link that they are sent. Behind an identity provider, which keeps the passwords, nobody needs one. Everyone else signs up anew, as somebody new. An admin can delete the accounts that nobody comes back for.
   9. Give each of your programs a new client secret, as an admin who can sign in again: `POST /api/v1/service-accounts/<id>/secrets`, as for [its first one](call-the-api-from-another-service.md#3-create-its-first-client-secret).
@@ -114,7 +131,7 @@ A new database needs nothing of this. One that has run a release before 0.5.0, o
 
 - That release leaves alone an email that was written with `on`, in whose row it would find no text: the row is on the channel `encrypted_email`, which it does not know. Where it took the job of that email, this release queues another after some 10 minutes, and only a worker of this release sends it, whatever `APP_ENCRYPTION` is by then.
 - The emails that it writes itself do not count while `on` is set, so only its own workers send them, or this release's once you set `both` again.
-- An account that it makes does not count either while `on` is set: whoever signs up there cannot sign in here, and could sign up here again, with the same address. An account that is made here is not found there. The next start stops for the account that was made there. Set `both`, and run `bento keys rotate --all`. Where two accounts have one address, the command names the one that was made here, for `users_email_key`. **Leave that one as it is**: it counts, and its owner signs in to it. The other one is in the way. `bento users find <id>`, with the id that was named, prints the address, and `SELECT id FROM users.users WHERE email = '<address>'` the id of the other. [Give the other another address](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name), or have an admin delete it, and run `bento keys rotate --all` again.
+- An account that it makes does not count either while `on` is set: whoever signs up there cannot sign in here, and could sign up here again, with the same address. An account that is made here is not found there. The next start stops for the account that was made there, and for its password and its email. **Only if you are sure that nothing but that release wrote there**, set `both`, and run `bento keys rotate --all`: that signs an address, too, which somebody else wrote into another person's account. If you are not sure, leave `on` as it is, and have [`bento keys check`](#5-find-what-does-not-count) name each row that does not count. [RB-12](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name) says what to do about an account, from step 4 on, and the [runbook](../product/runbook.md#cybersecurity-procedure-selection) about the rest. Where two accounts have one address, `bento keys rotate` names the one that was made here, for `users_email_key`. **Leave that one as it is**: it counts, and its owner signs in to it. The other one is in the way. `bento users find <id>`, with the id that was named, prints the address, and `SELECT id FROM users.users WHERE email = '<address>'` the id of the other. [Give the other another address](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name), or have an admin delete it, and run `bento keys rotate --all` again.
 - When one of its workers erases a deleted person, it does not find an email to them that still waits on that channel, and this release sends it later. So delete nobody meanwhile. Where somebody was, stop such an email with `DELETE FROM notifications.notifications WHERE account_id = '<their id>'`.
 - A session, a link or a client secret that it makes does not count beside `on` either, and it finds no hash of a password that was set or changed with `on`: its answer to that sign-in is a 500.
 - What it changes in `access` once `rotate --all` has signed it, such as the policies of a role, or the roles of somebody who already had one, is no longer what was signed. That stops no start. With `on`, the requests of everyone whom it concerns are refused, and the log names the row. So once that release is gone, run `bento keys rotate --all` again before step 3. After it, the [runbook](../product/runbook.md#cybersecurity-procedure-selection) says how to put the row right.

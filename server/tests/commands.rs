@@ -3151,7 +3151,7 @@ mod binary {
                 statement.execute(&mut connection).await?;
                 connection.close().await
             })
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            .unwrap_or_else(|err| panic!("a statement failed: {err}"));
     }
 
     #[test]
