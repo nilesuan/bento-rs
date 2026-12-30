@@ -105,8 +105,8 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::{
-        OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, SessionId, TokenHash,
-        TokenPurpose,
+        OneTimeToken, OneTimeTokenRepository, PasswordChange, PasswordHash, RefreshToken,
+        SessionId, TokenHash, TokenPurpose,
     };
     use kernel::{AppError, ErrorKind, FixedClock, TimeDelta, Timestamp};
     use uuid::Uuid;
@@ -411,7 +411,7 @@ mod tests {
             _: PasswordHash,
             _: &RefreshToken,
             _: Timestamp,
-        ) -> Result<Option<Vec<SessionId>>, AppError> {
+        ) -> Result<PasswordChange, AppError> {
             unreachable!("a sweep only deletes")
         }
 

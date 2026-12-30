@@ -154,9 +154,9 @@ mod tests {
     use std::sync::Mutex;
 
     use identity_domain::{
-        Account, Credential, ExternalIdentityRepository, OneTimeToken, Password, PasswordHash,
-        PasswordHasher, RefreshToken, SessionId, TokenHash, TokenPurpose, UserAccounts,
-        jobs::SEND_PASSWORD_RESET,
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, Password, PasswordChange,
+        PasswordHash, PasswordHasher, RefreshToken, SessionId, TokenHash, TokenPurpose,
+        UserAccounts, jobs::SEND_PASSWORD_RESET,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::{Actor, ErrorKind, JobHandler, Timestamp};
@@ -731,7 +731,7 @@ mod tests {
             new: PasswordHash,
             first: &RefreshToken,
             issued_since: Timestamp,
-        ) -> Result<Option<Vec<SessionId>>, AppError> {
+        ) -> Result<PasswordChange, AppError> {
             self.inner
                 .change_password(current, new, first, issued_since)
                 .await

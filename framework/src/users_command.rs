@@ -159,10 +159,7 @@ impl UsersCommand {
 /// What to print of the user with this id once they have another address,
 /// where an identity provider keeps the accounts, or this server does.
 fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> String {
-    let name = format!(
-        "Nobody can read its name either, so nobody signs in with it yet: give it a name too, \
-         with `users correct {id} --name`."
-    );
+    let give_it_one = format!("give it a name too, with `users correct {id} --name`.");
     match (corrected, by_a_provider) {
         (Corrected::Whole, false) => format!(
             "{id} has the new address. The sessions that they had have ended, and so have the \
@@ -173,7 +170,8 @@ fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> Strin
         ),
         (Corrected::NameUnreadable, false) => format!(
             "{id} has the new address. The sessions that it had have ended, and so have the \
-             links in the emails that it got. {name}\n"
+             links in the emails that it got. Nobody can read its name either, so nobody signs in \
+             with it yet: {give_it_one}\n"
         ),
         (Corrected::Whole, true) => format!(
             "{id} has the new address here. Their sessions go on, since they are the identity \
@@ -181,8 +179,9 @@ fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> Strin
              sessions there.\n"
         ),
         (Corrected::NameUnreadable, true) => format!(
-            "{id} has the new address here. {name} Its sessions go on, since they are the \
-             identity provider's. Correct the address there too, and end the sessions there.\n"
+            "{id} has the new address here. Nobody can read its name either: {give_it_one} Its \
+             sessions go on, since they are the identity provider's. Correct the address there \
+             too, and end the sessions there.\n"
         ),
     }
 }
@@ -277,11 +276,11 @@ mod tests {
                 assert!(said.starts_with(&format!("{id} has the new address")));
                 assert!(said.contains(says), "{said}");
                 assert_eq!(said.contains("have ended"), !by_a_provider, "{said}");
-                assert_eq!(
-                    said.contains("--name"),
-                    corrected == Corrected::NameUnreadable,
-                    "{said}"
-                );
+                let unreadable = corrected == Corrected::NameUnreadable;
+                assert_eq!(said.contains("--name"), unreadable, "{said}");
+                // The provider's token opens the account, whatever its name.
+                let shut_out = unreadable && !by_a_provider;
+                assert_eq!(said.contains("nobody signs in"), shut_out, "{said}");
             }
         }
     }

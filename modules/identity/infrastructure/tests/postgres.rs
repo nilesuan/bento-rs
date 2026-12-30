@@ -13,9 +13,9 @@ use identity_domain::{
     AppAddress, AppName, ClientSecret, ClientSecretRepository, CodeChallenge, ConnectedApp,
     ConnectedAppRepository, Connection, Credential, CredentialRepository, Exchange,
     ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
-    PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, ReturnAddress,
-    Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId, TokenHash,
-    TokenPurpose, authorization::CREATE_SERVICE_ACCOUNT,
+    PasswordChange, PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState,
+    ReturnAddress, Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
+    TokenHash, TokenPurpose, authorization::CREATE_SERVICE_ACCOUNT,
 };
 use identity_infrastructure::{
     ENCRYPTED, PgConnectedAppRepository, PgCredentialRepository, PgExternalIdentityRepository,
@@ -259,6 +259,11 @@ mod postgres {
     fn link(user: Uuid, now: Timestamp) -> OneTimeToken {
         let hash = SecretToken::generate().hash();
         OneTimeToken::issue(hash, user, TokenPurpose::ResetPassword, now)
+    }
+
+    /// Whether the change was made.
+    fn is_done(change: &PasswordChange) -> bool {
+        matches!(change, PasswordChange::Done { .. })
     }
 
     fn token(user: Uuid, session: SessionId, now: Timestamp) -> RefreshToken {
@@ -632,12 +637,49 @@ mod postgres {
             assert!(!replaced.await.expect("replace"), "{forgery}");
             let first = token(admin, SessionId::new(), now);
             let changed = stores.links.change_password(&known, new, &first, now);
-            assert_eq!(changed.await.expect("change"), None, "{forgery}");
+            let changed = changed.await.expect("change");
+            assert_eq!(changed, PasswordChange::OtherHash, "{forgery}");
             if !forgery.ends_with("hash = NULL") {
                 let logged = format!("{:?}", errors.events());
                 assert!(logged.contains(&admin.to_string()), "{forgery}: {logged}");
                 assert!(!logged.contains("argon2id"), "{logged}");
             }
+        }
+    }
+
+    /// An access token works until the list of revoked tokens has its
+    /// session. Whoever has one, and the password, and can write to the
+    /// database, brings the session back with SQL, or adds one: neither goes
+    /// on, so the change of the password finds none.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_session_that_somebody_brings_back_changes_no_password(pool: PgPool) {
+        let stores = stores(&pool, On).await;
+        let now = SystemClock.now();
+        let user = stores.user("$argon2id$one", now).await;
+        let session = SessionId::new();
+        let of_it = token(user, session, now);
+        stores.tokens.insert(&of_it).await.expect("a session");
+        let ended = stores.tokens.revoke_session(session, now).await;
+        assert!(ended.expect("end it"));
+
+        for forgery in [
+            "UPDATE identity.refresh_tokens SET revoked_at = NULL",
+            "INSERT INTO identity.refresh_tokens \
+                 (id, token_hash, session_id, user_id, issued_at, expires_at) \
+             SELECT gen_random_uuid(), sha256('mine'), gen_random_uuid(), user_id, issued_at, \
+                 expires_at \
+             FROM identity.refresh_tokens",
+        ] {
+            stores.run(forgery).await;
+
+            let (known, new) = (phc("$argon2id$one"), phc("$argon2id$two"));
+            let first = token(user, SessionId::new(), now);
+            let changed = stores.links.change_password(&known, new, &first, now);
+            let changed = changed.await.expect("change");
+            assert_eq!(changed, PasswordChange::SignedOut, "{forgery}");
+            let stored = stores.password(user).await;
+            assert_eq!(stored.as_deref(), Some("$argon2id$one"), "{forgery}");
         }
     }
 
@@ -666,11 +708,13 @@ mod postgres {
                 .replace_password_hash(user, &one, two.clone(), now);
             assert!(replaced.await.expect("replace"));
             assert_eq!(readable(&two).await, mode != On);
+            let session = token(user, SessionId::new(), now);
+            stores.tokens.insert(&session).await.expect("a session");
             let first = token(user, SessionId::new(), now);
             let changed = stores
                 .links
                 .change_password(&two, three.clone(), &first, now);
-            assert!(changed.await.expect("change").is_some());
+            assert!(is_done(&changed.await.expect("change")));
             assert_eq!(readable(&three).await, mode != On);
             let link = link(user, now);
             stores.links.insert(&link).await.expect("a link");
@@ -1093,7 +1137,7 @@ mod postgres {
 
             let (used, changed) = tokio::join!(use_them, change);
 
-            assert!(changed.expect("change").is_some());
+            assert!(is_done(&changed.expect("change")));
             for (token, used) in tokens.iter().zip(used) {
                 let found = stores.tokens.find(token.hash()).await.expect("find");
                 let found = found.expect("it counts");
@@ -1461,7 +1505,7 @@ mod postgres {
                 let first = token(admin.user, SessionId::new(), now);
                 let links = &stores.links;
                 let changed = links.change_password(&me.password, new(), &first, now);
-                changed.await.expect("change").is_none()
+                changed.await.expect("change") == PasswordChange::OtherHash
             },
         )
         .await;

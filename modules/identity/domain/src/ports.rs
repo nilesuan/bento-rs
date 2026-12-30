@@ -245,12 +245,16 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// an earlier one did, for the caller to list, as
     /// [`complete_reset`](Self::complete_reset) does.
     ///
-    /// `None`, having changed nothing, when another hash is stored: after a
-    /// reset or another change, whose password must stay, or after a sign-in
-    /// that hashed the same password again
+    /// [`PasswordChange::OtherHash`], having changed nothing, when another
+    /// hash is stored: after a reset or another change, whose password must
+    /// stay, or after a sign-in that hashed the same password again
     /// ([`CredentialRepository::replace_password_hash`]), which only the
-    /// password tells apart. `None` too without a credential: one that the
+    /// password tells apart. So too without a credential: one that the
     /// user's erasure deleted must not come back.
+    ///
+    /// [`PasswordChange::SignedOut`], having changed nothing, when no session
+    /// of the user goes on any more: whichever asked for the change has
+    /// ended, and nobody turns it into a new one (ADR 0186).
     ///
     /// Changes and resets of one user take turns. So of a change and a reset
     /// at once, the first to complete sets the password, and the other
@@ -263,7 +267,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
         new: PasswordHash,
         first: &RefreshToken,
         issued_since: Timestamp,
-    ) -> Result<Option<Vec<SessionId>>, AppError>;
+    ) -> Result<PasswordChange, AppError>;
 
     /// Deletes every token of the user, used or not, for any purpose, and
     /// revokes every token of every session of theirs, an app's included, in
@@ -301,6 +305,18 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// deleted. Callers that run at once delete different tokens, and none
     /// waits for a token another holds.
     async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+}
+
+/// What became of the change of a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// The password is the new one, and the new session goes on. Of the
+    /// others, which have ended, these issued a token lately.
+    Done { ended: Vec<SessionId> },
+    /// Another hash is stored, or none. Nothing changed.
+    OtherHash,
+    /// No session of the user goes on. Nothing changed.
+    SignedOut,
 }
 
 /// Hashes and checks passwords: Argon2id, slow on purpose.

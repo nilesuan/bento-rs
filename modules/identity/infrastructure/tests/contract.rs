@@ -7,8 +7,8 @@ use identity_domain::{
     AppAddress, AppName, ChangeLog, ClientSecret, ClientSecretRepository, CodeChallenge,
     ConnectedApp, ConnectedAppRepository, Connection, Credential, CredentialRepository, Exchange,
     ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
-    PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, ReturnAddress,
-    Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
+    PasswordChange, PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState,
+    ReturnAddress, Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
     StoredConnectedApp, TokenPurpose,
     authorization::{CREATE_SERVICE_ACCOUNT, DELETE_SERVICE_ACCOUNT},
 };
@@ -222,6 +222,20 @@ async fn state(
 fn by_id(mut sessions: Vec<SessionId>) -> Vec<SessionId> {
     sessions.sort_by_key(|session| session.as_uuid());
     sessions
+}
+
+/// Whether the change was made.
+fn is_done(change: &PasswordChange) -> bool {
+    matches!(change, PasswordChange::Done { .. })
+}
+
+/// The sessions that a change of a password, which was made, says ended.
+fn ended_by(change: PasswordChange) -> Vec<SessionId> {
+    let ended = match change {
+        PasswordChange::Done { ended } => Some(ended),
+        PasswordChange::OtherHash | PasswordChange::SignedOut => None,
+    };
+    ended.expect("the change was made")
 }
 
 async fn signing_out_elsewhere_ends_every_session_but_one(store: &dyn RefreshTokenRepository) {
@@ -1072,16 +1086,16 @@ async fn a_change_sets_the_password_and_leaves_no_session_but_the_new_one(stores
     let first = refresh_token(id, SessionId::new(), now);
 
     let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
-    let listed = stores
+    let changed = stores
         .links
         .change_password(&current, new.clone(), &first, since)
         .await
-        .expect("change")
-        .expect("the hash is the one stored");
+        .expect("change");
 
     // Each session that issued a token at or after `since` once, ended
     // before or not, and not the new one.
-    assert_eq!(by_id(listed), by_id(vec![ada.session.session_id(), ended]));
+    let listed = by_id(ended_by(changed));
+    assert_eq!(listed, by_id(vec![ada.session.session_id(), ended]));
     for token in tokens.iter().chain([&ada.session]) {
         let state = stores.state(token, now).await;
         assert_eq!(state, RefreshTokenState::Revoked, "each session ends");
@@ -1111,7 +1125,7 @@ async fn a_change_writes_nothing_over_a_hash_that_it_did_not_check(stores: &Pass
         let first = refresh_token(id, SessionId::new(), now);
         let new = PasswordHash::from_phc(NEW);
         let changed = stores.links.change_password(&checked, new, &first, now);
-        assert_eq!(changed.await.expect("change"), None);
+        assert_eq!(changed.await.expect("change"), PasswordChange::OtherHash);
         let stored = stores.sessions.find(first.hash()).await.expect("find");
         assert_eq!(stored, None, "no session begins");
     }
@@ -1119,6 +1133,44 @@ async fn a_change_writes_nothing_over_a_hash_that_it_did_not_check(stores: &Pass
     assert!(stores.left_alone(&ada, now).await);
     let credential = stores.credentials.find(nobody).await.expect("find");
     assert_eq!(credential, None, "none is made where there was none");
+}
+
+/// Whoever asks for a change has the access token of a session. Once each of
+/// the user's has ended, theirs has too, and does not go on as a new one.
+async fn a_change_once_every_session_has_ended_writes_nothing(stores: &PasswordStores) {
+    let now = SystemClock.now();
+    let ada = stores.user(now).await;
+    let id = ada.credential.user_id();
+    let bob = stores.user(now).await;
+    let first = refresh_token(id, SessionId::new(), now);
+    let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
+    let change = async || {
+        let links = &stores.links;
+        let changed = links.change_password(&current, new.clone(), &first, now);
+        changed.await.expect("change")
+    };
+
+    let session = ada.session.session_id();
+    let ended = stores.sessions.revoke_session(session, now).await;
+    assert!(ended.expect("end it"));
+    assert_eq!(change().await, PasswordChange::SignedOut);
+    stores.sessions.delete_all(id).await.expect("delete it");
+    assert_eq!(change().await, PasswordChange::SignedOut, "none is kept");
+
+    let stored = stores.sessions.find(first.hash()).await.expect("find");
+    assert_eq!(stored, None, "no session begins");
+    let credential = stores.credentials.find(id).await.expect("find");
+    assert_eq!(credential, Some(ada.credential), "the password stays");
+    assert!(stores.keeps(&ada.link).await, "and so does the reset link");
+    assert!(stores.left_alone(&bob, now).await, "whose session goes on");
+
+    let later = refresh_token(id, SessionId::new(), now);
+    stores.sessions.insert(&later).await.expect("insert");
+    assert_eq!(
+        ended_by(change().await),
+        [later.session_id()],
+        "one is enough"
+    );
 }
 
 async fn a_change_whose_session_cannot_begin_writes_nothing(stores: &PasswordStores) {
@@ -1159,7 +1211,7 @@ async fn of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone(
             let change = stores
                 .links
                 .change_password(&current, new.clone(), &first, now);
-            change.await.expect("change").is_some()
+            is_done(&change.await.expect("change"))
         };
         let reset = async || {
             let (links, hash) = (&stores.links, from_reset.clone());
@@ -1281,7 +1333,7 @@ async fn of_the_changes_made_at_once_one_writes(stores: &PasswordStores) {
             refresh_token(id, SessionId::new(), now),
         );
         let change = stores.links.change_password(&current, new, &first, now);
-        let changed = change.await.expect("change").is_some();
+        let changed = is_done(&change.await.expect("change"));
         let session = stores.sessions.find(first.hash()).await.expect("find");
         assert_eq!(session.is_some(), changed);
         changed
@@ -2371,6 +2423,7 @@ mod password_changes {
         checks: [
             a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
             a_change_writes_nothing_over_a_hash_that_it_did_not_check,
+            a_change_once_every_session_has_ended_writes_nothing,
             a_change_whose_session_cannot_begin_writes_nothing,
             of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
             of_the_changes_made_at_once_one_writes,
@@ -2543,6 +2596,7 @@ mod both {
             checks: [
                 a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
                 a_change_writes_nothing_over_a_hash_that_it_did_not_check,
+                a_change_once_every_session_has_ended_writes_nothing,
                 a_change_whose_session_cannot_begin_writes_nothing,
                 of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
                 of_the_changes_made_at_once_one_writes,
@@ -2699,6 +2753,7 @@ mod off {
             checks: [
                 a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
                 a_change_writes_nothing_over_a_hash_that_it_did_not_check,
+                a_change_once_every_session_has_ended_writes_nothing,
                 a_change_whose_session_cannot_begin_writes_nothing,
                 of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
                 of_the_changes_made_at_once_one_writes,
@@ -3278,7 +3333,7 @@ mod postgres {
     fn change_on(
         pool: &PgPool,
         first: RefreshToken,
-    ) -> tokio::task::JoinHandle<Result<Option<Vec<SessionId>>, AppError>> {
+    ) -> tokio::task::JoinHandle<Result<PasswordChange, AppError>> {
         let links = one_time_tokens(pool.clone(), Both);
         tokio::spawn(async move {
             let links = links.await;
@@ -3455,6 +3510,34 @@ mod postgres {
         }
     }
 
+    /// The change of a password waits while an operator's correction of the
+    /// user's address ends their sessions, the one that asked included, and
+    /// then changes nothing.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_change_that_waits_while_the_sessions_end_changes_nothing(pool: PgPool) {
+        let stores = PasswordStores::postgres(pool.clone(), Both).await;
+        let now = SystemClock.now();
+        let user = stores.user(now).await;
+        let id = user.credential.user_id();
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, id).await;
+
+        let change = change_on(&pool, refresh_token(id, SessionId::new(), now));
+        a_session_waits_for_the_users_lock(&pool).await;
+        sqlx::query("UPDATE identity.refresh_tokens SET revoked_at = issued_at WHERE user_id = $1")
+            .bind(id)
+            .execute(&mut *holder)
+            .await
+            .expect("end the sessions");
+        holder.commit().await.expect("release the lock");
+
+        let changed = change.await.expect("the change ran").expect("change");
+        assert_eq!(changed, PasswordChange::SignedOut);
+        let credential = stores.credentials.find(id).await.expect("find");
+        assert_eq!(credential, Some(user.credential));
+    }
+
     /// `change_password` ends the user's sessions only once it holds their
     /// lock, which a sign-in takes to store its token: one that stores it
     /// just before has signed in with the password that the change replaces,
@@ -3474,9 +3557,9 @@ mod postgres {
         let signed_in = sign_in_as(&user.session, &mut holder).await;
         holder.commit().await.expect("release the lock");
 
-        let ended = change.await.expect("the change ran").expect("change");
+        let changed = change.await.expect("the change ran").expect("change");
         assert_eq!(
-            by_id(ended.expect("the hash is the one stored")),
+            by_id(ended_by(changed)),
             by_id(vec![user.session.session_id(), signed_in])
         );
         let revoked: bool = sqlx::query_scalar(
@@ -3563,7 +3646,7 @@ mod postgres {
             }
 
             let changed = change.await.expect("the change ran").expect("change");
-            assert_eq!(changed.is_some(), !commits);
+            assert_eq!(is_done(&changed), !commits);
             let stored = stores.credentials.find(id).await.expect("find");
             assert_eq!(
                 stored.expect("a password").password_hash().as_str(),

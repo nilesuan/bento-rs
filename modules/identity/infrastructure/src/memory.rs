@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
-    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordChange, PasswordHash,
+    RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, Timestamp};
 use uuid::Uuid;
@@ -355,7 +355,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         new: PasswordHash,
         first: &RefreshToken,
         issued_since: Timestamp,
-    ) -> Result<Option<Vec<SessionId>>, AppError> {
+    ) -> Result<PasswordChange, AppError> {
         let (user_id, at) = (first.user_id(), first.issued_at());
         // Every map stays locked to the end, in the order that a reset
         // locks them, as the user's lock is held in Postgres.
@@ -366,12 +366,18 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             .get_mut(&user_id)
             .filter(|credential| credential.password_hash() == current)
         else {
-            return Ok(None);
+            return Ok(PasswordChange::OtherHash);
         };
+        let one_goes_on = refresh
+            .values()
+            .any(|token| token.user_id() == user_id && token.revoked_at().is_none());
+        if !one_goes_on {
+            return Ok(PasswordChange::SignedOut);
+        }
         // On a copy, so that a first token that cannot be stored leaves
         // everything as it was, as a transaction does.
         let mut after = refresh.clone();
-        let sessions = revoke_every_session(&mut after, user_id, at, issued_since);
+        let ended = revoke_every_session(&mut after, user_id, at, issued_since);
         // After the others end, so that it is neither revoked nor returned.
         insert_refresh_token(&mut after, first)?;
         credential.change_password(new, at);
@@ -381,7 +387,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             link.user_id() != user_id || link.purpose() != TokenPurpose::ResetPassword
         });
         *refresh = after;
-        Ok(Some(sessions))
+        Ok(PasswordChange::Done { ended })
     }
 
     async fn delete_all_and_end_sessions(

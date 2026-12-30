@@ -4,6 +4,7 @@
 - Date: 2026-12-30
 - Amends [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): a correction of an address ends the person's sessions, and the links in emails that they were sent, which both stayed
 - Amends [0026](0026-revoke-access-tokens.md) and [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a correction ends sessions, and lists them as a password reset does
+- Amends [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): a change of the password needs a session of the user's that goes on
 
 ## Context
 
@@ -26,10 +27,11 @@ Not taken:
 2. Then it asks `identity`, through its port `UserSessions` and identity's contract `SessionsAndLinks`. `identity` deletes the links and ends the sessions in one transaction, under the user's lock, which a sign-in and a new password take too.
 3. `identity` puts the sessions on the list of revoked access tokens. Where the list refuses, a job does it later ([ADR 0093](0093-list-revoked-tokens-later-when-the-list-cannot.md)).
 
-**The address comes first, and a request that is under way looks at it again once it has stored what it makes**, since that may be too late for the second step to find:
+**The address comes first, and a request that is under way heeds the correction**, since what it stores may come too late for the second step to find:
 
 - An email with a link goes to the address that the person has once the link is stored. The other way round, one could go to the old address after the links had been deleted.
-- Whoever signs in, lets an app in or changes the password gets no session if the address is another one by then: it ends, and they are refused as with a wrong password.
+- Whoever signs in or lets an app in gets no session if the address is another one once it is stored: it ends, and they are refused as with a wrong password. A sign-up that is under way keeps its session, since whoever made the account began it.
+- A change of the password, which begins a session too, is refused once every session of the person has ended, the one that asked for it among them, and changes nothing. The store checks that under the user's lock. Whoever asked gets a 401, `authentication.required`, as for what they ask next. The address would not tell: the change may begin once it is the new one, and before the sessions end.
 
 **If the second or the third step fails, or there is no time left for them, the command fails**, and says that the sessions and the links may still work. The same correction, made once more, ends them.
 
@@ -38,10 +40,11 @@ Not taken:
 - Once the command says so, nothing that went to the old address works any more. The person signs in again on each of their devices, and lets their apps in again.
 - **A password that somebody set through the old address before the correction still works.** `identity` cannot tell who used a link. The person can: the password that they know no longer signs them in. So where that may be, they ask for a new one at the new address.
 - **Without a cache server** (`CACHE_URL`), each process has its own list of revoked tokens ([KI-20](../product/known-issues.md#known-issues)), and the command is a process of its own. So an access token that somebody already has works until it expires, after 15 minutes by default, or until they try to renew it, which the server refuses.
-- A change of password that is refused since the address was corrected meanwhile has changed the password all the same. The person signs in with the new one.
-- Whoever is deleted while they sign in, let an app in or change their password gets no session either. They got one before, whose tokens were refused.
-- A sign-in, a change of password and the letting in of an app each take one more query, by id, and a sign-up takes two.
+- A change of the password goes through while any session of the person goes on, since nothing says which one asked ([ADR 0155](0155-let-users-change-their-own-password-by-a-default-policy.md)). So one that somebody asked for in an old session still does if the person signs in at the new address in the moment before it is saved.
+- Whoever is deleted while they sign in or let an app in gets no session either. They got one before, whose tokens were refused.
+- A sign-in and the letting in of an app each take one more query, by id, and a sign-up takes two.
+- An instance of an earlier release heeds no correction in what it has under way. So correct an address once none runs.
 - Behind an identity provider, sessions and links are the provider's, and the command says so. An operator corrects the address there too, and ends the sessions there.
 - An email with a link that waits to be sent still goes to the old address, and its link no longer works.
 - A user who is deleted while a link is made for them gets no email with it.
-- For a project's own code: `UserSessions` and `OneTimeTokenRepository` have a new method each, `end_with_links` and `delete_all_and_end_sessions`.
+- For a project's own code: `UserSessions` and `OneTimeTokenRepository` have a new method each, `end_with_links` and `delete_all_and_end_sessions`. The latter's `change_password` answers with a `PasswordChange`, which says why it changed nothing.

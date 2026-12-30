@@ -13,11 +13,6 @@ use crate::{
     quiet::{LOG_EVERY, QuietPeriods},
 };
 
-/// Why a flow is refused that began with what opened the account, and ended
-/// without: for the log.
-pub(crate) const REPLACED: &str =
-    "the address or the password was replaced, or the account deleted, meanwhile";
-
 /// The user's credential as it is stored now, if `typed`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`
 /// once a reset or a change has set another password, or the user has been
@@ -125,7 +120,7 @@ impl PasswordSignIn {
     /// The refusal of an email and a password that opened the account as they
     /// were checked, and no longer do.
     pub(crate) fn replaced(&self) -> AppError {
-        self.refusal(REPLACED)
+        self.refusal("the address or the password was replaced, or the account deleted, meanwhile")
     }
 
     /// The one error of every refusal. It logs the reason, once in

@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, CredentialRepository, IdentityError, OneTimeTokenRepository, Password,
-    PasswordHasher, SessionId, UserAccounts,
+    PasswordChange, PasswordHasher, SessionId, UserAccounts,
     authorization::{self, CHANGE_PASSWORD},
     jobs::RevocationFlow,
 };
@@ -10,9 +10,9 @@ use kernel::{Actor, AppError, Authorizer};
 
 use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
-    accounts::{find_account, still_has_its_address},
+    accounts::find_account,
     attempts::{Attempts, Target},
-    credentials::{REPLACED, find_if_still_opened_by},
+    credentials::find_if_still_opened_by,
     quiet::{LOG_EVERY, QuietPeriods},
     revocations::SessionRevocations,
     sessions::{REVOCATION_TTL, SessionIssuer},
@@ -73,9 +73,10 @@ impl fmt::Debug for ChangePasswordInput {
 /// writes nothing, and is refused as a wrong password is, which the current
 /// one is by then.
 ///
-/// Where an operator corrects the user's address meanwhile, which ends the
-/// sessions that are there (ADR 0186), the new session ends too, and the
-/// change is refused in the same way, though the password has changed.
+/// Nor does it write anything once every session of the user has ended, as
+/// when an operator corrects their address meanwhile (ADR 0186): whichever
+/// asked for the change is over, and must not become a new one. Its caller
+/// gets `authentication.required`, as they do for what they ask next.
 ///
 /// A deleted user is refused too, though their password stays until their
 /// data is erased. The new session is issued as of just before the check of
@@ -135,9 +136,9 @@ impl ChangePassword {
         // Before the account is found: the session is issued as of then,
         // however long the passwords take (ADR 0074).
         let now = self.sessions.issue_time().await;
-        let Some(account) = find_account(&*self.accounts, user_id).await? else {
+        if find_account(&*self.accounts, user_id).await?.is_none() {
             return Err(self.refusal("the user was deleted"));
-        };
+        }
         let Some(credential) = self.credentials.find(user_id).await? else {
             return Err(self.refusal("the user has no password"));
         };
@@ -150,26 +151,28 @@ impl ChangePassword {
             return Err(self.refusal("wrong password"));
         }
         let new = self.passwords.hash(&password).await?;
-        let session_id = SessionId::new();
-        let (session, first) =
-            self.sessions
-                .prepare(user_id, session_id, credential.is_email_verified(), now)?;
+        let (session, first) = self.sessions.prepare(
+            user_id,
+            SessionId::new(),
+            credential.is_email_verified(),
+            now,
+        )?;
         for _ in 0..MAX_WRITES {
             // It returns the sessions that issued an access token that may
             // still work, revoked before or not, as a reset's write does.
-            let ended = self
+            let change = self
                 .one_time_tokens
                 .change_password(&checked, new.clone(), &first, now - REVOCATION_TTL)
                 .await?;
-            if let Some(ended) = ended {
-                self.revocations
-                    .revoke(RevocationFlow::PasswordChange, user_id, &ended)
-                    .await?;
-                if !still_has_its_address(&*self.accounts, &account).await? {
-                    self.sessions.revoke(session_id).await?;
-                    return Err(self.refusal(REPLACED));
+            match change {
+                PasswordChange::Done { ended } => {
+                    self.revocations
+                        .revoke(RevocationFlow::PasswordChange, user_id, &ended)
+                        .await?;
+                    return Ok(session);
                 }
-                return Ok(session);
+                PasswordChange::SignedOut => return Err(signed_out()),
+                PasswordChange::OtherHash => {}
             }
             let stored = find_if_still_opened_by(
                 &input.current_password,
@@ -180,7 +183,9 @@ impl ChangePassword {
             )
             .await?;
             let Some(stored) = stored else {
-                return Err(self.refusal(REPLACED));
+                return Err(
+                    self.refusal("the password was replaced, or its account erased, meanwhile")
+                );
             };
             checked = stored.password_hash().clone();
         }
@@ -205,6 +210,12 @@ impl ChangePassword {
         }
         IdentityError::WrongPassword.into()
     }
+}
+
+/// What whoever is not signed in gets (`authentication.required`).
+fn signed_out() -> AppError {
+    let nobody = Actor::anonymous().require_user();
+    nobody.expect_err("an anonymous caller is no user")
 }
 
 #[cfg(test)]
@@ -654,43 +665,48 @@ mod tests {
             };
             assert_eq!(
                 event.fields["reason"],
-                "the address or the password was replaced, or the account deleted, meanwhile"
+                "the password was replaced, or its account erased, meanwhile"
             );
             assert!(signs_in(&harness, &from_reset).await);
             assert!(!signs_in(&harness, &new).await);
         }
     }
 
-    /// An operator corrects the address meanwhile, which ends the sessions
-    /// that are there by then: the one that the change begins is not.
+    /// An operator corrects the address meanwhile, which ends the session
+    /// that asked: it must not go on as a new one. The same correction once
+    /// more leaves the address as it was, and ends the sessions all the same.
     #[tokio::test]
-    async fn a_corrected_address_during_a_change_ends_the_session_it_began() {
+    async fn a_change_that_the_users_sessions_end_during_changes_nothing() {
+        let mistyped = "ada@exmaple.com";
         // Before the change checks the current password, and before it
         // hashes the new one.
-        for nth in [1, 2] {
+        for (nth, corrected) in [
+            (1, "ada@example.com"),
+            (2, "ada@example.com"),
+            (2, mistyped),
+        ] {
             let harness = Harness::new();
-            let ada = harness.sign_up("ada@exmaple.com").await.user_id;
-            let correction = harness.correction_of(ada, "ada@example.com");
+            let ada = harness.sign_up(mistyped).await.user_id;
+            let correction = harness.correction_of(ada, corrected);
             let new = new_password();
 
             let refused = interrupted(&harness, nth, correction)
                 .execute(&Actor::user(ada), input(PASSWORD, &new))
-                .await;
+                .await
+                .unwrap_err();
 
-            assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
-            let now = harness.sign_in("ada@example.com", &new).await;
-            let now = now.expect("the new password signs in at the new address");
+            assert_eq!(refused.kind(), ErrorKind::Unauthorized, "to sign in again");
+            assert_eq!(refused.code(), "authentication.required");
+            assert!(harness.sign_in(corrected, &new).await.is_err());
+            let now = harness.sign_in(corrected, PASSWORD).await;
+            let now = now.expect("the password is the one that it was");
             let keep = SessionId::from_uuid(harness.session_of(&now.access_token));
             let (at, since) = (harness.now(), harness.now() - REVOCATION_TTL);
             let sessions = harness.ports().refresh_tokens;
             let others = sessions.revoke_others(ada, keep, at, since).await.unwrap();
             let others = others.expect("a session to keep");
             assert_eq!(others.ended, [], "none but this one goes on");
-            assert_eq!(
-                others.ended_before.len(),
-                2,
-                "of the sign-up and the change"
-            );
+            assert_eq!(others.ended_before.len(), 1, "the one of the sign-up");
         }
     }
 
@@ -780,7 +796,7 @@ mod tests {
         let change = ChangePassword::new(
             &IdentityPorts {
                 accounts: Arc::new(FoundThenDeleted::at(
-                    2,
+                    1,
                     ports.accounts.clone(),
                     deletion.clone(),
                 )),
@@ -895,9 +911,9 @@ mod tests {
             _: PasswordHash,
             _: &RefreshToken,
             _: Timestamp,
-        ) -> Result<Option<Vec<SessionId>>, AppError> {
+        ) -> Result<PasswordChange, AppError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
+            Ok(PasswordChange::OtherHash)
         }
 
         async fn delete_all_and_end_sessions(
