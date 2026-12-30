@@ -32,7 +32,7 @@ The commands below are there in such a project too, for its own code.
 | `cargo run -p server -- migrations` | List each module's migrations, and which have run. It runs none, and exits 1 where `migrate` would refuse what it finds |
 | `cargo run -p server -- routes` | List the REST routes, and the GraphQL fields, of what is [turned on](architecture.md#switches). It needs no database and no `.env` |
 | `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
-| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
+| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout. `--` goes before a policy that is called `--help` or `-h`, as in `detach-policy admin -- --help` |
 | `cargo run -p server -- dead-jobs list` | List the background jobs that died. `dead-jobs show`, `retry` or `delete <id>` handles one |
 | `cargo run -p server -- set-rollout <feature> '{"percent": 10}'` | Set who a feature is on for, such as `orders:Reorder`; `'{}'` turns it off |
 | `cargo run -p server -- keys list` | Show each version of the modules' keys, which encrypt and sign, and how many rows are on it. `keys rotate <module>`, or `--all`, makes a new version and writes the rows anew with it, and `keys relock` locks all versions with a new root key ([guide](guides/encrypt-sensitive-data.md#4-change-the-keys)) |

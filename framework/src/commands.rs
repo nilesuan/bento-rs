@@ -156,8 +156,13 @@ fn usage(program: &str, command: &str) -> String {
             " <user-id> <role>, where the id is what the person reads, with their own token, at \
              GET /api/v1/users/me"
         }
-        "attach-policy" => " <role> <policy>, such as admin AdministratorAccess",
-        "detach-policy" => " <role> <policy>",
+        "attach-policy" => {
+            " <role> <policy>, such as admin AdministratorAccess, or <role> -- <policy> where the \
+             policy is called --help or -h"
+        }
+        "detach-policy" => {
+            " <role> <policy>, or <role> -- <policy> where the policy is called --help or -h"
+        }
         "dead-jobs" => return DeadJobs::usage(program),
         "set-rollout" => return SetRollout::usage(program),
         "keys" => return Keys::usage(program),
@@ -175,6 +180,10 @@ fn usage(program: &str, command: &str) -> String {
 /// is. It was started as `program`.
 fn about(program: &str, service: Service, words: &[String]) -> Option<String> {
     let (first, rest) = words.split_first()?;
+    // After `--`, a word is a name, whatever it looks like: a policy may be
+    // called `--help`.
+    let mut options = rest.iter().take_while(|word| *word != "--");
+    let asks = options.any(|word| word == "--help" || word == "-h");
     match first.as_str() {
         "--help" | "-h" | "help" => Some(format!("usage: {program} [<command>]\n\n{HELP}")),
         "--version" | "-V" | "version" => Some(format!(
@@ -184,7 +193,7 @@ fn about(program: &str, service: Service, words: &[String]) -> Option<String> {
             // As the log says it at each start.
             service.commit.unwrap_or("unknown")
         )),
-        command if rest.iter().any(|word| word == "--help" || word == "-h") => {
+        command if asks => {
             let (_, line) = commands().find(|(name, _)| *name == command)?;
             Some(format!("{}\n\n{line}", usage(program, command)))
         }
@@ -326,7 +335,8 @@ impl Command {
         }
         let usage = || usage(program, command);
         let args = rest.iter().cloned();
-        Ok(match (command.as_str(), rest) {
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        Ok(match (command.as_str(), rest.as_slice()) {
             ("serve", []) => Self::Serve,
             ("work", []) => Self::Work,
             ("migrate", []) => Self::Migrate,
@@ -337,13 +347,13 @@ impl Command {
                 role: RoleName::parse(role)
                     .context("the second argument is not the name of a role")?,
             },
-            ("attach-policy", [role, policy]) => Self::AttachPolicy {
-                role: role.clone(),
-                policy: policy.clone(),
+            ("attach-policy", [role, policy] | [role, "--", policy]) => Self::AttachPolicy {
+                role: (*role).to_owned(),
+                policy: (*policy).to_owned(),
             },
-            ("detach-policy", [role, policy]) => Self::DetachPolicy {
-                role: role.clone(),
-                policy: policy.clone(),
+            ("detach-policy", [role, policy] | [role, "--", policy]) => Self::DetachPolicy {
+                role: (*role).to_owned(),
+                policy: (*policy).to_owned(),
             },
             ("dead-jobs", _) => Self::DeadJobs(DeadJobs::from_args(args).with_context(usage)?),
             ("set-rollout", _) => Self::SetRollout(SetRollout::from_args(program, args)?),
@@ -1620,6 +1630,26 @@ mod tests {
         }
     }
 
+    /// Or an admin whom such a policy locks out could not take it off again:
+    /// the API refuses them, and the command would only print its help.
+    #[test]
+    fn a_policy_that_is_called_as_an_option_is_named_after_two_dashes() {
+        for policy in ["--help", "-h", "--", "OrdersSelfService"] {
+            for command in ["attach-policy", "detach-policy"] {
+                let words = [command, "admin", "--", policy].map(str::to_owned);
+
+                assert_eq!(about("my-api", SHOP, &words), None, "{words:?}");
+                let named = match Command::from_args("my-api", &words) {
+                    Ok(Command::AttachPolicy { role, policy }) => ("attach-policy", role, policy),
+                    Ok(Command::DetachPolicy { role, policy }) => ("detach-policy", role, policy),
+                    Ok(_) => panic!("{words:?} is another command"),
+                    Err(refused) => panic!("{words:?}: {refused:#}"),
+                };
+                assert_eq!(named, (command, "admin".to_owned(), policy.to_owned()));
+            }
+        }
+    }
+
     #[test]
     fn an_unknown_command_is_told_which_there_are_and_where_to_read_of_them() {
         let said = refused(&["migrat", "--help"]).expect("there is none");
@@ -1656,8 +1686,12 @@ mod tests {
             ("work", "environment variables, such as JOBS_CONCURRENCY"),
             ("migrate", "my-api migrations"),
             ("grant-role", "<user-id> <role>"),
-            ("attach-policy", "<role> <policy>"),
-            ("detach-policy", "<role> <policy>"),
+            ("attach-policy", "<role> <policy>, such as"),
+            ("attach-policy", "<role> -- <policy> where"),
+            (
+                "detach-policy",
+                "<role> <policy>, or <role> -- <policy> where",
+            ),
             ("dead-jobs", "show|retry|delete <id>"),
             ("set-rollout", "<feature> '<rollout>'"),
             ("keys", "my-api keys rotate <module>"),
