@@ -1,15 +1,31 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod rows;
+
+use std::{collections::BTreeSet, error::Error};
 
 use access_domain::{
-    AccessError, CallerPolicies, ChangeLog, GrantRepository, Group, GroupId, GroupName,
-    GroupRepository, Member, Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository,
-    PolicySource, Role, RoleId, RoleName, RoleRepository,
+    AccessError, CallerPolicies, ChangeLog, DoesNotCount, GrantRepository, Group, GroupName,
+    GroupRepository, Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleName,
+    RoleRepository,
+    authorization::{self, PUTS},
 };
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
-use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
-use sqlx::{Postgres, QueryBuilder, Transaction, postgres::PgDatabaseError};
+use kernel::{AppError, Author, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::{
+    config::EncryptionMode,
+    crypto::{ModuleKeys, Sealer, Signature, Signed, SignedList, SignedRow, SignedTable, Unsigned},
+    database::{Database, PgTimestamp, list_changes, push_page, record_change},
+};
+use sqlx::{Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
+
+pub use rows::SIGNED;
+use rows::{
+    AnyRow, Checked, GROUP_MEMBERS, GROUP_POLICIES, GROUP_ROLES, GROUPS, GroupRow, Named, POLICIES,
+    PRINCIPAL_POLICIES, PRINCIPALS, PolicyRow, ROLE_ASSIGNMENTS, ROLE_POLICIES, ROLES, RoleRow,
+    called, does_not_count, group_name, group_rows, groups_found, listed, not_asked_for, not_given,
+    policy_name, policy_rows, principal_rows, role_name, role_rows, roles_found, sorted,
+    unless_it_counts,
+};
 
 /// The access ports backed by Postgres: [`PolicyRepository`],
 /// [`RoleRepository`], [`GroupRepository`], [`PolicySource`] and
@@ -18,195 +34,510 @@ use uuid::Uuid;
 /// Each write runs in a transaction that also saves its [`Change`] in
 /// `access.changes`, when it changed anything (ADR 0041).
 ///
+/// Each role, policy, group and principal has one row, whose signature covers
+/// it and the lists that hang on it (ADR 0182). What a query reads counts once
+/// that has been checked, and once it is what the query asked for: names and
+/// ids are compared here again ([`called`]). A change locks the row whose list
+/// or columns it is about, checks it, changes it, and signs what it made of
+/// it.
+///
 /// Each role, policy and group has a UUID primary key, and the tables that
 /// link them hold those ids (ADR 0028). The ports name them, as admins and
-/// policies do: each statement finds the ids of the names it is given.
+/// policies do: each change finds the ids of the names it is given.
 ///
-/// Names sort with `COLLATE "C"`, byte by byte, as they do in Rust, so the
-/// order does not depend on the database's locale.
+/// Names sort byte by byte, in Rust, so the order does not depend on the
+/// database's locale.
 #[derive(Debug, Clone)]
 pub struct PgAccessStore {
     db: Database,
+    keys: ModuleKeys,
 }
 
 impl PgAccessStore {
-    pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+    /// The store in `db`, whose rows `keys` sign: the module's own, for the
+    /// tables of [`SIGNED`].
+    pub fn new(db: impl Into<Database>, keys: ModuleKeys) -> Self {
+        Self {
+            db: db.into(),
+            keys,
+        }
     }
 
-    async fn begin(&self) -> Result<Transaction<'static, Postgres>, AppError> {
-        self.db.writer().begin().await.map_err(AppError::internal)
+    async fn begin(&self) -> Result<Edit, AppError> {
+        // First, since it may take a connection of its own.
+        let key = self.keys.to_write().await?;
+        let tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        Ok(Edit {
+            keys: self.keys.clone(),
+            key,
+            tx,
+        })
+    }
+
+    /// What `query` reads, with `principal_id` as its `$1`, once every row
+    /// of it has checked out.
+    async fn read_for(&self, principal_id: Uuid, query: &'static str) -> Result<Checked, AppError> {
+        let rows = sqlx::query_as(query)
+            .bind(principal_id)
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Checked::read(&self.keys, rows)
+            .await?
+            .of(Some(principal_id))
+    }
+
+    /// As [`read_for`](Self::read_for), with what is called `name`, or with
+    /// everything where the query binds nothing.
+    async fn read(&self, name: Option<&str>, query: &'static str) -> Result<Checked, AppError> {
+        let mut query = sqlx::query_as(query);
+        if let Some(name) = name {
+            query = query.bind(name);
+        }
+        let rows = query
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Checked::read(&self.keys, rows).await
+    }
+
+    /// What applies to `principal_id`, and to everyone who holds `implicit`
+    /// without being given it, once every row of it has checked out.
+    async fn read_caller(
+        &self,
+        principal_id: Option<Uuid>,
+        implicit: &RoleName,
+    ) -> Result<Checked, AppError> {
+        let rows = sqlx::query_as(CALLER)
+            .bind(principal_id)
+            .bind(implicit.as_str())
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Checked::read(&self.keys, rows).await?.of(principal_id)
+    }
+
+    /// Whether the role `implicit`, which is not there, is gone: whether a
+    /// start ever made it. No signature can tell that. The records can, and
+    /// are asked in that one case, so that it costs the other requests nothing.
+    async fn is_lost(&self, implicit: &RoleName) -> Result<bool, AppError> {
+        if self.keys.mode() != EncryptionMode::On {
+            return Ok(false);
+        }
+        let role = authorization::role(implicit.as_str());
+        self.was_ever_installed(&role).await
     }
 }
 
 /// Where the module records its changes.
 const CHANGES: &str = "access.changes";
 
-/// Saves `change` in `tx` if the write changed anything, then commits: the
-/// write and its record are saved together, or neither is. Returns
-/// `changed`.
-async fn commit(
-    mut tx: Transaction<'_, Postgres>,
-    change: &Change,
-    changed: bool,
-) -> Result<bool, AppError> {
-    if changed {
-        record_change(&mut tx, CHANGES, change).await?;
-    }
-    tx.commit().await.map_err(AppError::internal)?;
-    Ok(changed)
+/// One of the lists that a signature covers, and what changes it.
+struct Link {
+    /// The table of the rows whose list it is.
+    table: SignedTable,
+    list: SignedList,
+    /// Puts `$2` on the list of `$1`, at the time `$3`.
+    insert: &'static str,
+    /// Takes `$2` off the list of `$1`.
+    delete: &'static str,
+    /// Selects the rows that have `$1` on their list, in the order of their
+    /// ids.
+    owners: &'static str,
 }
 
-#[derive(sqlx::FromRow)]
-struct PolicyRow {
-    id: Uuid,
-    name: String,
-    description: String,
-    document: String,
-    built_in: bool,
-    built_in_revision: Option<i32>,
-    #[sqlx(try_from = "PgTimestamp")]
-    created_at: Timestamp,
-    #[sqlx(try_from = "PgTimestamp")]
-    updated_at: Timestamp,
-}
-
-impl PolicyRow {
-    fn into_policy(self) -> Result<Policy, AppError> {
-        let name = PolicyName::parse(&self.name).map_err(|_| {
-            corrupt(format!(
-                "access.policies has the invalid name {:?}",
-                self.name
-            ))
-        })?;
-        let document = PolicyDocument::parse(&self.document)
-            .map_err(|err| corrupt(format!("the stored policy {name}: {err}")))?;
-        Ok(Policy::restore(
-            PolicyId::from_uuid(self.id),
-            name,
-            self.description,
-            document,
-            self.built_in,
-            revision(self.built_in_revision)?,
-            self.created_at,
-            self.updated_at,
-        ))
-    }
-}
-
-/// A policy's columns, as `p`.
-macro_rules! policy_columns {
-    () => {
-        "p.id, p.name, p.description, p.document::text AS document, p.built_in, \
-         p.built_in_revision, p.created_at, p.updated_at"
+macro_rules! link {
+    ($table:expr, $list:expr, $name:literal ($owner:literal, $item:literal, $time:literal)) => {
+        Link {
+            table: $table,
+            list: $list,
+            // A server of an earlier release may have linked them just now:
+            // it locks nothing.
+            insert: concat!(
+                "INSERT INTO access.",
+                $name,
+                " (",
+                $owner,
+                ", ",
+                $item,
+                ", ",
+                $time,
+                ") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+            ),
+            delete: concat!(
+                "DELETE FROM access.",
+                $name,
+                " WHERE ",
+                $owner,
+                " = $1 AND ",
+                $item,
+                " = $2"
+            ),
+            owners: concat!(
+                "SELECT ",
+                $owner,
+                " FROM access.",
+                $name,
+                " WHERE ",
+                $item,
+                " = $1 ORDER BY ",
+                $owner
+            ),
+        }
     };
 }
 
-#[derive(sqlx::FromRow)]
-struct RoleRow {
-    id: Uuid,
-    name: String,
-    description: String,
-    built_in: bool,
-    built_in_revision: Option<i32>,
-    policies: Vec<String>,
+const POLICY_OF_ROLE: Link = link!(
+    ROLES,
+    ROLE_POLICIES,
+    "role_policies"("role_id", "policy_id", "attached_at")
+);
+const ROLE_OF_GROUP: Link = link!(
+    GROUPS,
+    GROUP_ROLES,
+    "group_roles"("group_id", "role_id", "assigned_at")
+);
+const POLICY_OF_GROUP: Link = link!(
+    GROUPS,
+    GROUP_POLICIES,
+    "group_policies"("group_id", "policy_id", "attached_at")
+);
+const ROLE_OF_PRINCIPAL: Link = link!(
+    PRINCIPALS,
+    ROLE_ASSIGNMENTS,
+    "role_assignments"("principal_id", "role_id", "assigned_at")
+);
+const GROUP_OF_PRINCIPAL: Link = link!(
+    PRINCIPALS,
+    GROUP_MEMBERS,
+    "group_members"("principal_id", "group_id", "added_at")
+);
+const POLICY_OF_PRINCIPAL: Link = link!(
+    PRINCIPALS,
+    PRINCIPAL_POLICIES,
+    "principal_policies"("principal_id", "policy_id", "attached_at")
+);
+
+/// How many rows are locked, checked and signed at a time, where a change
+/// may be about any number.
+const AT_ONCE: usize = 500;
+
+/// A change to who may do what: its transaction, and the key that signs what
+/// it writes.
+///
+/// So that no two wait for each other, each locks rows in the order policies,
+/// roles, groups, principals, and those of one table in the order of their
+/// ids: first what goes on a list or off it, then the row whose list it is.
+struct Edit {
+    keys: ModuleKeys,
+    key: Sealer,
+    tx: Transaction<'static, Postgres>,
 }
 
-impl RoleRow {
-    fn into_role(self) -> Result<Role, AppError> {
-        let policies = self
-            .policies
+/// How long a row stays as it is while a change that found it by its name
+/// goes on.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// It keeps its name, and is not deleted. Others may change the rest of
+    /// it, and put it on lists.
+    ToUse,
+    /// Nobody else changes it, or puts it on a list.
+    ToDelete,
+}
+
+impl Hold {
+    fn lock(self) -> &'static str {
+        match self {
+            Self::ToUse => "KEY SHARE",
+            Self::ToDelete => "UPDATE",
+        }
+    }
+}
+
+impl Edit {
+    /// The ids of the rows of `table` that are called one of `names`, as the
+    /// database says, which it holds, in the order of their ids.
+    async fn hold(
+        &mut self,
+        table: &SignedTable,
+        names: &[&str],
+        hold: Hold,
+    ) -> Result<Vec<Uuid>, AppError> {
+        // ast-grep-ignore: no-formatted-sql (the name and the lock are from code)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT id FROM {} WHERE name = ANY($1) ORDER BY id FOR {}",
+            table.name(),
+            hold.lock()
+        ));
+        query
+            .build_query_scalar()
+            .bind(names)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)
+    }
+
+    /// The ids of what is called one of `names`, which goes on a list, or
+    /// off it, in their order. There are fewer where one is missing.
+    ///
+    /// Each is checked too, name and all. Else whoever swaps the names of two
+    /// roles just before an admin gives somebody the one, and swaps them back
+    /// after, would have had the admin give the other, and signed.
+    async fn linked<T: Named>(&mut self, names: &[&str]) -> Result<Vec<Uuid>, AppError> {
+        let ids = self.hold(&T::TABLE, names, Hold::ToUse).await?;
+        let rows = self.held::<T>(&ids).await?;
+        let mut asked: BTreeSet<&str> = names.iter().copied().collect();
+        for row in &rows {
+            if !asked.remove(row.name()) {
+                return Err(not_asked_for(&T::TABLE, row.id()));
+            }
+        }
+        Ok(sorted(rows.iter().map(Named::id)))
+    }
+
+    /// The rows with these `ids`, which it holds, so that all are there.
+    /// Fails if one of them does not count.
+    async fn held<T: Named>(&mut self, ids: &[Uuid]) -> Result<Vec<T>, AppError> {
+        let rows = self.check::<T>(ids).await?;
+        match ids
             .iter()
-            .map(|policy| policy_name(policy))
-            .collect::<Result<_, _>>()?;
-        Ok(Role::restore(
-            RoleId::from_uuid(self.id),
-            role_name(&self.name)?,
-            self.description,
-            self.built_in,
-            revision(self.built_in_revision)?,
-            policies,
-        ))
+            .find(|id| rows.iter().all(|row| row.id() != **id))
+        {
+            Some(id) => Err(not_given(&T::TABLE, *id)),
+            None => Ok(rows),
+        }
+    }
+
+    /// Those with these `ids` that are there. Fails if one of them does not
+    /// count. In a statement of its own, which sees each as it is now with
+    /// its lists: one that also locked it could see the row after a change,
+    /// and the lists before.
+    async fn check<T: Named>(&mut self, ids: &[Uuid]) -> Result<Vec<T>, AppError> {
+        let rows: Vec<Signed<T>> = sqlx::query_as(T::BY_ID)
+            .bind(ids)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        let versions = rows.iter().map(Signed::version);
+        let opener = self.keys.to_read_on(&mut self.tx, versions).await?;
+        let mut checked = Vec::new();
+        for row in rows {
+            let row = opener.signed(row).map_err(unless_it_counts)?;
+            if !ids.contains(&row.id()) {
+                return Err(not_asked_for(&T::TABLE, row.id()));
+            }
+            checked.push(row);
+        }
+        Ok(checked)
+    }
+
+    /// What is called `name`, to change it or one of its lists, or to delete
+    /// it. None if there is none.
+    async fn own<T: Named>(
+        &mut self,
+        name: &str,
+        hold: Hold,
+    ) -> Result<Option<SignedRow>, AppError> {
+        let ids = self.hold(&T::TABLE, &[name], hold).await?;
+        let Some(id) = ids.first() else {
+            return Ok(None);
+        };
+        let row = self.lock(&T::TABLE, *id).await?;
+        let row = row.ok_or_else(|| not_given(&T::TABLE, *id))?;
+        // That one says nothing of its name.
+        called(name, &self.held::<T>(&ids).await?)?;
+        Ok(Some(row))
+    }
+
+    async fn lock(&mut self, table: &SignedTable, id: Uuid) -> Result<Option<SignedRow>, AppError> {
+        self.lock_all(table, &[id]).await?.pop().transpose()
+    }
+
+    async fn lock_all(
+        &mut self,
+        table: &SignedTable,
+        ids: &[Uuid],
+    ) -> Result<Vec<Result<SignedRow, AppError>>, AppError> {
+        let rows = self.keys.lock_all(&mut self.tx, table, ids).await;
+        let rows = rows.map_err(unless_it_counts)?;
+        let asked: BTreeSet<Uuid> = ids.iter().copied().collect();
+        rows.into_iter()
+            .map(|row| match row {
+                Ok(row) if !asked.contains(&row.id()) => Err(not_asked_for(table, row.id())),
+                row => Ok(row.map_err(does_not_count)),
+            })
+            .collect()
+    }
+
+    /// The row of a principal, made if it has none.
+    async fn principal(&mut self, id: Uuid) -> Result<SignedRow, AppError> {
+        let row = self.key.lock_or_make(&mut self.tx, &PRINCIPALS, id).await;
+        let row = row.map_err(unless_it_counts)?;
+        if row.id() == id {
+            Ok(row)
+        } else {
+            Err(not_asked_for(&PRINCIPALS, row.id()))
+        }
+    }
+
+    async fn sign(&mut self, table: &SignedTable, rows: &[SignedRow]) -> Result<(), AppError> {
+        self.key.save_signatures(&mut self.tx, table, rows).await
+    }
+
+    /// Puts `item` on the list of `owner`, unless it is there.
+    async fn put_on(
+        mut self,
+        link: &Link,
+        mut owner: SignedRow,
+        item: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        if !owner.add(&link.list, item) {
+            return self.leave().await;
+        }
+        self.insert(link, owner.id(), item, change).await?;
+        self.sign(&link.table, &[owner]).await?;
+        self.save(change).await
+    }
+
+    async fn insert(
+        &mut self,
+        link: &Link,
+        owner: Uuid,
+        item: Uuid,
+        change: &Change,
+    ) -> Result<(), AppError> {
+        sqlx::query(link.insert)
+            .bind(owner)
+            .bind(item)
+            .bind(PgTimestamp::from(change.at))
+            .execute(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    /// Takes `item` off the list of `owner`, unless it is not there.
+    async fn take_off(
+        mut self,
+        link: &Link,
+        mut owner: SignedRow,
+        item: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        if !owner.remove(&link.list, item) {
+            return self.leave().await;
+        }
+        sqlx::query(link.delete)
+            .bind(owner.id())
+            .bind(item)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        self.sign(&link.table, &[owner]).await?;
+        self.save(change).await
+    }
+
+    /// Takes `item`, which is about to be deleted, off the list of every row
+    /// that has it there. The links themselves go with it. A row that does
+    /// not count is not signed, so it goes on not counting.
+    async fn take_off_all(&mut self, link: &Link, item: Uuid) -> Result<(), AppError> {
+        // Nobody adds one meanwhile: that takes a lock on `item`.
+        let owners: Vec<Uuid> = sqlx::query_scalar(link.owners)
+            .bind(item)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        for owners in owners.chunks(AT_ONCE) {
+            let mut signed = Vec::new();
+            for owner in self.lock_all(&link.table, owners).await? {
+                match owner {
+                    Ok(mut owner) => {
+                        owner.remove(&link.list, item);
+                        signed.push(owner);
+                    }
+                    Err(err) => tracing::error!(
+                        error = &err as &dyn Error,
+                        table = link.table.name(),
+                        "a row that does not count was left as it is, though what it holds is \
+                         deleted: nothing shows that Bento wrote it"
+                    ),
+                }
+            }
+            self.sign(&link.table, &signed).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the row `id` of `table`, which it holds. What hangs on a role
+    /// or a group goes with it (ON DELETE CASCADE). What a policy is attached
+    /// to keeps it from going.
+    async fn delete(&mut self, table: &SignedTable, id: Uuid) -> Result<(), AppError> {
+        // ast-grep-ignore: no-formatted-sql (the name is from code)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "DELETE FROM {} WHERE id = $1 RETURNING id",
+            table.name()
+        ));
+        let deleted: Vec<Uuid> = query
+            .build_query_scalar()
+            .bind(id)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(|err| {
+                let in_use = err
+                    .as_database_error()
+                    .is_some_and(|db| db.is_foreign_key_violation());
+                if in_use {
+                    AccessError::PolicyInUse.into()
+                } else {
+                    AppError::internal(err)
+                }
+            })?;
+        if deleted == [id] {
+            Ok(())
+        } else {
+            Err(not_given(table, id))
+        }
+    }
+
+    /// Runs `statement`, which deletes the links of `id`, and gives that id
+    /// for each. How many there were.
+    async fn delete_links(&mut self, statement: &'static str, id: Uuid) -> Result<usize, AppError> {
+        let deleted: Vec<Uuid> = sqlx::query_scalar(statement)
+            .bind(id)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        if let Some(other) = deleted.iter().find(|deleted| **deleted != id) {
+            let why = format!("the database gave the links of {other} for those of {id}");
+            return Err(DoesNotCount::new(why).into());
+        }
+        Ok(deleted.len())
+    }
+
+    /// Saves the change with its record: both, or neither.
+    async fn save(mut self, change: &Change) -> Result<bool, AppError> {
+        record_change(&mut self.tx, CHANGES, change).await?;
+        self.tx.commit().await.map_err(AppError::internal)?;
+        Ok(true)
+    }
+
+    /// Ends a change that has nothing to change.
+    async fn leave(self) -> Result<bool, AppError> {
+        self.tx.rollback().await.map_err(AppError::internal)?;
+        Ok(false)
     }
 }
 
-/// A role's columns, as `r`, with the names of its policies, sorted: a
-/// macro, so that `concat!` keeps every query a literal.
-macro_rules! role_columns {
-    () => {
-        "r.id, r.name, r.description, r.built_in, r.built_in_revision, \
-         COALESCE((SELECT array_agg(p.name ORDER BY p.name COLLATE \"C\") \
-             FROM access.role_policies rp JOIN access.policies p ON p.id = rp.policy_id \
-             WHERE rp.role_id = r.id), '{}') AS policies"
-    };
+/// Why the foundation says that a row does not count, if that is why it
+/// failed.
+fn unsigned(err: &AppError) -> Option<Unsigned> {
+    err.source()?.downcast_ref::<Unsigned>().cloned()
 }
 
-#[derive(sqlx::FromRow)]
-struct GroupRow {
-    id: Uuid,
-    name: String,
-    description: String,
-    roles: Vec<String>,
-    policies: Vec<String>,
-}
-
-impl GroupRow {
-    fn into_group(self) -> Result<Group, AppError> {
-        let name = GroupName::parse(&self.name)
-            .map_err(|_| corrupt(format!("access has the invalid group name {:?}", self.name)))?;
-        let roles = self
-            .roles
-            .iter()
-            .map(|role| role_name(role))
-            .collect::<Result<_, _>>()?;
-        let policies = self
-            .policies
-            .iter()
-            .map(|policy| policy_name(policy))
-            .collect::<Result<_, _>>()?;
-        Ok(Group::restore(
-            GroupId::from_uuid(self.id),
-            name,
-            self.description,
-            roles,
-            policies,
-        ))
-    }
-}
-
-/// A group's columns, as `g`, with the names of its roles and policies,
-/// each sorted. Subqueries rather than joins, which would pair every role
-/// with every policy.
-macro_rules! group_columns {
-    () => {
-        "g.id, g.name, g.description, \
-         COALESCE((SELECT array_agg(r.name ORDER BY r.name COLLATE \"C\") \
-             FROM access.group_roles gr JOIN access.roles r ON r.id = gr.role_id \
-             WHERE gr.group_id = g.id), '{}') AS roles, \
-         COALESCE((SELECT array_agg(p.name ORDER BY p.name COLLATE \"C\") \
-             FROM access.group_policies gp JOIN access.policies p ON p.id = gp.policy_id \
-             WHERE gp.group_id = g.id), '{}') AS policies"
-    };
-}
-
-/// The id of the role, the policy or the group of the name bound as `$n`:
-/// null when there is none, which a `NOT NULL` column refuses.
-macro_rules! role_id {
-    ($n:literal) => {
-        concat!("(SELECT id FROM access.roles WHERE name = $", $n, ")")
-    };
-}
-
-macro_rules! policy_id {
-    ($n:literal) => {
-        concat!("(SELECT id FROM access.policies WHERE name = $", $n, ")")
-    };
-}
-
-macro_rules! group_id {
-    ($n:literal) => {
-        concat!("(SELECT id FROM access.groups WHERE name = $", $n, ")")
-    };
+/// A member's place in a group's list: when it was added, then its id.
+pub(crate) fn member_sort_key(member: &Member) -> TimeAndId {
+    TimeAndId::new(member.added_at, member.principal_id)
 }
 
 #[derive(sqlx::FromRow)]
@@ -216,64 +547,6 @@ struct MemberRow {
     added_at: Timestamp,
 }
 
-/// A member's place in a group's list: when it was added, then its id.
-pub(crate) fn member_sort_key(member: &Member) -> TimeAndId {
-    TimeAndId::new(member.added_at, member.principal_id)
-}
-
-/// One row per group, role and policy that applies to a caller, told apart
-/// by `kind`; the other columns are null but for policies.
-#[derive(sqlx::FromRow)]
-struct CallerRow {
-    kind: String,
-    name: String,
-    id: Option<Uuid>,
-    description: Option<String>,
-    document: Option<String>,
-    built_in: Option<bool>,
-    built_in_revision: Option<i32>,
-    created_at: Option<PgTimestamp>,
-    updated_at: Option<PgTimestamp>,
-}
-
-impl CallerRow {
-    fn policy(self) -> Option<PolicyRow> {
-        Some(PolicyRow {
-            id: self.id?,
-            name: self.name,
-            description: self.description?,
-            document: self.document?,
-            built_in: self.built_in?,
-            built_in_revision: self.built_in_revision,
-            created_at: self.created_at.map(Timestamp::from)?,
-            updated_at: self.updated_at.map(Timestamp::from)?,
-        })
-    }
-}
-
-fn role_name(name: &str) -> Result<RoleName, AppError> {
-    RoleName::parse(name).map_err(|_| corrupt(format!("access has the invalid role name {name:?}")))
-}
-
-fn policy_name(name: &str) -> Result<PolicyName, AppError> {
-    PolicyName::parse(name)
-        .map_err(|_| corrupt(format!("access has the invalid policy name {name:?}")))
-}
-
-fn corrupt(reason: String) -> AppError {
-    AppError::internal(reason)
-}
-
-/// The revision of the built-ins stored in a row.
-fn revision(stored: Option<i32>) -> Result<Option<u32>, AppError> {
-    stored
-        .map(|revision| {
-            u32::try_from(revision)
-                .map_err(|_| corrupt(format!("access has the invalid revision {revision}")))
-        })
-        .transpose()
-}
-
 /// A revision of the built-ins, as a row stores it.
 fn revision_column(revision: Option<u32>) -> Result<Option<i32>, AppError> {
     revision
@@ -281,42 +554,9 @@ fn revision_column(revision: Option<u32>) -> Result<Option<i32>, AppError> {
         .transpose()
 }
 
-/// Postgres's code for a null in a `NOT NULL` column.
-const NOT_NULL_VIOLATION: &str = "23502";
-
-/// Maps the error of a write that links roles, policies, groups and
-/// principals by name to the domain error for the one that is missing. A
-/// name that matches no row leaves its id null, which `NOT NULL` refuses;
-/// a row deleted meanwhile breaks the foreign key, named
-/// `<table>_<column>_fkey`.
-fn unknown(err: sqlx::Error) -> AppError {
-    let column = err.as_database_error().and_then(|db| {
-        if db.is_foreign_key_violation() {
-            db.constraint()
-                .and_then(|constraint| constraint.strip_suffix("_fkey"))
-                .map(ToOwned::to_owned)
-        } else if db.code().as_deref() == Some(NOT_NULL_VIOLATION) {
-            db.try_downcast_ref::<PgDatabaseError>()
-                .and_then(PgDatabaseError::column)
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        }
-    });
-    match column {
-        Some(column) if column.ends_with("role_id") => AccessError::UnknownRole.into(),
-        Some(column) if column.ends_with("policy_id") => AccessError::UnknownPolicy.into(),
-        Some(column) if column.ends_with("group_id") => AccessError::UnknownGroup.into(),
-        _ => AppError::internal(err),
-    }
-}
-
-/// What saving, installing or syncing a role, a policy or a group did. A
-/// name is unique: when another id holds it, the upsert updates nothing, as
-/// for a request that lost a race to create it. Nor does it overwrite a role
-/// or policy that a later revision of the built-ins wrote. An install inserts
-/// nothing when the name or the id is taken, and a sync updates nothing once
-/// the built-in that was read is gone, ordinary or a later revision's.
+/// What saving or syncing a role, a policy or a group did. Nothing, when it
+/// is no longer as the change found it: a later revision of the built-ins
+/// wrote it, or, for a sync, it is an ordinary one now.
 fn saved(rows: u64) -> Result<(), AppError> {
     if rows == 0 {
         Err(AccessError::ChangedConcurrently.into())
@@ -325,88 +565,61 @@ fn saved(rows: u64) -> Result<(), AppError> {
     }
 }
 
-#[async_trait]
-impl PolicyRepository for PgAccessStore {
-    async fn list(&self) -> Result<Vec<Policy>, AppError> {
-        sqlx::query_as::<_, PolicyRow>(concat!(
-            "SELECT ",
-            policy_columns!(),
-            " FROM access.policies p ORDER BY p.name COLLATE \"C\""
-        ))
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(PolicyRow::into_policy)
-        .collect()
-    }
+/// Which stored built-ins, and which others, an update changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Any,
+    /// Those that are built in still.
+    BuiltIns,
+}
 
-    async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
-        sqlx::query_as::<_, PolicyRow>(concat!(
-            "SELECT ",
-            policy_columns!(),
-            " FROM access.policies p WHERE p.name = $1"
-        ))
-        .bind(name.as_str())
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .map(PolicyRow::into_policy)
-        .transpose()
-    }
+/// All that `policy`'s row holds, for one that the code or an admin makes.
+fn policy_row(policy: &Policy) -> Result<SignedRow, AppError> {
+    POLICIES.new_row(
+        policy.id().as_uuid(),
+        &[
+            ("name", &policy.name().as_str()),
+            ("description", &policy.description()),
+            ("document", &policy.document().to_value().to_string()),
+            ("built_in", &policy.is_built_in()),
+            (
+                "built_in_revision",
+                &revision_column(policy.built_in_revision())?,
+            ),
+            ("created_at", &PgTimestamp::from(policy.created_at())),
+            ("updated_at", &PgTimestamp::from(policy.updated_at())),
+        ],
+    )
+}
 
-    async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
-        // For what admins write: a start uses `install` and `sync`. Even so,
-        // an earlier revision of the built-ins never overwrites what a later
-        // one wrote.
-        let mut tx = self.begin().await?;
-        let saved_rows = sqlx::query(
+fn role_row(role: &Role) -> Result<SignedRow, AppError> {
+    ROLES.new_row(
+        role.id().as_uuid(),
+        &[
+            ("name", &role.name().as_str()),
+            ("description", &role.description()),
+            ("built_in", &role.is_built_in()),
+            (
+                "built_in_revision",
+                &revision_column(role.built_in_revision())?,
+            ),
+        ],
+    )
+}
+
+/// What writes the rows of policies, roles and groups.
+impl Edit {
+    /// Adds `policy`, unless its name or its id is taken. No index is named,
+    /// so that a conflict on any of them counts, once the transaction that
+    /// holds the row has ended: another server that creates the same built-in
+    /// takes its id as well as its name, and Postgres may meet either first.
+    async fn add_policy(&mut self, policy: &Policy) -> Result<bool, AppError> {
+        let Signature { version, code } = self.key.sign(&policy_row(policy)?)?;
+        let added = sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, built_in_revision, created_at, \
-                  updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8) \
-             ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, \
-                 document = EXCLUDED.document, \
-                 built_in = EXCLUDED.built_in, \
-                 built_in_revision = EXCLUDED.built_in_revision, \
-                 updated_at = EXCLUDED.updated_at \
-             WHERE access.policies.id = EXCLUDED.id \
-                 AND COALESCE(access.policies.built_in_revision, -1) \
-                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
-        )
-        .bind(policy.id().as_uuid())
-        .bind(policy.name().as_str())
-        .bind(policy.description())
-        .bind(policy.document().to_value().to_string())
-        .bind(policy.is_built_in())
-        .bind(revision_column(policy.built_in_revision())?)
-        .bind(PgTimestamp::from(policy.created_at()))
-        .bind(PgTimestamp::from(policy.updated_at()))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(saved_rows)?;
-        commit(tx, change, true).await.map(drop)
-    }
-
-    async fn install(
-        &self,
-        policy: &Policy,
-        roles: &[RoleName],
-        change: &Change,
-    ) -> Result<(), AppError> {
-        // No index is named, so that a conflict on any of them counts, once
-        // the transaction that holds the row has ended: another server that
-        // creates the same built-in takes its id as well as its name, and
-        // Postgres may meet either first.
-        let mut tx = self.begin().await?;
-        let installed_rows = sqlx::query(
-            "INSERT INTO access.policies \
-                 (id, name, description, document, built_in, built_in_revision, created_at, \
-                  updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8) \
+                  updated_at, key_version, signature) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT DO NOTHING",
         )
         .bind(policy.id().as_uuid())
@@ -417,72 +630,250 @@ impl PolicyRepository for PgAccessStore {
         .bind(revision_column(policy.built_in_revision())?)
         .bind(PgTimestamp::from(policy.created_at()))
         .bind(PgTimestamp::from(policy.updated_at()))
-        .execute(&mut *tx)
+        .bind(version)
+        .bind(code)
+        .execute(&mut *self.tx)
         .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(installed_rows)?;
-        for role in roles {
-            sqlx::query(concat!(
-                "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
-                role_id!(1),
-                ", $2, $3) ON CONFLICT DO NOTHING"
-            ))
-            .bind(role.as_str())
-            .bind(policy.id().as_uuid())
-            .bind(PgTimestamp::from(change.at))
-            .execute(&mut *tx)
+        .map_err(AppError::internal)?;
+        Ok(added.rows_affected() > 0)
+    }
+
+    /// Brings the policy whose row is `stored`, which is locked, in step with
+    /// `policy`: all but the time of its creation.
+    async fn update_policy(
+        &mut self,
+        mut stored: SignedRow,
+        policy: &Policy,
+        of: Of,
+    ) -> Result<(), AppError> {
+        let document = policy.document().to_value().to_string();
+        let revision = revision_column(policy.built_in_revision())?;
+        let updated_at = PgTimestamp::from(policy.updated_at());
+        stored.set("description", &policy.description())?;
+        stored.set("document", &document)?;
+        stored.set("built_in", &policy.is_built_in())?;
+        stored.set("built_in_revision", &revision)?;
+        stored.set("updated_at", &updated_at)?;
+        let updated = sqlx::query(
+            "UPDATE access.policies \
+             SET description = $3, document = $4::json, built_in = $5, built_in_revision = $6, \
+                 updated_at = $7 \
+             WHERE id = $1 AND name = $2 AND (built_in OR NOT $8) \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1)",
+        )
+        .bind(policy.id().as_uuid())
+        .bind(policy.name().as_str())
+        .bind(policy.description())
+        .bind(document)
+        .bind(policy.is_built_in())
+        .bind(revision)
+        .bind(updated_at)
+        .bind(of == Of::BuiltIns)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(AppError::internal)?;
+        saved(updated.rows_affected())?;
+        self.sign(&POLICIES, &[stored]).await
+    }
+
+    /// Writes all of `policy` over the row with its id, whatever that holds:
+    /// nothing of it is left to be signed.
+    async fn rewrite_policy(&mut self, policy: &Policy) -> Result<(), AppError> {
+        let Signature { version, code } = self.key.sign(&policy_row(policy)?)?;
+        let written = sqlx::query(
+            "UPDATE access.policies \
+             SET name = $2, description = $3, document = $4::json, built_in = $5, \
+                 built_in_revision = $6, created_at = $7, updated_at = $8, key_version = $9, \
+                 signature = $10 \
+             WHERE id = $1",
+        )
+        .bind(policy.id().as_uuid())
+        .bind(policy.name().as_str())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(revision_column(policy.built_in_revision())?)
+        .bind(PgTimestamp::from(policy.created_at()))
+        .bind(PgTimestamp::from(policy.updated_at()))
+        .bind(version)
+        .bind(code)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|err| {
+            // Its name is on another row, so that one was renamed as well.
+            let taken = err
+                .as_database_error()
+                .is_some_and(|db| db.is_unique_violation());
+            if taken {
+                AccessError::ChangedConcurrently.into()
+            } else {
+                AppError::internal(err)
+            }
+        })?;
+        saved(written.rows_affected())
+    }
+
+    /// As [`add_policy`](Self::add_policy), with `row`, which has its lists.
+    async fn add_role(&mut self, role: &Role, row: &SignedRow) -> Result<bool, AppError> {
+        let Signature { version, code } = self.key.sign(row)?;
+        let added = sqlx::query(
+            "INSERT INTO access.roles \
+                 (id, name, description, built_in, built_in_revision, key_version, signature) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(role.id().as_uuid())
+        .bind(role.name().as_str())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .bind(revision_column(role.built_in_revision())?)
+        .bind(version)
+        .bind(code)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(AppError::internal)?;
+        Ok(added.rows_affected() > 0)
+    }
+
+    /// As [`update_policy`](Self::update_policy).
+    async fn update_role(&mut self, role: &Role, of: Of) -> Result<(), AppError> {
+        let mut stored = self
+            .lock(&ROLES, role.id().as_uuid())
+            .await?
+            .ok_or(AccessError::ChangedConcurrently)?;
+        let revision = revision_column(role.built_in_revision())?;
+        stored.set("description", &role.description())?;
+        stored.set("built_in", &role.is_built_in())?;
+        stored.set("built_in_revision", &revision)?;
+        let updated = sqlx::query(
+            "UPDATE access.roles \
+             SET description = $3, built_in = $4, built_in_revision = $5 \
+             WHERE id = $1 AND name = $2 AND (built_in OR NOT $6) \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($5, -1)",
+        )
+        .bind(role.id().as_uuid())
+        .bind(role.name().as_str())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .bind(revision)
+        .bind(of == Of::BuiltIns)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(AppError::internal)?;
+        saved(updated.rows_affected())?;
+        self.sign(&ROLES, &[stored]).await
+    }
+
+    /// Why a built-in could not be added: its name or its id is taken. Mostly
+    /// by another server, which came first, and then the start reads it
+    /// again. A row that does not count would be there each time, so that is
+    /// an error of its own.
+    async fn taken<T: Named>(&mut self, id: Uuid, name: &str) -> Result<AppError, AppError> {
+        // ast-grep-ignore: no-formatted-sql (the name is from code)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT id FROM {} WHERE id = $1 OR name = $2",
+            T::TABLE.name()
+        ));
+        let taken: Vec<Uuid> = query
+            .build_query_scalar()
+            .bind(id)
+            .bind(name)
+            .fetch_all(&mut *self.tx)
             .await
-            .map_err(unknown)?;
+            .map_err(AppError::internal)?;
+        self.check::<T>(&taken).await?;
+        Ok(AccessError::ChangedConcurrently.into())
+    }
+}
+
+#[async_trait]
+impl PolicyRepository for PgAccessStore {
+    async fn list(&self) -> Result<Vec<Policy>, AppError> {
+        let found = self.read(None, policy_rows!("")).await?;
+        policies(found.policies.into_values())
+    }
+
+    async fn list_what_counts(&self) -> Result<Vec<Policy>, AppError> {
+        let rows = sqlx::query_as(policy_rows!(""))
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        policies(self.keys.only_signed(rows).await?)
+    }
+
+    async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
+        let name = name.as_str();
+        let query = policy_rows!("WHERE p.name = $1");
+        let mut found = self.read(Some(name), query).await?;
+        let id = called(name, found.policies.values())?.map(Named::id);
+        id.map(|id| found.take_policy(id)?.into_policy())
+            .transpose()
+    }
+
+    async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        // For what admins write: a start uses `install` and `sync`. Even so,
+        // an earlier revision of the built-ins never overwrites what a later
+        // one wrote.
+        let mut edit = self.begin().await?;
+        if !edit.add_policy(policy).await? {
+            // Another id has the name when this one is not there.
+            let stored = edit.lock(&POLICIES, policy.id().as_uuid()).await?;
+            let stored = stored.ok_or(AccessError::ChangedConcurrently)?;
+            edit.update_policy(stored, policy, Of::Any).await?;
         }
-        commit(tx, change, true).await.map(drop)
+        edit.save(change).await.map(drop)
+    }
+
+    async fn install(
+        &self,
+        policy: &Policy,
+        roles: &[RoleName],
+        change: &Change,
+    ) -> Result<(), AppError> {
+        let id = policy.id().as_uuid();
+        let mut edit = self.begin().await?;
+        if !edit.add_policy(policy).await? {
+            return Err(edit.taken::<PolicyRow>(id, policy.name().as_str()).await?);
+        }
+        let names = sorted(roles.iter().map(RoleName::as_str));
+        let held = edit.linked::<RoleRow>(&names).await?;
+        if held.len() < names.len() {
+            return Err(AccessError::UnknownRole.into());
+        }
+        let mut holders = Vec::new();
+        for role in edit.lock_all(&ROLES, &held).await? {
+            let mut role = role?;
+            role.add(&ROLE_POLICIES, id);
+            edit.insert(&POLICY_OF_ROLE, role.id(), id, change).await?;
+            holders.push(role);
+        }
+        edit.sign(&ROLES, &holders).await?;
+        edit.save(change).await.map(drop)
     }
 
     async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
         // An update, not an upsert: another server may have retired the
         // policy since it was read, and an insert would bring it back
         // without its attachments.
-        let mut tx = self.begin().await?;
-        let synced_rows = sqlx::query(
-            "UPDATE access.policies \
-             SET description = $3, document = $4::json, built_in = $5, built_in_revision = $6, \
-                 updated_at = $7 \
-             WHERE name = $1 AND id = $2 AND built_in \
-                 AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1)",
-        )
-        .bind(policy.name().as_str())
-        .bind(policy.id().as_uuid())
-        .bind(policy.description())
-        .bind(policy.document().to_value().to_string())
-        .bind(policy.is_built_in())
-        .bind(revision_column(policy.built_in_revision())?)
-        .bind(PgTimestamp::from(policy.updated_at()))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(synced_rows)?;
-        commit(tx, change, true).await.map(drop)
+        let mut edit = self.begin().await?;
+        let mut stored = edit.lock_all(&POLICIES, &[policy.id().as_uuid()]).await?;
+        match stored.pop() {
+            None => return Err(AccessError::ChangedConcurrently.into()),
+            Some(Ok(stored)) => edit.update_policy(stored, policy, Of::BuiltIns).await?,
+            Some(Err(_)) => edit.rewrite_policy(policy).await?,
+        }
+        edit.save(change).await.map(drop)
     }
 
     async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let deleted = sqlx::query("DELETE FROM access.policies WHERE name = $1")
-            .bind(name.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| {
-                // The only foreign keys that can stop it: an attachment.
-                let in_use = err
-                    .as_database_error()
-                    .is_some_and(|db| db.is_foreign_key_violation());
-                if in_use {
-                    AccessError::PolicyInUse.into()
-                } else {
-                    AppError::internal(err)
-                }
-            })?;
-        commit(tx, change, deleted.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit
+            .own::<PolicyRow>(name.as_str(), Hold::ToDelete)
+            .await?
+            .ok_or(AccessError::ChangedConcurrently)?;
+        // On nobody's list, so nothing else is to be signed.
+        edit.delete(&POLICIES, policy.id()).await?;
+        edit.save(change).await
     }
 
     async fn retire(
@@ -495,7 +886,7 @@ impl PolicyRepository for PgAccessStore {
         // made is waited for, and goes too, and a later one waits, and then
         // finds no policy. Were the policy found last, an attachment made
         // since would stop its deletion.
-        let mut tx = self.begin().await?;
+        let mut edit = self.begin().await?;
         let id: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM access.policies \
              WHERE name = $1 AND built_in AND COALESCE(built_in_revision, -1) <= $2 \
@@ -504,42 +895,52 @@ impl PolicyRepository for PgAccessStore {
         .bind(name.as_str())
         // As a `bigint`, which holds a revision later than the column can.
         .bind(i64::from(revision))
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *edit.tx)
         .await
         .map_err(AppError::internal)?;
-        if let Some(id) = id {
-            for statement in [
-                "DELETE FROM access.role_policies WHERE policy_id = $1",
-                "DELETE FROM access.group_policies WHERE policy_id = $1",
-                "DELETE FROM access.principal_policies WHERE policy_id = $1",
-                "DELETE FROM access.policies WHERE id = $1",
-            ] {
-                sqlx::query(statement)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(AppError::internal)?;
-            }
+        let Some(id) = id else {
+            return edit.leave().await;
+        };
+        let held = edit.held::<PolicyRow>(&[id]).await?;
+        let policy = called(name.as_str(), &held)?;
+        if !policy.is_some_and(|policy| policy.is_built_in_by(revision)) {
+            return Err(not_asked_for(&POLICIES, id));
         }
-        commit(tx, change, id.is_some()).await
+        for link in [&POLICY_OF_ROLE, &POLICY_OF_GROUP, &POLICY_OF_PRINCIPAL] {
+            edit.take_off_all(link, id).await?;
+        }
+        for statement in [
+            "DELETE FROM access.role_policies WHERE policy_id = $1 RETURNING policy_id",
+            "DELETE FROM access.group_policies WHERE policy_id = $1 RETURNING policy_id",
+            "DELETE FROM access.principal_policies WHERE policy_id = $1 RETURNING policy_id",
+        ] {
+            edit.delete_links(statement, id).await?;
+        }
+        edit.delete(&POLICIES, id).await?;
+        edit.save(change).await
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
-        sqlx::query_as::<_, PolicyRow>(concat!(
-            "SELECT ",
-            policy_columns!(),
-            " FROM access.principal_policies pp \
-             JOIN access.policies p ON p.id = pp.policy_id \
-             WHERE pp.principal_id = $1 \
-             ORDER BY p.name COLLATE \"C\""
-        ))
-        .bind(principal_id)
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(PolicyRow::into_policy)
-        .collect()
+        let mut found = self
+            .read_for(
+                principal_id,
+                concat!(
+                    principal_rows!("SELECT $1::uuid AS id"),
+                    " UNION ALL ",
+                    policy_rows!(
+                        "WHERE p.id IN (SELECT policy_id FROM access.principal_policies \
+                                        WHERE principal_id = $1)"
+                    )
+                ),
+            )
+            .await?;
+        let held = found.principals.remove(&principal_id);
+        let held = held.map(|principal| principal.policies).unwrap_or_default();
+        let rows: Vec<PolicyRow> = held
+            .into_iter()
+            .map(|id| found.take_policy(id))
+            .collect::<Result<_, _>>()?;
+        policies(rows)
     }
 
     async fn attach_to(
@@ -548,20 +949,12 @@ impl PolicyRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let attached = sqlx::query(concat!(
-            "INSERT INTO access.principal_policies (principal_id, policy_id, attached_at) \
-             VALUES ($1, ",
-            policy_id!(2),
-            ", $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(principal_id)
-        .bind(policy.as_str())
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, attached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let policy = policy.ok_or(AccessError::UnknownPolicy)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.put_on(&POLICY_OF_PRINCIPAL, principal, policy, change)
+            .await
     }
 
     async fn detach_from(
@@ -570,73 +963,74 @@ impl PolicyRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let detached = sqlx::query(concat!(
-            "DELETE FROM access.principal_policies WHERE principal_id = $1 AND policy_id = ",
-            policy_id!(2)
-        ))
-        .bind(principal_id)
-        .bind(policy.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, detached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let policy = policy.ok_or(AccessError::ChangedConcurrently)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.take_off(&POLICY_OF_PRINCIPAL, principal, policy, change)
+            .await
     }
+}
+
+/// What `rows` hold, by name.
+fn policies(rows: impl IntoIterator<Item = PolicyRow>) -> Result<Vec<Policy>, AppError> {
+    let mut policies: Vec<Policy> = rows
+        .into_iter()
+        .map(PolicyRow::into_policy)
+        .collect::<Result<_, _>>()?;
+    policies.sort_by(|one, other| one.name().cmp(other.name()));
+    Ok(policies)
 }
 
 #[async_trait]
 impl RoleRepository for PgAccessStore {
     async fn list(&self) -> Result<Vec<Role>, AppError> {
-        sqlx::query_as::<_, RoleRow>(concat!(
-            "SELECT ",
-            role_columns!(),
-            " FROM access.roles r ORDER BY r.name COLLATE \"C\""
-        ))
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(RoleRow::into_role)
-        .collect()
+        let found = self.read(None, ALL_ROLES).await?;
+        roles(found.roles.values().map(|role| found.role(role)))
+    }
+
+    async fn list_what_counts(&self) -> Result<Vec<Role>, AppError> {
+        let rows: Vec<AnyRow> = sqlx::query_as(ALL_ROLES)
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let (mut stored, mut attached) = (Vec::new(), Vec::new());
+        for row in rows {
+            match row {
+                AnyRow::Role(role) => stored.push(role),
+                AnyRow::Policy(policy) => attached.push(policy),
+                AnyRow::Group(_) | AnyRow::Principal(_) => {}
+            }
+        }
+        let attached = self.keys.only_signed(attached).await?;
+        let stored = self.keys.only_signed(stored).await?;
+        roles(stored.iter().map(|role| {
+            let its = |policy: &&PolicyRow| role.policies.contains(&policy.id);
+            let names = attached.iter().filter(its);
+            role.role(
+                names
+                    .map(|policy| policy_name(&policy.name))
+                    .collect::<Result<_, _>>()?,
+            )
+        }))
     }
 
     async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError> {
-        sqlx::query_as::<_, RoleRow>(concat!(
-            "SELECT ",
-            role_columns!(),
-            " FROM access.roles r WHERE r.name = $1"
-        ))
-        .bind(name.as_str())
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .map(RoleRow::into_role)
-        .transpose()
+        let query = concat!(
+            "WITH found AS (SELECT id FROM access.roles WHERE name = $1) ",
+            roles_found!()
+        );
+        let found = self.read(Some(name.as_str()), query).await?;
+        let role = called(name.as_str(), found.roles.values())?;
+        role.map(|role| found.role(role)).transpose()
     }
 
     async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError> {
-        let mut tx = self.begin().await?;
-        let saved_rows = sqlx::query(
-            "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, built_in = EXCLUDED.built_in, \
-                 built_in_revision = EXCLUDED.built_in_revision \
-             WHERE access.roles.id = EXCLUDED.id \
-                 AND COALESCE(access.roles.built_in_revision, -1) \
-                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
-        )
-        .bind(role.id().as_uuid())
-        .bind(role.name().as_str())
-        .bind(role.description())
-        .bind(role.is_built_in())
-        .bind(revision_column(role.built_in_revision())?)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(saved_rows)?;
-        commit(tx, change, true).await.map(drop)
+        let mut edit = self.begin().await?;
+        if !edit.add_role(role, &role_row(role)?).await? {
+            edit.update_role(role, Of::Any).await?;
+        }
+        edit.save(change).await.map(drop)
     }
 
     async fn install(
@@ -645,72 +1039,46 @@ impl RoleRepository for PgAccessStore {
         policies: &[PolicyName],
         change: &Change,
     ) -> Result<(), AppError> {
-        // As for a policy: whichever index a conflict is on, it counts.
-        let mut tx = self.begin().await?;
-        let installed_rows = sqlx::query(
-            "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(role.id().as_uuid())
-        .bind(role.name().as_str())
-        .bind(role.description())
-        .bind(role.is_built_in())
-        .bind(revision_column(role.built_in_revision())?)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(installed_rows)?;
-        for policy in policies {
-            sqlx::query(concat!(
-                "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES ($1, ",
-                policy_id!(2),
-                ", $3) ON CONFLICT DO NOTHING"
-            ))
-            .bind(role.id().as_uuid())
-            .bind(policy.as_str())
-            .bind(PgTimestamp::from(change.at))
-            .execute(&mut *tx)
-            .await
-            .map_err(unknown)?;
+        let id = role.id().as_uuid();
+        let names = sorted(policies.iter().map(PolicyName::as_str));
+        let mut edit = self.begin().await?;
+        let attached = edit.linked::<PolicyRow>(&names).await?;
+        let mut row = role_row(role)?;
+        for policy in &attached {
+            row.add(&ROLE_POLICIES, *policy);
         }
-        commit(tx, change, true).await.map(drop)
+        if !edit.add_role(role, &row).await? {
+            return Err(edit.taken::<RoleRow>(id, role.name().as_str()).await?);
+        }
+        if attached.len() < names.len() {
+            return Err(AccessError::UnknownPolicy.into());
+        }
+        for policy in attached {
+            edit.insert(&POLICY_OF_ROLE, id, policy, change).await?;
+        }
+        edit.save(change).await.map(drop)
     }
 
     async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
         // As for a policy: an update, which brings nothing back. An admin may
         // have deleted a role once another server had retired it.
-        let mut tx = self.begin().await?;
-        let synced_rows = sqlx::query(
-            "UPDATE access.roles \
-             SET description = $3, built_in = $4, built_in_revision = $5 \
-             WHERE name = $1 AND id = $2 AND built_in \
-                 AND COALESCE(built_in_revision, -1) <= COALESCE($5, -1)",
-        )
-        .bind(role.name().as_str())
-        .bind(role.id().as_uuid())
-        .bind(role.description())
-        .bind(role.is_built_in())
-        .bind(revision_column(role.built_in_revision())?)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(synced_rows)?;
-        commit(tx, change, true).await.map(drop)
+        let mut edit = self.begin().await?;
+        edit.update_role(role, Of::BuiltIns).await?;
+        edit.save(change).await.map(drop)
     }
 
     async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        // Attachments and assignments, to principals and groups, go with it
-        // (ON DELETE CASCADE).
-        let deleted = sqlx::query("DELETE FROM access.roles WHERE name = $1")
-            .bind(name.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::internal)?;
-        commit(tx, change, deleted.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let role = edit
+            .own::<RoleRow>(name.as_str(), Hold::ToDelete)
+            .await?
+            .ok_or(AccessError::ChangedConcurrently)?;
+        for link in [&ROLE_OF_GROUP, &ROLE_OF_PRINCIPAL] {
+            edit.take_off_all(link, role.id()).await?;
+        }
+        // Attachments and assignments, to principals and groups, go with it.
+        edit.delete(&ROLES, role.id()).await?;
+        edit.save(change).await
     }
 
     async fn attach(
@@ -719,21 +1087,12 @@ impl RoleRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let attached = sqlx::query(concat!(
-            "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
-            role_id!(1),
-            ", ",
-            policy_id!(2),
-            ", $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(role.as_str())
-        .bind(policy.as_str())
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, attached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let role = edit.own::<RoleRow>(role.as_str(), Hold::ToUse).await?;
+        let role = role.ok_or(AccessError::UnknownRole)?;
+        let policy = policy.ok_or(AccessError::UnknownPolicy)?;
+        edit.put_on(&POLICY_OF_ROLE, role, policy, change).await
     }
 
     async fn detach(
@@ -742,37 +1101,31 @@ impl RoleRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let detached = sqlx::query(concat!(
-            "DELETE FROM access.role_policies WHERE role_id = ",
-            role_id!(1),
-            " AND policy_id = ",
-            policy_id!(2)
-        ))
-        .bind(role.as_str())
-        .bind(policy.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, detached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let role = edit.own::<RoleRow>(role.as_str(), Hold::ToUse).await?;
+        let (Some(role), Some(policy)) = (role, policy) else {
+            return Err(AccessError::ChangedConcurrently.into());
+        };
+        edit.take_off(&POLICY_OF_ROLE, role, policy, change).await
     }
 
     async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
-        sqlx::query_as::<_, RoleRow>(concat!(
-            "SELECT ",
-            role_columns!(),
-            " FROM access.role_assignments a \
-             JOIN access.roles r ON r.id = a.role_id \
-             WHERE a.principal_id = $1 \
-             ORDER BY r.name COLLATE \"C\""
-        ))
-        .bind(principal_id)
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(RoleRow::into_role)
-        .collect()
+        let query = concat!(
+            "WITH found AS (SELECT role_id AS id FROM access.role_assignments \
+                            WHERE principal_id = $1) ",
+            principal_rows!("SELECT $1::uuid AS id"),
+            " UNION ALL ",
+            roles_found!()
+        );
+        let found = self.read_for(principal_id, query).await?;
+        let held = found.principal(principal_id);
+        let held = held.map(|principal| principal.roles.as_slice());
+        roles(
+            held.unwrap_or_default()
+                .iter()
+                .map(|id| found.role(listed(&found.roles, *id)?)),
+        )
     }
 
     async fn assign(
@@ -781,20 +1134,12 @@ impl RoleRepository for PgAccessStore {
         role: &RoleName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let assigned = sqlx::query(concat!(
-            "INSERT INTO access.role_assignments (principal_id, role_id, assigned_at) \
-             VALUES ($1, ",
-            role_id!(2),
-            ", $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(principal_id)
-        .bind(role.as_str())
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, assigned.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let role = edit.linked::<RoleRow>(&[role.as_str()]).await?.pop();
+        let role = role.ok_or(AccessError::UnknownRole)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.put_on(&ROLE_OF_PRINCIPAL, principal, role, change)
+            .await
     }
 
     async fn revoke(
@@ -803,77 +1148,102 @@ impl RoleRepository for PgAccessStore {
         role: &RoleName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let revoked = sqlx::query(concat!(
-            "DELETE FROM access.role_assignments WHERE principal_id = $1 AND role_id = ",
-            role_id!(2)
-        ))
-        .bind(principal_id)
-        .bind(role.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, revoked.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let role = edit.linked::<RoleRow>(&[role.as_str()]).await?.pop();
+        let role = role.ok_or(AccessError::ChangedConcurrently)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.take_off(&ROLE_OF_PRINCIPAL, principal, role, change)
+            .await
     }
+}
+
+const ALL_ROLES: &str = concat!(
+    "WITH found AS (SELECT id FROM access.roles) ",
+    roles_found!()
+);
+
+/// `found`, by name.
+fn roles(found: impl IntoIterator<Item = Result<Role, AppError>>) -> Result<Vec<Role>, AppError> {
+    let mut roles: Vec<Role> = found.into_iter().collect::<Result<_, _>>()?;
+    roles.sort_by(|one, other| one.name().cmp(other.name()));
+    Ok(roles)
 }
 
 #[async_trait]
 impl GroupRepository for PgAccessStore {
     async fn list(&self) -> Result<Vec<Group>, AppError> {
-        sqlx::query_as::<_, GroupRow>(concat!(
-            "SELECT ",
-            group_columns!(),
-            " FROM access.groups g ORDER BY g.name COLLATE \"C\""
-        ))
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(GroupRow::into_group)
-        .collect()
+        let query = concat!(
+            "WITH found AS (SELECT id FROM access.groups) ",
+            groups_found!()
+        );
+        let found = self.read(None, query).await?;
+        groups(found.groups.values().map(|group| found.group(group)))
     }
 
     async fn find(&self, name: &GroupName) -> Result<Option<Group>, AppError> {
-        sqlx::query_as::<_, GroupRow>(concat!(
-            "SELECT ",
-            group_columns!(),
-            " FROM access.groups g WHERE g.name = $1"
-        ))
-        .bind(name.as_str())
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .map(GroupRow::into_group)
-        .transpose()
+        let query = concat!(
+            "WITH found AS (SELECT id FROM access.groups WHERE name = $1) ",
+            groups_found!()
+        );
+        let found = self.read(Some(name.as_str()), query).await?;
+        let group = called(name.as_str(), found.groups.values())?;
+        group.map(|group| found.group(group)).transpose()
     }
 
     async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError> {
-        let mut tx = self.begin().await?;
-        let saved_rows = sqlx::query(
-            "INSERT INTO access.groups (id, name, description) VALUES ($1, $2, $3) \
-             ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description \
-             WHERE access.groups.id = EXCLUDED.id",
+        let id = group.id().as_uuid();
+        let row = GROUPS.new_row(
+            id,
+            &[
+                ("name", &group.name().as_str()),
+                ("description", &group.description()),
+            ],
+        )?;
+        let mut edit = self.begin().await?;
+        let Signature { version, code } = edit.key.sign(&row)?;
+        let added = sqlx::query(
+            "INSERT INTO access.groups (id, name, description, key_version, signature) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
         )
-        .bind(group.id().as_uuid())
+        .bind(id)
         .bind(group.name().as_str())
         .bind(group.description())
-        .execute(&mut *tx)
+        .bind(version)
+        .bind(code)
+        .execute(&mut *edit.tx)
         .await
-        .map_err(AppError::internal)?
-        .rows_affected();
-        saved(saved_rows)?;
-        commit(tx, change, true).await.map(drop)
+        .map_err(AppError::internal)?;
+        if added.rows_affected() == 0 {
+            // As for a policy.
+            let stored = edit.lock(&GROUPS, id).await?;
+            let mut stored = stored.ok_or(AccessError::ChangedConcurrently)?;
+            stored.set("description", &group.description())?;
+            let updated = sqlx::query(
+                "UPDATE access.groups SET description = $3 WHERE id = $1 AND name = $2",
+            )
+            .bind(id)
+            .bind(group.name().as_str())
+            .bind(group.description())
+            .execute(&mut *edit.tx)
+            .await
+            .map_err(AppError::internal)?;
+            saved(updated.rows_affected())?;
+            edit.sign(&GROUPS, &[stored]).await?;
+        }
+        edit.save(change).await.map(drop)
     }
 
     async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        // Members, roles and policies go with it (ON DELETE CASCADE).
-        let deleted = sqlx::query("DELETE FROM access.groups WHERE name = $1")
-            .bind(name.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::internal)?;
-        commit(tx, change, deleted.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let group = edit
+            .own::<GroupRow>(name.as_str(), Hold::ToDelete)
+            .await?
+            .ok_or(AccessError::ChangedConcurrently)?;
+        edit.take_off_all(&GROUP_OF_PRINCIPAL, group.id()).await?;
+        // Members, roles and policies go with it.
+        edit.delete(&GROUPS, group.id()).await?;
+        edit.save(change).await
     }
 
     async fn assign_role(
@@ -882,21 +1252,12 @@ impl GroupRepository for PgAccessStore {
         role: &RoleName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let assigned = sqlx::query(concat!(
-            "INSERT INTO access.group_roles (group_id, role_id, assigned_at) VALUES (",
-            group_id!(1),
-            ", ",
-            role_id!(2),
-            ", $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(group.as_str())
-        .bind(role.as_str())
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, assigned.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let role = edit.linked::<RoleRow>(&[role.as_str()]).await?.pop();
+        let group = edit.own::<GroupRow>(group.as_str(), Hold::ToUse).await?;
+        let group = group.ok_or(AccessError::UnknownGroup)?;
+        let role = role.ok_or(AccessError::UnknownRole)?;
+        edit.put_on(&ROLE_OF_GROUP, group, role, change).await
     }
 
     async fn revoke_role(
@@ -905,19 +1266,13 @@ impl GroupRepository for PgAccessStore {
         role: &RoleName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let revoked = sqlx::query(concat!(
-            "DELETE FROM access.group_roles WHERE group_id = ",
-            group_id!(1),
-            " AND role_id = ",
-            role_id!(2)
-        ))
-        .bind(group.as_str())
-        .bind(role.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, revoked.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let role = edit.linked::<RoleRow>(&[role.as_str()]).await?.pop();
+        let group = edit.own::<GroupRow>(group.as_str(), Hold::ToUse).await?;
+        let (Some(group), Some(role)) = (group, role) else {
+            return Err(AccessError::ChangedConcurrently.into());
+        };
+        edit.take_off(&ROLE_OF_GROUP, group, role, change).await
     }
 
     async fn attach_policy(
@@ -926,21 +1281,12 @@ impl GroupRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let attached = sqlx::query(concat!(
-            "INSERT INTO access.group_policies (group_id, policy_id, attached_at) VALUES (",
-            group_id!(1),
-            ", ",
-            policy_id!(2),
-            ", $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(group.as_str())
-        .bind(policy.as_str())
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, attached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let group = edit.own::<GroupRow>(group.as_str(), Hold::ToUse).await?;
+        let group = group.ok_or(AccessError::UnknownGroup)?;
+        let policy = policy.ok_or(AccessError::UnknownPolicy)?;
+        edit.put_on(&POLICY_OF_GROUP, group, policy, change).await
     }
 
     async fn detach_policy(
@@ -949,19 +1295,13 @@ impl GroupRepository for PgAccessStore {
         policy: &PolicyName,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let detached = sqlx::query(concat!(
-            "DELETE FROM access.group_policies WHERE group_id = ",
-            group_id!(1),
-            " AND policy_id = ",
-            policy_id!(2)
-        ))
-        .bind(group.as_str())
-        .bind(policy.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, detached.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
+        let group = edit.own::<GroupRow>(group.as_str(), Hold::ToUse).await?;
+        let (Some(group), Some(policy)) = (group, policy) else {
+            return Err(AccessError::ChangedConcurrently.into());
+        };
+        edit.take_off(&POLICY_OF_GROUP, group, policy, change).await
     }
 
     async fn add_member(
@@ -970,19 +1310,12 @@ impl GroupRepository for PgAccessStore {
         principal_id: Uuid,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let added = sqlx::query(concat!(
-            "INSERT INTO access.group_members (group_id, principal_id, added_at) VALUES (",
-            group_id!(1),
-            ", $2, $3) ON CONFLICT DO NOTHING"
-        ))
-        .bind(group.as_str())
-        .bind(principal_id)
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(unknown)?;
-        commit(tx, change, added.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let group = edit.linked::<GroupRow>(&[group.as_str()]).await?.pop();
+        let group = group.ok_or(AccessError::UnknownGroup)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.put_on(&GROUP_OF_PRINCIPAL, principal, group, change)
+            .await
     }
 
     async fn remove_member(
@@ -991,21 +1324,16 @@ impl GroupRepository for PgAccessStore {
         principal_id: Uuid,
         change: &Change,
     ) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
-        let removed = sqlx::query(concat!(
-            "DELETE FROM access.group_members WHERE group_id = ",
-            group_id!(1),
-            " AND principal_id = $2"
-        ))
-        .bind(group.as_str())
-        .bind(principal_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        commit(tx, change, removed.rows_affected() > 0).await
+        let mut edit = self.begin().await?;
+        let group = edit.linked::<GroupRow>(&[group.as_str()]).await?.pop();
+        let group = group.ok_or(AccessError::ChangedConcurrently)?;
+        let principal = edit.principal(principal_id).await?;
+        edit.take_off(&GROUP_OF_PRINCIPAL, principal, group, change)
+            .await
     }
 
-    // From the reader: a list may lag a moment behind the writes.
+    // From the reader: a list may lag a moment behind the writes. All in one
+    // snapshot, so that each list fits its signature.
     async fn members(
         &self,
         group: &GroupName,
@@ -1017,9 +1345,15 @@ impl GroupRepository for PgAccessStore {
         );
         query.push_bind(group.as_str()).push(")");
         push_page(&mut query, &page, ("added_at", "principal_id"), true)?;
-        let members = query
+        let mut tx = self
+            .db
+            .reader()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(AppError::internal)?;
+        let members: Vec<Member> = query
             .build_query_as::<MemberRow>()
-            .fetch_all(self.db.reader())
+            .fetch_all(&mut *tx)
             .await
             .map_err(AppError::internal)?
             .into_iter()
@@ -1028,26 +1362,61 @@ impl GroupRepository for PgAccessStore {
                 added_at: row.added_at,
             })
             .collect();
+        // Whether the group is the one of this name, and whether each has it
+        // on its list.
+        let ids: Vec<Uuid> = members.iter().map(|member| member.principal_id).collect();
+        let rows = sqlx::query_as(concat!(
+            group_rows!("WHERE g.name = $1"),
+            " UNION ALL ",
+            principal_rows!("SELECT unnest($2::uuid[]) AS id")
+        ))
+        .bind(group.as_str())
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
+        let found = Checked::read(&self.keys, rows).await?;
+        let group = called(group.as_str(), found.groups.values())?;
+        for member in &members {
+            let id = member.principal_id;
+            let is_in = |group: &GroupRow| {
+                let its_groups = found.principal(id).map(|principal| &principal.groups);
+                its_groups.is_some_and(|groups| groups.contains(&group.id))
+            };
+            if !group.is_some_and(is_in) {
+                return Err(not_asked_for(&PRINCIPALS, id));
+            }
+        }
         Ok(page.page(members, member_sort_key))
     }
 
     async fn groups_of(&self, principal_id: Uuid) -> Result<Vec<Group>, AppError> {
-        sqlx::query_as::<_, GroupRow>(concat!(
-            "SELECT ",
-            group_columns!(),
-            " FROM access.group_members m \
-             JOIN access.groups g ON g.id = m.group_id \
-             WHERE m.principal_id = $1 \
-             ORDER BY g.name COLLATE \"C\""
-        ))
-        .bind(principal_id)
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(GroupRow::into_group)
-        .collect()
+        let query = concat!(
+            "WITH found AS (SELECT group_id AS id FROM access.group_members \
+                            WHERE principal_id = $1) ",
+            principal_rows!("SELECT $1::uuid AS id"),
+            " UNION ALL ",
+            groups_found!()
+        );
+        let found = self.read_for(principal_id, query).await?;
+        let held = found.principal(principal_id);
+        let held = held.map(|principal| principal.groups.as_slice());
+        groups(
+            held.unwrap_or_default()
+                .iter()
+                .map(|id| found.group(listed(&found.groups, *id)?)),
+        )
     }
+}
+
+/// `found`, by name.
+fn groups(
+    found: impl IntoIterator<Item = Result<Group, AppError>>,
+) -> Result<Vec<Group>, AppError> {
+    let mut groups: Vec<Group> = found.into_iter().collect::<Result<_, _>>()?;
+    groups.sort_by(|one, other| one.name().cmp(other.name()));
+    Ok(groups)
 }
 
 #[async_trait]
@@ -1060,114 +1429,150 @@ impl ChangeLog for PgAccessStore {
     ) -> Result<Page<Change>, AppError> {
         list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
+
+    async fn was_ever_installed(&self, resource: &str) -> Result<bool, AppError> {
+        let actions = PUTS.map(|action| action.name());
+        let system = Author::System.kind();
+        // The oldest first: what made a built-in is among the first records
+        // of it.
+        let first: Option<(Uuid, String, String, String)> = sqlx::query_as(
+            "SELECT id, resource, action, actor_kind FROM access.changes \
+             WHERE resource = $1 AND action = ANY($2) AND actor_kind = $3 \
+             ORDER BY changed_at, id LIMIT 1",
+        )
+        .bind(resource)
+        .bind(actions.as_slice())
+        .bind(system)
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        let Some((id, of, action, by)) = first else {
+            return Ok(false);
+        };
+        if of != resource || !actions.contains(&action.as_str()) || by != system {
+            let why = format!(
+                "the database gave the record {id} when it was asked whether a start ever made \
+                 {resource}: somebody changed how it compares them"
+            );
+            return Err(DoesNotCount::new(why).into());
+        }
+        Ok(true)
+    }
 }
 
 #[async_trait]
 impl GrantRepository for PgAccessStore {
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.begin().await?;
+        let mut edit = self.begin().await?;
+        // Its row first, made if there is none, and locked either way.
+        // Whoever gives it something locks that too: what was given just
+        // before goes as well, and what is given after waits for the end.
+        sqlx::query(
+            "INSERT INTO access.principals (id) VALUES ($1) \
+             ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
+        )
+        .bind(principal_id)
+        .execute(&mut *edit.tx)
+        .await
+        .map_err(AppError::internal)?;
         let mut removed = 0;
         for statement in [
-            "DELETE FROM access.role_assignments WHERE principal_id = $1",
-            "DELETE FROM access.group_members WHERE principal_id = $1",
-            "DELETE FROM access.principal_policies WHERE principal_id = $1",
+            "DELETE FROM access.role_assignments WHERE principal_id = $1 RETURNING principal_id",
+            "DELETE FROM access.group_members WHERE principal_id = $1 RETURNING principal_id",
+            "DELETE FROM access.principal_policies WHERE principal_id = $1 RETURNING principal_id",
         ] {
-            removed += sqlx::query(statement)
-                .bind(principal_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::internal)?
-                .rows_affected();
+            removed += edit.delete_links(statement, principal_id).await?;
         }
-        commit(tx, change, removed > 0).await
+        edit.delete(&PRINCIPALS, principal_id).await?;
+        if removed > 0 {
+            return edit.save(change).await;
+        }
+        // It may have had a row all the same, with nothing left on its lists.
+        edit.tx.commit().await.map_err(AppError::internal)?;
+        Ok(false)
     }
 }
 
+/// What applies to the principal `$1`, which is null for an anonymous caller,
+/// and to everyone who holds the role called `$2` without being given it.
+const CALLER: &str = concat!(
+    "WITH caller_groups AS ( \
+         SELECT group_id AS id FROM access.group_members WHERE principal_id = $1 \
+     ), caller_roles AS ( \
+         SELECT role_id AS id FROM access.role_assignments WHERE principal_id = $1 \
+         UNION \
+         SELECT gr.role_id FROM access.group_roles gr \
+         JOIN caller_groups g ON g.id = gr.group_id \
+         UNION \
+         SELECT id FROM access.roles WHERE name = $2 \
+     ), caller_policies AS ( \
+         SELECT policy_id AS id FROM access.principal_policies WHERE principal_id = $1 \
+         UNION \
+         SELECT gp.policy_id FROM access.group_policies gp \
+         JOIN caller_groups g ON g.id = gp.group_id \
+         UNION \
+         SELECT rp.policy_id FROM access.role_policies rp \
+         JOIN caller_roles r ON r.id = rp.role_id \
+     ) ",
+    principal_rows!("SELECT $1::uuid AS id"),
+    " UNION ALL ",
+    group_rows!("JOIN caller_groups c ON c.id = g.id"),
+    " UNION ALL ",
+    role_rows!("JOIN caller_roles c ON c.id = r.id"),
+    " UNION ALL ",
+    policy_rows!("JOIN caller_policies c ON c.id = p.id")
+);
+
 #[async_trait]
 impl PolicySource for PgAccessStore {
-    /// One query, since the authorizer runs it on every request.
+    /// One query, since the authorizer runs it on every request, and so one
+    /// snapshot.
     async fn policies_for(
         &self,
         principal_id: Option<Uuid>,
         implicit: &RoleName,
     ) -> Result<CallerPolicies, AppError> {
-        let rows = sqlx::query_as::<_, CallerRow>(
-            "WITH caller_groups AS ( \
-                 SELECT g.id, g.name FROM access.group_members m \
-                 JOIN access.groups g ON g.id = m.group_id \
-                 WHERE m.principal_id = $1 \
-             ), caller_roles AS ( \
-                 SELECT r.id, r.name FROM access.role_assignments a \
-                 JOIN access.roles r ON r.id = a.role_id \
-                 WHERE a.principal_id = $1 \
-                 UNION \
-                 SELECT r.id, r.name FROM access.group_roles gr \
-                 JOIN caller_groups g ON g.id = gr.group_id \
-                 JOIN access.roles r ON r.id = gr.role_id \
-                 UNION \
-                 SELECT id, name FROM access.roles WHERE name = $2 \
-             ), caller_policies AS ( \
-                 SELECT rp.policy_id FROM access.role_policies rp \
-                 JOIN caller_roles r ON r.id = rp.role_id \
-                 UNION \
-                 SELECT policy_id FROM access.principal_policies WHERE principal_id = $1 \
-                 UNION \
-                 SELECT gp.policy_id FROM access.group_policies gp \
-                 JOIN caller_groups g ON g.id = gp.group_id \
-             ) \
-             SELECT 'group' AS kind, name, NULL::uuid AS id, NULL::text AS description, \
-                 NULL::text AS document, NULL::boolean AS built_in, \
-                 NULL::integer AS built_in_revision, \
-                 NULL::timestamptz AS created_at, NULL::timestamptz AS updated_at \
-             FROM caller_groups \
-             UNION ALL \
-             SELECT 'role', name, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM caller_roles \
-             UNION ALL \
-             SELECT 'policy', p.name, p.id, p.description, p.document::text, p.built_in, \
-                 p.built_in_revision, p.created_at, p.updated_at \
-             FROM caller_policies c JOIN access.policies p ON p.id = c.policy_id",
-        )
-        .bind(principal_id)
-        .bind(implicit.as_str())
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        let mut groups = BTreeSet::new();
-        // The implicit role applies whether or not it is installed yet.
-        let mut roles = BTreeSet::from([implicit.as_str().to_owned()]);
-        let mut policies = BTreeMap::new();
-        for row in rows {
-            match row.kind.as_str() {
-                "group" => {
-                    groups.insert(row.name);
-                }
-                "role" => {
-                    roles.insert(row.name);
-                }
-                _ => {
-                    if let Some(policy) = row.policy() {
-                        policies.entry(policy.name.clone()).or_insert(policy);
-                    }
-                }
+        let mut found = self.read_caller(principal_id, implicit).await?;
+        if found.role_called(implicit).is_none() && self.is_lost(implicit).await? {
+            // Another server may have made it since the first look.
+            found = self.read_caller(principal_id, implicit).await?;
+            if found.role_called(implicit).is_none() {
+                let why = format!(
+                    "the role {implicit}, which nobody has to be given, is gone, and no record \
+                     says that Bento deleted it"
+                );
+                return Err(DoesNotCount::new(why).into());
             }
         }
-        Ok(CallerPolicies {
-            groups: groups
-                .iter()
-                .map(|group| {
-                    GroupName::parse(group).map_err(|_| {
-                        corrupt(format!("access has the invalid group name {group:?}"))
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-            roles: roles
-                .iter()
-                .map(|role| role_name(role))
-                .collect::<Result<_, _>>()?,
-            policies: policies
-                .into_values()
-                .map(PolicyRow::into_policy)
-                .collect::<Result<_, _>>()?,
-        })
+        // It applies by its name where it is not installed yet.
+        let mut held = CallerPolicies::default();
+        let mut role_names = BTreeSet::from([implicit.clone()]);
+        let mut roles: BTreeSet<Uuid> = found.role_called(implicit).into_iter().collect();
+        let mut policy_ids = BTreeSet::new();
+        // From each list to what it names, which has to be there: a row that
+        // is gone may have said what the caller may not do.
+        if let Some(caller) = principal_id.and_then(|id| found.principal(id)) {
+            roles.extend(&caller.roles);
+            policy_ids.extend(&caller.policies);
+            for group in &caller.groups {
+                let group = listed(&found.groups, *group)?;
+                roles.extend(&group.roles);
+                policy_ids.extend(&group.policies);
+                held.groups.push(group_name(&group.name)?);
+            }
+        }
+        for role in roles {
+            let role = listed(&found.roles, role)?;
+            policy_ids.extend(&role.policies);
+            role_names.insert(role_name(&role.name)?);
+        }
+        held.groups.sort();
+        held.roles = role_names.into_iter().collect();
+        let rows: Vec<PolicyRow> = policy_ids
+            .into_iter()
+            .map(|id| found.take_policy(id))
+            .collect::<Result<_, _>>()?;
+        held.policies = policies(rows)?;
+        Ok(held)
     }
 }

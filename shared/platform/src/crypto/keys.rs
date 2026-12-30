@@ -60,9 +60,20 @@ const READ_WITHIN: Duration = Duration::from_millis(7_500);
 /// The rows that no version encrypted or signed.
 pub(super) const NONE: &str = "(key_version IS NULL OR key_version <= 0)";
 
-/// Begins a transaction that makes a version of a key, or changes one.
-/// Postgres ends it by itself once it has waited 5 seconds, as for a lock.
+/// Begins a transaction that makes a version of a key. Postgres ends it by
+/// itself once it has waited 5 seconds, as for a lock.
+const BEGIN_MAKE: &str = "BEGIN; \
+     SET LOCAL statement_timeout = '5s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '5s'";
+
+/// As [`BEGIN_MAKE`], for one that changes a version, or writes rows anew.
+/// Where a table has row policies that bind the login, Postgres gives an
+/// error, and does not go on without the rows that they hide. A start needs
+/// none of them, so it does not end there. And no trigger waits for the end
+/// of the transaction, by when nobody reads any more what it made of a row.
 pub(super) const BEGIN_CHANGE: &str = "BEGIN; \
+     SET CONSTRAINTS ALL IMMEDIATE; \
+     SET LOCAL row_security = off; \
      SET LOCAL statement_timeout = '5s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -276,10 +287,15 @@ pub enum KeysError {
     )]
     NotSaved { table: &'static str },
     #[error(
-        "Postgres left rows of {table} as they were that were to be written anew, and gave no \
-         error"
+        "Postgres left rows of {table} as they were that were to be written anew, or made \
+         something else of them, and gave no error"
     )]
     NotWritten { table: &'static str },
+    #[error("not every table could be gone over to its end: {why}")]
+    TablesLeft {
+        /// Each of them, and what is in the way. It quotes no row.
+        why: String,
+    },
     #[error(
         "a query for rows of {table} by their ids gave one that it did not ask for, or did not \
          give each once. The table, or the way that Postgres compares two ids, is no longer what \
@@ -642,7 +658,7 @@ impl ModuleKeys {
             related: None,
             principal: None,
         };
-        let mut tx = self.begin(BEGIN_CHANGE).await?;
+        let mut tx = self.begin(BEGIN_MAKE).await?;
         // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
         let mut insert = QueryBuilder::<Postgres>::new(format!(
             "INSERT INTO {module}.data_keys (id, version, locked_key, created_at) \
@@ -695,6 +711,18 @@ impl ModuleKeys {
             EncryptionMode::On | EncryptionMode::Both => self.recent(None).await?,
         };
         Ok(self.sealer(&versions)?)
+    }
+
+    /// Reads the versions again if that was more than a minute ago, whatever
+    /// `APP_ENCRYPTION` is, and fails where [`to_write`](Self::to_write)
+    /// would. A look-up that must not tell whether it found anything, as of
+    /// the password that goes with an address, asks for this first: then it
+    /// takes as many statements, and fails as often, for what is there as for
+    /// what is not.
+    pub async fn up_to_date(&self) -> Result<(), AppError> {
+        let versions = self.recent(None).await?;
+        self.sealer(&versions)?;
+        Ok(())
     }
 
     /// The newest of `versions`, to encrypt and sign with.
@@ -997,7 +1025,7 @@ impl ModuleKeys {
 }
 
 /// Postgres's code for `error`, if it comes from there.
-pub(super) fn code_of(error: &sqlx::Error) -> Option<Cow<'_, str>> {
+fn code_of(error: &sqlx::Error) -> Option<Cow<'_, str>> {
     error.as_database_error().and_then(|error| error.code())
 }
 
@@ -1012,7 +1040,7 @@ fn needed(versions: impl IntoIterator<Item: Into<Option<i32>>>) -> BTreeSet<i32>
 }
 
 /// An error and what caused it, on one line.
-fn error_chain(error: &dyn std::error::Error) -> String {
+pub(super) fn error_chain(error: &dyn std::error::Error) -> String {
     let mut chain = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -2371,6 +2399,17 @@ pub(super) mod tests {
                     "things.things.address is character varying(9), whose bytes the code",
                 ),
                 (
+                    "ALTER TABLE things.things ADD FOREIGN KEY (owner_id) \
+                         REFERENCES things.things ON DELETE SET NULL",
+                    "things_owner_id_fkey has Postgres change a column that the value of link is",
+                ),
+                (
+                    "ALTER TABLE things.things ADD UNIQUE (address), \
+                         ADD CONSTRAINT follows FOREIGN KEY (address) \
+                         REFERENCES things.things (address) ON UPDATE CASCADE",
+                    "follows has Postgres change a column that the value of link is tied to",
+                ),
+                (
                     "ALTER TABLE things.things ALTER COLUMN key_version TYPE BIGINT",
                     "things.things.key_version is bigint",
                 ),
@@ -2414,6 +2453,17 @@ pub(super) mod tests {
                 let said = said.expect("a message");
                 assert!(said.contains(lacks), "{change}: {said}");
             }
+
+            // With the whole row, its values go as well.
+            run(&pool, "DROP SCHEMA things CASCADE").await;
+            migrate(&pool).await;
+            run(
+                &pool,
+                "ALTER TABLE things.things ADD FOREIGN KEY (owner_id) \
+                     REFERENCES things.things ON DELETE CASCADE",
+            )
+            .await;
+            encrypted_columns_are_there(&pool, "things", LISTED).await;
         }
 
         /// Without quotes, `user` is who is connected, and would be encrypted

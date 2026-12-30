@@ -6,7 +6,7 @@ use identity_domain::{
 use kernel::{AppError, Clock};
 use uuid::Uuid;
 
-use crate::ProviderPorts;
+use crate::{ProviderPorts, accounts::asked_for};
 
 /// What `framework` reads from the configuration when an identity provider
 /// keeps the accounts.
@@ -99,10 +99,11 @@ impl ProviderSignIn {
 
         // The id comes from the identity, so the first requests of a user,
         // racing here, make one account between them, and all link to it.
-        let account = self
-            .accounts
-            .register_with_id(claims.identity.account_id(), email, name)
-            .await?;
+        // The link is what signs this user in from now on, for good, so it is
+        // made to the account with that id and to no other.
+        let id = claims.identity.account_id();
+        let account = self.accounts.register_with_id(id, email, name).await?;
+        let account = asked_for(account, id)?;
         let user_id = self
             .identities
             .link(&claims.identity, account.id, self.clock.now())
@@ -118,12 +119,14 @@ impl ProviderSignIn {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{ExternalIdentity, ExternalIdentityRepository};
+    use std::sync::Arc;
+
+    use identity_domain::{Account, ExternalIdentity, ExternalIdentityRepository};
     use kernel::{ErrorKind, TimeDelta};
 
     use crate::{
         ProviderSettings,
-        testing::{ProviderHarness, provider_claims},
+        testing::{AnswersWith, ProviderHarness, provider_claims},
     };
 
     #[tokio::test]
@@ -199,6 +202,35 @@ mod tests {
             harness.identities.find(&claims.identity).await.unwrap(),
             Some(account_id)
         );
+    }
+
+    /// Whoever writes to the database can have it find an admin's row for the
+    /// id of their own first call. A link made to that row would sign them in
+    /// to it from then on.
+    #[tokio::test]
+    async fn a_first_call_that_gets_somebody_elses_account_is_refused_and_linked_to_nobody() {
+        let harness = ProviderHarness::new();
+        let ada = Account {
+            id: harness.users.add("ada@example.com"),
+            email: "ada@example.com".to_owned(),
+            name: "Ada Lovelace".to_owned(),
+        };
+        let claims = provider_claims("mallory");
+        let token = harness.tokens.issue(claims.clone());
+        let lying = harness.on(Arc::new(AnswersWith(ada.clone())));
+
+        let refused = lying.authenticate.execute(&token).await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal);
+        let logged = format!("{refused:?}");
+        for id in [ada.id, claims.identity.account_id()] {
+            assert!(logged.contains(&id.to_string()), "{logged}");
+        }
+        let linked = harness.identities.find(&claims.identity).await.unwrap();
+        assert_eq!(linked, None);
+        // Once the accounts answer as they should, the caller gets their own.
+        let actor = harness.authenticate(&token).await.unwrap();
+        assert_eq!(actor.user_id(), Some(claims.identity.account_id()));
     }
 
     #[tokio::test]

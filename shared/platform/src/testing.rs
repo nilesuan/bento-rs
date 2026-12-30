@@ -71,8 +71,9 @@ pub fn unread_module_keys(
 /// an index, the columns themselves, and what they are tied to. Where one
 /// takes the place of a readable column, an index finds the rows in which
 /// that one holds a text. What a value is tied to is of a type whose bytes the
-/// code can give as Postgres sends them, and no name needs quotes. Each module
-/// that encrypts a column runs it in its Postgres tests.
+/// code can give as Postgres sends them, no foreign key changes it behind the
+/// code's back, and no name needs quotes. Each module that encrypts a column
+/// runs it in its Postgres tests.
 pub async fn encrypted_columns_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -87,10 +88,11 @@ pub async fn encrypted_columns_are_there(
         ties,
     } in columns
     {
-        let mut names = vec![*table, *id, *name];
+        let mut names = vec![*id, *name, "key_version"];
         names.extend(*replaces);
         names.extend(mark.map(|mark| mark.column));
         names.extend(*ties);
+        assert_plain(pool, &[*table]).await;
         assert_plain(pool, &names).await;
         assert_type(pool, table, id, &["uuid not null"]).await;
         assert_type(pool, table, "key_version", &["integer", "integer not null"]).await;
@@ -114,6 +116,16 @@ pub async fn encrypted_columns_are_there(
         }
         if let Some(mark) = mark {
             type_of(pool, table, mark.column).await;
+        }
+        for key in foreign_keys(pool, table).await {
+            assert!(
+                !key.changes(&names),
+                "{table}: the foreign key {} has Postgres change a column that the value of \
+                 {name} is tied to, and encrypt nothing, so that the value opens no more. Leave \
+                 out its `ON DELETE SET …` and `ON UPDATE …`, and change the column in the code, \
+                 which encrypts the value anew",
+                key.name
+            );
         }
     }
 
@@ -191,8 +203,9 @@ pub(crate) const SIGNED_TYPES: [&str; 12] = [
 /// come back as they were signed; the link tables of its lists, with an index
 /// on whose list it is; and the tables of its keys and of its changes. No name
 /// needs quotes, and no foreign key changes behind the code's back what a
-/// signature covers. Each module that signs a table runs it in its Postgres
-/// tests, with [`every_column_has_its_place`].
+/// signature covers, or leaves a list that no row signs any more. Each module
+/// that signs a table runs it in its Postgres tests, with
+/// [`every_column_has_its_place`].
 pub async fn signed_tables_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -222,7 +235,10 @@ pub async fn signed_tables_are_there(
         }
         let mut covered = vec!["id", "key_version", "signature"];
         covered.extend(*columns);
-        assert_no_key_edits(pool, name, &covered, None).await;
+        let keys = foreign_keys(pool, name).await;
+        for key in &keys {
+            key.leaves_signatures(name, &covered);
+        }
         for list in *lists {
             let SignedList {
                 table, owner, item, ..
@@ -233,7 +249,18 @@ pub async fn signed_tables_are_there(
             }
             // Each check of a row reads what is on its lists.
             assert_index(pool, table, owner, None).await;
-            assert_no_key_edits(pool, table, &[owner, item], Some(list)).await;
+            let of_list = foreign_keys(pool, table).await;
+            for key in &of_list {
+                key.leaves_signatures(table, &[owner, item]);
+                key.leaves_list(list, name, &keys);
+            }
+            // Where a row holds more than its lists, nobody asks for the list
+            // of one that is gone.
+            if columns.is_empty() {
+                for key in &keys {
+                    key.takes_list(list, name, &of_list);
+                }
+            }
         }
     }
     let keys = module_keys(pool, module, tables, EncryptionMode::On).await;
@@ -365,53 +392,164 @@ async fn assert_plain(pool: &PgPool, names: &[&str]) {
     }
 }
 
-/// Checks that no foreign key of `table` has Postgres change what a signature
-/// covers, as the row that it refers to is deleted or gets another key: it
-/// signs nothing, and whose row it is would count no more. `covered` are the
-/// columns that a signature covers, and `list` is what the table is, where it
-/// is the link table of one.
-async fn assert_no_key_edits(
-    pool: &PgPool,
-    table: &str,
-    covered: &[&str],
-    list: Option<&SignedList>,
-) {
-    // What it does then is a letter: `c` cascades, `n` sets a null, `d` the
-    // default, and the others do nothing.
-    let keys: Vec<(String, Vec<String>, String, String)> = sqlx::query_as(
-        "SELECT conname::text, \
+/// A foreign key of a table, and what Postgres does by itself to the rows
+/// that have it, once the row that it refers to is deleted or gets another
+/// key. That is a letter: `c` cascades, `n` sets a null, `d` the default, and
+/// the others do nothing.
+#[derive(sqlx::FromRow)]
+struct ForeignKey {
+    name: String,
+    columns: Vec<String>,
+    /// The table that it refers to, with its schema.
+    refers_to: String,
+    /// The column there for each of its own.
+    refers_to_columns: Vec<String>,
+    on_delete: String,
+    /// Those that `n` and `d` set: all, unless it names some, as from
+    /// Postgres 15 on it may.
+    set_on_delete: Vec<String>,
+    on_update: String,
+    /// Whether Postgres does nothing to a row in which one of its columns is
+    /// null, as one may be: unless a key is `MATCH FULL`, it does not hold
+    /// there.
+    skips_nulls: bool,
+}
+
+async fn foreign_keys(pool: &PgPool, table: &str) -> Vec<ForeignKey> {
+    // Before Postgres 15, `confdelsetcols` is not there: hence the JSON.
+    let keys = sqlx::query_as(
+        "SELECT conname::text AS name, \
+                ARRAY(SELECT attname::text \
+                      FROM unnest(conkey) WITH ORDINALITY AS part (number, place) \
+                      JOIN pg_attribute ON attrelid = conrelid AND attnum = number \
+                      ORDER BY place) AS columns, \
+                (SELECT nspname || '.' || relname FROM pg_class \
+                 JOIN pg_namespace ON pg_namespace.oid = relnamespace \
+                 WHERE pg_class.oid = confrelid) AS refers_to, \
+                ARRAY(SELECT attname::text \
+                      FROM unnest(confkey) WITH ORDINALITY AS part (number, place) \
+                      JOIN pg_attribute ON attrelid = confrelid AND attnum = number \
+                      ORDER BY place) AS refers_to_columns, \
+                confdeltype::text AS on_delete, \
                 ARRAY(SELECT attname::text FROM pg_attribute \
-                      WHERE attrelid = conrelid AND attnum = ANY(conkey)), \
-                confdeltype::text, confupdtype::text \
-         FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass ORDER BY conname",
-    )
-    .bind(table)
-    .fetch_all(pool)
-    .await
-    .expect("the table's foreign keys");
-    for (key, columns, on_delete, on_update) in keys {
-        let is_covered = columns.iter().any(|name| covered.contains(&name.as_str()));
-        let writes = matches!(on_delete.as_str(), "n" | "d")
-            || matches!(on_update.as_str(), "c" | "n" | "d");
+                      WHERE attrelid = conrelid AND attnum = ANY(conkey) \
+                        AND coalesce(nullif(to_jsonb(one) -> 'confdelsetcols', 'null'), \
+                                     to_jsonb(conkey)) @> to_jsonb(attnum)) AS set_on_delete, \
+                confupdtype::text AS on_update, \
+                confmatchtype <> 'f' AND EXISTS \
+                    (SELECT 1 FROM pg_attribute WHERE attrelid = conrelid \
+                     AND attnum = ANY(conkey) AND NOT attnotnull) AS skips_nulls \
+         FROM pg_constraint AS one \
+         WHERE contype = 'f' AND conrelid = $1::regclass ORDER BY conname",
+    );
+    let keys = keys.bind(table).fetch_all(pool).await;
+    keys.expect("the table's foreign keys")
+}
+
+impl ForeignKey {
+    fn has(&self, column: &str) -> bool {
+        self.columns.iter().any(|name| name == column)
+    }
+
+    /// Whether the rows that have it go with the one that it refers to.
+    fn cascades(&self) -> bool {
+        self.on_delete == "c"
+    }
+
+    /// Whether it has Postgres change one of `columns` in a row that stays.
+    fn changes(&self, columns: &[&str]) -> bool {
+        let changes = |of: &[String]| of.iter().any(|name| columns.contains(&name.as_str()));
+        let sets = matches!(self.on_delete.as_str(), "n" | "d");
+        let updates = matches!(self.on_update.as_str(), "c" | "n" | "d");
+        (sets && changes(&self.set_on_delete)) || (updates && changes(&self.columns))
+    }
+
+    /// Checks that it changes none of the columns `covered` of `table`, which
+    /// a signature covers: Postgres signs nothing, and whose row it is would
+    /// count no more.
+    fn leaves_signatures(&self, table: &str, covered: &[&str]) {
         assert!(
-            !(is_covered && writes),
-            "{table}: the foreign key {key} has Postgres change a column that a signature covers, \
+            !self.changes(covered),
+            "{table}: the foreign key {} has Postgres change a column that a signature covers, \
              and sign nothing, so that the row counts no more. Leave out its `ON DELETE SET …` \
-             and `ON UPDATE …`, and change the column in the code, which signs the row"
+             and `ON UPDATE …`, and change the column in the code, which signs the row",
+            self.name
         );
-        let Some(list) = list else {
-            continue;
-        };
-        let takes_off = on_delete == "c" && columns != [list.owner];
-        let is_promised =
-            list.items_taken_off_first && columns.iter().any(|name| name == list.item);
+    }
+
+    /// Whether, as a key of the table of `list`, it refers to the row of
+    /// `signed` whose list it is.
+    fn refers_to_its_row(&self, list: &SignedList, signed: &str) -> bool {
+        let mut columns = self.columns.iter().zip(&self.refers_to_columns);
+        self.refers_to == signed && columns.any(|(column, id)| column == list.owner && id == "id")
+    }
+
+    /// Whether, as a key of the table of `list`, it deletes the list of a row
+    /// of `signed` as that row goes, whatever deletes it, and all of it.
+    fn goes_with_row(&self, list: &SignedList, signed: &str) -> bool {
+        self.cascades() && !self.skips_nulls && self.refers_to_its_row(list, signed)
+    }
+
+    /// Whether, as a key of the table of `list`, it deletes a list, and `key`,
+    /// one of the signed table, the row that it belongs to, both as the same
+    /// row of a third table is deleted.
+    fn goes_beside(&self, list: &SignedList, key: &Self) -> bool {
+        self.cascades()
+            && key.cascades()
+            && self.columns == [list.owner]
+            && key.columns == ["id"]
+            && self.refers_to == key.refers_to
+            && self.refers_to_columns == key.refers_to_columns
+    }
+
+    /// Checks that it takes nothing off `list`, whose signatures are in the
+    /// rows of `signed`, unless such a row goes, and its list with it. `keys`
+    /// are those of `signed`.
+    fn leaves_list(&self, list: &SignedList, signed: &str, keys: &[Self]) {
+        let goes_too = keys.iter().any(|key| self.goes_beside(list, key));
+        if !self.cascades() || self.goes_with_row(list, signed) || goes_too {
+            return;
+        }
+        let (table, name, refers_to) = (list.table, &self.name, &self.refers_to);
         assert!(
-            !takes_off || is_promised,
-            "{table}: the foreign key {key} has Postgres take what is deleted off a list, and \
+            !self.refers_to_its_row(list, signed),
+            "{table}: the foreign key {name} has Postgres empty a list as its row in {signed} is \
+             deleted, but leave what has a null in one of the key's columns, which would be on \
+             the list of a row that is gone. Make each of them `NOT NULL`, or the key `MATCH FULL`"
+        );
+        assert!(
+            self.columns != [list.owner],
+            "{table}: the foreign key {name} has Postgres empty a list as a row of {refers_to} is \
+             deleted, and sign nothing, so that whose list it is counts no more: its row is in \
+             {signed}, and stays. Have the key refer to the `id` of that table, or leave out its \
+             `ON DELETE CASCADE`"
+        );
+        assert!(
+            list.items_taken_off_first && self.has(list.item),
+            "{table}: the foreign key {name} has Postgres take what is deleted off a list, and \
              sign nothing, so that whose list it is counts no more. Leave out its `ON DELETE \
              CASCADE`, and take it off in the code first: the text of `SignedList` has the \
              steps. Where a merged migration made the key, say that the code does so with \
              `SignedList::items_taken_off_first`"
+        );
+    }
+
+    /// Checks that, where it deletes a row of `signed`, which holds nothing
+    /// but whose lists it signs, what is on `list` goes as well. `keys` are
+    /// those of the list's table.
+    fn takes_list(&self, list: &SignedList, signed: &str, keys: &[Self]) {
+        let mut keys = keys.iter();
+        assert!(
+            !self.cascades()
+                || keys.any(|key| key.goes_with_row(list, signed) || key.goes_beside(list, self)),
+            "{signed}: the foreign key {} has Postgres delete a row, and leave what is on its \
+             list in {}, which nobody signs then: while APP_ENCRYPTION is on, the server would \
+             not start. Have {}.{} refer to the `id` of {signed}, with `ON DELETE CASCADE`, or \
+             leave that out here, and delete both in the code",
+            self.name,
+            list.table,
+            list.table,
+            list.owner
         );
     }
 }

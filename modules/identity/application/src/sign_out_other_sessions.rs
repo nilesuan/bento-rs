@@ -4,8 +4,8 @@ use identity_domain::{IdentityError, RefreshTokenRepository, UserAccounts, jobs:
 use kernel::{AppError, Clock};
 
 use crate::{
-    IdentityPorts, refresh_tokens::PresentedTokens, revocations::SessionRevocations,
-    sessions::REVOCATION_TTL,
+    IdentityPorts, accounts::find_account, refresh_tokens::PresentedTokens,
+    revocations::SessionRevocations, sessions::REVOCATION_TTL,
 };
 
 /// Signs a user out everywhere but here: ends each of their sessions but
@@ -53,7 +53,7 @@ impl SignOutOtherSessions {
         let token = self.presented.active(refresh_token, now).await?;
         let user_id = token.user_id();
         // The user was deleted: their sessions went with their account.
-        if self.accounts.find(user_id).await?.is_none() {
+        if find_account(&*self.accounts, user_id).await?.is_none() {
             return Err(IdentityError::InvalidRefreshToken.into());
         }
         // A session that issued its last token before then has no access

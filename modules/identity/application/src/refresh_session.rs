@@ -5,6 +5,7 @@ use kernel::{AppError, Clock};
 
 use crate::{
     IdentityPorts, Session, SessionSettings,
+    accounts::find_account,
     refresh_tokens::{PresentedTokens, USED_AT_ONCE},
     sessions::SessionIssuer,
 };
@@ -58,7 +59,10 @@ impl RefreshSession {
         // then, however long the reads since take (ADR 0074).
         let issued_at = self.sessions.issue_time().await;
         // The user was deleted: their session went with their account.
-        if self.accounts.find(token.user_id()).await?.is_none() {
+        if find_account(&*self.accounts, token.user_id())
+            .await?
+            .is_none()
+        {
             return Err(IdentityError::InvalidRefreshToken.into());
         }
         // Two requests with the same token: only one may win. The loser is

@@ -20,8 +20,8 @@ use identity_domain::{
     AccessClaims, Account, AllowedApps, AppDocumentFields, Attempt, AttemptFlow, AttemptKeys,
     AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity, ExternalTokens,
     IdentityMailer, Limit, OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants,
-    RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken, SessionId,
-    TokenHash, UserAccounts,
+    RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken, ServiceAccount,
+    ServiceAccountRepository, SessionId, TokenHash, UserAccounts,
     features::CONNECTED_APPS,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
@@ -33,7 +33,7 @@ use identity_infrastructure::{
     JwtAccessTokens,
 };
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, FixedClock, Job, JobHandler, JobKind,
+    Actor, AppError, Change, ChangeFilter, Clock, FixedClock, Job, JobHandler, JobKind, Page,
     PageRequest, SystemClock, TimeDelta, Timestamp,
     testing::{FakeAuthorizer, FakeFeatures, FakeJobs},
 };
@@ -841,6 +841,33 @@ impl RevokedTokens for NotedRevocations {
     }
 }
 
+/// The service accounts of a store whose rows somebody changed in the
+/// database: they are there, and none counts (ADR 0182).
+struct ChangedServiceAccounts(Arc<dyn ServiceAccountRepository>);
+
+#[async_trait]
+impl ServiceAccountRepository for ChangedServiceAccounts {
+    async fn insert(&self, account: &ServiceAccount, change: &Change) -> Result<(), AppError> {
+        self.0.insert(account, change).await
+    }
+
+    async fn find(&self, _: Uuid) -> Result<Option<ServiceAccount>, AppError> {
+        Ok(None)
+    }
+
+    async fn list(&self, _: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
+        Ok(Page::empty())
+    }
+
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        self.0.is_there(id).await
+    }
+
+    async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
+        self.0.delete(id, change).await
+    }
+}
+
 /// A clock that a test moves on, as the time that a request takes passes.
 pub struct MovingClock(Mutex<Timestamp>);
 
@@ -934,6 +961,29 @@ impl UserAccounts for FoundThenDeleted {
         name: &str,
     ) -> Result<Account, AppError> {
         self.0.register_with_id(id, email, name).await
+    }
+}
+
+/// Accounts that answer with this one, whichever is asked for, as a database
+/// does that somebody made find what they chose (ADR 0182).
+pub struct AnswersWith(pub Account);
+
+#[async_trait]
+impl UserAccounts for AnswersWith {
+    async fn find(&self, _: Uuid) -> Result<Option<Account>, AppError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn find_by_email(&self, _: &str) -> Result<Option<Account>, AppError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn register(&self, _: &str, _: &str) -> Result<Account, AppError> {
+        unreachable!("nobody signs up")
+    }
+
+    async fn register_with_id(&self, _: Uuid, _: &str, _: &str) -> Result<Account, AppError> {
+        Ok(self.0.clone())
     }
 }
 
@@ -1075,6 +1125,19 @@ impl Harness {
         )
     }
 
+    /// The harness's ports, with `accounts` in the place of its users.
+    pub fn ports_on(&self, accounts: Arc<dyn UserAccounts>) -> IdentityPorts {
+        IdentityPorts {
+            accounts,
+            ..self.ports.clone()
+        }
+    }
+
+    /// The same use cases and stores, finding their users in `accounts`.
+    pub fn on(&self, accounts: Arc<dyn UserAccounts>) -> IdentityUseCases {
+        self.use_cases_on(&self.ports_on(accounts), &self.limits)
+    }
+
     /// The same use cases and stores, asking `authorizer`.
     pub fn asking(&self, authorizer: Arc<FakeAuthorizer>) -> IdentityUseCases {
         let ports = IdentityPorts {
@@ -1190,6 +1253,17 @@ impl Harness {
     /// The same service-account use cases and stores, held to `limits`.
     pub fn service_accounts_limited(&self, limits: &AttemptLimits) -> ServiceAccountUseCases {
         self.service_accounts_on(&self.ports, limits)
+    }
+
+    /// The same use cases and stores, once somebody has changed the row of
+    /// each service account in the database.
+    pub fn with_changed_service_accounts(&self) -> ServiceAccountUseCases {
+        let accounts = self.ports.service_accounts.clone();
+        let ports = IdentityPorts {
+            service_accounts: Arc::new(ChangedServiceAccounts(accounts)),
+            ..self.ports.clone()
+        };
+        self.service_accounts_on(&ports, &self.limits)
     }
 
     /// The same use cases and stores, with a limit of one attempt on each
@@ -1544,6 +1618,20 @@ impl ProviderHarness {
             users,
             now,
         }
+    }
+
+    /// The use cases on the same tokens, links and clock, with the default
+    /// settings, finding their users in `accounts`.
+    pub fn on(&self, accounts: Arc<dyn UserAccounts>) -> IdentityUseCases {
+        IdentityUseCases::with_provider(
+            &ProviderPorts {
+                tokens: self.tokens.clone(),
+                identities: self.identities.clone(),
+                accounts,
+                clock: Arc::new(FixedClock(self.now)),
+            },
+            ProviderSettings::default(),
+        )
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Actor, AppError> {

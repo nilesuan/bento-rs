@@ -1,13 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use identity_domain::{
-    IdentityError, PrincipalGrants, RevokedTokens, ServiceAccountRepository,
+    IdentityError, PrincipalGrants, RevokedTokens, ServiceAccountRepository, UserAccounts,
     authorization::{self, DELETE_SERVICE_ACCOUNT},
 };
 use kernel::{Actor, AppError, Authorizer, Change, Clock, TimeDelta};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, sessions::deleted_principal_revocation};
+use crate::{IdentityPorts, accounts::find_account, sessions::deleted_principal_revocation};
 
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
@@ -16,10 +16,16 @@ use crate::{IdentityPorts, sessions::deleted_principal_revocation};
 /// `urn:bento::identity:service-account/<id>`. Records who deleted it, and
 /// when, twice (ADR 0041): the access module records taking away what it
 /// was given, with its own changes, and this module the deletion.
+///
+/// One whose row somebody changed in the database goes as well, though
+/// nothing else finds it (ADR 0182). But where that row has the id of a user,
+/// somebody added it, and it goes alone: what that id was given is the
+/// user's, and so are its tokens.
 #[derive(Clone)]
 pub struct DeleteServiceAccount {
     authorizer: Arc<dyn Authorizer>,
     accounts: Arc<dyn ServiceAccountRepository>,
+    users: Arc<dyn UserAccounts>,
     grants: Arc<dyn PrincipalGrants>,
     revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
@@ -36,6 +42,7 @@ impl DeleteServiceAccount {
         Self {
             authorizer: ports.authorizer.clone(),
             accounts: ports.service_accounts.clone(),
+            users: ports.accounts.clone(),
             grants: ports.grants.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
@@ -48,7 +55,7 @@ impl DeleteServiceAccount {
         self.authorizer
             .authorize(actor, &DELETE_SERVICE_ACCOUNT.on(&resource))
             .await?;
-        if self.accounts.find(id).await?.is_none() {
+        if !self.accounts.is_there(id).await? {
             return Err(IdentityError::UnknownServiceAccount.into());
         }
         // Its tokens, then its grants, then the account: if a step fails,
@@ -60,14 +67,24 @@ impl DeleteServiceAccount {
         let now = self.clock.now();
         let deletion =
             || Change::new(actor, DELETE_SERVICE_ACCOUNT, resource.clone(), now).principal(id);
-        self.revoked.revoke_principal(id, self.revocation).await?;
-        self.grants.forget(id, &deletion()).await?;
+        if !self.is_added_to_a_user(id).await? {
+            self.revoked.revoke_principal(id, self.revocation).await?;
+            self.grants.forget(id, &deletion()).await?;
+        }
         let change = deletion();
         // Two deletions that race: the one that deletes it records it.
         if self.accounts.delete(id, &change).await? {
             change.trace();
         }
         Ok(())
+    }
+
+    /// Whether the account's row does not count, and a user has its id. No
+    /// service account ever gets the id of a user, so somebody added the row
+    /// in the database, for an admin to find and to delete.
+    async fn is_added_to_a_user(&self, id: Uuid) -> Result<bool, AppError> {
+        Ok(self.accounts.find(id).await?.is_none()
+            && find_account(&*self.users, id).await?.is_some())
     }
 }
 
@@ -76,7 +93,10 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use identity_domain::{ChangeLog, ClientSecretRepository, TokenHash};
+    use identity_domain::{
+        ChangeLog, ClientSecretRepository, ServiceAccount, TokenHash,
+        authorization::CREATE_SERVICE_ACCOUNT,
+    };
     use kernel::{ChangeFilter, ErrorKind, PageRequest};
 
     use super::*;
@@ -165,6 +185,58 @@ mod tests {
             "the entry alone refuses the token until it has expired: kept until \
              {kept_until}, expires at {expires}"
         );
+    }
+
+    /// The only way to be rid of it, but for SQL.
+    #[tokio::test]
+    async fn deletes_an_account_that_somebody_changed_in_the_database() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+        let changed = harness.with_changed_service_accounts();
+        let admin = harness.admin();
+        let delete = |id| changed.delete_service_account.execute(&admin, id);
+
+        let unknown = delete(Uuid::now_v7()).await.unwrap_err();
+        assert_eq!(unknown.code(), "identity.unknown_service_account");
+        assert!(harness.grants.forgotten().is_empty(), "it may be a user's");
+        delete(id).await.unwrap();
+
+        assert_eq!(harness.grants.forgotten(), [id]);
+        let hash = TokenHash::of(&secret.value);
+        assert_eq!(harness.store.find_by_hash(&hash).await.unwrap(), None);
+    }
+
+    /// Somebody added a service account under her id in the database, for an
+    /// admin to find and delete. What she holds in access may bind her too.
+    #[tokio::test]
+    async fn an_account_that_somebody_added_under_the_id_of_a_user_goes_alone() {
+        let harness = Harness::new();
+        let (admin, ada) = (harness.admin(), harness.sign_up("ada@example.com").await);
+        let add = async || {
+            let (id, now) = (ada.user_id, harness.now());
+            let added = ServiceAccount::restore(id, "etl".to_owned(), String::new(), now);
+            let resource = authorization::service_account(id);
+            let change = Change::new(&admin, CREATE_SERVICE_ACCOUNT, resource, now);
+            let inserted = ServiceAccountRepository::insert(&harness.store, &added, &change);
+            inserted.await.unwrap();
+        };
+
+        add().await;
+        let changed = harness.with_changed_service_accounts();
+        let delete = &changed.delete_service_account;
+        delete.execute(&admin, ada.user_id).await.unwrap();
+
+        assert!(!harness.store.is_there(ada.user_id).await.unwrap());
+        assert!(harness.grants.forgotten().is_empty(), "it is hers");
+        assert!(harness.works(&ada.access_token).await, "she is signed in");
+
+        // One that counts is the account's own, and the user was added.
+        add().await;
+        let delete = &harness.service_accounts.delete_service_account;
+        delete.execute(&admin, ada.user_id).await.unwrap();
+        assert_eq!(harness.grants.forgotten(), [ada.user_id]);
+        assert!(!harness.works(&ada.access_token).await);
     }
 
     #[tokio::test]

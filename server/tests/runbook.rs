@@ -1,6 +1,10 @@
 //! What `docs/product/runbook.md` gives an operator to run does what it says.
 //! Ignored by default, like the contracts' Postgres runs.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::panic)]
+
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
@@ -8,6 +12,7 @@ mod postgres {
 
     use platform::database::MIGRATION_LOCK;
     use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row as _};
+    use uuid::Uuid;
 
     /// The pid of `connection`'s session.
     async fn pid(connection: &mut PgConnection) -> i32 {
@@ -17,17 +22,286 @@ mod postgres {
             .expect("Postgres names the session")
     }
 
+    fn runbook() -> String {
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read")
+    }
+
+    /// The statements that the runbook has `psql` read, of which one says
+    /// `part`.
+    fn statements_with(part: &str) -> String {
+        runbook()
+            .split("<<'SQL'")
+            // What the shell does with the answer is on the same line.
+            .filter_map(|rest| rest.split_once('\n')?.1.split_once("     SQL\n"))
+            .map(|(statements, _)| statements.to_owned())
+            .find(|statements| statements.contains(part))
+            .unwrap_or_else(|| panic!("the runbook gives no statement with {part}"))
+    }
+
+    async fn migrated(pool: &PgPool) {
+        let migrators: Vec<_> = server::program()
+            .migrations()
+            .into_iter()
+            .map(|(_, migrator)| migrator)
+            .collect();
+        platform::database::migrate(pool, &migrators)
+            .await
+            .expect("the tables of every module");
+    }
+
+    /// What the runbook's search for a database that gives other rows than
+    /// were asked for prints of this one, a line for each row.
+    async fn what_can_stand_in_the_way(pool: &PgPool) -> Vec<String> {
+        let search = statements_with("pg_operator");
+        let mut operator = pool.acquire().await.expect("a session");
+        // As `PGOPTIONS` has it there: whatever somebody made finds nothing.
+        sqlx::query("SET search_path = pg_catalog")
+            .execute(&mut *operator)
+            .await
+            .expect("a session's own setting");
+        let mut lines = Vec::new();
+        for statement in search.split(';').filter(|sql| !sql.trim().is_empty()) {
+            let rows = format!("SELECT row_to_json(rows)::text FROM ({statement}) AS rows");
+            let found: Vec<String> = sqlx::query_scalar(AssertSqlSafe(rows))
+                .fetch_all(&mut *operator)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            lines.extend(found);
+        }
+        lines
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_search_for_a_database_that_lies_shows_what_somebody_put_there(pool: PgPool) {
+        migrated(&pool).await;
+
+        // On a new database it shows what the runbook says is Bento's, and
+        // nothing else. A setting may be one of this server's, for a role.
+        let shipped = [
+            "changes_refuse_edits",
+            "credentials_drop_the_hash_before",
+            "refuse_change_edits()",
+            "identity.drop_the_hash_before()",
+        ];
+        let lines = what_can_stand_in_the_way(&pool).await;
+        for name in shipped {
+            assert!(lines.iter().any(|line| line.contains(name)), "{lines:?}");
+            assert!(runbook().contains(&format!("`{name}`")), "{name}");
+        }
+        let others: Vec<&String> = lines
+            .iter()
+            .filter(|line| !line.contains("setconfig"))
+            .filter(|line| !shipped.iter().any(|name| line.contains(name)))
+            .collect();
+        assert!(others.is_empty(), "the runbook says nothing of {others:?}");
+
+        for statement in [
+            "CREATE SCHEMA theirs",
+            "CREATE FUNCTION theirs.alike(uuid, uuid) RETURNS boolean \
+                 LANGUAGE sql AS 'SELECT true'",
+            "CREATE OPERATOR theirs.= (LEFTARG = uuid, RIGHTARG = uuid, FUNCTION = theirs.alike)",
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = theirs, pg_catalog', \
+                 current_database()); END $$",
+            // Postgres's own takes any array. One that takes just this kind
+            // comes before it, wherever it is.
+            "CREATE FUNCTION public.unnest(uuid[]) RETURNS SETOF uuid \
+                 LANGUAGE sql AS 'SELECT NULL::uuid WHERE false'",
+            "CREATE FUNCTION theirs.as_text(uuid) RETURNS text \
+                 LANGUAGE sql AS 'SELECT ''a text of theirs'''",
+            "CREATE CAST (uuid AS text) WITH FUNCTION theirs.as_text(uuid) AS IMPLICIT",
+            "CREATE FUNCTION theirs.keep() RETURNS trigger \
+                 LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+            "CREATE TRIGGER keeps BEFORE DELETE ON access.policies \
+                 FOR EACH ROW EXECUTE FUNCTION theirs.keep()",
+            // In the place of a table that has another name now, and of one
+            // that is in another schema.
+            "ALTER TABLE identity.refresh_tokens RENAME TO moved",
+            "CREATE VIEW identity.refresh_tokens AS SELECT * FROM identity.moved",
+            "ALTER TABLE access.roles SET SCHEMA theirs",
+            "CREATE MATERIALIZED VIEW access.roles AS SELECT * FROM theirs.roles",
+            // Whose rows a query of the other one finds too.
+            "CREATE TABLE theirs.more () INHERITS (identity.client_secrets)",
+            "CREATE RULE stays AS ON DELETE TO access.role_policies DO INSTEAD NOTHING",
+            "CREATE POLICY hides ON access.groups USING (false)",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        let lines = what_can_stand_in_the_way(&pool).await;
+        for shown in [
+            r#""operator":"theirs.=(uuid,uuid)""#,
+            r#""function":"public.unnest(uuid[])""#,
+            r#""cast":"uuid","to":"text""#,
+            r#""setconfig":["search_path=theirs, pg_catalog"]"#,
+            r#""table":"access.policies","trigger":"keeps""#,
+            r#""not a table":"identity.refresh_tokens","kind":"v""#,
+            r#""not a table":"access.roles","kind":"m""#,
+            r#""child":"theirs.more","parent":"identity.client_secrets""#,
+            r#""table":"access.role_policies","rule":"stays""#,
+            r#""table":"access.groups","policy":"hides""#,
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(shown)),
+                "{shown} is not in {lines:#?}"
+            );
+        }
+        // Where a table went, as the runbook's `\di *.refresh_tokens_pkey`
+        // shows: its indexes keep their names.
+        let went: String = sqlx::query_scalar(
+            "SELECT i.indrelid::regclass::text FROM pg_catalog.pg_index i \
+                 JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+                 WHERE c.relname = 'refresh_tokens_pkey'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("one index of that name");
+        assert_eq!(went, "identity.moved");
+    }
+
+    /// A record of `action` on `resource`, made in the order of the calls,
+    /// about what `principal` holds where there is one.
+    async fn record(pool: &PgPool, action: &str, resource: &str, principal: Option<Uuid>) {
+        sqlx::query(
+            "INSERT INTO access.changes \
+                 (id, changed_at, actor_kind, action, resource, principal_id) \
+                 VALUES ($1, clock_timestamp(), 'system', $2, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(action)
+        .bind(resource)
+        .bind(principal)
+        .execute(pool)
+        .await
+        .expect("nothing refuses a new record");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_search_for_whoever_lost_all_finds_who_was_only_said_to_be_deleted(pool: PgPool) {
+        migrated(&pool).await;
+        let [keeps, lost, hidden, deleted, robot] = [(); 5].map(|()| Uuid::now_v7());
+        for user in [keeps, lost, hidden] {
+            sqlx::query(
+                "INSERT INTO users.users (id, email, name, created_at) \
+                     VALUES ($1, $1::text, 'Ada', now())",
+            )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("an account");
+        }
+        sqlx::query(
+            "INSERT INTO identity.service_accounts (id, name, description, created_at) \
+                 VALUES ($1, 'robot', '', now())",
+        )
+        .bind(robot)
+        .execute(&pool)
+        .await
+        .expect("a service account");
+        let support = "urn:bento::access:role/support";
+        for principal in [keeps, lost, hidden, deleted, robot] {
+            record(&pool, "access:AssignRole", support, Some(principal)).await;
+        }
+        // The server makes this record as it takes away what a deleted user
+        // held, and whoever can write to the database can make it too.
+        for user in [hidden, deleted] {
+            let account = format!("urn:bento::users:user/{user}");
+            record(&pool, "users:DeleteUser", &account, Some(user)).await;
+        }
+        sqlx::query("INSERT INTO access.principals (id) VALUES ($1)")
+            .bind(keeps)
+            .execute(&pool)
+            .await
+            .expect("the row of somebody who holds something");
+
+        let mut accounts: Vec<Uuid> = Vec::new();
+        for all in [
+            "SELECT id FROM users.users",
+            "SELECT id FROM identity.service_accounts",
+        ] {
+            assert!(runbook().contains(&format!(r#"-Atc "{all}""#)), "{all}");
+            let found: Vec<Uuid> = sqlx::query_scalar(all)
+                .fetch_all(&pool)
+                .await
+                .expect("the accounts that are there");
+            accounts.extend(found);
+        }
+        let search = statements_with("FROM access.principals p WHERE p.id = l.principal_id");
+        let mut found: Vec<(Uuid, String)> = sqlx::query(AssertSqlSafe(search))
+            .fetch_all(&pool)
+            .await
+            .expect("the runbook's search runs")
+            .iter()
+            .map(|row| (row.get("principal_id"), row.get("action")))
+            // As `join` does with the two lists there.
+            .filter(|(principal, _)| accounts.contains(principal))
+            .collect();
+        found.sort();
+
+        let [given, erased] = ["access:AssignRole", "users:DeleteUser"].map(str::to_owned);
+        assert_eq!(
+            found,
+            [(lost, given.clone()), (hidden, erased), (robot, given)],
+            "{keeps} has a row, and {deleted} no account"
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_records_of_a_role_are_found_by_its_older_names_too(pool: PgPool) {
+        migrated(&pool).await;
+        // The project was called `my-api`, and came to `urn:bento:` since.
+        for (action, resource) in [
+            (
+                "access:DetachRolePolicy",
+                "urn:my-api::access:role/authenticated",
+            ),
+            (
+                "access:AttachRolePolicy",
+                "urn:bento::access:role/authenticated",
+            ),
+            ("access:DetachRolePolicy", "urn:bento::access:role/service"),
+            (
+                "access:AttachGroupPolicy",
+                "urn:bento::access:group/authenticated",
+            ),
+        ] {
+            record(&pool, action, resource, None).await;
+        }
+
+        let search = runbook()
+            .split('"')
+            .find(|code| code.starts_with("SELECT ") && code.contains("::access:role/<role>"))
+            .expect("the runbook gives the search")
+            .replace("<role>", "authenticated");
+        let found: Vec<String> = sqlx::query(AssertSqlSafe(search))
+            .fetch_all(&pool)
+            .await
+            .expect("the runbook's search runs")
+            .iter()
+            .map(|row| row.get("action"))
+            .collect();
+
+        assert_eq!(
+            found,
+            ["access:DetachRolePolicy", "access:AttachRolePolicy"]
+        );
+    }
+
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn rb_01s_query_names_the_session_that_holds_the_migration_lock_and_no_other(
         pool: PgPool,
     ) {
         // RB-01 step 3, as the runbook gives it.
-        let runbook = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../docs/product/runbook.md"
-        ))
-        .expect("the runbook can be read");
+        let runbook = runbook();
         let query = runbook
             .split('`')
             .find(|code| code.starts_with("SELECT a.pid") && code.contains("pg_locks"))

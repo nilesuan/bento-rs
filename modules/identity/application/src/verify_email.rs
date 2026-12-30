@@ -8,6 +8,7 @@ use kernel::{Actor, AppError, Clock};
 
 use crate::{
     AttemptLimits, IdentityPorts,
+    accounts::find_account,
     attempts::{Attempts, Target},
     links::issue_link_token,
 };
@@ -98,7 +99,7 @@ impl ResendEmailVerification {
         if nothing_to_verify {
             return Ok(());
         }
-        let Some(account) = self.accounts.find(user_id).await? else {
+        let Some(account) = find_account(&*self.accounts, user_id).await? else {
             return Ok(());
         };
 

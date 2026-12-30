@@ -10,6 +10,7 @@ use kernel::{Actor, AppError, Authorizer};
 
 use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
+    accounts::find_account,
     attempts::{Attempts, Target},
     credentials::find_if_still_opened_by,
     quiet::{LOG_EVERY, QuietPeriods},
@@ -130,7 +131,7 @@ impl ChangePassword {
         // Before the account is found: the session is issued as of then,
         // however long the passwords take (ADR 0074).
         let now = self.sessions.issue_time().await;
-        if self.accounts.find(user_id).await?.is_none() {
+        if find_account(&*self.accounts, user_id).await?.is_none() {
             return Err(self.refusal("the user was deleted"));
         }
         let Some(credential) = self.credentials.find(user_id).await? else {

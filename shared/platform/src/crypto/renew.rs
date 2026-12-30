@@ -17,18 +17,19 @@ use std::{
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use sqlx::{
     PgConnection, Postgres, QueryBuilder, Row,
-    postgres::{PgDatabaseError, PgRow},
+    postgres::{PgDatabaseError, PgRow, PgSeverity},
 };
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    EncryptedColumn, Protected, SignedList, SignedTable, Unopened, Why,
+    EncryptedColumn, Protected, SignedList, SignedRow, SignedTable, Unopened, Why,
     cipher::Standing,
     keys::{
-        BEGIN_CHANGE, KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version, code_of,
+        BEGIN_CHANGE, KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version,
+        error_chain,
     },
-    signed::bytes_of,
+    signed::{StoredRow, bytes_of},
 };
 use crate::{
     config::EncryptionMode,
@@ -39,16 +40,19 @@ use crate::{
 /// Postgres takes too long for as many, as with very long lists.
 const BATCH: usize = 500;
 
-/// How many rows, each of which takes Postgres too long even alone, say that
-/// the database is slow, and none of them to blame.
-const SLOW_ALONE: usize = 3;
+/// How many rows, one after the other, are given up for what may be no fault
+/// of theirs ([`Refusal::may_be_of_all`]) before their table is.
+const IN_A_ROW: usize = 4;
 
 /// About how many bytes of values one transaction reads and writes, unless
 /// one row has more: they are all in memory at once.
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;
 
-/// Begins a look for the rows to go over, which holds up nobody.
+/// Begins a look for the rows to go over, which holds up nobody. Where row
+/// policies bind the login, Postgres gives an error: what they hide would be
+/// left behind, and the version that it needs be retired.
 const BEGIN_LOOK: &str = "BEGIN READ ONLY; \
+     SET LOCAL row_security = off; \
      SET LOCAL statement_timeout = '30s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -70,6 +74,9 @@ const PAUSES: [Duration; 3] = [
 /// How long an operator's command waits in all for the rows of a table that
 /// others hold, as while they send the email of one.
 const WAITS_FOR: Duration = Duration::from_secs(2 * 60);
+
+/// How long it pauses where it waited for such a row, and did not get it.
+const LOOKS_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// How long no row may have used a version before it is retired: by the
 /// database's clock, whichever instance looked, and by the clock of the
@@ -247,7 +254,8 @@ struct EncryptedTable {
     columns: Vec<EncryptedColumn>,
 }
 
-/// A row of an [`EncryptedTable`], as it was read.
+/// A row of an [`EncryptedTable`], as it was read, or as it is to be.
+#[derive(PartialEq)]
 struct StoredValues {
     id: Uuid,
     version: Option<i32>,
@@ -293,6 +301,94 @@ struct Batch {
     /// The version that each row was on that it wrote anew.
     from: Vec<Option<i32>>,
     left: Vec<LeftOut>,
+    /// What kept it from the rest of them.
+    failed: Option<AppError>,
+}
+
+/// What a transaction writes for the rows that it is given.
+enum Write<'t> {
+    /// What each holds, encrypted or signed anew, while it is still in this
+    /// part of the table.
+    Anew(&'t Table, &'t str),
+    /// A row in the table for each who has none, and something on the list.
+    Row(&'t SignedTable, &'t SignedList),
+}
+
+impl Write<'_> {
+    fn table(&self) -> &'static str {
+        match self {
+            Self::Anew(table, _) => table.name(),
+            Self::Row(table, _) => table.name,
+        }
+    }
+
+    /// The row `id`, which Postgres does not write.
+    fn left(&self, id: Uuid, refusal: &Refusal) -> LeftOut {
+        let name = self.table();
+        let why = match self {
+            Self::Anew(..) => format!("the row {id} of {name} cannot be written: {refusal}"),
+            Self::Row(_, list) => format!(
+                "{id} has something in {} and no row in {name}, which would sign it, and none \
+                 can be made: {refusal}",
+                list.table
+            ),
+        };
+        LeftOut::new(name, id, why)
+    }
+}
+
+/// How it goes with the rows of one table.
+struct Pace {
+    /// How many to come with the next time.
+    at_once: usize,
+    /// What Postgres had against each that was given up for what
+    /// [may be of all](Refusal::may_be_of_all) since it last wrote one.
+    given_up: Vec<Refusal>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            at_once: BATCH,
+            given_up: Vec::new(),
+        }
+    }
+}
+
+/// The tables that were not gone over to their end.
+#[derive(Default)]
+struct TablesLeft(Vec<String>);
+
+impl TablesLeft {
+    /// Notes what kept the rows of `table` from being gone over, if that is
+    /// of this table alone, so that the others are gone over all the same.
+    /// Any other error it gives back: where the connection broke, or something
+    /// is wrong with the module's key, no other table does better.
+    fn note(&mut self, table: &'static str, error: AppError) -> Result<(), AppError> {
+        let source = error.source();
+        let why = if let Some(KeysError::TablesLeft { why }) = source.and_then(|e| e.downcast_ref())
+        {
+            why.clone()
+        } else if let Some(why) = against_a_table(&error) {
+            format!("{table}: {why}")
+        } else {
+            return Err(error);
+        };
+        // A table whose rows hold only lists is gone over twice, first for
+        // who has no row, and mostly fails for the same both times.
+        if !self.0.contains(&why) {
+            self.0.push(why);
+        }
+        Ok(())
+    }
+
+    fn into_result(self) -> Result<(), AppError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let why = self.0.join("; ");
+        Err(KeysError::TablesLeft { why }.into())
+    }
 }
 
 /// The tables of the lists of `protected`.
@@ -532,20 +628,19 @@ impl EncryptedTable {
             id: stored.id,
             version: Some(row.version()),
             values,
-            ties: Vec::new(),
+            ties: stored.ties.clone(),
         })))
     }
 
-    /// Saves what the columns of `rows` are to hold, as `mode` has it.
+    /// Saves what the columns of `rows` are to hold, as `mode` has it, and
+    /// checks that they do. Without any it still runs, which shows whether the
+    /// database takes one.
     async fn save(
         &self,
         conn: &mut PgConnection,
         rows: &[StoredValues],
         mode: EncryptionMode,
     ) -> Result<(), AppError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
         let (mut set, mut given, mut made) = (
             vec!["key_version = made.key_version".to_owned()],
             vec!["$1::uuid[]".to_owned(), "$2::integer[]".to_owned()],
@@ -594,9 +689,20 @@ impl EncryptedTable {
                 update = update.bind(readable);
             }
         }
-        let saved = update.execute(conn).await.map_err(AppError::internal)?;
-        // A trigger may pass a row over, without an error.
-        if u64::try_from(rows.len()) != Ok(saved.rows_affected()) {
+        let updated = update.execute(&mut *conn).await;
+        updated.map_err(AppError::internal)?;
+        // Without an error, a trigger may leave a row as it was, or change
+        // what a value is tied to, which would then not open. One that runs
+        // after the update does so too late for a `RETURNING`.
+        let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+        let mut query = self.select("TRUE", "");
+        let now = query.build().bind(ids).fetch_all(conn).await;
+        let now = now.map_err(AppError::internal)?;
+        let now = now.iter().map(|row| self.read(row));
+        let now: Vec<StoredValues> = now
+            .collect::<sqlx::Result<_>>()
+            .map_err(AppError::internal)?;
+        if now != rows {
             return Err(KeysError::NotWritten { table: self.name }.into());
         }
         Ok(())
@@ -638,22 +744,22 @@ fn value(
     Ok(Some(text.into_bytes()))
 }
 
-/// Why Postgres did not write a batch of rows anew: mostly for one of them,
-/// so that it may well write the others.
+/// Why Postgres did not write a batch of rows: mostly for one of them, so that
+/// it may well write the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Refusal {
     /// A statement took longer than it may. With fewer rows it may not.
     TooSlow,
-    /// It gave no error, and left a row as it was.
+    /// It gave no error, and left a row as it was, or made something else of
+    /// it.
     PassedOver,
     /// It gave this error, such as for a check of the table, or one that a
     /// trigger raises.
     Error {
         code: String,
         constraint: Option<String>,
-        /// Whether it is of a function, such as a trigger's, and not of the
-        /// statement itself.
-        in_a_function: bool,
+        /// Whether a function raised it, with a code of its own choice.
+        is_raised: bool,
     },
 }
 
@@ -663,7 +769,8 @@ impl fmt::Display for Refusal {
         match self {
             Self::TooSlow => f.write_str("Postgres takes longer for it than it may (57014)"),
             Self::PassedOver => f.write_str(
-                "Postgres leaves it as it is and gives no error, as where a trigger returns NULL",
+                "Postgres leaves it as it is, or makes something else of it, and gives no error, \
+                 as where a trigger returns NULL or changes a column",
             ),
             Self::Error {
                 code, constraint, ..
@@ -680,62 +787,111 @@ impl fmt::Display for Refusal {
 
 impl Refusal {
     /// What `error` has against the rows of a batch. `None` for one that says
-    /// nothing of them, such as a connection that broke: another try may do.
+    /// nothing of them, such as a connection that broke.
     fn of(error: &AppError) -> Option<Self> {
-        let error = error.source()?;
         if let Some(KeysError::NotSaved { .. } | KeysError::NotWritten { .. }) =
-            error.downcast_ref()
+            error.source()?.downcast_ref()
         {
             return Some(Self::PassedOver);
         }
-        // Not what is within a `KeysError`: that comes of a statement on the
-        // versions of the key.
-        let error = error.downcast_ref::<sqlx::Error>()?;
-        let code = code_of(error)?.into_owned();
+        let error = of_a_statement(error)?;
+        let code = error.code();
         // query_canceled: by `statement_timeout`, or by somebody.
         if code == "57014" {
             return Some(Self::TooSlow);
         }
-        // The connection, the state of the transaction, one that is to be
-        // tried again, what the server has too little of, a lock that was not
-        // to be had, somebody who stops the server, and the disk.
-        let passes = ["08", "25", "40", "53", "55", "57", "58"];
-        if passes.iter().any(|class| code.starts_with(class)) {
-            return None;
-        }
-        let error = error.as_database_error()?;
-        let of_postgres = error.try_downcast_ref::<PgDatabaseError>();
         Some(Self::Error {
-            code,
+            code: code.to_owned(),
             constraint: error.constraint().map(str::to_owned),
-            in_a_function: of_postgres.is_some_and(|error| error.r#where().is_some()),
+            is_raised: error.routine() == Some("exec_stmt_raise"),
         })
     }
 
-    /// Whether `each` of several rows, of which none was written, got the same
-    /// for what is no row's fault: a right that the login lacks, a column that
-    /// is not there, or a database that is too slow for any of them.
-    fn is_no_rows_fault(each: &[Self]) -> bool {
-        let Some(first) = each.first() else {
-            return false;
-        };
-        let enough = match first {
-            Self::TooSlow => SLOW_ALONE,
+    /// Whether the same row may do at another time, since it says more of the
+    /// database, as it is just now, than of the row.
+    fn may_pass(&self) -> bool {
+        // Another connection, the state of the transaction, one that is to be
+        // tried again, what the server has too little of, a lock that was not
+        // to be had, somebody who stops the server, and the disk.
+        let passes = ["08", "25", "40", "53", "55", "57", "58"];
+        match self {
+            Self::TooSlow => true,
+            Self::PassedOver => false,
+            // Not where a trigger has chosen such a code for the row.
             Self::Error {
-                code,
-                in_a_function: false,
-                ..
-            } if code.starts_with("42") || code.starts_with("0A") => 2,
-            Self::Error { .. } | Self::PassedOver => return false,
-        };
-        each.len() >= enough && each.iter().all(|refusal| refusal == first)
+                code, is_raised, ..
+            } => !is_raised && passes.iter().any(|class| code.starts_with(class)),
+        }
     }
+
+    /// Whether every other row may well meet the same: what [may
+    /// pass](Self::may_pass), and a right that the login lacks, where that
+    /// shows only once there is a row, as for a function that a check of the
+    /// table calls.
+    fn may_be_of_all(&self) -> bool {
+        let is_a_right = matches!(
+            self,
+            Self::Error { code, is_raised: false, .. } if code == "42501"
+        );
+        is_a_right || self.may_pass()
+    }
+}
+
+/// What Postgres says in `error` of a statement on a table of the module's.
+/// `None` where it ended the connection with it, or the error is of something
+/// else: a [`KeysError`] is of the versions of the key, also where Postgres is
+/// behind it.
+fn of_a_statement(error: &AppError) -> Option<&PgDatabaseError> {
+    let error = error.source()?.downcast_ref::<sqlx::Error>()?;
+    let error: &PgDatabaseError = error.as_database_error()?.try_downcast_ref()?;
+    let has_ended = matches!(error.severity(), PgSeverity::Fatal | PgSeverity::Panic);
+    (!has_ended).then_some(error)
+}
+
+/// Whether what Postgres says in `error` may quote a row, though the statement
+/// was given none: one of whatever a function has read, or a value that does
+/// not fit its type.
+fn may_quote(error: &PgDatabaseError) -> bool {
+    // Of an error in a function it says where that was. The other lines that
+    // may be there are of the statement itself: its parameters, once
+    // `log_parameter_max_length_on_error` is set, and, from Postgres 19 on,
+    // the lock that it waited for.
+    let others = ["unnamed portal ", "waiting for "];
+    let is_other = |line: &str| others.iter().any(|begins| line.starts_with(begins));
+    let place = error.r#where().unwrap_or_default();
+    !place.lines().all(is_other) || error.code().starts_with("22")
+}
+
+/// What is wrong with a table, going by an error of a statement on it that
+/// was given no row to write: a right that the login lacks, a column that is
+/// not there or is of another type, a lock that somebody holds, or a database
+/// that is read-only. It says nothing of the other tables.
+fn against_a_table(error: &AppError) -> Option<String> {
+    let source = error.source()?.downcast_ref();
+    if let Some(error @ sqlx::Error::ColumnDecode { .. }) = source {
+        return Some(error.to_string());
+    }
+    let error = of_a_statement(error)?;
+    let said = if may_quote(error) {
+        "Postgres gives an error that may quote a row, as one in a function does: its own log has \
+         the text"
+    } else {
+        error.message()
+    };
+    Some(format!("{said} ({})", error.code()))
+}
+
+/// Whether `error` says only that some tables were not gone over to their end
+/// ([`TablesLeft`]), so that there is more to do.
+fn is_of_tables(error: &AppError) -> bool {
+    let error = error.source().and_then(|error| error.downcast_ref());
+    matches!(error, Some(KeysError::TablesLeft { .. }))
 }
 
 /// Does `call`, which writes `rows` rows, and for an operator tries again what
 /// failed, since a connection that broke says nothing of the rest. What
-/// Postgres has against a row fails at once, and so does what took it too
-/// long, unless there are no fewer rows to try it with.
+/// Postgres has against a row fails at once, and so does what [may
+/// pass](Refusal::may_pass), unless there are no fewer rows to try it with.
 async fn persist<T, F>(by: By, rows: usize, call: impl Fn() -> F) -> Result<T, AppError>
 where
     F: Future<Output = Result<T, AppError>>,
@@ -752,20 +908,21 @@ where
                 "the database did not answer within {ANSWERS_WITHIN:?}"
             )),
         };
-        let may_pass = match Refusal::of(&error) {
-            None => true,
-            Some(refusal) => refusal == Refusal::TooSlow && rows < 2,
-        };
+        let may_pass = Refusal::of(&error).is_none_or(|refusal| rows < 2 && refusal.may_pass());
         let Some(pause) = pauses.next().filter(|_| may_pass) else {
             return Err(error);
         };
         tracing::warn!(
-            error = error.source().unwrap_or(&error),
-            details = ?error,
+            error = %told(&error),
             "going over a module's rows failed, and is tried again"
         );
         tokio::time::sleep(*pause).await;
     }
+}
+
+/// `error` for the log, without what may quote a row.
+fn told(error: &AppError) -> String {
+    Refusal::of(error).map_or_else(|| error_chain(error), |refusal| refusal.to_string())
 }
 
 /// Lets the database rest for as long as it has just worked, within limits.
@@ -823,6 +980,11 @@ impl ModuleKeys {
     ///
     /// Rows that are written meanwhile, by instances that do not know the
     /// newest version yet, are left to the workers ([`tend`](Self::tend)).
+    ///
+    /// A row that Postgres does not write is left out, and holds up no other.
+    /// Nor does a table that cannot be gone over at all, as where the login
+    /// lacks a right or somebody has locked it: the error names each, once the
+    /// others are done.
     pub async fn renew(&self, renewed: &mut Renewed) -> Result<(), AppError> {
         self.check_tables().await?;
         let versions = self.read_whole().await?;
@@ -844,10 +1006,13 @@ impl ModuleKeys {
     /// hour. There is next to nothing to do when nothing changed: an index
     /// says so.
     ///
+    /// What is in the way of a row, or of a table, holds up nothing else, as
+    /// in [`renew`](Self::renew).
+    ///
     /// It takes only what the module wrote itself, whatever `APP_ENCRYPTION`
     /// is, and does nothing while that is `off`, or once a newer release has
     /// changed the module's tables: that one's workers do it. It ends early,
-    /// between two batches, once `stop` says so.
+    /// between two transactions, once `stop` says so.
     pub async fn tend(&self, stop: &(dyn Fn() -> bool + Sync)) -> Result<Renewed, AppError> {
         let mut renewed = Renewed::default();
         let mode = self.mode();
@@ -892,8 +1057,9 @@ impl ModuleKeys {
             .collect();
         tending.unused.retain(|version, _| older.contains(version));
 
-        self.go_over(By::Worker, newest, &older, stop, &mut renewed)
-            .await?;
+        let gone_over = self
+            .go_over(By::Worker, newest, &older, stop, &mut renewed)
+            .await;
         if renewed.rows > 0 {
             tracing::info!(
                 module,
@@ -916,20 +1082,34 @@ impl ModuleKeys {
                 tending.rests = Some((newest, Instant::now() + RESTS_FOR));
             }
         }
+        // What is in the way of a table holds up no version that nothing needs
+        // any more.
+        let mut goes_on = gone_over.as_ref().err().is_none_or(is_of_tables);
+        let mut failed = gone_over.err();
         for version in older {
-            let is_used = if renewed.from.contains(&version) {
-                Some(true)
-            } else {
-                self.is_used(version, stop).await?
-            };
-            let Some(is_used) = is_used else {
+            if !goes_on {
                 break;
+            }
+            let is_used = if renewed.from.contains(&version) {
+                Ok(Some(true))
+            } else {
+                self.is_used(version, stop).await
             };
-            self.retire(version, is_used, &mut tending.unused).await?;
+            let retired = match is_used {
+                Ok(Some(is_used)) => self.retire(version, is_used, &mut tending.unused).await,
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = retired {
+                goes_on = is_of_tables(&error);
+                failed.get_or_insert(error);
+            }
         }
-        Ok(renewed)
+        failed.map_or(Ok(renewed), Err)
     }
 
+    /// Goes over the rows of each table. What is in the way of one holds up no
+    /// other: the error in the end names each that has rows left for it.
     async fn go_over(
         &self,
         by: By,
@@ -938,39 +1118,56 @@ impl ModuleKeys {
         stop: &(dyn Fn() -> bool + Sync),
         renewed: &mut Renewed,
     ) -> Result<(), AppError> {
+        let mut left = TablesLeft::default();
         for table in tables(&self.0.protected) {
-            if let (Table::Signed(table), By::Operator) = (&table, by) {
-                self.missing_rows(table, renewed).await?;
+            if let (Table::Signed(table), By::Operator) = (&table, by)
+                && let Err(error) = self.missing_rows(table, renewed).await
+            {
+                left.note(table.name, error)?;
             }
-            let mut at_once = BATCH;
-            for part in table.parts(by, self.mode(), newest, older) {
-                let mut passed_over = Vec::new();
-                let mut after = None;
-                loop {
-                    if stop() {
-                        return Ok(());
-                    }
-                    let began = Instant::now();
-                    let next = || self.look(&table, &part, Rows::After(after, at_once));
-                    let (ids, more) = persist(by, 0, next).await?;
-                    if ids.is_empty() {
-                        break;
-                    }
-                    let batch = self
-                        .batch_or_halves(&table, &part, &ids, by, &mut at_once)
-                        .await?;
-                    passed_over.extend(ids.iter().filter(|id| !batch.seen.contains(id)));
-                    renewed.add(batch);
-                    after = ids.last().copied();
-                    if !more {
-                        break;
-                    }
-                    rest(began).await;
+            let parts = table.parts(by, self.mode(), newest, older);
+            if let Err(error) = self.go_over_one(&table, &parts, by, stop, renewed).await {
+                left.note(table.name(), error)?;
+            }
+        }
+        left.into_result()
+    }
+
+    async fn go_over_one(
+        &self,
+        table: &Table,
+        parts: &[String],
+        by: By,
+        stop: &(dyn Fn() -> bool + Sync),
+        renewed: &mut Renewed,
+    ) -> Result<(), AppError> {
+        let mut pace = Pace::new();
+        for part in parts {
+            let mut passed_over = Vec::new();
+            let mut after = None;
+            loop {
+                if stop() {
+                    return Ok(());
                 }
-                if by == By::Operator {
-                    self.wait_for(&table, &part, passed_over, &mut at_once, renewed)
-                        .await?;
+                let began = Instant::now();
+                let next = || self.look(table, part, Rows::After(after, pace.at_once));
+                let (ids, more) = persist(by, 0, next).await?;
+                if ids.is_empty() {
+                    break;
                 }
+                let batch = self.batch_or_halves(table, part, &ids, by, &mut pace, stop);
+                let batch = batch.await;
+                passed_over.extend(ids.iter().filter(|id| !batch.seen.contains(id)));
+                renewed.add(batch)?;
+                after = ids.last().copied();
+                if !more {
+                    break;
+                }
+                rest(began).await;
+            }
+            if by == By::Operator {
+                self.wait_for(table, part, passed_over, &mut pace, renewed)
+                    .await?;
             }
         }
         Ok(())
@@ -983,19 +1180,20 @@ impl ModuleKeys {
         table: &Table,
         part: &str,
         mut held: Vec<Uuid>,
-        at_once: &mut usize,
+        pace: &mut Pace,
         renewed: &mut Renewed,
     ) -> Result<(), AppError> {
-        let by = By::Operator;
+        let (by, stop) = (By::Operator, &|| false);
         let began = Instant::now();
         loop {
-            for ids in std::mem::take(&mut held).chunks(*at_once) {
+            for ids in std::mem::take(&mut held).chunks(pace.at_once) {
                 // Without those that were deleted, or that others have
                 // written anew.
                 let (ids, _) = persist(by, 0, || self.look(table, part, Rows::With(ids))).await?;
-                let batch = self.batch_or_halves(table, part, &ids, by, at_once).await?;
+                let batch = self.batch_or_halves(table, part, &ids, by, pace, stop);
+                let batch = batch.await;
                 held.extend(ids.iter().filter(|id| !batch.seen.contains(id)));
-                renewed.add(batch);
+                renewed.add(batch)?;
             }
             let Some(first) = held.first().copied() else {
                 return Ok(());
@@ -1007,12 +1205,17 @@ impl ModuleKeys {
             // somebody looks: it takes a place in the line.
             match self.batch(table, part, &[first], by, Held::Wait).await {
                 Ok(batch) => {
+                    // Whoever held it has mostly deleted it, or written it
+                    // anew. If not, asking again at once gives no more.
+                    if !batch.seen.contains(&first) {
+                        tokio::time::sleep(LOOKS_AGAIN_AFTER).await;
+                    }
                     held.retain(|id| !batch.seen.contains(id));
-                    renewed.add(batch);
+                    renewed.add(batch)?;
                 }
                 // The next look at them all, which gives each its own.
                 Err(error) => tracing::debug!(
-                    error = error.source().unwrap_or(&error),
+                    error = %told(&error),
                     "waiting for a row that another transaction holds"
                 ),
             }
@@ -1063,8 +1266,8 @@ impl ModuleKeys {
         };
         let mut tx = self.begin(BEGIN_LOOK).await?;
         let found = query.fetch_all(&mut *tx).await;
-        let found = found.map_err(|error| self.failed(error))?;
-        tx.commit().await.map_err(|error| self.failed(error))?;
+        let found = found.map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
         let all = found.len();
         // Each batch in turn takes those that this one leaves; where the ids
         // are given, all of them are for one.
@@ -1085,73 +1288,130 @@ impl ModuleKeys {
         Ok((ids, more))
     }
 
-    /// Does as [`batch`](Self::batch) with the rows that nobody holds. Where
-    /// Postgres does not write them all, it gives each half of them a
-    /// transaction of its own, and so on. It leaves out only a row that is
-    /// not written alone either: that would otherwise hold up all of those
-    /// after it, for good.
-    ///
-    /// `at_once` becomes how many to come with the next time: as many as were
-    /// written in time, or twice as many as now where all were.
+    /// Does as [`batch`](Self::batch) with the rows that nobody holds, as
+    /// [`in_halves`](Self::in_halves) says.
     async fn batch_or_halves(
         &self,
         table: &Table,
         part: &str,
         ids: &[Uuid],
         by: By,
-        at_once: &mut usize,
-    ) -> Result<Batch, AppError> {
+        pace: &mut Pace,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Batch {
+        let write = Write::Anew(table, part);
+        self.in_halves(&write, ids, by, pace, stop).await
+    }
+
+    /// Does what `write` says for the rows `ids`. Where Postgres does not
+    /// write them all, it gives each half of them a transaction of its own,
+    /// and so on, and leaves out only a row that is not written alone either:
+    /// that would otherwise hold up all of those after it, for good.
+    ///
+    /// It goes by what else can be written, and by no code of Postgres's, to
+    /// tell what is wrong with a row from what is wrong with the table, or
+    /// with the database:
+    ///
+    /// - Where Postgres refuses the same statements for no row at all, the
+    ///   table is given up, with that error.
+    /// - Where it writes none of [`IN_A_ROW`] rows, one after the other, for
+    ///   what [may be of all](Refusal::may_be_of_all), the table is given up
+    ///   as well: each may take as long as a statement may.
+    ///
+    /// So rows that are never written end no pass, as long as they are fewer
+    /// than that, or refused for a reason of their own. Where they are more,
+    /// the passes get on all the same: each tries the rows of a batch in
+    /// another order, and so not always the same ones first. Only a whole
+    /// batch of them, if it comes first, keeps the rows after it from being
+    /// tried. And one that is left out for what may pass may be as it should
+    /// be: somebody held it, or locked the table, just then. The next pass
+    /// takes it.
+    ///
+    /// `pace` becomes how many to come with the next time: as many as were
+    /// written in time, or twice as many as now where all were.
+    ///
+    /// Once `stop` says so, it tries no more of them.
+    async fn in_halves(
+        &self,
+        write: &Write<'_>,
+        ids: &[Uuid],
+        by: By,
+        pace: &mut Pace,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Batch {
         let mut all = Batch::default();
         if ids.is_empty() {
-            return Ok(all);
+            return all;
         }
-        let (mut in_time, mut too_slow) = (1, false);
-        let mut refused = Vec::new();
-        let mut last = None;
-        let mut halves = vec![ids];
+        let (mut in_time, mut too_slow, mut may_write) = (1, false, false);
+        let mut ids = ids.to_vec();
+        // In no order, and in another one each time.
+        ids.sort_by_cached_key(|_| Uuid::new_v4());
+        // The next ones are at the end.
+        let mut halves = vec![ids.as_slice()];
         while let Some(ids) = halves.pop() {
-            let write = || self.batch(table, part, ids, by, Held::Skip);
-            let error = match persist(by, ids.len(), write).await {
+            if stop() {
+                break;
+            }
+            if let Some(last) = pace.given_up.get(IN_A_ROW - 1) {
+                let why = format!(
+                    "{}: none of {IN_A_ROW} rows, one after the other, could be written, as if \
+                     the database were at fault, and not they. The last: {last}",
+                    write.table()
+                );
+                all.failed = Some(KeysError::TablesLeft { why }.into());
+                break;
+            }
+            let error = match persist(by, ids.len(), || self.write(write, ids, by)).await {
                 Ok(batch) => {
                     in_time = in_time.max(ids.len());
+                    if !batch.from.is_empty() {
+                        pace.given_up.clear();
+                    }
                     all.add(batch);
                     continue;
                 }
                 Err(error) => error,
             };
             let Some(refusal) = Refusal::of(&error) else {
-                return Err(error);
+                all.failed = Some(error);
+                break;
             };
-            let is_slow = refusal == Refusal::TooSlow;
-            too_slow |= is_slow;
+            if !may_write {
+                if let Err(error) = persist(by, 0, || self.write(write, &[], by)).await {
+                    all.failed = Some(error);
+                    break;
+                }
+                may_write = true;
+            }
+            too_slow |= refusal == Refusal::TooSlow;
             let [id] = ids else {
                 let (first, second) = ids.split_at(ids.len() / 2);
                 halves.extend([second, first]);
                 continue;
             };
-            let name = table.name();
-            let why = format!("the row {id} of {name} cannot be written: {refusal}");
             all.seen.insert(*id);
-            all.left.push(LeftOut::new(name, *id, why));
-            refused.push(refusal);
-            last = Some(error);
-            if is_slow && all.from.is_empty() && Refusal::is_no_rows_fault(&refused) {
-                break;
+            all.left.push(write.left(*id, &refusal));
+            if refusal.may_be_of_all() {
+                pace.given_up.push(refusal);
             }
         }
-        // Else each row of the table would be named in turn.
-        if let Some(error) = last
-            && all.from.is_empty()
-            && Refusal::is_no_rows_fault(&refused)
-        {
-            return Err(error);
-        }
-        *at_once = if too_slow {
+        pace.at_once = if too_slow {
             in_time
         } else {
-            BATCH.min(*at_once * 2)
+            BATCH.min(pace.at_once * 2)
         };
-        Ok(all)
+        all.left.sort_by_key(|left| left.row);
+        all
+    }
+
+    /// Does what `write` says for the rows `ids`, in one transaction. For none
+    /// it shows whether the database would.
+    async fn write(&self, write: &Write<'_>, ids: &[Uuid], by: By) -> Result<Batch, AppError> {
+        match write {
+            Write::Anew(table, part) => self.batch(table, part, ids, by, Held::Skip).await,
+            Write::Row(table, list) => self.make_rows(table, list, ids).await,
+        }
     }
 
     /// Writes anew what it may of the rows `ids`, which were in `part` of
@@ -1170,7 +1430,6 @@ impl ModuleKeys {
         let mut tx = self.begin(BEGIN_CHANGE).await?;
         match self.batch_on(&mut tx, table, part, ids, by, held).await {
             Ok(batch) => {
-                // Some checks wait until here.
                 tx.commit().await.map_err(AppError::internal)?;
                 Ok(batch)
             }
@@ -1248,7 +1507,9 @@ impl ModuleKeys {
                 }
             }
         }
-        table.save(conn, &anew, opener.mode).await?;
+        if !anew.is_empty() || rows.is_empty() {
+            table.save(conn, &anew, opener.mode).await?;
+        }
         Ok(batch)
     }
 
@@ -1262,27 +1523,21 @@ impl ModuleKeys {
         // As `ModuleKeys::lock` does: whoever changes a list holds the lock
         // of the row that it belongs to, so that this sees all of the change
         // or nothing.
-        let rows = table
-            .select()
-            .build()
-            .bind(locked)
-            .fetch_all(&mut *conn)
-            .await;
-        let rows = rows.map_err(AppError::internal)?;
+        let stored = table.rows(conn, locked).await?;
         let mut batch = Batch::default();
-        let mut stored = Vec::new();
-        for row in &rows {
-            stored.push(table.read(row).map_err(AppError::internal)?);
-        }
-        let versions = stored.iter().map(|row| row.version());
+        let versions = stored.iter().map(StoredRow::version);
         let (opener, sealer) = self.to_renew_on(conn, versions).await?;
+        // While `APP_ENCRYPTION` is `off`, with no version and no signature.
+        let is_done = |row: &StoredRow| {
+            row.version() == Some(sealer.version()) && (sealer.version() == 0 || opener.fits(row))
+        };
         let as_it_is = self.mode() == EncryptionMode::Off
             || (self.mode() == EncryptionMode::Both && by == By::Operator);
         let mut anew = Vec::new();
         for row in stored {
             let version = row.version();
             batch.seen.insert(row.id());
-            if version == Some(sealer.version()) && opener.fits(&row) {
+            if is_done(&row) {
                 continue;
             }
             match opener.to_sign_anew(row, as_it_is) {
@@ -1296,7 +1551,19 @@ impl ModuleKeys {
                 }
             }
         }
-        sealer.save_signatures(conn, table, &anew).await?;
+        if locked.is_empty() {
+            table.save(conn, Vec::new(), Vec::new(), Vec::new()).await?;
+        }
+        if !anew.is_empty() {
+            sealer.save_signatures(conn, table, &anew).await?;
+            // As in `EncryptedTable::save`: of what is signed, too, a trigger
+            // may have made something else.
+            let ids: Vec<Uuid> = anew.iter().map(SignedRow::id).collect();
+            let now = table.rows(conn, &ids).await?;
+            if now.len() != anew.len() || !now.iter().all(is_done) {
+                return Err(KeysError::NotWritten { table: table.name }.into());
+            }
+        }
         Ok(batch)
     }
 
@@ -1313,7 +1580,9 @@ impl ModuleKeys {
         if self.mode() == EncryptionMode::Off {
             return Ok(());
         }
+        let mut pace = Pace::new();
         for list in table.lists_alone() {
+            let write = Write::Row(table, list);
             let mut after = None;
             loop {
                 let began = Instant::now();
@@ -1322,7 +1591,11 @@ impl ModuleKeys {
                     break;
                 };
                 if self.mode() == EncryptionMode::Both {
-                    persist(by, 0, || self.make_rows(table, &owners)).await?;
+                    let made = self.in_halves(&write, &owners, by, &mut pace, &|| false);
+                    let mut made = made.await;
+                    // They count once they are signed, like all of the table.
+                    made.from.clear();
+                    renewed.add(made)?;
                 } else {
                     for owner in owners {
                         let why = format!(
@@ -1339,19 +1612,46 @@ impl ModuleKeys {
         Ok(())
     }
 
-    /// Makes a row in `table` for each of `owners` that has none.
-    async fn make_rows(&self, table: &SignedTable, owners: &[Uuid]) -> Result<(), AppError> {
+    /// Makes a row in `table` for each of `owners` that has none, all of whom
+    /// have something on `list`, and leaves out those who still have none: a
+    /// trigger may pass one over, without an error.
+    async fn make_rows(
+        &self,
+        table: &SignedTable,
+        list: &SignedList,
+        owners: &[Uuid],
+    ) -> Result<Batch, AppError> {
+        let name = table.name;
         let mut tx = self.begin(BEGIN_CHANGE).await?;
         // ast-grep-ignore: no-formatted-sql (the name is from code)
         let mut insert = QueryBuilder::<Postgres>::new(format!(
-            "INSERT INTO {} (id) SELECT made.id FROM UNNEST($1::uuid[]) AS made (id) \
-             ORDER BY made.id ON CONFLICT DO NOTHING",
-            table.name
+            "INSERT INTO {name} (id) SELECT made.id FROM UNNEST($1::uuid[]) AS made (id) \
+             ORDER BY made.id ON CONFLICT DO NOTHING"
         ));
         let made = insert.build().bind(owners).execute(&mut *tx).await;
-        made.map_err(|error| self.failed(error))?;
-        tx.commit().await.map_err(|error| self.failed(error))?;
-        Ok(())
+        let made = made.map_err(AppError::internal)?.rows_affected();
+        // ast-grep-ignore: no-formatted-sql (the name is from code)
+        let mut without = QueryBuilder::<Postgres>::new(format!(
+            "SELECT owner.id FROM UNNEST($1::uuid[]) AS owner (id) \
+             WHERE NOT EXISTS (SELECT 1 FROM {name} AS made WHERE made.id = owner.id) \
+             ORDER BY owner.id"
+        ));
+        let without = without.build_query_scalar().bind(owners);
+        let without: Vec<Uuid> = without
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
+        let write = Write::Row(table, list);
+        let left = without
+            .into_iter()
+            .map(|owner| write.left(owner, &Refusal::PassedOver));
+        Ok(Batch {
+            seen: owners.iter().copied().collect(),
+            from: vec![None; usize::try_from(made).unwrap_or(usize::MAX)],
+            left: left.collect(),
+            failed: None,
+        })
     }
 
     /// The next of those who have something on `list`, and no row in `table`,
@@ -1378,8 +1678,8 @@ impl ModuleKeys {
         }
         let mut tx = self.begin(BEGIN_LOOK).await?;
         let found = query.fetch_all(&mut *tx).await;
-        let found = found.map_err(|error| self.failed(error))?;
-        tx.commit().await.map_err(|error| self.failed(error))?;
+        let found = found.map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
         Ok(found)
     }
 
@@ -1392,31 +1692,46 @@ impl ModuleKeys {
         version: i32,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<bool>, AppError> {
-        let by = By::Worker;
-        let part = format!("key_version = {version}");
+        let mut left = TablesLeft::default();
         for table in tables(&self.0.protected) {
-            let mut after = None;
-            loop {
-                if stop() {
-                    return Ok(None);
-                }
-                let began = Instant::now();
-                let next = || self.look(&table, &part, Rows::After(after, BATCH));
-                let (ids, more) = persist(by, 0, next).await?;
-                if ids.is_empty() {
-                    break;
-                }
-                if persist(by, 0, || self.opens_one(&table, &part, &ids)).await? {
-                    return Ok(Some(true));
-                }
-                after = ids.last().copied();
-                if !more {
-                    break;
-                }
-                rest(began).await;
+            match self.is_used_in(&table, version, stop).await {
+                Ok(Some(false)) => {}
+                Ok(found) => return Ok(found),
+                Err(error) => left.note(table.name(), error)?,
             }
         }
+        left.into_result()?;
         Ok(Some(false))
+    }
+
+    async fn is_used_in(
+        &self,
+        table: &Table,
+        version: i32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<bool>, AppError> {
+        let by = By::Worker;
+        let part = format!("key_version = {version}");
+        let mut after = None;
+        loop {
+            if stop() {
+                return Ok(None);
+            }
+            let began = Instant::now();
+            let next = || self.look(table, &part, Rows::After(after, BATCH));
+            let (ids, more) = persist(by, 0, next).await?;
+            if ids.is_empty() {
+                return Ok(Some(false));
+            }
+            if persist(by, 0, || self.opens_one(table, &part, &ids)).await? {
+                return Ok(Some(true));
+            }
+            after = ids.last().copied();
+            if !more {
+                return Ok(Some(false));
+            }
+            rest(began).await;
+        }
     }
 
     /// Whether a value of the rows `ids` opens that are still in `part` of
@@ -1427,7 +1742,7 @@ impl ModuleKeys {
             Table::Encrypted(table) => {
                 let mut query = table.select(part, "");
                 let rows = query.build().bind(ids).fetch_all(&mut *tx).await;
-                let rows = rows.map_err(|error| self.failed(error))?;
+                let rows = rows.map_err(AppError::internal)?;
                 let rows = rows.iter().map(|row| table.read(row));
                 let rows: Vec<StoredValues> = rows
                     .collect::<sqlx::Result<_>>()
@@ -1438,7 +1753,7 @@ impl ModuleKeys {
             }
             Table::Signed(table) => {
                 let rows = table.select().build().bind(ids).fetch_all(&mut *tx).await;
-                let rows = rows.map_err(|error| self.failed(error))?;
+                let rows = rows.map_err(AppError::internal)?;
                 let rows = rows.iter().map(|row| table.read(row));
                 let rows: Vec<_> = rows
                     .collect::<sqlx::Result<_>>()
@@ -1769,12 +2084,14 @@ impl Batch {
 }
 
 impl Renewed {
-    fn add(&mut self, batch: Batch) {
+    /// Counts what `batch` did, and fails with what kept it from the rest.
+    fn add(&mut self, batch: Batch) -> Result<(), AppError> {
         self.rows += u64::try_from(batch.from.len()).unwrap_or(u64::MAX);
         self.from.extend(batch.from.into_iter().flatten());
         for left in batch.left {
             self.leave(left);
         }
+        batch.failed.map_or(Ok(()), Err)
     }
 }
 

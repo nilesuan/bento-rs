@@ -66,13 +66,12 @@ impl PasswordSignIn {
 
     /// The credential of the account with this email, if `typed` is its
     /// password. Every failure is the same `identity.invalid_credentials`,
-    /// and an unknown email takes as long to refuse as a wrong password.
+    /// and an unknown email takes as long to refuse as a wrong password: its
+    /// credential is looked for too, by an id that nobody has.
     pub(crate) async fn check(&self, email: &str, typed: &str) -> Result<Credential, AppError> {
-        let credential = match self.accounts.find_by_email(email).await? {
-            Some(account) => self.credentials.find(account.id).await?,
-            None => None,
-        };
-        let Some(credential) = credential else {
+        let account = self.accounts.find_by_email(email).await?;
+        let user_id = account.map_or_else(Uuid::now_v7, |account| account.id);
+        let Some(credential) = self.credentials.find(user_id).await? else {
             self.passwords.verify_decoy(typed).await?;
             return Err(self.refusal("no account signs in with this email"));
         };

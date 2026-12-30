@@ -9,6 +9,7 @@ use kernel::{Actor, AppError, Clock, FeatureFlags};
 
 use crate::{
     AppSettings, IdentityPorts, SessionSettings,
+    accounts::find_account,
     refresh_tokens::{PresentedTokens, USED_AT_ONCE},
     sessions::issue_time,
 };
@@ -140,7 +141,10 @@ impl AppSessions {
         self.features.require(&person, CONNECTED_APPS).await?;
         let issued_at = issue_time(&*self.revoked, &*self.clock).await;
         // The user was deleted: the connection went with their account.
-        if self.accounts.find(app.user_id()).await?.is_none() {
+        if find_account(&*self.accounts, app.user_id())
+            .await?
+            .is_none()
+        {
             return Err(IdentityError::InvalidGrant.into());
         }
         let ttl = self.sessions.access_token_ttl;

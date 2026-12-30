@@ -37,7 +37,7 @@ sequenceDiagram
 | `AUTH_OIDC_NAME_CLAIM` | `name` | The user's name. Without one, the user is named after their address (`ada` for `ada@example.com`) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the keys are, for a provider without a discovery document |
 
-`AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last. `APP_ENCRYPTION_KEY` is needed all the same, for the emails that your modules send ([encrypt sensitive data](encrypt-sensitive-data.md)).
+`AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last. `APP_ENCRYPTION_KEY` is needed all the same, to sign each user's link to their identity, and for the emails that your modules send ([encrypt sensitive data](encrypt-sensitive-data.md)).
 
 `bento serve` reads the discovery document and the keys as it starts. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. `bento work` and the one-off commands, such as `grant-role`, check no token, and start without reaching the provider. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
 
@@ -219,6 +219,7 @@ What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4
 
 - **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities here (see [Bring existing users along](#bring-existing-users-along)), or in the provider, as most allow. There, keep the subject of the identity that has its user here: Auth0, for one, keeps that of the [primary identity](https://auth0.com/docs/manage-users/user-accounts/user-account-linking). With the other subject, neither way in finds the user. An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
 - **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and whoever has it here keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
+- **A link counts only as this server signed it** ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)), so nobody signs in as someone else by changing `identity.external_identities`. At a user's first call, the server signs a link to the account with the ID that it makes for them, and to no other that the database finds: that call then fails with an internal error, whose log names both. A link that was changed counts as none, and the user's next call makes their own again, with the same ID. One that you had added yourself is not made again: that call is refused with `users.email_taken` until you [link them anew](#bring-existing-users-along).
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
 - **The provider's scopes, groups and roles are not read.** What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
@@ -239,14 +240,24 @@ When it is for someone else, they read their id the same way, with their own tok
 
 ## Bring existing users along
 
-Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. First run the new release's `bento migrate`, still with the old `AUTH_PROVIDER`, so that `identity.external_identities` exists. Import the users into the provider, then link each identity to its user before switching:
+Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. So import them into the provider, and link each identity to its user before switching. A link that you add with SQL counts once Bento has signed it ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)):
 
-```sql
-INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
-VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
-```
+1. Run the new release's `bento migrate`, still with the old `AUTH_PROVIDER`, so that `identity.external_identities` exists. Data from a release before 0.5.0 is [encrypted and signed](encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption) first, until every instance runs without `APP_ENCRYPTION`.
+2. Still without that setting, run `bento keys rotate identity`. It names each session, link, secret and password's hash that something other than the server put into the database or changed there, and ends with exit code 1 if there is one. [Find out how it came there](../product/runbook.md#cybersecurity-procedure-selection), and delete it, until the command names none. So far, such a row has let nobody in. Step 5 cannot tell it from your links: it would sign it too, and from then on it would count for good.
+3. Set `APP_ENCRYPTION=both`, and restart every instance. Until step 6, what nobody signed counts too, as before release 0.5.0. So whoever can write to the database can let themselves in, and step 5 signs that as well: take these steps in one go.
+4. Add the links:
 
-`uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
+   ```sql
+   INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+   VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
+   ```
+
+5. Run `bento keys rotate identity`, also with `APP_ENCRYPTION=both`. It signs what this module has there as it is, whoever wrote it, and leaves the other modules' rows alone.
+6. Unset `APP_ENCRYPTION`, set `AUTH_PROVIDER=oidc` with [its settings](#configure), and restart every instance. One that finds a link without a signature does not start: go back to step 5.
+
+`uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here.
+
+Passwords are stored as Argon2id hashes in `identity.credentials`, encrypted. Between steps 5 and 6, `password_hash` there holds each of them readable too, for a provider that can import them. Whether one can varies; if it cannot, users set a new password at the provider.
 
 Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare `users.users` with the provider's export, and update each address that differs.
 

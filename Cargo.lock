@@ -944,6 +944,7 @@ dependencies = [
  "bento-kernel",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -981,6 +982,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

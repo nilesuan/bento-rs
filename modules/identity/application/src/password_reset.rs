@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     AttemptLimits, IdentityPorts,
+    accounts::find_account,
     attempts::{Attempts, Target},
     links::issue_link_token,
     revocations::SessionRevocations,
@@ -99,7 +100,7 @@ impl SendPasswordReset {
 impl JobHandler for SendPasswordReset {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
         let PasswordResetToSend { user_id } = job.payload()?;
-        let Some(account) = self.accounts.find(user_id).await? else {
+        let Some(account) = find_account(&*self.accounts, user_id).await? else {
             return Ok(());
         };
         let token = issue_link_token(

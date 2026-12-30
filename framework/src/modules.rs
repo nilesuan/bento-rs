@@ -194,13 +194,16 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
         Manifest::new("access")
             .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
-            .migrations(&access_infrastructure::MIGRATOR),
+            .migrations(&access_infrastructure::MIGRATOR)
+            .signed(access_infrastructure::SIGNED),
         Manifest::new("identity")
             .always_on()
             .access(identity_domain::authorization::MODULE_ACCESS)
             .features(identity_domain::features::FEATURES)
             .jobs(identity_domain::jobs::JOBS)
-            .migrations(&identity_infrastructure::MIGRATOR),
+            .migrations(&identity_infrastructure::MIGRATOR)
+            .encrypted(identity_infrastructure::ENCRYPTED)
+            .signed(identity_infrastructure::SIGNED),
         Manifest::new("jobs")
             .always_on()
             .access(jobs_domain::authorization::MODULE_ACCESS)
@@ -639,12 +642,12 @@ impl Program {
             let listed = keys.get(module).cloned();
             listed.with_context(|| format!("the {module} module encrypts and signs nothing"))
         };
-        let access = PgAccessStore::new(database("access")?);
+        let access = PgAccessStore::new(database("access")?, own_keys("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
         let files = PgFileRepository::new(database(FILES)?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
-        let identity = database("identity")?;
+        let (identity, identity_keys) = (database("identity")?, own_keys("identity")?);
         let identity_cache = resources.module("identity")?.cache_server;
         // Apart from the list of revoked tokens, which each signed-in
         // request asks: anyone can make attempts, as many at once as they
@@ -652,7 +655,7 @@ impl Program {
         // it gets a token must hold it up (ADR 0084).
         let attempt_counts = resources.cache_server_apart("identity")?;
         let list_begins = resources.cache_server_apart("identity")?;
-        let service_accounts = PgServiceAccountStore::new(identity.clone());
+        let service_accounts = PgServiceAccountStore::new(identity.clone(), identity_keys.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users.clone()),
@@ -673,12 +676,24 @@ impl Program {
             grants: Arc::new(access.clone()),
             access_changes: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
-            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
-            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
+            credentials: Arc::new(PgCredentialRepository::new(
+                identity.clone(),
+                identity_keys.clone(),
+            )),
+            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(
+                identity.clone(),
+                identity_keys.clone(),
+            )),
+            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(
+                identity.clone(),
+                identity_keys.clone(),
+            )),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
-            external_identities: Arc::new(PgExternalIdentityRepository::new(identity.clone())),
-            connected_apps: Arc::new(PgConnectedAppRepository::new(identity)),
+            external_identities: Arc::new(PgExternalIdentityRepository::new(
+                identity.clone(),
+                identity_keys.clone(),
+            )),
+            connected_apps: Arc::new(PgConnectedAppRepository::new(identity, identity_keys)),
             app_documents: match app_documents(settings)? {
                 Some(documents) => Arc::new(documents),
                 None => Arc::new(InMemoryAppDocuments::default()),
@@ -1261,8 +1276,9 @@ async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
             %policy,
             "a role that this start created lacks a policy that ships with it: a server of \
              an older release, which does not attach it to that role, started at the same \
-             moment and created it. Attach it ({} attach-policy <role> <policy>), \
-             unless an admin has just detached it",
+             moment and created it, or the policy was gone, and this start wrote it again. \
+             Attach it ({} attach-policy <role> <policy>), unless an admin has just detached \
+             it",
             invoked_as()
         );
     }
