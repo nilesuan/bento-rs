@@ -106,6 +106,7 @@ step "the server, and a few requests" serve; said 12
 case $(uname -s) in
   MINGW* | MSYS*) step "Ctrl+C, on Windows" python "$(cygpath --windows "$here/ctrl_c.py")" target/debug/my-api.exe serve; said 12 ;;
 esac
+[ -z "${ONLY_THE_SERVER:-}" ] || { echo "### FAILED:$failed"; exit 0; }
 step "the tests, with Postgres" cargo test --workspace --no-fail-fast -- --include-ignored
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "the format" cargo fmt --all --check

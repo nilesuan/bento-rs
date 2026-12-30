@@ -2,6 +2,7 @@
 
 python ctrl_c.py <program> [<argument>...]
 """
+import ctypes
 import os
 import signal
 import subprocess
@@ -24,7 +25,12 @@ if sys.argv[1] != INNER:
     print(ran.stdout, ran.stderr, sep="")
     sys.exit(ran.returncode)
 
+# Who started this one may have turned Ctrl+C off for it, and so for whatever it starts, as GitHub's runner does.
+ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
 signal.signal(signal.SIGINT, lambda *_: None)
+# It ends with 42 if Ctrl+C reached it, so that a server which goes on is no fault of this script's.
+CONTROL = "import time\ntry:\n    time.sleep(200)\nexcept KeyboardInterrupt:\n    raise SystemExit(42)"
+control = subprocess.Popen([sys.executable, "-c", CONTROL])
 LOG = os.path.join(tempfile.mkdtemp(), "server.log")
 with open(LOG, "wb") as log:
     server = subprocess.Popen(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
@@ -43,6 +49,11 @@ with open(LOG, "wb") as log:
     except subprocess.TimeoutExpired:
         server.kill()
         code = "nothing: it still ran after a minute"
+try:
+    print("Ctrl+C reached the program beside it:", control.wait(5) == 42)
+except subprocess.TimeoutExpired:
+    control.kill()
+    print("Ctrl+C reached nobody")
 print("after Ctrl+C the server ended with", code)
 print("".join(open(LOG, encoding="utf-8", errors="replace").readlines()[-6:]))
 sys.exit(0 if ready and code == 0 else 1)
