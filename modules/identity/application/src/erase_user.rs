@@ -166,6 +166,7 @@ mod tests {
     use crate::{
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
         SendPasswordReset, SessionSettings, SignIn, SignInInput,
+        links::issue_link_token,
         testing::{
             Accounts, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords, NotedRevocations,
             PASSWORD, REQUEST_TIMEOUT, RefusingWrites, UnreachableRevokedTokens, provider_claims,
@@ -631,12 +632,18 @@ mod tests {
         };
 
         // The job is past its check of her account when she is deleted, and
-        // the erasure's first pass runs; then the link is followed.
+        // the erasure's first pass runs: it saves a link, and finds nobody to
+        // send it to. A job of the release before sends the one that it saves
+        // then, and the link is followed.
         sends.handle(job).await.unwrap();
-        let link = harness
-            .mailer
-            .last_link("reset-password", "ada@example.com")
-            .expect("a reset link, saved after the first pass");
+        assert_eq!(harness.mailer.count("reset-password"), 0);
+        let link = issue_link_token(
+            &*ports.one_time_tokens,
+            &*ports.clock,
+            ada.user_id,
+            TokenPurpose::ResetPassword,
+        );
+        let link = link.await.unwrap().expose().to_owned();
         harness
             .accounts
             .reset_password
@@ -727,6 +734,17 @@ mod tests {
         ) -> Result<Option<Vec<SessionId>>, AppError> {
             self.inner
                 .change_password(current, new, first, issued_since)
+                .await
+        }
+
+        async fn delete_all_and_end_sessions(
+            &self,
+            user_id: Uuid,
+            at: Timestamp,
+            issued_since: Timestamp,
+        ) -> Result<Vec<SessionId>, AppError> {
+            self.inner
+                .delete_all_and_end_sessions(user_id, at, issued_since)
                 .await
         }
 

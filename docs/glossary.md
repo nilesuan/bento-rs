@@ -31,7 +31,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | --- | --- |
 | **Authentication** | Finding out who is calling. The module `identity` does it. |
 | **Authorization** | Deciding what the caller may do. The module `access` does it, whenever a use case asks. |
-| **Session** | One sign-in of a user, with every token that came of it. It ends when they sign out, or change or reset their password, or after 30 days without use, by default. A connected app has a session of its own. |
+| **Session** | One sign-in of a user, with every token that came of it. It ends when they sign out, or change or reset their password, or an operator corrects their address, or after 30 days without use, by default. A connected app has a session of its own. |
 | **Access token** | What a client sends with each request to show who is calling. It works for 15 minutes, by default. |
 | **Refresh token** | What a client trades for a new access token and a new refresh token, so that nobody has to enter a password again. It works once. If it comes a second time, somebody may have copied it, so the session ends. |
 | **Client secret** | The password of a service account. Bento makes it, shows it once, and lets it expire, after 90 days by default. Two can work at once, so that a program can replace its own. |

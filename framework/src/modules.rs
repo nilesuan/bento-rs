@@ -25,7 +25,7 @@ use identity_application::{
     AppSettings, AppSignInSettings, AttemptLimits, EraseUserIdentity, IdentityPorts,
     IdentityStores, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
     ProviderSettings, SendPasswordReset, ServiceAccountDirectoryService, SessionSettings,
-    TokenRevocationService,
+    SessionsAndLinksService, TokenRevocationService,
 };
 use identity_domain::{
     AllowedApps, AppDocuments, AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog,
@@ -932,11 +932,19 @@ impl Program {
         // module, through the erasers collected below, and ends their
         // sessions at once, through a bridge to the identity module, which
         // lists them as its eraser does (ADR 0074). The job ends them too,
-        // before it deletes the account (ADR 0144). Another bridge to it
+        // before it deletes the account (ADR 0144). Giving one another address
+        // ends their sessions through the same bridge, with the links in
+        // emails that went to the old one (ADR 0186). Another bridge to it
         // tells the ids of programs, which are no person's (ADR 0184).
         let token_revocation = Arc::new(TokenRevocationService::new(
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
+        ));
+        let sessions_and_links = Arc::new(SessionsAndLinksService::new(
+            adapters.one_time_tokens.clone(),
+            adapters.revoked_tokens.clone(),
+            queue.clone(),
+            clock.clone(),
         ));
         // The erasure runs again once whatever was running when the account
         // went has ended: the longest request, or the longest try of a job,
@@ -951,7 +959,10 @@ impl Program {
             adapters.user_changes,
             adapters.user_erasures,
             Arc::new(IdentityServiceAccounts::new(service_account_directory)),
-            Arc::new(IdentityUserSessions::new(token_revocation)),
+            Arc::new(IdentityUserSessions::new(
+                token_revocation,
+                sessions_and_links,
+            )),
             queue.clone(),
             clock.clone(),
             longest_run,

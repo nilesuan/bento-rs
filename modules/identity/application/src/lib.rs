@@ -34,7 +34,9 @@
 //! When a user is deleted, [`TokenRevocationService`] stops their tokens as
 //! the users module deletes the account, and [`EraseUserIdentity`] stops
 //! them again and erases what the module keeps about them, whoever keeps
-//! the accounts.
+//! the accounts. When an operator gives a user another address,
+//! [`SessionsAndLinksService`] ends their sessions, and the links in emails
+//! that went to the old one (ADR 0186).
 //!
 //! A flow that ends sessions, and cannot list their access tokens as
 //! revoked, queues a job that lists them once the list answers:
@@ -81,6 +83,7 @@ mod revocations;
 mod revoke_client_secret;
 mod service_account_view;
 mod sessions;
+mod sessions_and_links;
 mod sign_in;
 mod sign_out;
 mod sign_out_other_sessions;
@@ -134,6 +137,7 @@ pub use service_account_view::{
     ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
 };
 pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, SessionSettings};
+pub use sessions_and_links::SessionsAndLinksService;
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_out_other_sessions::SignOutOtherSessions;

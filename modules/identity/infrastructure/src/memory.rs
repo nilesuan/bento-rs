@@ -201,8 +201,9 @@ pub(crate) fn insert_refresh_token(
 
 /// Revokes every token of every session of the user in `tokens`, and
 /// returns the sessions that issued a token at or after `issued_since`,
-/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`]
-/// and [`OneTimeTokenRepository::change_password`] return.
+/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`],
+/// [`OneTimeTokenRepository::change_password`] and
+/// [`OneTimeTokenRepository::delete_all_and_end_sessions`] return.
 fn revoke_every_session(
     tokens: &mut HashMap<TokenHash, RefreshToken>,
     user_id: Uuid,
@@ -381,6 +382,25 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         });
         *refresh = after;
         Ok(Some(sessions))
+    }
+
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError> {
+        // Both maps stay locked to the end, in the order that a reset locks
+        // them, as the user's lock is held in Postgres.
+        let mut links = lock(&self.tokens);
+        let mut refresh = lock(&self.refresh.tokens);
+        links.retain(|_, link| link.user_id() != user_id);
+        Ok(revoke_every_session(
+            &mut refresh,
+            user_id,
+            at,
+            issued_since,
+        ))
     }
 
     async fn invalidate_all(

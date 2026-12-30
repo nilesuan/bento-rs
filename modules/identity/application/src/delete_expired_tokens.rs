@@ -415,6 +415,15 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
+        async fn delete_all_and_end_sessions(
+            &self,
+            _: Uuid,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Vec<SessionId>, AppError> {
+            unreachable!("a sweep deletes only what expired")
+        }
+
         async fn invalidate_all(
             &self,
             _: Uuid,

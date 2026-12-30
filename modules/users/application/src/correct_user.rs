@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use users_domain::{
-    Corrected, Correction, Email, OfServiceAccount, ServiceAccounts, UserError, UserId, UserName,
-    UserRepository,
+    Corrected, Correction, Email, OfServiceAccount, ServiceAccounts, SessionsNotEnded, UserError,
+    UserId, UserName, UserRepository, UserSessions,
     authorization::{self, CORRECT_USER},
 };
 use uuid::Uuid;
@@ -31,11 +31,19 @@ impl CorrectUserInput {
 /// the `users correct` command.
 ///
 /// It is checked as at sign-up, and an address that another user has is
-/// refused with `users.email_taken`. What goes by the user's id stays as it
-/// is: their roles, their password, their sessions, the links in the emails
-/// that they got, and whether their address is confirmed. So whoever corrects
-/// an address answers for it. The id says nothing of whose the account is:
-/// whoever can read the database knows them all.
+/// refused with `users.email_taken`. Whoever reads the address that a user
+/// had may be signed in as them, or hold a link that sets their password. So
+/// with another address, every session of theirs ends, and so does every
+/// link in an email that they got ([`UserSessions`], ADR 0186). Another name
+/// ends nothing. Their roles stay, and so do their password and whether their
+/// address is confirmed. So whoever corrects an address answers for it. The id
+/// says nothing of whose the account is: whoever can read the database knows
+/// them all.
+///
+/// The address is saved first, so that no link is made for the old one once
+/// they have ended. Where they cannot be ended, it stays, and the answer is an
+/// internal error whose cause says so. Correcting it again, to the same one,
+/// ends them.
 ///
 /// The id of a service account is refused with `users.id_of_service_account`:
 /// a user stored under it was written by somebody else, and with an address of
@@ -54,6 +62,7 @@ pub struct CorrectUser {
     authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
     service_accounts: Arc<dyn ServiceAccounts>,
+    sessions: Arc<dyn UserSessions>,
     clock: Arc<dyn Clock>,
 }
 
@@ -62,12 +71,14 @@ impl CorrectUser {
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
         service_accounts: Arc<dyn ServiceAccounts>,
+        sessions: Arc<dyn UserSessions>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             users,
             service_accounts,
+            sessions,
             clock,
         }
     }
@@ -113,12 +124,19 @@ impl CorrectUser {
             by = ?actor.principal_id(),
             "user corrected"
         );
+        if let Correction::Email(_) = correction {
+            let ended = self.sessions.end_with_links(user).await;
+            ended.map_err(|err| AppError::internal(SessionsNotEnded(err)))?;
+        }
         Ok(corrected)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use kernel::{
         Author, ChangeFilter, ErrorKind, FixedClock, PageRequest, SystemClock, Timestamp,
         testing::{FakeAuthorizer, TracedChanges},
@@ -127,13 +145,14 @@ mod tests {
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
-    use crate::testing::Programs;
+    use crate::testing::{Programs, Sessions};
 
     struct Harness {
         correct_user: CorrectUser,
         authorizer: Arc<FakeAuthorizer>,
         users: Arc<InMemoryUserRepository>,
         programs: Arc<Programs>,
+        sessions: Arc<Sessions>,
         ada: Uuid,
     }
 
@@ -152,17 +171,31 @@ mod tests {
             }
             let authorizer = Arc::new(authorizer);
             let programs = Arc::new(Programs::default());
+            let sessions = Arc::new(Sessions::default());
             Self {
                 correct_user: CorrectUser::new(
                     authorizer.clone(),
                     users.clone(),
                     programs.clone(),
+                    sessions.clone(),
                     Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
                 ),
                 authorizer,
                 users,
                 programs,
+                sessions,
                 ada: ids[0],
+            }
+        }
+
+        /// The same users, whose sessions `sessions` ends.
+        fn ending(self, sessions: Arc<dyn UserSessions>) -> Self {
+            Self {
+                correct_user: CorrectUser {
+                    sessions,
+                    ..self.correct_user.clone()
+                },
+                ..self
             }
         }
 
@@ -224,6 +257,78 @@ mod tests {
         assert_eq!(harness.authorizer.asked(), [asked.clone(), asked]);
     }
 
+    /// Whoever reads the address that a user had may hold a session of theirs,
+    /// or a link that sets their password.
+    #[tokio::test]
+    async fn another_address_ends_the_sessions_and_the_links_of_before_and_a_name_ends_none() {
+        let harness = Harness::new(FakeAuthorizer::allow_all()).await;
+
+        harness.correct(name("Ada Lovelace")).await.unwrap();
+        assert!(harness.sessions.ended_with_links().is_empty());
+
+        harness.correct(email("ada@example.com")).await.unwrap();
+        assert_eq!(harness.sessions.ended_with_links(), [harness.ada]);
+        assert!(harness.sessions.ended().is_empty(), "nobody is deleted");
+    }
+
+    /// What there is of sessions, asked to end some: which address the user
+    /// has by then.
+    struct ReadsTheAddress {
+        users: Arc<InMemoryUserRepository>,
+        found: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl UserSessions for ReadsTheAddress {
+        async fn end_all(&self, _: UserId) -> Result<(), AppError> {
+            unreachable!("nobody is deleted")
+        }
+
+        async fn end_with_links(&self, id: UserId) -> Result<(), AppError> {
+            let user = self.users.find_by_id(id).await?.expect("the user");
+            let address = user.email().as_str().to_owned();
+            self.found.lock().unwrap().push(address);
+            Ok(())
+        }
+    }
+
+    /// A link that is made before then goes to the old address, and one made
+    /// after then would not be ended.
+    #[tokio::test]
+    async fn the_new_address_is_saved_by_the_time_that_the_links_end() {
+        let harness = Harness::new(FakeAuthorizer::allow_all()).await;
+        let sessions = Arc::new(ReadsTheAddress {
+            users: harness.users.clone(),
+            found: Mutex::default(),
+        });
+        let harness = harness.ending(sessions.clone());
+
+        harness.correct(email("ada@example.com")).await.unwrap();
+
+        assert_eq!(*sessions.found.lock().unwrap(), ["ada@example.com"]);
+    }
+
+    #[tokio::test]
+    async fn whoever_corrects_an_address_hears_when_the_sessions_go_on_and_can_do_it_again() {
+        let harness = Harness::new(FakeAuthorizer::allow_all()).await;
+        let sessions = harness.sessions.clone();
+        let down = harness.ending(Arc::new(Sessions::down()));
+
+        let failed = down.correct(email("ada@example.com")).await.unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::Internal);
+        let said = format!("{failed:?}");
+        assert!(said.contains("the address is corrected, but"), "{said}");
+        assert!(said.contains("the sessions cannot be ended"), "{said}");
+        assert_eq!(down.ada().await.0, "ada@example.com", "it is saved");
+        assert_eq!(down.records().await.len(), 1, "and recorded");
+        // A name ends no session, so it is corrected all the same.
+        down.correct(name("Ada Lovelace")).await.unwrap();
+
+        let up = down.ending(sessions.clone());
+        up.correct(email("ada@example.com")).await.unwrap();
+        assert_eq!(sessions.ended_with_links(), [up.ada]);
+    }
+
     #[tokio::test]
     async fn each_correction_is_recorded_and_no_record_says_what_it_was() {
         let traced = TracedChanges::start();
@@ -263,6 +368,7 @@ mod tests {
 
         assert_eq!(harness.ada().await, before);
         assert_eq!(harness.records().await, []);
+        assert!(harness.sessions.ended_with_links().is_empty());
     }
 
     /// Whoever can write to the database can add a user with the id of a
@@ -287,6 +393,7 @@ mod tests {
 
         assert_eq!(harness.ada().await, before);
         assert_eq!(harness.records().await, []);
+        assert!(harness.sessions.ended_with_links().is_empty());
     }
 
     /// They can delete or change the program's account there, too, which takes
@@ -342,5 +449,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(stranger.code(), "users.not_found");
         assert_eq!(harness.ada().await.0, "ada@exmaple.com");
+        assert!(harness.sessions.ended_with_links().is_empty());
     }
 }

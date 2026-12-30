@@ -14,7 +14,8 @@
 //! Whatever a query finds that somebody changed the meaning of, `serve` lets
 //! nobody in with it (ADR 0182). Whoever can write to the database, and puts
 //! the address of an account of their own on somebody else's, is sent no link
-//! to that one (ADR 0184).
+//! to that one (ADR 0184). And once an operator has corrected an address while
+//! `serve` runs, nothing that its reader had lets them in (ADR 0186).
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -31,7 +32,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output},
+    process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -417,6 +418,66 @@ mod binary {
                         WHERE purpose = 'reset_password' AND user_id = (SELECT id FROM ada)";
             assert_eq!(execute(&database, made), links, "{mode}: {put}");
         }
+    }
+
+    /// Ada mistyped her address as she signed up, and Eve reads the one that
+    /// she typed: she has the link to confirm it, and one to set a password,
+    /// which she asked for. `serve` runs while an operator corrects it.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn an_address_that_an_operator_corrects_leaves_nothing_that_its_reader_had() {
+        const LINKS: &str = "SELECT 1 FROM identity.one_time_tokens";
+        let kept = Kept::migrated("corrected_address");
+        let env = [("APP_ENCRYPTION_KEY", ROOT_KEY)];
+        let server = kept.serve(&env);
+        let ada = sign_up(&server, "ada");
+        let id = ada["userId"].as_str().expect("an id");
+        let ask_for_a_link = |email: &str| {
+            let body = json!({ "email": email });
+            let (status, _) = server.post_json("/api/v1/auth/request-password-reset", &body);
+            assert_eq!(status, 202);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let waits = "SELECT 1 FROM jobs.jobs WHERE kind = 'identity:SendPasswordReset'";
+            while execute(&kept.database, waits) > 0 {
+                assert!(Instant::now() < deadline, "{}", server.logged());
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        ask_for_a_link("ada@example.com");
+        assert_eq!(execute(&kept.database, LINKS), 2);
+
+        let mut correct = command(
+            &["users", "correct", id, "--email"],
+            &kept.database,
+            kept.dir.path(),
+            &env,
+        );
+        let mut correct = correct
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the binary runs");
+        let mut typed = correct.stdin.take().expect("its standard input");
+        typed.write_all(b"ada@example.org\n").expect("it reads");
+        drop(typed);
+        assert!(correct.wait().expect("its status").success());
+
+        assert_eq!(execute(&kept.database, LINKS), 0);
+        // Without a cache server, nothing tells this one: the access token
+        // works until it expires, as the command says, or until its session
+        // is to be refreshed.
+        let token = ada["accessToken"].as_str().expect("a token");
+        assert_eq!(server.get("/api/v1/users/me", token).0, 200);
+        let refresh = json!({ "refreshToken": ada["refreshToken"] });
+        let (status, _) = server.post_json("/api/v1/auth/refresh", &refresh);
+        assert_eq!(status, 401);
+        assert_eq!(server.get("/api/v1/users/me", token).0, 401);
+        assert_eq!(sign_in(&server, "ada@example.com", "ada"), 401);
+        assert_eq!(sign_in(&server, "ada@example.org", "ada"), 200);
+        ask_for_a_link("ada@example.com");
+        assert_eq!(execute(&kept.database, LINKS), 0, "it is nobody's");
+        ask_for_a_link("ada@example.org");
+        assert_eq!(execute(&kept.database, LINKS), 1);
     }
 
     #[test]

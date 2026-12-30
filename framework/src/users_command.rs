@@ -1,6 +1,8 @@
 //! What the `users` command does: it finds a person's account, and puts a
 //! mistyped address or name right, called as the system. An operator cannot
-//! do either with SQL, since both are encrypted in the table (ADR 0184).
+//! do either with SQL, since both are encrypted in the table (ADR 0184). Once
+//! somebody has another address, the sessions that they had end, and so do the
+//! links in the emails that they got (ADR 0186).
 
 use std::time::Duration;
 
@@ -23,7 +25,8 @@ pub enum UsersCommand {
     Find,
     /// The address and the name of the user with this id.
     Show(Uuid),
-    /// Gives the user with this id the address that standard input holds.
+    /// Gives the user with this id the address that standard input holds, and
+    /// ends their sessions, and the links in the emails that they got.
     CorrectEmail(Uuid, Sure),
     /// Gives the user with this id the name that standard input holds.
     CorrectName(Uuid, Sure),
@@ -131,15 +134,17 @@ impl UsersCommand {
                 let corrected = correct.execute(&system, id, &input, is_a_person).await?;
                 Ok(match corrected {
                     Corrected::Whole => format!(
-                        "{id} has the new address. Their password, their roles and their sessions \
-                         stay. If somebody else may read the old address, have them ask for a new \
-                         password at the new one: it ends the sessions, and the links to set a \
-                         password that the old one got.\n"
+                        "{id} has the new address. The sessions that they had have ended, and so \
+                         have the links in the emails that they got. Without a cache server \
+                         (CACHE_URL), an access token that they already have works until it \
+                         expires. Their password and their roles stay: if somebody else may have \
+                         set that password, have them ask for a new one at the new address.\n"
                     ),
                     Corrected::NameUnreadable => format!(
-                        "{id} has the new address, and nobody can read its name either, so \
-                         nobody signs in with it yet: give it a name too, with `users correct \
-                         {id} --name`.\n"
+                        "{id} has the new address. The sessions that it had have ended, and so \
+                         have the links in the emails that it got. Nobody can read its name \
+                         either, so nobody signs in with it yet: give it a name too, with `users \
+                         correct {id} --name`.\n"
                     ),
                 })
             }
@@ -156,6 +161,7 @@ impl UsersCommand {
 
 #[cfg(test)]
 mod tests {
+    use identity_application::{SignInInput, SignUpInput};
     use kernel::{Author, ChangeFilter, PageRequest};
     use users_application::RegisterUserInput;
 
@@ -307,6 +313,51 @@ mod tests {
             shown.expect("the user stays as it was"),
             "email\tmistyped@example.com\nname\tMallory\n"
         );
+    }
+
+    /// Whoever reads the address that somebody had may be signed in as them.
+    #[tokio::test]
+    async fn another_address_ends_the_sessions_that_they_had_and_another_name_ends_none() {
+        let modules = modules().await;
+        let accounts = modules.identity.accounts().expect("built in");
+        let password = Uuid::now_v7().to_string();
+        let input = SignUpInput {
+            email: "ada@exmaple.com".to_owned(),
+            name: "Ada".to_owned(),
+            password: password.clone(),
+        };
+        let session = accounts.sign_up.execute(&Actor::system(), input).await;
+        let session = session.expect("an account");
+        let ada = session.user_id;
+        let (authenticate, refresh) = (&modules.identity.authenticate, &accounts.refresh_session);
+
+        let call = UsersCommand::CorrectName(ada, Sure::No);
+        run(&modules, call, "Ada Lovelace")
+            .await
+            .expect("corrected");
+        let session = refresh.execute(&session.refresh_token).await;
+        let session = session.expect("another name ends nothing");
+        let works = authenticate.execute(&session.access_token).await;
+        assert!(works.is_ok());
+
+        let call = UsersCommand::CorrectEmail(ada, Sure::No);
+        let said = run(&modules, call, "ada@example.com").await;
+        let said = said.expect("corrected");
+        assert!(said.contains("have ended"), "{said}");
+        let refused = authenticate.execute(&session.access_token).await;
+        assert_eq!(refused.unwrap_err().code(), "identity.invalid_token");
+        let refused = refresh.execute(&session.refresh_token).await;
+        let refused = refused.expect_err("the session has ended").code();
+        assert_eq!(refused, "identity.invalid_refresh_token");
+
+        for (email, signs_in) in [("ada@exmaple.com", false), ("ada@example.com", true)] {
+            let input = SignInInput {
+                email: email.to_owned(),
+                password: password.clone(),
+            };
+            let session = accounts.sign_in.execute(&Actor::system(), input).await;
+            assert_eq!(session.is_ok(), signs_in, "{email}");
+        }
     }
 
     #[tokio::test]

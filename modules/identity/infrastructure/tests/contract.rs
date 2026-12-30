@@ -666,10 +666,11 @@ async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTi
     }
 }
 
-/// The stores that a password reset, and a change of password, read and
-/// change: the links, whose `complete_reset` and `change_password` write the
-/// passwords and end the sessions in one transaction, and those two, to see
-/// what it wrote. Each adapter keeps the three in one store.
+/// The stores that a password reset, a change of password and a corrected
+/// address read and change: the links, whose `complete_reset`,
+/// `change_password` and `delete_all_and_end_sessions` write the others too,
+/// each in one transaction, and the passwords and the sessions, to see what it
+/// wrote. Each adapter keeps the three in one store.
 struct PasswordStores {
     links: Box<dyn OneTimeTokenRepository>,
     credentials: Box<dyn CredentialRepository>,
@@ -1189,6 +1190,85 @@ async fn of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone(
             "the change's session goes on only with its password"
         );
     }
+}
+
+/// Whoever reads the address that a user had may hold any of these.
+async fn a_corrected_address_ends_every_session_and_link_and_leaves_the_password(
+    stores: &PasswordStores,
+) {
+    let began = SystemClock.now();
+    let now = began + TimeDelta::minutes(5);
+    // The time before which every access token has expired.
+    let since = now - TimeDelta::minutes(61);
+    let ada = stores.user(began).await;
+    let id = ada.credential.user_id();
+    let (ended, older) = (SessionId::new(), SessionId::new());
+    let tokens = [
+        refresh_token(id, ada.session.session_id(), now),
+        refresh_token(id, ended, since),
+        refresh_token(id, older, since - TimeDelta::seconds(1)),
+    ];
+    for token in &tokens {
+        stores.sessions.insert(token).await.expect("insert");
+    }
+    let sessions = &stores.sessions;
+    sessions.revoke_session(ended, now).await.expect("end it");
+    let claimed = stores.claimed_link(id, now).await;
+    let verify = link(id, TokenPurpose::VerifyEmail, now);
+    stores.links.insert(&verify).await.expect("insert");
+    let bob = stores.user(began).await;
+
+    let end = |at| stores.links.delete_all_and_end_sessions(id, at, since);
+    let listed = end(now).await.expect("end them");
+
+    // Each session that issued a token at or after `since` once, ended
+    // before or not.
+    let lately = by_id(vec![ada.session.session_id(), ended]);
+    assert_eq!(by_id(listed), lately);
+    for token in tokens.iter().chain([&ada.session]) {
+        let state = stores.state(token, now).await;
+        assert_eq!(state, RefreshTokenState::Revoked, "each session ends");
+    }
+    for link in [&ada.link, &claimed, &verify] {
+        assert!(!stores.keeps(link).await, "each link is gone");
+    }
+    assert_eq!(
+        stores.credentials.find(id).await.expect("find"),
+        Some(ada.credential),
+        "the password stays, and whether the address is confirmed"
+    );
+    assert!(stores.left_alone(&bob, now).await, "someone else");
+
+    // Whoever signs in afterwards has a session as before, until it is done
+    // again, which returns the sessions that ended before, too.
+    let later = refresh_token(id, SessionId::new(), now);
+    stores.sessions.insert(&later).await.expect("insert");
+    let state = stores.state(&later, now).await;
+    assert_eq!(state, RefreshTokenState::Active);
+    let again = end(now + TimeDelta::seconds(1)).await.expect("end them");
+    let lately = by_id([lately, vec![later.session_id()]].concat());
+    assert_eq!(by_id(again), lately);
+    let state = stores.state(&later, now).await;
+    assert_eq!(state, RefreshTokenState::Revoked);
+}
+
+/// The link was claimed, and the new password is being hashed, as the address
+/// is corrected: whoever reads the old one sets no password with it.
+async fn a_reset_in_flight_writes_nothing_once_the_address_is_corrected(stores: &PasswordStores) {
+    let now = SystemClock.now();
+    let ada = stores.user(now).await;
+    let id = ada.credential.user_id();
+    let claimed = stores.claimed_link(id, now).await;
+
+    let links = &stores.links;
+    let ended = links.delete_all_and_end_sessions(id, now, now).await;
+    ended.expect("end them");
+
+    let new = PasswordHash::from_phc(NEW);
+    let reset = links.complete_reset(claimed.hash(), id, new, now, now);
+    assert_eq!(reset.await.expect("complete"), None, "its link is gone");
+    let stored = stores.credentials.find(id).await.expect("find");
+    assert_eq!(stored, Some(ada.credential));
 }
 
 async fn of_the_changes_made_at_once_one_writes(stores: &PasswordStores) {
@@ -2305,6 +2385,24 @@ mod password_changes {
     }
 }
 
+mod corrected_addresses {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_corrected_address_ends_every_session_and_link_and_leaves_the_password,
+            a_reset_in_flight_writes_nothing_once_the_address_is_corrected,
+        ];
+
+        #[tokio::test]
+        in_memory() => PasswordStores::in_memory();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PasswordStores::postgres(pool, On).await;
+    }
+}
+
 mod connected_apps {
     use super::*;
 
@@ -2456,6 +2554,21 @@ mod both {
         }
     }
 
+    mod corrected_addresses {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_corrected_address_ends_every_session_and_link_and_leaves_the_password,
+                a_reset_in_flight_writes_nothing_once_the_address_is_corrected,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Both).await;
+        }
+    }
+
     mod connected_apps {
         use super::*;
 
@@ -2589,6 +2702,21 @@ mod off {
                 a_change_whose_session_cannot_begin_writes_nothing,
                 of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
                 of_the_changes_made_at_once_one_writes,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Off).await;
+        }
+    }
+
+    mod corrected_addresses {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_corrected_address_ends_every_session_and_link_and_leaves_the_password,
+                a_reset_in_flight_writes_nothing_once_the_address_is_corrected,
             ];
 
             #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
@@ -3360,6 +3488,47 @@ mod postgres {
         .await
         .expect("read the session");
         assert!(revoked, "the session of the sign-in ends");
+    }
+
+    /// `delete_all_and_end_sessions` reads what there is only once it holds
+    /// the user's lock: a session that a sign-in stores just before ends with
+    /// the others.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_corrected_address_ends_the_sessions_that_are_there_once_it_holds_the_users_lock(
+        pool: PgPool,
+    ) {
+        let stores = PasswordStores::postgres(pool.clone(), Both).await;
+        let now = SystemClock.now();
+        let user = stores.user(now).await;
+        let id = user.credential.user_id();
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, id).await;
+
+        let ending = {
+            let links = one_time_tokens(pool.clone(), Both).await;
+            tokio::spawn(async move { links.delete_all_and_end_sessions(id, now, now).await })
+        };
+        a_session_waits_for_the_users_lock(&pool).await;
+        assert!(stores.left_alone(&user, now).await, "nothing yet");
+        let signed_in = sign_in_as(&user.session, &mut holder).await;
+        holder.commit().await.expect("release the lock");
+
+        let ended = ending.await.expect("it ran").expect("end them");
+        assert_eq!(
+            by_id(ended),
+            by_id(vec![user.session.session_id(), signed_in])
+        );
+        let going: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("count the sessions");
+        assert_eq!(going, 0);
+        assert!(!stores.keeps(&user.link).await);
     }
 
     /// A sign-in that hashes the same password again holds the credential

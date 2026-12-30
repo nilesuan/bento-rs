@@ -351,8 +351,9 @@ pub(crate) async fn end_session_in(
 /// Revokes every token of every session of the user, in `tx`, which holds
 /// their lock, and returns the sessions that issued a token at or after
 /// `issued_since`, revoked before or not: what
-/// [`OneTimeTokenRepository::complete_reset`] and
-/// [`OneTimeTokenRepository::change_password`] return.
+/// [`OneTimeTokenRepository::complete_reset`],
+/// [`OneTimeTokenRepository::change_password`] and
+/// [`OneTimeTokenRepository::delete_all_and_end_sessions`] return.
 async fn revoke_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     keys: &ModuleKeys,
@@ -1175,6 +1176,29 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         insert_refresh_token(&mut tx, &key, first).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(Some(sessions))
+    }
+
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError> {
+        let key = self.keys.to_write().await?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        // A reset, a change of the password and a sign-in of the user take
+        // this lock too: what one of them has stored by then goes, and a
+        // reset that has yet to complete finds its link gone.
+        lock_user(&mut tx, user_id).await?;
+        sqlx::query("DELETE FROM identity.one_time_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        let sessions =
+            revoke_every_session(&mut tx, &self.keys, &key, user_id, at, issued_since).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(sessions)
     }
 
     async fn invalidate_all(

@@ -265,6 +265,24 @@ pub trait OneTimeTokenRepository: Send + Sync {
         issued_since: Timestamp,
     ) -> Result<Option<Vec<SessionId>>, AppError>;
 
+    /// Deletes every token of the user, used or not, for any purpose, and
+    /// revokes every token of every session of theirs, an app's included, in
+    /// one transaction: they have another address, and whoever reads the old
+    /// one may hold any of those (ADR 0186). Returns the sessions that issued
+    /// a token at or after `issued_since`, whether this call revoked them or
+    /// an earlier one did, for the caller to list, as
+    /// [`complete_reset`](Self::complete_reset) does.
+    ///
+    /// The password stays, so a session that begins afterwards goes on. It
+    /// takes turns with the resets and the changes of the user's password: a
+    /// reset whose link was claimed finds it gone, and writes nothing.
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError>;
+
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.
     async fn invalidate_all(

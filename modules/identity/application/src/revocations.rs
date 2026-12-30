@@ -26,10 +26,24 @@ pub(crate) struct SessionRevocations {
 
 impl SessionRevocations {
     pub(crate) fn new(ports: &IdentityPorts) -> Self {
+        Self::on(
+            ports.revoked_tokens.clone(),
+            ports.jobs.clone(),
+            ports.clock.clone(),
+        )
+    }
+
+    /// Those of a flow that runs whoever keeps the accounts, and so has none
+    /// of the other ports.
+    pub(crate) fn on(
+        revoked: Arc<dyn RevokedTokens>,
+        jobs: Arc<dyn Jobs>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
-            revoked: ports.revoked_tokens.clone(),
-            jobs: ports.jobs.clone(),
-            clock: ports.clock.clone(),
+            revoked,
+            jobs,
+            clock,
         }
     }
 
@@ -49,11 +63,12 @@ impl SessionRevocations {
     /// list answers.
     ///
     /// Only for sessions that the flow's own change ended, but for a
-    /// password reset and a change of password, which pass every session
-    /// that issued a token in the last hour and a minute, ended before or
-    /// not, as they cannot tell which they ended. Neither is done again and
-    /// again: a reset's link works once, and changes are limited (ADR 0038),
-    /// each ending the session that the last began. A session that the flow
+    /// password reset, a change of password and a corrected address, which
+    /// pass every session that issued a token in the last hour and a minute,
+    /// ended before or not, as they cannot tell which they ended. None is done
+    /// again and again: a reset's link works once, changes are limited (ADR
+    /// 0038), each ending the session that the last began, and an operator
+    /// corrects an address by hand. A session that the flow
     /// found still going counts as ended by it, even if another request
     /// ended it at the same moment: that request may be dropped, as above,
     /// before it lists the session, and a client that tries again queues no
