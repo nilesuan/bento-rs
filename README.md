@@ -272,4 +272,4 @@ Found a vulnerability? Please [report it privately](SECURITY.md), not in an issu
 
 ## License
 
-[MIT](LICENSE). What `cargo bento new` writes is yours, to use under any licence and without Bento's notice. Bento's packages stay under the MIT licence.
+[MIT](LICENSE). What `cargo bento new` writes is yours, to use under any licence and without Bento's notice, and so is what `cargo xtask new-module`, `new-use-case` and `new-migration` write. Bento's packages stay under the MIT licence.
