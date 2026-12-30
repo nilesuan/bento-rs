@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use access_domain::{
-    CURRENT_TIME, CallerPolicies, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID,
+    Admins, CURRENT_TIME, CallerPolicies, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID,
     PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
@@ -21,14 +21,30 @@ use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, Second
 /// global keys, which come from here so that no request can forge them:
 /// `principal:Id`, `principal:Role`, `principal:Group`,
 /// `request:CurrentTime` and `request:SourceIp`.
+///
+/// Where the settings list who may be an admin, policies give an admin's
+/// power to those alone ([`Admins::evaluate`], ADR 0183).
 pub struct PolicyAuthorizer {
     source: Arc<dyn PolicySource>,
     clock: Arc<dyn Clock>,
+    admins: Option<Arc<Admins>>,
 }
 
 impl PolicyAuthorizer {
+    /// Without a list of who may be an admin: policies alone decide.
     pub fn new(source: Arc<dyn PolicySource>, clock: Arc<dyn Clock>) -> Self {
-        Self { source, clock }
+        Self {
+            source,
+            clock,
+            admins: None,
+        }
+    }
+
+    /// The same, with the list of the settings, if they have one.
+    #[must_use]
+    pub fn with_admins(mut self, admins: Option<Arc<Admins>>) -> Self {
+        self.admins = admins;
+        self
     }
 
     fn context(&self, actor: &Actor, request: &AccessRequest, caller: &CallerPolicies) -> Context {
@@ -94,12 +110,14 @@ impl PolicyAuthorizer {
         caller: &CallerPolicies,
     ) -> Decision {
         let context = self.context(actor, request, caller);
-        let verdict = evaluate(
-            &caller.policies,
-            request.action().name(),
-            request.resource(),
-            &context,
-        );
+        let policies = &caller.policies;
+        let verdict = match &self.admins {
+            None => {
+                let action = request.action().name();
+                evaluate(policies, action, request.resource(), &context)
+            }
+            Some(admins) => admins.evaluate(actor.principal_id(), policies, request, &context),
+        };
         match verdict {
             Verdict::Allowed { .. } => Decision::Allow,
             Verdict::Denied { .. } => Decision::ExplicitDeny,
@@ -580,5 +598,107 @@ mod tests {
             decide(&harness, &Actor::anonymous(), &claims_an_id).await,
             Decision::ImplicitDeny
         );
+    }
+
+    const PUT_POLICY: Action = access_domain::authorization::PUT_POLICY;
+
+    #[tokio::test]
+    async fn only_who_the_settings_list_is_an_admin_and_the_list_alone_makes_none() {
+        let harness = Harness::new().await;
+        let ada = harness.user_with(&["admin"]).await;
+        let bob = harness.user_with(&["admin"]).await;
+        let eve = harness.user_with(&[]).await;
+        let robot = harness.service_account_with(&["admin"]).await;
+        let order = GET_ORDER.on("urn:bento::orders:order/1");
+        let change = PUT_POLICY.on("urn:bento::access:policy/Any");
+
+        let listing = harness.with_admins(&[&ada, &eve]).await;
+
+        let (yes, no) = (Decision::Allow, Decision::ImplicitDeny);
+        for (who, actor, before, after) in [
+            ("an admin on the list", &ada, yes, yes),
+            ("an admin who is not", &bob, yes, no),
+            ("a service account that is not", &robot, yes, no),
+            ("whoever is on the list alone", &eve, no, no),
+            ("nobody", &Actor::anonymous(), no, no),
+            ("the system", &Actor::system(), yes, yes),
+        ] {
+            for request in [&order, &change] {
+                assert_eq!(decide(&harness, actor, request).await, before, "{who}");
+                assert_eq!(decide(&listing, actor, request).await, after, "{who}");
+            }
+        }
+        let both = [order, change];
+        let denied = |actor: &Actor| {
+            let (listing, both, actor) = (&listing, &both, actor.clone());
+            async move {
+                let denied = listing.use_cases.authorizer.first_denied(&actor, both);
+                denied.await.unwrap().map(|(request, _)| request.clone())
+            }
+        };
+        assert_eq!(denied(&ada).await, None);
+        assert_eq!(
+            denied(&bob).await.as_ref(),
+            both.first(),
+            "each, on its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_on_the_list_loses_everything_with_the_role_and_at_once() {
+        let harness = Harness::new().await;
+        let ada = harness.user_with(&["admin"]).await;
+        let listing = harness.with_admins(&[&ada]).await;
+        let request = PUT_POLICY.on("urn:bento::access:policy/Any");
+        assert_eq!(decide(&listing, &ada, &request).await, Decision::Allow);
+
+        listing
+            .use_cases
+            .revoke_role
+            .execute(
+                &Actor::system(),
+                Principal::User(ada.user_id().unwrap()),
+                "admin",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            decide(&listing, &ada, &request).await,
+            Decision::ImplicitDeny,
+            "without a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn whoever_is_not_on_the_list_keeps_what_their_other_policies_give() {
+        let harness = Harness::new().await;
+        let support = json!({ "Statement": [
+            { "Effect": "Allow", "Action": ["orders:*", "access:*"], "Resource": "*" },
+            { "Effect": "Deny", "Action": "orders:CancelOrder", "Resource": "*" },
+        ] });
+        grant(&harness, "support", "Support", support).await;
+        let bob = harness.user_with(&["support", "admin"]).await;
+        let listing = harness.with_admins(&[]).await;
+
+        for (request, decision) in [
+            (GET_ORDER.on("urn:bento::orders:order/1"), Decision::Allow),
+            (
+                CANCEL_ORDER.on("urn:bento::orders:order/1"),
+                Decision::ExplicitDeny,
+            ),
+            (
+                access_domain::authorization::LIST_ROLES
+                    .on(access_domain::authorization::ALL_ROLES),
+                Decision::Allow,
+            ),
+            (
+                PUT_POLICY.on("urn:bento::access:policy/Any"),
+                Decision::ImplicitDeny,
+            ),
+        ] {
+            let found = decide(&listing, &bob, &request).await;
+            assert_eq!(found, decision, "{request:?}");
+        }
     }
 }

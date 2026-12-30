@@ -87,6 +87,16 @@ impl UserRepository for PgUserRepository {
         .transpose()
     }
 
+    async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+        let ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+        let users = sqlx::query_scalar("SELECT id FROM users.users WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(users.into_iter().map(UserId::from_uuid).collect())
+    }
+
     async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
         sqlx::query_as::<_, UserRow>(
             "SELECT id, email, name, created_at FROM users.users WHERE email = $1",

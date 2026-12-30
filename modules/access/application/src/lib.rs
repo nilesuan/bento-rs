@@ -8,6 +8,8 @@ mod attach_group_policy;
 mod attach_role_policy;
 mod attach_user_policy;
 mod authorizer;
+mod check_admin_role;
+mod clear_grants;
 mod delete_group;
 mod delete_policy;
 mod delete_role;
@@ -17,6 +19,7 @@ mod detach_user_policy;
 mod get_policy;
 mod grants;
 mod install_built_ins;
+mod list_admins;
 mod list_changes;
 mod list_group_members;
 mod list_groups;
@@ -37,7 +40,8 @@ mod view;
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, RoleRepository,
+    Admins, Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, Powers,
+    RoleRepository, StoredGrants,
 };
 use kernel::{Authorizer, ChangeRecords, Clock};
 
@@ -48,6 +52,8 @@ pub use attach_group_policy::AttachGroupPolicy;
 pub use attach_role_policy::AttachRolePolicy;
 pub use attach_user_policy::AttachUserPolicy;
 pub use authorizer::PolicyAuthorizer;
+pub use check_admin_role::CheckAdminRole;
+pub use clear_grants::{ClearGrants, ClearedGrants};
 pub use delete_group::DeleteGroup;
 pub use delete_policy::DeletePolicy;
 pub use delete_role::DeleteRole;
@@ -57,6 +63,7 @@ pub use detach_user_policy::DetachUserPolicy;
 pub use get_policy::GetPolicy;
 pub use grants::AccessGrantsService;
 pub use install_built_ins::{InstallBuiltIns, InstalledBuiltIns};
+pub use list_admins::{AdminView, AdminsView, ListAdmins, PowerView, Step, Who};
 pub use list_changes::ListChanges;
 pub use list_group_members::ListGroupMembers;
 pub use list_groups::ListGroups;
@@ -87,7 +94,12 @@ pub struct AccessPorts {
     pub principals: Arc<dyn KnownPrincipals>,
     /// The records of the changes that the repositories saved.
     pub changes: Arc<dyn ChangeLog>,
+    /// What is stored, whether it counts or not.
+    pub stored: Arc<dyn StoredGrants>,
     pub clock: Arc<dyn Clock>,
+    /// Who may be an admin, if the settings list them (ADR 0183): the same
+    /// that the [`PolicyAuthorizer`] has.
+    pub admins: Option<Arc<Admins>>,
 }
 
 /// Every access use case, cloned into each transport (REST, GraphQL), and
@@ -97,6 +109,8 @@ pub struct AccessUseCases {
     /// The one that these use cases ask too.
     pub authorizer: Arc<dyn Authorizer>,
     pub install_built_ins: InstallBuiltIns,
+    pub list_admins: ListAdmins,
+    pub check_admin_role: CheckAdminRole,
     pub list_policies: ListPolicies,
     pub get_policy: GetPolicy,
     pub put_policy: PutPolicy,
@@ -144,10 +158,20 @@ impl AccessUseCases {
             groups,
             principals,
             changes,
+            stored,
             clock,
+            admins,
         } = ports;
+        let powers = Powers::new(&catalog);
         let catalog = Arc::new(catalog);
         Self {
+            list_admins: ListAdmins::new(
+                stored,
+                principals.clone(),
+                powers.clone(),
+                admins.clone(),
+            ),
+            check_admin_role: CheckAdminRole::new(roles.clone(), policies.clone(), powers, admins),
             install_built_ins: InstallBuiltIns::new(
                 catalog.clone(),
                 policies.clone(),
@@ -257,7 +281,7 @@ mod testing {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use access_domain::{
-        Catalog, KnownPrincipals, PolicySource, Principal, RoleName, RoleRepository,
+        Admins, Catalog, KnownPrincipals, PolicySource, Principal, RoleName, RoleRepository,
         authorization::MODULE_ACCESS,
     };
     use access_infrastructure::InMemoryAccessStore;
@@ -341,6 +365,14 @@ mod testing {
                 .copied()
                 .find(|principal| principal.id() == id))
         }
+
+        async fn find_all(&self, ids: &[Uuid]) -> Result<Vec<Principal>, AppError> {
+            let known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = known.iter().copied();
+            Ok(known
+                .filter(|principal| ids.contains(&principal.id()))
+                .collect())
+        }
     }
 
     /// The access use cases over an in-memory store, with the built-in
@@ -354,20 +386,41 @@ mod testing {
 
     impl Harness {
         pub async fn new() -> Self {
-            let store = InMemoryAccessStore::default();
-            let principals = Arc::new(Principals::default());
+            Self::over(InMemoryAccessStore::default(), Arc::default(), None).await
+        }
+
+        /// The same people and policies, once the server started again with
+        /// `listed` as the list of who may be an admin.
+        pub async fn with_admins(&self, listed: &[&Actor]) -> Self {
+            let listed = listed.iter().map(|actor| {
+                let id = actor.principal_id();
+                id.expect("a principal")
+            });
+            let listed = Some(listed.collect());
+            Self::over(self.store.clone(), self.principals.clone(), listed).await
+        }
+
+        async fn over(
+            store: InMemoryAccessStore,
+            principals: Arc<Principals>,
+            listed: Option<Vec<Uuid>>,
+        ) -> Self {
             let now = Timestamp::parse_from_rfc3339("2026-12-04T09:00:00Z").expect("a valid time");
             let clock = Arc::new(FixedClock(now));
-            let authorizer = PolicyAuthorizer::new(Arc::new(store.clone()), clock.clone());
+            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
+            let admins = listed.map(|listed| Arc::new(Admins::new(listed, &catalog)));
+            let authorizer = PolicyAuthorizer::new(Arc::new(store.clone()), clock.clone())
+                .with_admins(admins.clone());
             let ports = AccessPorts {
                 policies: Arc::new(store.clone()),
                 roles: Arc::new(store.clone()),
                 groups: Arc::new(store.clone()),
                 principals: principals.clone(),
                 changes: Arc::new(store.clone()),
+                stored: Arc::new(store.clone()),
                 clock,
+                admins,
             };
-            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
             let use_cases = AccessUseCases::new(Arc::new(authorizer), ports, catalog);
             use_cases
                 .install_built_ins
@@ -380,6 +433,15 @@ mod testing {
                 principals,
                 now,
             }
+        }
+
+        /// The use case that lists the admins, which looks them up in
+        /// `principals`.
+        pub fn list_admins_of(&self, principals: Arc<dyn KnownPrincipals>) -> crate::ListAdmins {
+            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
+            let stored = Arc::new(self.store.clone());
+            let powers = access_domain::Powers::new(&catalog);
+            crate::ListAdmins::new(stored, principals, powers, None)
         }
 
         /// The time on the use cases' clock.
@@ -399,6 +461,13 @@ mod testing {
             let id = Uuid::now_v7();
             self.given(Principal::ServiceAccount(id), roles).await;
             Actor::service_account(id)
+        }
+
+        /// A user who has the id of `actor`, a service account, as only SQL
+        /// can bring one about.
+        pub fn user_with_the_id_of(&self, actor: &Actor) {
+            let id = actor.principal_id().expect("a principal");
+            self.principals.add(Principal::User(id));
         }
 
         async fn given(&self, principal: Principal, roles: &[&str]) {

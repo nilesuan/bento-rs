@@ -269,6 +269,10 @@ mod tests {
             self.inner.find_by_id(id).await
         }
 
+        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+            self.inner.among(ids).await
+        }
+
         async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
             if self.before_email_lookup {
                 self.let_the_winner_in().await?;

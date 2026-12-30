@@ -106,6 +106,15 @@ impl TestApp {
         Self::start(Options::default()).await
     }
 
+    /// The app, whose settings let `listed` alone be admins.
+    pub async fn with_admins(listed: impl IntoIterator<Item = Uuid>) -> Self {
+        let settings = Settings {
+            admins: Some(listed.into_iter().collect()),
+            ..Settings::for_tests()
+        };
+        Self::with_settings(settings).await
+    }
+
     /// The app, with `provider` keeping the accounts.
     pub async fn with_provider(provider: &FakeProvider) -> Self {
         Self::with_settings(Settings::for_tests().with_provider(provider.settings())).await

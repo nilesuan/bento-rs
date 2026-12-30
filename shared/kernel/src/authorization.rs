@@ -11,7 +11,11 @@
 //! module tells it which actions, resource types and condition keys exist,
 //! and which policies ship with the code, in a [`ModuleAccess`].
 
-use std::fmt;
+use std::{
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 use async_trait::async_trait;
 
@@ -19,16 +23,71 @@ use crate::{Actor, AppError, ErrorKind, actor::authentication_required};
 
 /// An operation that policies allow or deny, named `<module>:<Operation>`
 /// like an IAM action: `orders:CancelOrder`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Action(&'static str);
+///
+/// Its name is what it is: two of one name are equal, whatever they are
+/// marked with.
+#[derive(Clone, Copy)]
+pub struct Action {
+    name: &'static str,
+    decides: Decides,
+}
+
+/// Whose access an action decides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decides {
+    Nobodys,
+    Others,
+    Anybodys,
+}
 
 impl Action {
     pub const fn new(name: &'static str) -> Self {
-        Self(name)
+        Self {
+            name,
+            decides: Decides::Nobodys,
+        }
+    }
+
+    /// Marks an action that changes who may do what, such as giving a role or
+    /// writing a policy. Where the settings list who may be an admin
+    /// (`ACCESS_ADMINS`), nobody else may do it, whatever a policy says
+    /// (ADR 0183). Mark one of your own where whoever may do it could give
+    /// themselves, or somebody else, more than they have:
+    ///
+    /// ```
+    /// use kernel::Action;
+    ///
+    /// const PUT_POLICY: Action = Action::new("access:PutPolicy").decides_access();
+    /// ```
+    #[must_use]
+    pub const fn decides_access(mut self) -> Self {
+        self.decides = Decides::Anybodys;
+        self
+    }
+
+    /// As [`decides_access`](Self::decides_access), but for a request
+    /// [on the caller's own account](AccessRequest::on_own_account), which
+    /// gives nobody anything new: a service account that makes itself a new
+    /// client secret is who it was.
+    #[must_use]
+    pub const fn decides_access_of_others(mut self) -> Self {
+        self.decides = Decides::Others;
+        self
     }
 
     pub const fn name(self) -> &'static str {
-        self.0
+        self.name
+    }
+
+    /// Whether it is marked as one that changes who may do what: for
+    /// everybody, or, with `own_account`, also when the caller does it to
+    /// their own account.
+    pub const fn changes_access(self, own_account: bool) -> bool {
+        match self.decides {
+            Decides::Nobodys => false,
+            Decides::Others => !own_account,
+            Decides::Anybodys => true,
+        }
     }
 
     /// A request to perform this action on `resource`.
@@ -37,9 +96,41 @@ impl Action {
     }
 }
 
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Action").field(&self.name).finish()
+    }
+}
+
+impl PartialEq for Action {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Action {}
+
+impl Hash for Action {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+impl PartialOrd for Action {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Action {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.name.cmp(other.name)
+    }
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.name)
     }
 }
 
@@ -105,6 +196,7 @@ pub struct AccessRequest {
     action: Action,
     resource: String,
     context: Vec<(ConditionKey, Vec<String>)>,
+    own_account: bool,
 }
 
 impl AccessRequest {
@@ -113,7 +205,25 @@ impl AccessRequest {
             action,
             resource: resource.into(),
             context: Vec::new(),
+            own_account: false,
         }
+    }
+
+    /// The same request, which acts on the account of whoever makes it. The
+    /// use case says so once it has compared the two, the account with its
+    /// [`Actor`], and never because a request says so. It matters to an action
+    /// that [decides the access of others](Action::decides_access_of_others)
+    /// alone.
+    #[must_use]
+    pub fn on_own_account(mut self) -> Self {
+        self.own_account = true;
+        self
+    }
+
+    /// Whether it would change who may do what: its action is
+    /// [marked](Action::decides_access) as one that does.
+    pub fn changes_access(&self) -> bool {
+        self.action.changes_access(self.own_account)
     }
 
     /// Adds a fact for policies to test. Adding the same key again adds a
@@ -411,6 +521,31 @@ mod tests {
             Some(&["a".to_owned(), "b".to_owned()][..])
         );
         assert_eq!(request.values(ConditionKey::new("orders:Status")), None);
+    }
+
+    #[test]
+    fn a_mark_says_whose_access_an_action_decides_and_changes_nothing_else() {
+        use std::collections::HashSet;
+
+        let plain = Action::new("access:PutPolicy");
+        let marked = plain.decides_access();
+        let of_others = plain.decides_access_of_others();
+
+        for (action, by_anybody, on_own_account) in [
+            (plain, false, false),
+            (of_others, true, false),
+            (marked, true, true),
+        ] {
+            let request = action.on("urn:bento::access:policy/*");
+            assert_eq!(request.changes_access(), by_anybody, "{by_anybody}");
+            assert_eq!(request.on_own_account().changes_access(), on_own_account);
+        }
+        assert_eq!([marked, of_others], [plain; 2]);
+        assert_eq!(HashSet::from([plain, marked, of_others]).len(), 1);
+        assert_eq!(marked.cmp(&plain), Ordering::Equal);
+        assert!(marked < Action::new("access:PutRole"));
+        assert_eq!(format!("{marked:?}"), r#"Action("access:PutPolicy")"#);
+        assert_eq!(marked.to_string(), "access:PutPolicy");
     }
 
     #[tokio::test]

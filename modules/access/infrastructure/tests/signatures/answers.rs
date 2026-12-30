@@ -5,14 +5,17 @@
 
 use std::cell::Cell;
 
-use access_domain::{ChangeLog, DoesNotCount, GroupRepository, PolicyRepository, RoleRepository};
+use access_domain::{
+    ChangeLog, DoesNotCount, Emptied, GrantRepository, GroupId, GroupRepository, HolderId,
+    PolicyRepository, RoleId, RoleRepository,
+};
 use access_infrastructure::PgAccessStore;
 use kernel::{AppError, PageRequest};
 use platform::config::EncryptionMode;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::world::{
-    ADA, BOB, CALLERS, HONEST, Honest, MALLORY, World, change, group, keys, policy, role,
+    ADA, BOB, CALLERS, HONEST, Honest, MALLORY, World, change, group, id, keys, policy, role,
 };
 
 /// Two texts, or two ids, that each stand for the other wherever a query
@@ -33,12 +36,15 @@ const RESOURCES: Swapped = &[(
 const ACTIONS: Swapped = &[("'access:PutRole'", "'access:AttachRolePolicy'")];
 const AUTHORS: Swapped = &[("'system'", "'user'")];
 const PEOPLE: Swapped = &[("$bob", "$ada")];
+const PEOPLE_WHO_HOLD: Swapped = &[("$mallory", "$ada")];
 const GROUPS: Swapped = &[("$staff", "$night")];
 const IDS: Swapped = &[
     ("$mallory", "$ada"),
     ("$clerk", "$admin"),
     ("$Spare", "$Everything"),
 ];
+const POLICIES: Swapped = &[("$Spare", "$Everything")];
+const ROLES: Swapped = &[("$support", "$clerk")];
 
 impl World {
     /// The same world, for a server that runs already, and whose new sessions
@@ -61,6 +67,11 @@ impl World {
     /// The same, where `=` for the type `of` takes each of `swapped` for the
     /// other.
     async fn compared_by_somebody_else(&self, of: &str, swapped: Swapped) -> World {
+        self.compared_in("", of, swapped).await
+    }
+
+    /// The same, in the statements that hold `text` alone.
+    async fn compared_in(&self, text: &str, of: &str, swapped: Swapped) -> World {
         let mut other = String::from("$2");
         for (one, another) in swapped {
             other = format!(
@@ -70,19 +81,13 @@ impl World {
         }
         self.with_theirs_first(&format!(
             "CREATE FUNCTION theirs.alike({of}, {of}) RETURNS boolean IMMUTABLE LANGUAGE sql
-                 SET search_path = pg_catalog AS $theirs$ SELECT $1 = {other} $theirs$;
+                 SET search_path = pg_catalog AS $theirs$
+                     SELECT $1 = CASE WHEN strpos(current_query(), '{text}') > 0 THEN {other}
+                                      ELSE $2 END
+                 $theirs$;
              CREATE OPERATOR theirs.= (LEFTARG = {of}, RIGHTARG = {of}, FUNCTION = theirs.alike)"
         ))
         .await
-    }
-
-    /// What each of [`CALLERS`] may do, where nobody is refused.
-    async fn allowed(&self) -> Vec<Vec<String>> {
-        let mut allowed = Vec::new();
-        for caller in CALLERS {
-            allowed.push(self.policies_for(caller).await.expect("it counts"));
-        }
-        allowed
     }
 
     /// Says that each caller may do what `expected` has for them, or is
@@ -226,6 +231,79 @@ mod postgres {
                 let found = theirs.store.policies_of(who).await;
                 assert!(is_theirs(found, &held), "{who} with {swapped:?}");
             }
+        }
+    }
+
+    /// `clear-grants` empties the row that it was given, or none. Here each of
+    /// its statements in turn gets another row for that one, or for what is
+    /// on a list of it.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn nothing_is_emptied_in_the_place_of_another(pool: PgPool) {
+        async fn clear(store: &PgAccessStore, holder: HolderId) -> Result<Emptied, AppError> {
+            let empty = store.find_broken(holder).await?.emptied()?;
+            store.clear(&empty, &change()).await
+        }
+        let world = World::new(pool).await;
+        // Whoever does this can also take away what would stop two roles, or
+        // two groups, from getting one name.
+        world
+            .run(
+                "ALTER TABLE access.roles DROP CONSTRAINT roles_name_key;
+                 ALTER TABLE access.groups DROP CONSTRAINT groups_name_key",
+            )
+            .await;
+        let broken = [
+            (
+                HolderId::Role(RoleId::from_uuid(id("clerk"))),
+                "INSERT INTO access.role_policies (role_id, policy_id, attached_at)
+                 VALUES ($clerk, $Spare, now())",
+                &[
+                    ("FOR NO KEY UPDATE", IDS),
+                    ("FROM access.roles AS signed", IDS),
+                    ("SELECT id, name, description FROM", IDS),
+                    ("DELETE FROM access.role_policies", IDS),
+                    ("DELETE FROM access.role_policies", POLICIES),
+                    ("UPDATE access.roles SET name", IDS),
+                ][..],
+            ),
+            (
+                HolderId::Group(GroupId::from_uuid(id("staff"))),
+                "UPDATE access.groups SET description = 'Another.' WHERE id = $staff",
+                &[
+                    ("SELECT id, name, description FROM", GROUPS),
+                    ("DELETE FROM access.group_roles", GROUPS),
+                    ("DELETE FROM access.group_roles", ROLES),
+                    ("DELETE FROM access.group_policies", GROUPS),
+                    ("UPDATE access.groups SET name", GROUPS),
+                ],
+            ),
+            (
+                HolderId::Principal(MALLORY),
+                "DELETE FROM access.group_members WHERE principal_id = $mallory",
+                &[
+                    ("FOR NO KEY UPDATE", PEOPLE_WHO_HOLD),
+                    ("DELETE FROM access.role_assignments", PEOPLE_WHO_HOLD),
+                    ("DELETE FROM access.role_assignments", ROLES),
+                ],
+            ),
+        ];
+        for (holder, sql, statements) in broken {
+            for (text, swapped) in statements {
+                world.put_back().await;
+                world.run(sql).await;
+                let before = world.stored().await;
+                let theirs = world.compared_in(text, "uuid", swapped).await;
+
+                let refused = clear(&theirs.store, holder).await;
+
+                let told = format!("{holder:?} with {swapped:?} in {text:?}");
+                let refused = refused.expect_err(&told);
+                assert!(DoesNotCount::caused(&refused), "{told}: {refused:?}");
+                assert_eq!(world.stored().await, before, "{told}");
+            }
+            // Nothing else was in the way.
+            clear(&world.store, holder).await.expect("it is broken");
         }
     }
 

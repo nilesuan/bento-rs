@@ -44,14 +44,17 @@ impl RevokeClientSecret {
         service_account_id: Uuid,
         secret_id: Uuid,
     ) -> Result<(), AppError> {
-        let account = authorization::service_account(service_account_id);
-        self.authorizer
-            .authorize(actor, &REVOKE_CLIENT_SECRET.on(&account))
-            .await?;
+        let request = authorization::on_secrets_of(service_account_id, REVOKE_CLIENT_SECRET, actor);
+        self.authorizer.authorize(actor, &request).await?;
         let now = self.clock.now();
-        let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, now)
-            .related(authorization::client_secret(secret_id))
-            .principal(service_account_id);
+        let change = Change::new(
+            actor,
+            REVOKE_CLIENT_SECRET,
+            authorization::service_account(service_account_id),
+            now,
+        )
+        .related(authorization::client_secret(secret_id))
+        .principal(service_account_id);
         let revoked_now = match self
             .secrets
             .revoke(service_account_id, secret_id, &change)

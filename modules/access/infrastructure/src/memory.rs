@@ -4,9 +4,10 @@ use std::{
 };
 
 use access_domain::{
-    AccessError, CallerPolicies, ChangeLog, GrantRepository, Group, GroupId, GroupName,
-    GroupRepository, Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleId,
-    RoleName, RoleRepository, authorization::PUTS,
+    AccessError, BrokenHolder, CallerPolicies, ChangeLog, Emptied, EmptyHolder, GrantRepository,
+    Group, GroupId, GroupName, GroupRepository, HolderId, Holds, Member, Policy, PolicyName,
+    PolicyRepository, PolicySource, Role, RoleId, RoleName, RoleRepository, Standing, Stored,
+    StoredGrants, StoredPolicy, authorization::PUTS,
 };
 use async_trait::async_trait;
 use kernel::{AppError, Author, Change, ChangeFilter, Page, PageRequest, Timestamp};
@@ -15,9 +16,9 @@ use uuid::Uuid;
 use crate::postgres::member_sort_key;
 
 /// The access ports kept in memory: [`PolicyRepository`],
-/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`] and
-/// [`ChangeLog`] over one shared state, which each write changes and records
-/// under one lock. For tests
+/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`],
+/// [`StoredGrants`] and [`ChangeLog`] over one shared state, which each write
+/// changes and records under one lock. For tests
 /// and for running the server without a database. Starts empty, like a
 /// fresh database; `InstallBuiltIns` adds the built-ins. Behaves like
 /// [`PgAccessStore`](crate::PgAccessStore); the contract tests in
@@ -147,6 +148,17 @@ impl State {
         Ok(changed)
     }
 
+    /// Whether the principal was given anything that it still has.
+    fn holds_something(&self, principal_id: Uuid) -> bool {
+        let is_its = |holder: &Uuid| *holder == principal_id;
+        self.assignments.iter().any(|(holder, _)| is_its(holder))
+            || self.members.keys().any(|(_, member)| is_its(member))
+            || self
+                .principal_policies
+                .iter()
+                .any(|(holder, _)| is_its(holder))
+    }
+
     fn group(&self, name: &GroupName) -> Option<Group> {
         let stored = self.groups.get(name)?;
         let roles = self
@@ -206,6 +218,106 @@ impl State {
     }
 }
 
+/// The ids of roles, groups and policies, by their names.
+impl State {
+    fn role_ids<'n>(&self, names: impl IntoIterator<Item = &'n RoleName>) -> Vec<Uuid> {
+        let roles = names.into_iter().filter_map(|name| self.roles.get(name));
+        in_order(roles.map(|role| role.id.as_uuid()))
+    }
+
+    fn group_ids<'n>(&self, names: impl IntoIterator<Item = &'n GroupName>) -> Vec<Uuid> {
+        let groups = names.into_iter().filter_map(|name| self.groups.get(name));
+        in_order(groups.map(|group| group.id.as_uuid()))
+    }
+
+    fn policy_ids<'n>(&self, names: impl IntoIterator<Item = &'n PolicyName>) -> Vec<Uuid> {
+        let policies = names.into_iter().filter_map(|name| self.policies.get(name));
+        in_order(policies.map(|policy| policy.id().as_uuid()))
+    }
+
+    /// What the principal was given itself.
+    fn held_by(&self, principal_id: Uuid) -> Holds {
+        let own = |id: &Uuid| *id == principal_id;
+        let roles = self.assignments.iter().filter(|(id, _)| own(id));
+        let policies = self.principal_policies.iter().filter(|(id, _)| own(id));
+        Holds {
+            id: principal_id,
+            name: String::new(),
+            roles: self.role_ids(roles.map(|(_, role)| role)),
+            groups: self.group_ids(&self.groups_of(principal_id)),
+            policies: self.policy_ids(policies.map(|(_, policy)| policy)),
+            standing: Standing::Counts,
+        }
+    }
+}
+
+fn in_order(ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
+    let ids: BTreeSet<Uuid> = ids.into_iter().collect();
+    ids.into_iter().collect()
+}
+
+// Nothing is signed here, and everything counts: nobody else can change it.
+#[async_trait]
+impl StoredGrants for InMemoryAccessStore {
+    async fn all(&self) -> Result<Stored, AppError> {
+        let state = self.read();
+        let policies = state.policies.values().map(|policy| StoredPolicy {
+            id: policy.id().as_uuid(),
+            name: policy.name().to_string(),
+            document: Some(policy.document().clone()),
+            standing: Standing::Counts,
+        });
+        let roles = state.roles.keys().filter_map(|name| state.role(name));
+        let groups = state.groups.keys().filter_map(|name| state.group(name));
+        Ok(Stored {
+            policies: policies.collect(),
+            roles: roles
+                .map(|role| Holds {
+                    id: role.id().as_uuid(),
+                    name: role.name().to_string(),
+                    roles: Vec::new(),
+                    groups: Vec::new(),
+                    policies: state.policy_ids(role.policies()),
+                    standing: Standing::Counts,
+                })
+                .collect(),
+            groups: groups
+                .map(|group| Holds {
+                    id: group.id().as_uuid(),
+                    name: group.name().to_string(),
+                    roles: state.role_ids(group.roles()),
+                    groups: Vec::new(),
+                    policies: state.policy_ids(group.policies()),
+                    standing: Standing::Counts,
+                })
+                .collect(),
+        })
+    }
+
+    async fn holders(
+        &self,
+        roles: &[Uuid],
+        groups: &[Uuid],
+        policies: &[Uuid],
+    ) -> Result<Vec<Holds>, AppError> {
+        let state = self.read();
+        let given: BTreeSet<Uuid> = (state.assignments.iter().map(|(id, _)| *id))
+            .chain(state.members.keys().map(|(_, id)| *id))
+            .chain(state.principal_policies.iter().map(|(id, _)| *id))
+            .collect();
+        let one_of = |held: &[Uuid], these: &[Uuid]| held.iter().any(|id| these.contains(id));
+        Ok(given
+            .into_iter()
+            .map(|id| state.held_by(id))
+            .filter(|held| {
+                one_of(&held.roles, roles)
+                    || one_of(&held.groups, groups)
+                    || one_of(&held.policies, policies)
+            })
+            .collect())
+    }
+}
+
 #[async_trait]
 impl PolicyRepository for InMemoryAccessStore {
     async fn list(&self) -> Result<Vec<Policy>, AppError> {
@@ -262,6 +374,9 @@ impl PolicyRepository for InMemoryAccessStore {
     }
 
     async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        if !policy.has_built_in_id() {
+            return Err(AccessError::NameTaken.into());
+        }
         let mut state = self.write();
         let stored = state
             .policies
@@ -303,7 +418,9 @@ impl PolicyRepository for InMemoryAccessStore {
     ) -> Result<bool, AppError> {
         let mut state = self.write();
         let retired = state.policies.get(name).is_some_and(|stored| {
-            stored.is_built_in() && stored.built_in_revision() <= Some(revision)
+            stored.is_built_in()
+                && stored.has_built_in_id()
+                && stored.built_in_revision() <= Some(revision)
         });
         state.record(change, retired)?;
         if retired {
@@ -426,6 +543,9 @@ impl RoleRepository for InMemoryAccessStore {
     }
 
     async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+        if !role.has_built_in_id() {
+            return Err(AccessError::NameTaken.into());
+        }
         let mut state = self.write();
         let stored = state
             .roles
@@ -726,18 +846,7 @@ impl ChangeLog for InMemoryAccessStore {
 impl GrantRepository for InMemoryAccessStore {
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
-        let held = state
-            .assignments
-            .iter()
-            .any(|(holder, _)| *holder == principal_id)
-            || state
-                .members
-                .keys()
-                .any(|(_, member)| *member == principal_id)
-            || state
-                .principal_policies
-                .iter()
-                .any(|(holder, _)| *holder == principal_id);
+        let held = state.holds_something(principal_id);
         state.record(change, held)?;
         state
             .assignments
@@ -749,6 +858,26 @@ impl GrantRepository for InMemoryAccessStore {
             .principal_policies
             .retain(|(holder, _)| *holder != principal_id);
         Ok(held)
+    }
+
+    async fn find_broken(&self, holder: HolderId) -> Result<BrokenHolder, AppError> {
+        let state = self.read();
+        let is_there = match holder {
+            HolderId::Principal(id) => state.holds_something(id),
+            HolderId::Role(id) => state.roles.values().any(|role| role.id == id),
+            HolderId::Group(id) => state.groups.values().any(|group| group.id == id),
+        };
+        // Nobody else writes here, so all that is there counts.
+        Err(if is_there {
+            AccessError::RowCounts.into()
+        } else {
+            AccessError::NoSuchRow.into()
+        })
+    }
+
+    async fn clear(&self, holder: &EmptyHolder, _: &Change) -> Result<Emptied, AppError> {
+        self.find_broken(holder.id()).await?;
+        Ok(Emptied::default())
     }
 }
 

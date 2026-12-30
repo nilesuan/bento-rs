@@ -575,7 +575,8 @@ mod postgres {
     /// Somebody adds service accounts in the database under the ids of an
     /// admin and of somebody whom a policy denies something, for an admin to
     /// find there and to delete. What the two hold is theirs, and stays: it is
-    /// all that lets the one in, and all that keeps the other out.
+    /// all that lets the one in, and all that keeps the other out. So it is
+    /// with `both`, where such an account counts.
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn an_account_added_under_the_id_of_a_user_takes_nothing_of_theirs_with_it(pool: PgPool) {
@@ -600,25 +601,35 @@ mod postgres {
 
         let added = "INSERT INTO identity.service_accounts (id, name, description, created_at) \
                      SELECT id, 'etl-' || id, 'Nightly.', now() FROM access.principals";
-        migrate(&pool, &[added]).await;
-        let accounts = modules.identity.service_accounts().expect("they are there");
-        for person in &people {
-            let id = person.require_user().expect("a user");
-            let deleted = accounts.delete_service_account.execute(&system, id).await;
-            deleted.expect("an admin found it");
-        }
+        for mode in [EncryptionMode::On, EncryptionMode::Both] {
+            let settings = Settings {
+                encryption: Encryption::for_tests().with_mode(mode),
+                ..Settings::for_tests()
+            };
+            let modules = start_with(&pool, Customers::Encrypts, &settings).await;
+            let modules = modules.expect("it starts");
+            migrate(&pool, &[added]).await;
+            let accounts = modules.identity.service_accounts().expect("they are there");
+            for person in &people {
+                let id = person.require_user().expect("a user");
+                let found = accounts.get_service_account.execute(&system, id).await;
+                assert_eq!(found.is_ok(), mode == EncryptionMode::Both);
+                let deleted = accounts.delete_service_account.execute(&system, id).await;
+                deleted.expect("an admin found it");
+            }
 
-        let left = "SELECT count(*) FROM identity.service_accounts";
-        let left: i64 = sqlx::query_scalar(left)
-            .fetch_one(&pool)
-            .await
-            .expect("how many");
-        assert_eq!(left, 0);
-        // Whoever gives the role again gives nobody back what was denied.
-        let assign = &modules.access.assign_role;
-        let assigned = assign.execute(&system, denied, "support").await;
-        assigned.expect("they have it still");
-        assert_eq!(may_list(&modules, &people).await, may);
+            let left = "SELECT count(*) FROM identity.service_accounts";
+            let left: i64 = sqlx::query_scalar(left)
+                .fetch_one(&pool)
+                .await
+                .expect("how many");
+            assert_eq!(left, 0);
+            // Whoever gives the role again gives nobody back what was denied.
+            let assign = &modules.access.assign_role;
+            let assigned = assign.execute(&system, denied, "support").await;
+            assigned.expect("they have it still");
+            assert_eq!(may_list(&modules, &people).await, may, "{mode:?}");
+        }
     }
 
     /// As above, where no record says under its present name that Bento had
@@ -856,6 +867,75 @@ mod postgres {
         assert_eq!(refused.code(), "keys.no_such_module");
         assert!(refused.message().ends_with("These do: tickets, customers"));
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// How it ends says whether there is anything to look at, so that a
+    /// scheduler can tell.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_operator_checks_which_rows_count(pool: PgPool) {
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        start(&pool, Customers::Encrypts).await.expect("it starts");
+        let keys = [customers_key(&pool)];
+        let customers = || Which::Module("customers".to_owned());
+
+        let (said, done) = call(Keys::Check(Which::All), &keys).await;
+        done.expect("every row counts");
+        assert_eq!(
+            said,
+            ["customers: rows looked at: 1, and that do not count: 0"]
+        );
+
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO customers.customers VALUES ($1, 'not encrypted', 0)")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("a row that nobody encrypted");
+        let (said, done) = call(Keys::Check(customers()), &keys).await;
+        let refused = done.expect_err("a row does not count");
+        assert_eq!(refused.code(), "keys.rows_do_not_count");
+        assert!(refused.message().contains("reasons above: 1."), "{refused}");
+        let [named, counted] = said.as_slice() else {
+            panic!("{said:?}");
+        };
+        let table = "customers: does not count: ";
+        assert!(named.starts_with(table), "{named}");
+        assert!(named.contains("customers.customers"), "{named}");
+        assert!(named.contains(&id.to_string()), "{named}");
+        assert!(!named.contains("not encrypted"), "{named}");
+        assert_eq!(
+            counted,
+            "customers: rows looked at: 2, and that do not count: 1"
+        );
+
+        // It is what `off` writes, so with `off` it counts.
+        let off = Encryption::for_tests().with_mode(EncryptionMode::Off);
+        let database = pool.clone().into();
+        let off = ModuleKeys::unread("customers", database, &[PHONE][..], &off);
+        let (said, done) = call(Keys::Check(customers()), &[off]).await;
+        done.expect("every row counts while it is off");
+        assert_eq!(
+            said,
+            [
+                "customers: rows looked at: 2, and that are not as they were encrypted or \
+                 signed: 0",
+                "customers: rows that nothing has encrypted or signed, which count until \
+                 APP_ENCRYPTION is `on`: 1",
+            ]
+        );
+        assert_eq!(versions(&pool).await, [1, 0], "nothing is changed");
+
+        // One module that cannot be checked holds up no other.
+        let tickets = unread_module_keys(&pool, "tickets", &[TICKETS][..]);
+        let keys = [tickets, customers_key(&pool)];
+        let (said, done) = call(Keys::Check(Which::All), &keys).await;
+        assert_eq!(done.expect_err("one failed").code(), "internal");
+        assert_eq!(said.len(), 3, "{said:?}");
+        let failed = "tickets: rows looked at before it failed: 0, and that do not count: 0";
+        assert_eq!(said[0], failed);
+        assert!(said[1].starts_with(table), "{said:?}");
     }
 
     #[sqlx::test]

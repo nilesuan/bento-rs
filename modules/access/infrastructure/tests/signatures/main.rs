@@ -10,5 +10,7 @@
 
 mod answers;
 mod at_once;
+mod both;
+mod cleared;
 mod forged;
 mod world;

@@ -59,6 +59,8 @@ Keep 0.3.0, and any release before it, behind a proxy that takes each request's 
 
 `prod.env` holds secrets, such as the database's password and the root key, `APP_ENCRYPTION_KEY`, without which no command but `migrate`, `migrations` and `routes` starts ([encrypt sensitive data](encrypt-sensitive-data.md)). Keep it outside the checkout, where neither git nor a build of the image leaves out a file of that name, and let nobody else read it. Docker takes `--env-file` more than once, so the secrets can have a file of their own, apart from the other settings.
 
+The database's login in it can write what the server writes. Give people, reports and backups one that only reads, and, where you want it strict, list in `ACCESS_ADMINS` who may be an admin ([decide who is an admin](decide-who-is-an-admin.md)).
+
 | Setting | Why |
 |---|---|
 | `--read-only` | Nothing in the container's root filesystem can change, so code that an attacker runs cannot alter the image's files or leave files beside them. A mounted volume stays writable, and keeps what is written to it: with `FILES_STORAGE=local`, such code can leave files in `FILES_LOCAL_DIR`, where the binary writes uploads. Files in S3 (`FILES_STORAGE=s3`) need no writable path at all. |

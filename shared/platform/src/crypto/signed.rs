@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, slice,
+    sync::Arc,
 };
 
 use kernel::AppError;
@@ -650,7 +651,10 @@ impl From<Unsigned> for AppError {
 enum WhyUnsigned {
     #[error("is not signed, which does not count while APP_ENCRYPTION is on")]
     Unsigned,
-    #[error("needs version {0} of the module's key, which is not in its data_keys")]
+    #[error(
+        "needs version {0} of the module's key, which is not in its data_keys, or which no root \
+         key in the settings opens"
+    )]
     NoSuchVersion(i32),
     #[error("needs version {0} of the module's key, which no root key in the settings opens")]
     LockedVersion(i32),
@@ -728,6 +732,40 @@ impl Opener {
         self.lists(&T::TABLE)?;
         self.check(read.stored)?;
         read.value.map_err(AppError::internal)
+    }
+
+    /// Whether the row that was read is as the module wrote it. While
+    /// `APP_ENCRYPTION` is `both` or `off`, [`signed`](Self::signed) gives it
+    /// either way. A change that goes by a row that is not, such as by the
+    /// name of the role that somebody is to get, signs nothing
+    /// ([`Sealer::sign_nothing`]).
+    pub fn checks_out<T>(&self, read: &Signed<T>) -> bool {
+        self.fits(&read.stored)
+    }
+
+    /// The `T` that was read, whether its row counts or not, and why nothing
+    /// shows that the module wrote it, if nothing does. It is for whoever
+    /// looks at what is stored: decide from what [`signed`](Self::signed)
+    /// gives.
+    pub fn look<T: OfSignedTable>(
+        &self,
+        read: Signed<T>,
+    ) -> Result<(T, Option<Unsigned>), AppError> {
+        self.lists(&T::TABLE)?;
+        let StoredRow { row, version, code } = read.stored;
+        let (table, id) = (row.table.name, row.id);
+        let value = read.value.map_err(|source| KeysError::Unreadable {
+            table,
+            row: id,
+            source: Arc::new(source),
+        })?;
+        let why = self.why_unsigned(&row, version, code.as_deref());
+        let unsigned = why.map(|why| Unsigned {
+            table,
+            row: id,
+            why,
+        });
+        Ok((value, unsigned))
     }
 
     /// `stored`, to sign anew: if it is as the module wrote it, or, where the
@@ -816,12 +854,24 @@ pub struct Signature {
 }
 
 impl Sealer {
+    /// From here on, leaves each row that it is to sign without a signature,
+    /// while `APP_ENCRYPTION` is `both`. For a change that went by a row that
+    /// did not [check out](Opener::checks_out), and wrote what that one said
+    /// into others: whoever gives a role the name of another has an admin
+    /// give away the wrong one. With `on` the change is refused. So what it
+    /// writes counts no longer than the row that it went by, until somebody
+    /// has looked, and `keys rotate --all` signs both.
+    pub fn sign_nothing(&mut self) {
+        self.signs_nothing = true;
+    }
+
     /// Signs what `row` holds now, for its columns `key_version` and
     /// `signature`. Write all of it in the transaction that locked the row.
     ///
     /// While `APP_ENCRYPTION` is `both`, a row that did not check out counts,
     /// and stays without a signature, whatever changed in it: else a change
-    /// that is as it should be would sign what somebody else put there.
+    /// that is as it should be would sign what somebody else put there. So
+    /// does every row, once the change [signs nothing](Self::sign_nothing).
     pub fn sign(&self, row: &SignedRow) -> Result<Signature, AppError> {
         self.keys.lists(&row.table)?;
         let parts = row.parts()?;
@@ -830,7 +880,7 @@ impl Sealer {
                 version: Some(0),
                 code: None,
             },
-            Some(_) if !row.checked => Signature {
+            Some(_) if !row.checked || self.signs_nothing => Signature {
                 version: None,
                 code: None,
             },
@@ -1431,6 +1481,7 @@ mod tests {
                 read_at: tokio::time::Instant::now(),
                 keys: nowhere.clone(),
                 key: (mode != EncryptionMode::Off).then(|| (7, Arc::clone(&key))),
+                signs_nothing: false,
             };
             let signature = |row: &SignedRow| {
                 let Signature { version, code } = sealer.sign(row).expect("signed");
@@ -1479,6 +1530,38 @@ mod tests {
                 };
                 assert_eq!(signature(&unproven), expected, "{mode:?}");
             }
+        }
+    }
+
+    /// While both kinds of row count, a change that went by one that did not
+    /// check out signs no other either, be it new or as it should be.
+    #[tokio::test]
+    async fn a_change_that_went_by_a_row_that_does_not_check_out_signs_nothing() {
+        let nowhere = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none");
+        let live = version(&RootKeys::random(), 7, Standing::Live);
+        let key = key(&live);
+        let keys = opener(EncryptionMode::Both, [(7, live)]);
+        let mut sealer = Sealer {
+            read_at: tokio::time::Instant::now(),
+            keys: unread_module_keys(&nowhere.expect("a pool"), "things", LISTED),
+            key: Some((7, Arc::clone(&key))),
+            signs_nothing: false,
+        };
+        let team = a_team(Uuid::now_v7());
+        let mut renamed = team.clone();
+        renamed.set("name", &"Blues").expect("set");
+        let read = |row: &SignedRow| Signed {
+            value: Ok(()),
+            stored: stored(row, 7, &key, &team),
+        };
+        assert!(keys.checks_out(&read(&team)));
+        assert!(!keys.checks_out(&read(&renamed)));
+
+        assert!(sealer.sign(&team).expect("signed").code.is_some());
+        sealer.sign_nothing();
+        let proven = keys.check(read(&team).stored).expect("it checks out");
+        for row in [team, proven] {
+            assert_eq!(sealer.sign(&row).expect("unsigned"), Signature::default());
         }
     }
 
@@ -1563,6 +1646,7 @@ mod tests {
             read_at: tokio::time::Instant::now(),
             keys: unread_module_keys(&nowhere.expect("a pool"), "things", LISTED),
             key: Some((1, key(&live))),
+            signs_nothing: false,
         };
         let team = a_team(Uuid::now_v7());
 
@@ -1585,6 +1669,7 @@ mod tests {
             read_at: tokio::time::Instant::now(),
             keys: unread_module_keys(&nowhere.expect("a pool"), "things", LISTED),
             key: None,
+            signs_nothing: false,
         };
         let other = OTHERS.new_row(Uuid::now_v7(), &[("name", &"other")]);
 

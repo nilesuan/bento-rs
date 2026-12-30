@@ -26,6 +26,7 @@ use crate::{
     module::{AnyModule, List, Manifest, Module, Project},
     modules,
     switches::OffModules,
+    terminal::printable,
 };
 
 /// Puts a project's program together: its name first, then a line for each
@@ -280,9 +281,10 @@ pub struct Program {
 
 impl Program {
     /// Reads the command line and does what it asks: serves the API, unless
-    /// it names another command. See `commands.rs`.
+    /// it names another command. See `commands.rs`. `main` returns the error,
+    /// which prints it: nothing in it is obeyed by a terminal.
     pub fn run(self) -> anyhow::Result<()> {
-        crate::commands::run(&self)
+        crate::commands::run(&self).map_err(printable)
     }
 
     /// What the program is called, and which build of it this is.
@@ -343,6 +345,20 @@ impl Program {
                 let keys = ModuleKeys::unread(name, database, protected, encryption);
                 Ok(manifest.told_of_migrations(keys))
             })
+            .collect()
+    }
+
+    /// The policies that ship with the role called `role`: a start attaches
+    /// each when it makes the policy or the role, and never again. Those of a
+    /// module that is `off` are left out, since a start does not make them.
+    pub(crate) fn ships_with(&self, off: &OffModules, role: &str) -> Vec<&'static str> {
+        let modules = self.manifests().into_iter();
+        modules
+            .filter(|manifest| off.is_on(manifest.name))
+            .filter_map(|manifest| manifest.access)
+            .flat_map(|access| access.policies)
+            .filter(|policy| policy.attach_to.contains(&role))
+            .map(|policy| policy.name)
             .collect()
     }
 

@@ -240,6 +240,24 @@ pub(crate) fn not_asked_for(table: &SignedTable, id: Uuid) -> AppError {
     DoesNotCount::new(why).into()
 }
 
+/// The database gave what is on a list of `other` when it was asked for what
+/// is on that of `id`.
+pub(crate) fn links_of_another(other: Uuid, id: Uuid) -> AppError {
+    let why = format!("the database gave the links of {other} for those of {id}");
+    DoesNotCount::new(why).into()
+}
+
+/// The row `id` of `table` does not count, though its lists were emptied and
+/// it was signed.
+pub(crate) fn not_emptied(table: &SignedTable, id: Uuid) -> AppError {
+    let table = table.name();
+    let why = format!(
+        "the row {id} of {table} does not count yet: the database did not give all that is on \
+         its lists"
+    );
+    DoesNotCount::new(why).into()
+}
+
 /// The database does not give the row `id` of `table`, which it has locked
 /// for this transaction, so that nobody deletes it.
 pub(crate) fn not_given(table: &SignedTable, id: Uuid) -> AppError {
@@ -305,6 +323,11 @@ impl FromRow<'_, PgRow> for PolicyRow {
 }
 
 impl PolicyRow {
+    /// Its document, if it is one.
+    pub(crate) fn document(&self) -> Option<PolicyDocument> {
+        PolicyDocument::parse(&self.document).ok()
+    }
+
     /// Whether it is a built-in one that `revision`, or an earlier one, wrote.
     pub(crate) fn is_built_in_by(&self, revision: u32) -> bool {
         let written = self.built_in_revision.map_or(-1, i64::from);
@@ -471,7 +494,7 @@ impl FromRow<'_, PgRow> for AnyRow {
 
 impl AnyRow {
     /// The version of the module's key that its signature names.
-    fn version(&self) -> Option<i32> {
+    pub(crate) fn version(&self) -> Option<i32> {
         match self {
             Self::Policy(row) => row.version(),
             Self::Role(row) => row.version(),

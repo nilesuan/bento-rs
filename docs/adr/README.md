@@ -31,7 +31,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140 and 0183 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102, 0103 and 0180 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151, 0162 and 0164 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
@@ -122,7 +122,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted; amended by 0149, 0150 and 0153 |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted; amended by 0123, 0147, 0149, 0152 and 0153 |
 | [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) | Begin the list of revoked tokens again when another run of its server answers | accepted; amended by 0084 |
-| [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 |
+| [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 and 0183 |
 | [0101](0101-make-the-email-sender-only-where-email-is-sent.md) | Make the configured email sender only in a process that sends email | accepted |
 | [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md) | Keep emails while the provider refuses the sender, for up to a day, with no try counted | accepted |
 | [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 and 0146 |
@@ -188,6 +188,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md) | Encrypt what must not be readable, with a key for each module, which a root key in the settings opens (amends 0010) | accepted; amended by 0181 and 0182 |
 | [0181](0181-change-the-keys-while-the-server-runs.md) | Change a module's key, and the root key, while the server runs: a command makes a new version, it and the workers write the rows anew, and a version that no row has needed for an hour is retired (amends 0047, 0180 and 0182) | accepted; amended by 0185 |
 | [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md) | Count only the rows that Bento signed where they say who someone is or what they may do (amends 0040, 0122 and 0180) | accepted; amended by 0181 |
+| [0183](0183-list-who-may-be-an-admin-in-the-settings.md) | List who may be an admin in the settings, for a project that wants it strict, and show who is one with `bento admins` (amends 0009 and 0100) | accepted |
 | [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md) | Tell what is wrong with a row from what is wrong with its table by what else Postgres writes, while a key is changed: neither holds up what can be done (amends 0181) | accepted |
 | [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md) | Count the whole store before the daily sweep removes anything, and remove only where the files database names at least as many of its contents as it does not, no more than the count found; keep the sweep's feature once it is on for everyone (amends 0164) | accepted; amended by 0171 |
 | [0200](0200-give-a-project-the-checks-as-a-package.md) | Give a project the checks as a package that its own `xtask` calls, and know the role of each of Bento's packages by its name there (amends 0022, 0106, 0117 and 0134) | accepted |

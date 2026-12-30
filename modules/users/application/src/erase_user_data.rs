@@ -1382,6 +1382,10 @@ mod tests {
             Err(down())
         }
 
+        async fn among(&self, _: &[UserId]) -> Result<Vec<UserId>, AppError> {
+            Err(down())
+        }
+
         async fn find_by_email(&self, _: &Email) -> Result<Option<User>, AppError> {
             Err(down())
         }

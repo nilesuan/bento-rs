@@ -18,7 +18,8 @@
 //!   project's own modules, and reaches nothing.
 //! - `grant-role <user-id> <role>` gives a user a role, such as the first
 //!   `admin`. The person reads their id with their own token, from
-//!   `GET /api/v1/users/me`.
+//!   `GET /api/v1/users/me`. Where `ACCESS_ADMINS` lists who may be an admin,
+//!   it refuses anybody else a role that has an admin's power.
 //! - `attach-policy <role> <policy>` and `detach-policy <role> <policy>`:
 //!   the way back when admins have locked themselves out, by detaching
 //!   `AdministratorAccess` from `admin` or attaching a `Deny`. The first
@@ -29,9 +30,15 @@
 //! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
 //!   ([`SetRollout`]). It never migrates either.
 //! - `keys` lists the versions of the modules' keys, makes a new one and
-//!   writes the rows anew with it, or locks them all with another root key
-//!   ([`Keys`]). It never migrates, and wires no module: it runs where one
-//!   would not start.
+//!   writes the rows anew with it, locks them all with another root key, or
+//!   names the rows that do not count ([`Keys`]). It never migrates, and
+//!   wires no module: it runs where one would not start.
+//! - `clear-grants <table> <id>` empties what a user or a service account, a
+//!   role or a group holds whose row does not count, so that it counts again
+//!   ([`ClearGrants`]). It never migrates, and wires no module either.
+//! - `admins` lists everyone who may do everything, or change who may do
+//!   what, and through which policies, whether `ACCESS_ADMINS` lists them, and
+//!   what of it does not count (ADR 0183). It never migrates.
 //! - `seed` fills an empty development database with an admin, some
 //!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
@@ -50,9 +57,10 @@ use std::{
     io::{self, Write as _},
     net::SocketAddr,
     sync::Arc,
+    time::Duration,
 };
 
-use access_application::Principal;
+use access_application::{AdminsView, Principal};
 use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
@@ -84,11 +92,14 @@ use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
-    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Keys, Modules, Off,
-    OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings, Sweeper, Worker,
-    check_attempt_script, check_eviction_policy, check_request_script, check_revocation_reads,
-    check_revocation_script, invoked_as::invoked_as, modules::FILES, report_backlogs, report_pools,
-    routes, seed,
+    App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Keys,
+    Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings,
+    Sweeper, Worker, admins, check_attempt_script, check_eviction_policy, check_request_script,
+    check_revocation_reads, check_revocation_script,
+    invoked_as::invoked_as,
+    modules::{FILES, clear_grants},
+    report_backlogs, report_pools, routes, seed,
+    time_limit::within,
 };
 
 enum Command {
@@ -103,6 +114,8 @@ enum Command {
     DeadJobs(DeadJobs),
     SetRollout(SetRollout),
     Keys(Keys),
+    ClearGrants(ClearGrants),
+    Admins,
     Seed,
 }
 
@@ -118,14 +131,19 @@ impl Command {
 
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
-    /// `migrations`, which only reads, and `dead-jobs`, `set-rollout` and
-    /// `keys`, which a script may run while a deployment migrates. Those
-    /// need the tables of the modules' keys all the same: until `migrate`
-    /// has made them, the release before runs them.
+    /// `migrations`, which only reads, and `dead-jobs`, `set-rollout`,
+    /// `keys`, `clear-grants` and `admins`, which may run while a deployment
+    /// migrates. Those need the tables of the modules' keys all the same:
+    /// until `migrate` has made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
-            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) | Self::Keys(_) => false,
+            Self::Migrations
+            | Self::DeadJobs(_)
+            | Self::SetRollout(_)
+            | Self::Keys(_)
+            | Self::ClearGrants(_)
+            | Self::Admins => false,
             _ => config.database.run_migrations,
         }
     }
@@ -240,6 +258,11 @@ impl Command {
             Some("keys") => {
                 Self::Keys(Keys::from_args(args).with_context(|| Keys::usage(&program))?)
             }
+            Some("clear-grants") => Self::ClearGrants(ClearGrants::from_args(&program, args)?),
+            Some("admins") => match args.next() {
+                None => Self::Admins,
+                Some(_) => bail!("usage: {program} admins"),
+            },
             Some("seed") => match args.next() {
                 None => Self::Seed,
                 Some(_) => bail!(
@@ -252,7 +275,8 @@ impl Command {
                  `migrations`, `routes`, `grant-role <user-id> <role>`, \
                  `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
                  `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>`, \
-                 `keys list|rotate|relock` or `seed`"
+                 `keys list|rotate|relock|check`, `clear-grants <table> <id>`, \
+                 `admins` or `seed`"
             ),
         })
     }
@@ -531,6 +555,22 @@ async fn run_with(
             let done = call.run(&keys, limit, &mut say).await;
             Ok(done.map_err(Failure)?)
         }
+        Command::ClearGrants(call) => {
+            let encryption = Encryption::new(&config.encryption)?;
+            let keys = program.unread_keys(&off, &resources, &encryption)?;
+            let mut keys = keys.into_iter().filter(|keys| keys.module() == "access");
+            let keys = keys.next().context("the access module signs its rows")?;
+            let clear = clear_grants(resources.module("access")?.database, keys);
+            let ships_with = |role: &str| program.ships_with(&off, role);
+            let limit = config.http.request_timeout;
+            let answer = call.run(&clear, ships_with, &invoked_as(), limit).await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::Admins => {
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            list_admins(&modules, config.http.request_timeout).await
+        }
         Command::Seed => {
             let modules = modules(program, configured, off, &resources, &command).await?;
             let seeded = seed(&modules, seed_password(config)?).await;
@@ -588,8 +628,16 @@ async fn modules(
         ),
         EncryptionMode::Off => tracing::warn!(
             "APP_ENCRYPTION is `off`: sensitive values, such as the links in emails that wait \
-             to be sent, are stored readable"
+             to be sent, are stored readable, and nothing is signed, so whoever can change the \
+             database can make themselves an admin. See docs/guides/encrypt-sensitive-data.md"
         ),
+    }
+    if let Some(admins) = &config.admins {
+        tracing::info!(
+            admins = admins.len(),
+            "ACCESS_ADMINS lists who may be an admin: nobody else gets an admin's power, whatever \
+             they were given"
+        );
     }
     let left = match &configured.files {
         Some(_) => None,
@@ -1237,10 +1285,21 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
     }
     let address = spelled_out(&user.email);
     let role = role.as_str();
+    let user = Principal::User(id);
+    let unlisted = modules.access.check_admin_role.execute(user, role).await;
+    let unlisted = unlisted.with_context(|| format!("giving {address} the {role} role"))?;
+    if let Some((policy, power)) = unlisted {
+        bail!(
+            "ACCESS_ADMINS lists who may be an admin, and not {id}. The {role} role has {power}, \
+             by the policy {policy}, and would give them nothing of it. Add the id to \
+             ACCESS_ADMINS, start every instance again, then give the role. Nothing was changed",
+            power = admins::power(&power),
+        );
+    }
     modules
         .access
         .assign_role
-        .execute(&Actor::system(), Principal::User(id), role)
+        .execute(&Actor::system(), user, role)
         .await
         .with_context(|| format!("giving {address} the {role} role"))?;
     println!("{address} has the {role} role, from their next request.");
@@ -1250,7 +1309,7 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
 /// `address`, with each character that is not plain ASCII by its number, as
 /// `\u{200b}`. Anyone may have signed up with it: a character that is
 /// invisible, or looks like another, would make it pass for someone else's.
-fn spelled_out(address: &str) -> String {
+pub(crate) fn spelled_out(address: &str) -> String {
     address
         .chars()
         .map(|c| {
@@ -1261,6 +1320,32 @@ fn spelled_out(address: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Prints everyone who has an admin's power, a line each, and through what:
+/// what is stored, within `limit`, whether it counts or not. Whom it found
+/// before it failed, or before the limit, it prints all the same, and fails.
+async fn list_admins(modules: &Modules, limit: Duration) -> anyhow::Result<()> {
+    let mut found = AdminsView::default();
+    let ended = within(limit, modules.access.list_admins.execute(&mut found)).await;
+    let mut lines = admins::lines(&found);
+    if lines.is_empty() && ended.is_ok() {
+        lines.push("nobody has an admin's power".to_owned());
+    }
+    if !lines.is_empty() {
+        // Whoever reads it may stop, as `head` does.
+        let _ = writeln!(io::stdout(), "{}", lines.join("\n"));
+    }
+    ended.map_err(Failure).with_context(|| {
+        format!(
+            "these are not all who have an admin's power, but those found until it stopped: {}",
+            found.admins.len()
+        )
+    })?;
+    match admins::left_open(&found) {
+        None => Ok(()),
+        Some(open) => bail!(open),
+    }
 }
 
 /// Attaches a policy to a role, acting as the system: the way back when

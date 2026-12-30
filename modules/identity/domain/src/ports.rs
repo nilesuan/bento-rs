@@ -471,6 +471,16 @@ pub trait ServiceAccountRepository: Send + Sync {
 
     async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError>;
 
+    /// Those of `ids` that service accounts have which [`find`](Self::find)
+    /// finds, in any order. Fails if one of them cannot be read.
+    async fn among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;
+
+    /// Those of `ids` that a service account ever had, in any order: where one
+    /// [is there](Self::is_there), and where a record says that one was made,
+    /// be it gone. Other records do not count: an admin who revokes the secret
+    /// of an account that somebody added with a user's id leaves one, too.
+    async fn ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;
+
     /// The service accounts, a page at a time, the most recently created
     /// first. May lag a moment behind the writes.
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError>;
@@ -480,6 +490,13 @@ pub trait ServiceAccountRepository: Send + Sync {
     /// the database (ADR 0182): [`delete`](Self::delete) takes that one away
     /// as well.
     async fn is_there(&self, id: Uuid) -> Result<bool, AppError>;
+
+    /// Whether the service account with this id is as this module wrote it.
+    /// While `APP_ENCRYPTION` is `both` or `off`, [`find`](Self::find) gives
+    /// one that is not as well, such as one that somebody added in the
+    /// database. `false` where there is none, and with `off`, where nothing
+    /// shows it.
+    async fn checks_out(&self, id: Uuid) -> Result<bool, AppError>;
 
     /// Deletes the service account and its client secrets. Returns whether
     /// it existed: only then is `change` recorded.

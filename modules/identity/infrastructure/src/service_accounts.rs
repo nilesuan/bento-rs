@@ -2,12 +2,15 @@
 //! answers both ports, since adding a secret checks its account, and the
 //! record of their changes (ADR 0041).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use async_trait::async_trait;
 use identity_domain::{
     ChangeLog, ClientSecret, ClientSecretRepository, IdentityError, Revocation, ServiceAccount,
-    ServiceAccountRepository, TokenHash,
+    ServiceAccountRepository, TokenHash, authorization::CREATE_SERVICE_ACCOUNT,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
 use platform::{
@@ -90,6 +93,25 @@ impl ServiceAccountRepository for InMemoryServiceAccountStore {
             .cloned())
     }
 
+    async fn among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        let state = self.state();
+        let known = state.accounts.iter().map(ServiceAccount::id);
+        Ok(known.filter(|id| ids.contains(id)).collect())
+    }
+
+    async fn ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        let state = self.state();
+        let ever = |id: &Uuid| {
+            let made = |change: &Change| {
+                change.action == CREATE_SERVICE_ACCOUNT.name() && change.principal == Some(*id)
+            };
+            state.accounts.iter().any(|account| account.id() == *id)
+                || state.changes.iter().any(made)
+        };
+        let asked: BTreeSet<Uuid> = ids.iter().copied().collect();
+        Ok(asked.into_iter().filter(ever).collect())
+    }
+
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
         // Newest first, in Postgres's order.
         page.read(self.state().accounts.iter().cloned(), sort_key)
@@ -98,6 +120,11 @@ impl ServiceAccountRepository for InMemoryServiceAccountStore {
     async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
         let state = self.state();
         Ok(state.accounts.iter().any(|account| account.id() == id))
+    }
+
+    async fn checks_out(&self, id: Uuid) -> Result<bool, AppError> {
+        // Nobody else writes here.
+        self.is_there(id).await
     }
 
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
@@ -404,6 +431,36 @@ impl ServiceAccountRepository for PgServiceAccountStore {
         Ok(row.map(|(account, _)| account.into()))
     }
 
+    async fn among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        let rows = QueryBuilder::new(ACCOUNT)
+            .push(" WHERE id = ANY($1)")
+            .build_query_as::<Signed<AccountRow>>()
+            .bind(ids)
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let rows = self.keys.signed_rows(rows).await?;
+        let accounts = asked_for(rows, |account| ids.contains(&account.id));
+        Ok(accounts.into_iter().map(|(row, _)| row.id).collect())
+    }
+
+    async fn ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        // By the id that a record concerns, and not by the resource's name:
+        // that may begin with what the project was called before.
+        let found: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM identity.service_accounts WHERE id = ANY($1) \
+             UNION SELECT principal_id FROM identity.changes \
+                 WHERE principal_id = ANY($1) AND action = $2",
+        )
+        .bind(ids)
+        .bind(CREATE_SERVICE_ACCOUNT.name())
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        // Whatever else the database gives for them, as `asked_for` says.
+        Ok(found.into_iter().filter(|id| ids.contains(id)).collect())
+    }
+
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
         let select = || QueryBuilder::new(ACCOUNT);
         let every_one = |_: &AccountRow| true;
@@ -430,6 +487,22 @@ impl ServiceAccountRepository for PgServiceAccountStore {
                 .map_err(AppError::internal)?;
         // Whatever else the database gives for it, as `asked_for` says.
         Ok(found == Some(id))
+    }
+
+    async fn checks_out(&self, id: Uuid) -> Result<bool, AppError> {
+        let row = QueryBuilder::new(ACCOUNT)
+            .push(" WHERE id = $1")
+            .build_query_as::<Signed<AccountRow>>()
+            .bind(id)
+            .fetch_optional(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let opener = self.keys.to_read(row.iter().map(Signed::version)).await?;
+        let Some(row) = row.filter(|row| opener.checks_out(row)) else {
+            return Ok(false);
+        };
+        // The signature may be that of another one's row, as `asked_for` says.
+        Ok(opener.signed(row)?.id == id)
     }
 
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {

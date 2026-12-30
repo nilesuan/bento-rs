@@ -29,7 +29,7 @@ sequenceDiagram
 
 ## 1. Create the service account
 
-An admin creates it: `identity:CreateServiceAccount`, which `AdministratorAccess` allows.
+An admin creates it: `identity:CreateServiceAccount`, which `AdministratorAccess` allows. Where `ACCESS_ADMINS` lists [who may be an admin](decide-who-is-an-admin.md#3-list-the-admins-in-your-settings), only who is on it may make service accounts, give them something or make their secrets, whatever a policy allows. A service account that is to be an admin itself is on it too, by its `id`.
 
 ```sh
 curl -X POST http://localhost:8080/api/v1/service-accounts \
@@ -125,7 +125,7 @@ GraphQL takes the same header. A 403 `authorization.denied` means its roles, gro
 
 ## 6. Rotate its secrets
 
-The service rotates its own secrets on a schedule, with its own access token: `IdentitySelfService`, which `service` holds, allows it for itself and no other service account. Rotate well before expiry, such as every 30 days for 90-day secrets. Alert a person when a rotation fails.
+The service rotates its own secrets on a schedule, with its own access token: `IdentitySelfService`, which `service` holds, allows it for itself and no other service account, also where `ACCESS_ADMINS` lists the admins and not this one. Rotate well before expiry, such as every 30 days for 90-day secrets. Alert a person when a rotation fails.
 
 The secret store holds two entries: `current`, which every copy of the service uses, and `previous`, which is empty except while a switch is under way. A run that stops part way leaves both set, and the next run finishes the switch before it starts another, so the old secret is never revoked while a copy may still use it.
 

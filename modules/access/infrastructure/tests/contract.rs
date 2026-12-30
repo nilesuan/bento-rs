@@ -9,9 +9,9 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use access_domain::{
-    CallerPolicies, ChangeLog, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
-    PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
-    RoleRepository, Synced,
+    CallerPolicies, ChangeLog, EmptyHolder, GrantRepository, Group, GroupId, GroupName,
+    GroupRepository, HolderId, Holds, Member, Policy, PolicyDocument, PolicyName, PolicyRepository,
+    PolicySource, Role, RoleId, RoleName, RoleRepository, Standing, StoredGrants, Synced,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore, SIGNED};
 use kernel::{
@@ -46,11 +46,13 @@ kernel::contract_tests! {
         what_a_later_revision_of_the_built_ins_wrote_stays,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
+        what_counts_is_not_cleared,
         what_is_gone_is_not_taken_for_what_someone_lacks,
         the_records_say_whether_a_start_ever_made_a_role_or_policy,
         a_write_and_its_record_are_saved_together,
         lists_changes_newest_first_narrowed_and_paged,
         a_cursor_from_before_4714_bc_is_older_than_every_change,
+        what_is_stored_shows_who_holds_what,
     ];
 
     #[tokio::test]
@@ -92,11 +94,13 @@ mod both {
             what_a_later_revision_of_the_built_ins_wrote_stays,
             what_groups_and_principal_policies_give_a_caller,
             forgetting_a_principal_takes_away_what_it_was_given,
+            what_counts_is_not_cleared,
             what_is_gone_is_not_taken_for_what_someone_lacks,
             the_records_say_whether_a_start_ever_made_a_role_or_policy,
             a_write_and_its_record_are_saved_together,
             lists_changes_newest_first_narrowed_and_paged,
             a_cursor_from_before_4714_bc_is_older_than_every_change,
+            what_is_stored_shows_who_holds_what,
         ];
 
         #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
@@ -129,11 +133,13 @@ mod off {
             what_a_later_revision_of_the_built_ins_wrote_stays,
             what_groups_and_principal_policies_give_a_caller,
             forgetting_a_principal_takes_away_what_it_was_given,
+            what_counts_is_not_cleared,
             what_is_gone_is_not_taken_for_what_someone_lacks,
             the_records_say_whether_a_start_ever_made_a_role_or_policy,
             a_write_and_its_record_are_saved_together,
             lists_changes_newest_first_narrowed_and_paged,
             a_cursor_from_before_4714_bc_is_older_than_every_change,
+            what_is_stored_shows_who_holds_what,
         ];
 
         #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
@@ -142,9 +148,15 @@ mod off {
     }
 }
 
-/// The six ports, which both adapters implement on one store.
+/// The seven ports, which both adapters implement on one store.
 trait AccessStore:
-    PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource + ChangeLog
+    PolicyRepository
+    + RoleRepository
+    + GroupRepository
+    + GrantRepository
+    + PolicySource
+    + StoredGrants
+    + ChangeLog
 {
 }
 impl<T> AccessStore for T where
@@ -153,6 +165,7 @@ impl<T> AccessStore for T where
         + GroupRepository
         + GrantRepository
         + PolicySource
+        + StoredGrants
         + ChangeLog
 {
 }
@@ -1237,6 +1250,46 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
     assert_eq!(other.policies.len(), 1);
 }
 
+/// Only what does not count is emptied: whoever may change what counts asks
+/// over the API. What happens to a row that does not is told by the tests of
+/// signatures, since none is ever wrong in memory.
+async fn what_counts_is_not_cleared(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_groups(store, &["ops"]).await;
+    let holder = Uuid::now_v7();
+    let ops = GroupRepository::find(store, &group_name("ops")).await;
+    let ops = ops.expect("find").expect("the group");
+    let support = RoleRepository::find(store, &role_name("support")).await;
+    let support = support.expect("find").expect("the role");
+    store
+        .assign(holder, support.name(), &change())
+        .await
+        .expect("assign");
+    let before = recorded(store, &ChangeFilter::default()).await.len();
+
+    let missing = Role::create(role_name("missing"), "").expect("a role");
+    for (holder, code) in [
+        (EmptyHolder::Principal(holder), "access.row_counts"),
+        (EmptyHolder::Role(support), "access.row_counts"),
+        (EmptyHolder::Group(ops), "access.row_counts"),
+        (EmptyHolder::Principal(Uuid::now_v7()), "access.no_such_row"),
+        (EmptyHolder::Role(missing), "access.no_such_row"),
+    ] {
+        let found = store.find_broken(holder.id()).await;
+        assert_eq!(found.expect_err("it is not broken").code(), code);
+        let cleared = store.clear(&holder, &change()).await;
+        assert_eq!(cleared.expect_err("it is not broken").code(), code);
+    }
+    let nobody = HolderId::Group(GroupId::from_uuid(Uuid::now_v7()));
+    let found = store.find_broken(nobody).await;
+    assert_eq!(found.expect_err("none").code(), "access.no_such_row");
+
+    let roles = store.roles_of(holder).await.expect("its roles");
+    assert_eq!(roles.len(), 1, "it has what it had");
+    let after = recorded(store, &ChangeFilter::default()).await.len();
+    assert_eq!(after, before, "and nothing is recorded");
+}
+
 /// A role, a policy or a group that is taken away from someone, or deleted,
 /// was there a moment before, when it was looked up. Whoever is told that
 /// somebody no longer has it, while it is only not to be found, would leave
@@ -1593,6 +1646,16 @@ async fn a_sync_changes_only_the_built_in_that_was_read(store: &dyn AccessStore)
         .await
         .expect("install");
     check_that_both_are_refused("another id holds the name").await;
+    // Nor is that other row written as the built-in, where a start read it.
+    let before = stored().await;
+    for refused in [
+        PolicyRepository::sync(store, &other_policy, &change()).await,
+        RoleRepository::sync(store, &other_role, &change()).await,
+    ] {
+        let err = refused.expect_err("it is another one");
+        assert_eq!(err.code(), "access.name_taken", "{err:?}");
+    }
+    assert_eq!(stored().await, before, "nothing changed");
 
     // Retired, which leaves an ordinary role with the id that was read.
     PolicyRepository::delete(store, reports.name(), &change())
@@ -1626,7 +1689,8 @@ async fn a_sync_changes_only_the_built_in_that_was_read(store: &dyn AccessStore)
 
 /// A retirement deletes the built-in that the code retires (ADR 0122), and
 /// neither an admin's policy of that name, made once another server had
-/// retired the built-in, nor one that a later release ships again.
+/// retired the built-in, nor one that a later release ships again, nor another
+/// row that somebody gave the name.
 async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStore) {
     save_roles(store, &["support"]).await;
     save_policies(store, &["Ours"]).await;
@@ -1642,12 +1706,24 @@ async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStor
         before_revisions.updated_at(),
     );
     let support = role_name("support");
-    for policy in [built_in_policy("Again", 3), before_revisions] {
+    // Only SQL gives another row such a name, and marks it as built in.
+    let another = built_in_policy("Another", 1);
+    let another = Policy::restore(
+        policy("Any", "orders:*").id(),
+        another.name().clone(),
+        String::new(),
+        another.document().clone(),
+        true,
+        Some(1),
+        another.created_at(),
+        another.updated_at(),
+    );
+    for policy in [built_in_policy("Again", 3), before_revisions, another] {
         PolicyRepository::install(store, &policy, &[], &change())
             .await
             .expect("install");
     }
-    for name in ["Again", "BeforeRevisions", "Ours"] {
+    for name in ["Again", "BeforeRevisions", "Ours", "Another"] {
         store
             .attach(&support, &policy_name(name), &change())
             .await
@@ -1669,7 +1745,7 @@ async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStor
     };
     let before = stored().await;
 
-    for (name, revision) in [("Ours", 3), ("Again", 2), ("Missing", 3)] {
+    for (name, revision) in [("Ours", 3), ("Again", 2), ("Another", 3), ("Missing", 3)] {
         assert!(!retire(name, revision).await, "{name}");
     }
     assert_eq!(stored().await, before, "with their attachments, unrecorded");
@@ -1679,8 +1755,9 @@ async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStor
         assert!(retire(name, revision).await, "{name}");
     }
     let (roles, policies, records) = stored().await;
-    assert_eq!(roles[0].policies(), [policy_name("Ours")]);
-    assert_eq!(policies.len(), 1);
+    let left = ["Another", "Ours"].map(policy_name);
+    assert_eq!(roles[0].policies(), left);
+    assert_eq!(policies.len(), left.len());
     assert_eq!(records.len(), before.2.len() + 2, "one record for each");
 }
 
@@ -2043,4 +2120,128 @@ async fn a_cursor_from_before_4714_bc_is_older_than_every_change(store: &dyn Acc
     let before = page(PageRequest::before(cursor, 2)).await;
     assert_eq!(before.items(), &all[1..], "the oldest");
     assert!(before.has_previous(), "newer ones come before them");
+}
+
+/// Whoever looks at what is stored sees every policy, role and group, and
+/// each principal that was given one of those they ask about, with all that
+/// it was given.
+async fn what_is_stored_shows_who_holds_what(store: &dyn AccessStore) {
+    let all = async || store.all().await.expect("what is stored");
+    let holders = async |roles: &[Uuid], groups: &[Uuid], policies: &[Uuid]| {
+        let holders = store.holders(roles, groups, policies).await;
+        holders.expect("who holds it")
+    };
+    assert!(all().await.policies.is_empty());
+    assert_eq!(holders(&[], &[], &[]).await, []);
+    save_policies(store, &["Reading", "Everything"]).await;
+    save_roles(store, &["reader", "admin"]).await;
+    save_groups(store, &["staff", "empty"]).await;
+    for (role, policy) in [("admin", "Everything"), ("reader", "Reading")] {
+        store
+            .attach(&role_name(role), &policy_name(policy), &change())
+            .await
+            .expect("attach the policy to the role");
+    }
+    let staff = group_name("staff");
+    store
+        .assign_role(&staff, &role_name("reader"), &change())
+        .await
+        .expect("give the group the role");
+    store
+        .attach_policy(&staff, &policy_name("Everything"), &change())
+        .await
+        .expect("attach the policy to the group");
+    let [admin, member, holder, reader] = [1, 2, 3, 4].map(Uuid::from_u128);
+    for (principal, role) in [
+        (reader, "reader"),
+        (admin, "admin"),
+        (admin, "reader"),
+        (holder, "reader"),
+    ] {
+        store
+            .assign(principal, &role_name(role), &change())
+            .await
+            .expect("give the role");
+    }
+    store
+        .add_member(&staff, member, &change())
+        .await
+        .expect("add the member");
+    store
+        .attach_to(holder, &policy_name("Everything"), &change())
+        .await
+        .expect("attach the policy");
+
+    let stored = all().await;
+
+    let policy = |name: &str| {
+        let policy = stored.policies.iter().find(|policy| policy.name == name);
+        policy.expect("the policy").id
+    };
+    let (reading, everything) = (policy("Reading"), policy("Everything"));
+    let named = |holds: &[Holds]| -> Vec<_> {
+        let each = holds.iter();
+        each.map(|holds| (holds.name.clone(), holds.id)).collect()
+    };
+    let names: Vec<_> = stored.policies.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Everything", "Reading"], "by name");
+    assert!(stored.policies.iter().all(|policy| {
+        policy.standing == Standing::Counts
+            && policy.document.as_ref().is_some_and(|document| {
+                document.to_value()["Statement"][0]["Action"] == json!("orders:GetOrder")
+            })
+    }));
+    let roles = named(&stored.roles);
+    let [(first, admin_role), (second, reader_role)] = &roles[..] else {
+        panic!("two roles: {roles:?}");
+    };
+    assert_eq!([first.as_str(), second], ["admin", "reader"], "by name");
+    assert_eq!(stored.roles[0].policies, [everything]);
+    assert_eq!(stored.roles[1].policies, [reading]);
+    let groups = named(&stored.groups);
+    let [(first, _), (second, staff)] = &groups[..] else {
+        panic!("two groups: {groups:?}");
+    };
+    assert_eq!([first.as_str(), second], ["empty", "staff"], "by name");
+    assert_eq!(stored.groups[1].roles, [*reader_role]);
+    assert_eq!(stored.groups[1].policies, [everything]);
+
+    let held = |id: Uuid, roles: &[Uuid], groups: &[Uuid], policies: &[Uuid]| {
+        let mut roles = roles.to_vec();
+        roles.sort_unstable();
+        Holds {
+            id,
+            name: String::new(),
+            roles,
+            groups: groups.to_vec(),
+            policies: policies.to_vec(),
+            standing: Standing::Counts,
+        }
+    };
+    let admin = held(admin, &[*admin_role, *reader_role], &[], &[]);
+    let member = held(member, &[], &[*staff], &[]);
+    let holder = held(holder, &[*reader_role], &[], &[everything]);
+    let reader = held(reader, &[*reader_role], &[], &[]);
+    for (roles, groups, policies, expected) in [
+        (vec![*admin_role], vec![], vec![], vec![&admin]),
+        (
+            vec![*reader_role],
+            vec![],
+            vec![],
+            // Not the member, whose group has the role.
+            vec![&admin, &holder, &reader],
+        ),
+        (vec![], vec![*staff], vec![], vec![&member]),
+        (vec![], vec![], vec![everything], vec![&holder]),
+        (
+            vec![*admin_role],
+            vec![*staff],
+            vec![everything],
+            vec![&admin, &member, &holder],
+        ),
+        (vec![everything], vec![*admin_role], vec![*staff], vec![]),
+    ] {
+        let found = holders(&roles, &groups, &policies).await;
+        assert_eq!(found.iter().collect::<Vec<_>>(), expected);
+    }
 }

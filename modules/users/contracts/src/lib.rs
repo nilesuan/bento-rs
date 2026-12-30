@@ -31,6 +31,9 @@ pub trait UserDirectory: Send + Sync {
     /// The user with this id, or `None` if there is none.
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError>;
 
+    /// Those of `ids` that users have, in any order: one call for many.
+    async fn users_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;
+
     /// The user with this email, in any letter case, or `None` if there is
     /// none or the address is not valid.
     async fn find_user_by_email(&self, email: &str) -> Result<Option<UserSummary>, AppError>;

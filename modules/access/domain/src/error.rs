@@ -57,9 +57,32 @@ pub enum AccessError {
     /// wrote a built-in between the two.
     #[error("another request created, changed or deleted it at the same moment; try again")]
     ChangedConcurrently,
+    /// For `clear-grants`, as those below.
+    #[error("the row counts, so change what it holds over the API")]
+    RowCounts,
+    /// As [`RowCounts`](Self::RowCounts), with its code, for a row that would
+    /// not count if only signed ones did.
+    #[error(
+        "every row counts while APP_ENCRYPTION is `both` or `off`, this one too, so nothing was \
+         taken away. Take what should not be there away over the API, which works now, and then \
+         have `keys rotate access` sign every row as it is, while it is `both`. Or set it to \
+         `on`, and clear what does not count then"
+    )]
+    EveryRowCounts,
+    #[error("there is no such row, and nothing on a list that it would sign")]
+    NoSuchRow,
+    /// For a start as well, where the row of a built-in policy does not count.
+    #[error(
+        "another row has the name that this one is to have, or this one has a built-in role's: \
+         give each its own name again first, with SQL"
+    )]
+    NameTaken,
+    #[error("a built-in role that this release does not ship: use the release that does")]
+    OfAnotherRelease,
 }
 
 const CHANGED_CONCURRENTLY: &str = "access.changed_concurrently";
+const NAME_TAKEN: &str = "access.name_taken";
 const UNKNOWN_POLICY: &str = "access.unknown_policy";
 const UNKNOWN_ROLE: &str = "access.unknown_role";
 
@@ -71,6 +94,12 @@ impl AccessError {
     /// attach it to.
     pub fn another_came_first(error: &AppError) -> bool {
         [CHANGED_CONCURRENTLY, UNKNOWN_POLICY, UNKNOWN_ROLE].contains(&error.code())
+    }
+
+    /// Whether `error` is [`NameTaken`](Self::NameTaken): somebody gave the
+    /// name that a row is to have to another one.
+    pub fn name_is_taken(error: &AppError) -> bool {
+        error.code() == NAME_TAKEN
     }
 }
 
@@ -139,6 +168,14 @@ impl From<AccessError> for AppError {
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
             AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),
             AccessError::ChangedConcurrently => AppError::conflict(CHANGED_CONCURRENTLY, message),
+            AccessError::RowCounts | AccessError::EveryRowCounts => {
+                AppError::conflict("access.row_counts", message)
+            }
+            AccessError::NoSuchRow => AppError::not_found("access.no_such_row", message),
+            AccessError::NameTaken => AppError::conflict(NAME_TAKEN, message),
+            AccessError::OfAnotherRelease => {
+                AppError::conflict("access.of_another_release", message)
+            }
         }
     }
 }

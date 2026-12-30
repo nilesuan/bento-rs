@@ -30,6 +30,7 @@ use uuid::Uuid;
 kernel::contract_tests! {
     checks: [
         stores_and_finds_users,
+        tells_which_of_many_ids_users_have,
         reports_a_duplicate_email_as_email_taken,
         refuses_a_second_user_with_the_same_id,
         lists_users_newest_first,
@@ -116,6 +117,24 @@ async fn stores_and_finds_users(users: &dyn UserRepository) {
             .into_items(),
         vec![ada]
     );
+}
+
+async fn tells_which_of_many_ids_users_have(users: &dyn UserRepository) {
+    let (ada, bob) = (user("ada@example.com"), user("bob@example.com"));
+    for user in [&ada, &bob] {
+        users.insert(user).await.expect("insert");
+    }
+    let unknown = user("eve@example.com").id();
+
+    let asked = [bob.id(), unknown, ada.id(), bob.id()];
+    let mut known = users.among(&asked).await.expect("among");
+    known.sort_by_key(|id| id.as_uuid());
+
+    let mut both = [ada.id(), bob.id()];
+    both.sort_by_key(|id| id.as_uuid());
+    assert_eq!(known, both, "each once");
+    assert_eq!(users.among(&[unknown]).await.expect("among"), []);
+    assert_eq!(users.among(&[]).await.expect("among"), []);
 }
 
 async fn reports_a_duplicate_email_as_email_taken(users: &dyn UserRepository) {

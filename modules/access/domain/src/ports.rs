@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
-use crate::{Group, GroupName, Member, Policy, PolicyName, Principal, Role, RoleName};
+use crate::{
+    BrokenHolder, Emptied, EmptyHolder, Group, GroupName, HolderId, Member, Policy, PolicyName,
+    Principal, Role, RoleName,
+};
 
 /// Where policies are kept. Implemented in `access-infrastructure`
 /// (Postgres and in-memory); every implementation must behave the same.
@@ -65,6 +68,10 @@ pub trait PolicyRepository: Send + Sync {
     /// Where the stored one does not count, nothing that it says does, be it
     /// its revision: the whole of `policy` is written in its place, which
     /// the code ships, or which counted when it was read.
+    ///
+    /// Fails with `access.name_taken`, and changes and records nothing, where
+    /// somebody else gave its name to another row; and where `policy` is that
+    /// other row, whose id is [not a built-in's](Policy::has_built_in_id).
     async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
     /// Deletes the policy. Fails with `access.policy_in_use` while the policy
@@ -77,8 +84,9 @@ pub trait PolicyRepository: Send + Sync {
     /// attachment that is made at the same moment goes with it, or fails.
     /// Whoever has it and does not count goes on not counting, as when a
     /// role is deleted. Changes nothing when the policy is gone, when the one
-    /// of that name is not built in, as an admin's is not, or when it records
-    /// a later revision of the built-ins than `revision`.
+    /// of that name is not built in, as an admin's is not, or has another id
+    /// than [the built-in's](Policy::has_built_in_id), or when it records a
+    /// later revision of the built-ins than `revision`.
     async fn retire(
         &self,
         name: &PolicyName,
@@ -152,7 +160,8 @@ pub trait RoleRepository: Send + Sync {
     /// it. Its policies and members are untouched. Fails with
     /// `access.changed_concurrently`, and changes and records nothing, when
     /// [`PolicyRepository::sync`] would; and for a role that does not count,
-    /// whose policies the code cannot tell.
+    /// whose policies the code cannot tell. Fails with `access.name_taken` for
+    /// one whose id is [not a built-in's](Role::has_built_in_id).
     async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Deletes the role with its attachments, and takes it from the
@@ -330,6 +339,13 @@ pub struct CallerPolicies {
 pub trait KnownPrincipals: Send + Sync {
     /// The principal with this id, if a user or a service account has it.
     async fn find(&self, id: Uuid) -> Result<Option<Principal>, AppError>;
+
+    /// Those of `ids` that a user or a service account has, in any order: one
+    /// call for many. An id that both have, which only something other than
+    /// this program can bring about, is there as each of the two. So is that of
+    /// a user which a service account ever had: whoever adds the one can delete
+    /// the other. Fails if one of them cannot be read.
+    async fn find_all(&self, ids: &[Uuid]) -> Result<Vec<Principal>, AppError>;
 }
 
 /// What principals were given: roles, memberships and policies.
@@ -342,6 +358,25 @@ pub trait GrantRepository: Send + Sync {
     /// away; doing it twice changes nothing and records nothing. What the
     /// principal holds goes whether it counts or not.
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError>;
+
+    /// What the row of `holder` says, though it does not count, for an
+    /// operator who repairs it: also that of a principal who was given
+    /// something and has no row. Fails with `access.row_counts` for one that
+    /// counts, as every one does until only signed ones do
+    /// (`APP_ENCRYPTION`), and with `access.no_such_row` where there is none.
+    /// A principal who has nothing left may have a row still, so it may be
+    /// either. Fails with an internal error where nobody can tell whether it
+    /// counts: without the root key, or where the version of the module's key
+    /// that signed it is lost.
+    async fn find_broken(&self, holder: HolderId) -> Result<BrokenHolder, AppError>;
+
+    /// Empties the lists of `holder`, whose row does not count, and writes
+    /// the row as `holder` says, whatever it held: it counts from then on, and
+    /// `change` is its record. Those who have the role or the group keep it.
+    /// Fails, and changes and records nothing, as
+    /// [`find_broken`](Self::find_broken) does, and with `access.name_taken`
+    /// when another role or group has the name.
+    async fn clear(&self, holder: &EmptyHolder, change: &Change) -> Result<Emptied, AppError>;
 }
 
 /// The records of the changes that the repositories saved (ADR 0041). Read

@@ -1,5 +1,7 @@
 //! On Postgres: what goes over the rows is mostly SQL.
 
+mod check;
+
 use std::{
     slice,
     sync::{

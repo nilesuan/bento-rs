@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::support::{TestApp, TestUser, names};
+use crate::support::{TestApp, TestResponse, TestUser, names};
 
 /// The names, in order, of the built-in policies that
 /// `server/built-ins.json` holds and `attached` says yes to, given the roles
@@ -955,4 +955,64 @@ async fn groups_and_user_policies_are_managed_over_graphql_too() {
         refused["errors"][0]["extensions"]["code"], "FORBIDDEN",
         "{refused}"
     );
+}
+
+/// Somebody who got the role `admin`, however they got it, while the settings
+/// list who may be an admin, and not them (ADR 0183).
+#[tokio::test]
+async fn whoever_the_settings_do_not_list_is_no_admin_whatever_role_they_have() {
+    let app = TestApp::with_admins([Uuid::now_v7()]).await;
+    let ada = app.sign_up("ada@example.com").await;
+    let mallory = app.admin("mallory@example.com").await;
+    let everything = json!({ "description": "", "document": { "Statement": {
+        "Effect": "Allow", "Action": "*", "Resource": "*"
+    } } });
+
+    let refused = |response: &TestResponse| {
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{response:?}");
+        assert_eq!(response.body["code"], "authorization.denied");
+    };
+    let own = format!("/api/v1/users/{}/roles", mallory.id);
+    assert_eq!(
+        names(&app.get_as(&mallory, &own).await.body),
+        ["admin"],
+        "the role is there"
+    );
+    for everybodys in ["/api/v1/users", "/api/v1/audit/changes", "/api/v1/policies"] {
+        refused(&app.get_as(&mallory, everybodys).await);
+    }
+    let policy = "/api/v1/policies/Mine";
+    refused(&app.put_json_as(&mallory, policy, everything.clone()).await);
+    let role = format!("/api/v1/users/{}/roles/admin", ada.id);
+    refused(&app.put_as(&mallory, &role).await);
+    let accounts = "/api/v1/service-accounts";
+    refused(
+        &app.post_as(
+            &mallory,
+            accounts,
+            json!({ "name": "mine", "description": "" }),
+        )
+        .await,
+    );
+
+    for asked in [
+        "{ users { nodes { email } } }",
+        "{ policies { name } }",
+        "mutation($id: UUID!) { assignRole(userId: $id, role: \"admin\") }",
+        "mutation($document: JSON!) {
+            putPolicy(name: \"Mine\", input: { description: \"\", document: $document }) { name }
+        }",
+    ] {
+        let variables = json!({ "id": ada.id, "document": everything["document"] });
+        let answer = app.graphql_as(&mallory, asked, variables).await;
+        let error = &answer["errors"][0]["extensions"]["code"];
+        assert_eq!(error, "FORBIDDEN", "{asked}: {answer}");
+    }
+
+    // What everybody has, they still have.
+    let own = format!("/api/v1/users/{}", mallory.id);
+    assert_eq!(app.get_as(&mallory, &own).await.status, StatusCode::OK);
+    let own = json!({ "totalCents": 1500 });
+    let order = app.post_as(&mallory, "/api/v1/orders", own).await;
+    assert_eq!(order.status, StatusCode::CREATED, "{order:?}");
 }

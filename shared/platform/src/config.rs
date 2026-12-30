@@ -4,7 +4,7 @@
 //! docs/guides/observability.md.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     net::{IpAddr, SocketAddr},
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
@@ -12,6 +12,8 @@ use std::{
     str::FromStr,
     time::Duration,
 };
+
+use uuid::Uuid;
 
 /// The longest a retention period may be: ten years, so that it is always
 /// a date away from now.
@@ -31,6 +33,11 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub encryption: EncryptionConfig,
     pub auth: AuthConfig,
+    /// The ids of the users and service accounts that may be admins
+    /// (`ACCESS_ADMINS`, separated by commas): nobody else gets an admin's
+    /// power, whatever the database says (ADR 0183). None while it is unset
+    /// or blank: whoever holds the role is one.
+    pub admins: Option<BTreeSet<Uuid>>,
     pub mail: MailConfig,
     pub jobs: JobsConfig,
     pub workers: WorkersConfig,
@@ -1288,6 +1295,7 @@ impl Config {
                 key: env.optional("APP_ENCRYPTION_KEY"),
                 previous_keys: env.list("APP_ENCRYPTION_PREVIOUS_KEYS"),
             },
+            admins: env.ids("ACCESS_ADMINS")?,
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
                     jwt_secret: env.optional("AUTH_JWT_SECRET"),
@@ -1572,6 +1580,33 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 .map(str::to_owned)
                 .collect()
         })
+    }
+
+    /// Ids separated by commas, or none if the variable is unset or blank.
+    /// The error says which one is no id, and never what it is: it may be an
+    /// address, or a token, that somebody put there by mistake.
+    fn ids(&self, name: &'static str) -> Result<Option<BTreeSet<Uuid>>, ConfigError> {
+        if self.optional(name).is_none() {
+            return Ok(None);
+        }
+        let invalid = |reason: String| ConfigError::InvalidSecret { name, reason };
+        let mut ids = BTreeSet::new();
+        for (index, id) in self.list(name).iter().enumerate() {
+            let id = Uuid::parse_str(id).map_err(|_| {
+                invalid(format!(
+                    "number {} on the list is no id: list the ids of users and service accounts, \
+                     such as 0193b2c4-7a31-7c5e-9d20-3f1a6b8e4c52, separated by commas",
+                    index + 1
+                ))
+            })?;
+            ids.insert(id);
+        }
+        if ids.is_empty() {
+            return Err(invalid(
+                "it has commas and no id. Leave it blank for no list".to_owned(),
+            ));
+        }
+        Ok(Some(ids))
     }
 
     /// Origins separated by commas, each written as browsers send it in
@@ -2586,6 +2621,50 @@ mod tests {
 
     fn config_err(vars: &[(&str, &str)]) -> ConfigError {
         config(vars).expect_err("the configuration is refused")
+    }
+
+    #[test]
+    fn access_admins_lists_ids_and_blank_is_no_list() {
+        const ADA: &str = "0193b2c4-7a31-7c5e-9d20-3f1a6b8e4c52";
+        const ROBOT: &str = "0193B2C4-7A31-7C5E-9D20-3F1A6B8E4C53";
+        let admins = |value| {
+            config(&[DATABASE, ("ACCESS_ADMINS", value)])
+                .unwrap()
+                .admins
+        };
+        let ids = |ids: &[&str]| {
+            let ids = ids.iter().map(|id| Uuid::parse_str(id).unwrap());
+            Some(ids.collect::<BTreeSet<_>>())
+        };
+
+        assert_eq!(config(&[DATABASE]).unwrap().admins, None);
+        assert_eq!(admins(" "), None);
+        assert_eq!(admins(ADA), ids(&[ADA]));
+        assert_eq!(
+            admins(&format!(" {ADA} ,{ROBOT},{ADA},")),
+            ids(&[ADA, ROBOT])
+        );
+    }
+
+    #[test]
+    fn what_is_no_list_of_ids_stops_the_start_and_is_not_repeated() {
+        const ADA: &str = "0193b2c4-7a31-7c5e-9d20-3f1a6b8e4c52";
+        for (value, says) in [
+            ("ada@example.com", "number 1 on the list is no id"),
+            (&format!("{ADA},admin"), "number 2 on the list is no id"),
+            (&format!("{ADA}{ADA}"), "number 1 on the list is no id"),
+            (&format!("{ADA} {ADA}"), "number 1 on the list is no id"),
+            (",", "no id"),
+        ] {
+            let refused = config_err(&[DATABASE, ("ACCESS_ADMINS", value)]).to_string();
+            assert!(
+                refused.starts_with("invalid value for ACCESS_ADMINS") && refused.contains(says),
+                "{refused}"
+            );
+            for typed in ["ada@example.com", "admin,", "admin\""] {
+                assert!(!refused.contains(typed), "{refused}");
+            }
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ async-trait.workspace = true
 [dev-dependencies]
 testing.workspace = true
 access-application.workspace = true
+access-infrastructure.workspace = true
 files-application.workspace = true
 files-domain.workspace = true
 files-infrastructure.workspace = true

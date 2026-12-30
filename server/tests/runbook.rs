@@ -253,6 +253,90 @@ mod postgres {
         );
     }
 
+    /// The ids that a user and a service account may both have: `psql` gets
+    /// them as the runbook has it, and the users are looked up by them.
+    async fn ever_service_accounts(pool: &PgPool) -> Vec<Uuid> {
+        let search = statements_with("AS ever (id)");
+        let ids: Option<String> = sqlx::query_scalar(AssertSqlSafe(search))
+            .fetch_one(pool)
+            .await
+            .expect("the runbook's search runs");
+        let ids = ids.unwrap_or_else(|| "NULL".to_owned());
+        let users = format!("SELECT id FROM users.users WHERE id IN ({ids}) ORDER BY id");
+        sqlx::query_scalar(AssertSqlSafe(users))
+            .fetch_all(pool)
+            .await
+            .expect("the runbook's second search runs")
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_search_for_users_with_a_service_accounts_id_finds_those_that_are_gone(
+        pool: PgPool,
+    ) {
+        migrated(&pool).await;
+        assert!(ever_service_accounts(&pool).await.is_empty(), "none yet");
+        let [ada, there, gone] = [(); 3].map(|()| Uuid::now_v7());
+        for user in [ada, there, gone] {
+            sqlx::query(
+                "INSERT INTO users.users (id, email, name, created_at) \
+                     VALUES ($1, $1::text, 'Ada', now())",
+            )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("an account");
+        }
+        sqlx::query(
+            "INSERT INTO identity.service_accounts (id, name, description, created_at) \
+                 VALUES ($1, 'robot', '', now())",
+        )
+        .bind(there)
+        .execute(&pool)
+        .await
+        .expect("a service account");
+        // An admin revoked a secret of an account that somebody added with
+        // Ada's id, and took that account out.
+        for (action, id) in [
+            ("identity:CreateServiceAccount", gone),
+            ("identity:DeleteServiceAccount", gone),
+            ("identity:RevokeClientSecret", ada),
+        ] {
+            sqlx::query(
+                "INSERT INTO identity.changes \
+                     (id, changed_at, actor_kind, action, resource, principal_id) \
+                     VALUES ($1, now(), 'system', $2, 'urn:my-api::identity:test/*', $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(action)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("nothing refuses a new record");
+        }
+        assert_eq!(ever_service_accounts(&pool).await, [there, gone]);
+
+        // Where somebody added such a record too, who owns the table takes it
+        // out, and nobody can take out another after that.
+        let taken_out = statements_with("DISABLE TRIGGER changes_refuse_edits")
+            .replace(":'id'", &format!("'{gone}'"));
+        sqlx::raw_sql(AssertSqlSafe(taken_out))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statements run");
+        assert_eq!(ever_service_accounts(&pool).await, [there]);
+        let refused = sqlx::raw_sql("DELETE FROM identity.changes").execute(&pool);
+        let refused = refused.await.expect_err("a record is there for good");
+        assert!(refused.to_string().contains("append-only"), "{refused}");
+        let ways: Vec<String> = sqlx::query_scalar(
+            "SELECT tgenabled::text FROM pg_trigger WHERE tgname = 'changes_refuse_edits'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("each module's trigger");
+        assert!(ways.iter().all(|way| way == "A"), "as they shipped");
+    }
+
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn the_records_of_a_role_are_found_by_its_older_names_too(pool: PgPool) {
@@ -276,11 +360,7 @@ mod postgres {
             record(&pool, action, resource, None).await;
         }
 
-        let search = runbook()
-            .split('"')
-            .find(|code| code.starts_with("SELECT ") && code.contains("::access:role/<role>"))
-            .expect("the runbook gives the search")
-            .replace("<role>", "authenticated");
+        let search = statements_with("access:role/<name>").replace("<name>", "authenticated");
         let found: Vec<String> = sqlx::query(AssertSqlSafe(search))
             .fetch_all(&pool)
             .await

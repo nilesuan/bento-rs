@@ -243,6 +243,17 @@ impl World {
         self.run(&sql).await;
     }
 
+    /// Every row, whether it counts or not, with its signature.
+    pub async fn stored(&self) -> Vec<String> {
+        let rows: Vec<String> = TABLES
+            .iter()
+            .map(|table| format!("SELECT '{table} ' || stored::text FROM access.{table} AS stored"))
+            .collect();
+        let rows = AssertSqlSafe(format!("{} ORDER BY 1", rows.join(" UNION ALL ")));
+        let rows = sqlx::query_scalar(rows).fetch_all(&self.pool).await;
+        rows.expect("the rows")
+    }
+
     /// The names of the policies that `caller` has, as each request asks.
     pub async fn policies_for(&self, caller: Option<Uuid>) -> Result<Vec<String>, AppError> {
         let implicit = if caller.is_some() {
@@ -255,6 +266,15 @@ impl World {
         Ok(policies
             .map(|policy| format!("{} {}", policy.name(), policy.document().to_value()))
             .collect())
+    }
+
+    /// What each of [`CALLERS`] may do, where nobody is refused.
+    pub async fn allowed(&self) -> Vec<Vec<String>> {
+        let mut allowed = Vec::new();
+        for caller in CALLERS {
+            allowed.push(self.policies_for(caller).await.expect("it counts"));
+        }
+        allowed
     }
 
     /// All that is stored, or an error if a row of it does not count.

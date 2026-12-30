@@ -10,6 +10,7 @@ use identity_domain::{
     PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, ReturnAddress,
     Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
     StoredConnectedApp, TokenPurpose,
+    authorization::{CREATE_SERVICE_ACCOUNT, DELETE_SERVICE_ACCOUNT},
 };
 use identity_infrastructure::{
     ENCRYPTED, InMemoryConnectedAppRepository, InMemoryCredentialRepository,
@@ -1783,8 +1784,14 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
         account("billing-worker", 1),
         account("crm_sync", 2),
     );
+    let about = |action: Action, id: Uuid| Change {
+        action: action.name().to_owned(),
+        principal: Some(id),
+        ..change()
+    };
     for created in [&oldest, &middle, &newest] {
-        ServiceAccountRepository::insert(store, created, &change())
+        let made = about(CREATE_SERVICE_ACCOUNT, created.id());
+        ServiceAccountRepository::insert(store, created, &made)
             .await
             .expect("insert");
     }
@@ -1799,6 +1806,13 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
         Some(middle.clone())
     );
     assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+    let somebody = Uuid::now_v7();
+    let asked = [middle.id(), somebody, oldest.id(), middle.id()];
+    let mut known = store.among(&asked).await.expect("among");
+    known.sort();
+    let mut both = [oldest.id(), middle.id()];
+    both.sort();
+    assert_eq!(known, both, "each once");
 
     let first = ServiceAccountRepository::list(store, PageRequest::first(2).expect("a valid page"))
         .await
@@ -1818,7 +1832,18 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
     let is_there = async |id| store.is_there(id).await.expect("whether it is there");
     assert!(is_there(middle.id()).await);
     assert!(!is_there(Uuid::now_v7()).await);
-    assert!(store.delete(middle.id(), &change()).await.expect("delete"));
+    // One that is there may not check out: with `off`, nothing shows it.
+    let checks_out = async |id| store.checks_out(id).await.expect("whether it checks out");
+    assert!(!checks_out(Uuid::now_v7()).await);
+    let ever = async || {
+        let mut ever = store.ever_among(&asked).await.expect("ever among");
+        ever.sort();
+        ever
+    };
+    assert_eq!(ever().await, both, "each once");
+    // The record names an id that no account had, which makes it none.
+    let deleted = about(DELETE_SERVICE_ACCOUNT, somebody);
+    assert!(store.delete(middle.id(), &deleted).await.expect("delete"));
     assert!(
         !store
             .delete(middle.id(), &change())
@@ -1826,7 +1851,8 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
             .expect("delete again")
     );
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
-    assert!(!is_there(middle.id()).await);
+    assert!(!is_there(middle.id()).await && !checks_out(middle.id()).await);
+    assert_eq!(ever().await, both, "one is gone, and was made once");
 }
 
 /// A client can make up a cursor, with a time that Postgres refuses: one

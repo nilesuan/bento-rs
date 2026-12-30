@@ -112,6 +112,12 @@ impl Role {
         }
     }
 
+    /// Whether its id is the one that the built-in role of its name has, as
+    /// [`Policy::has_built_in_id`](crate::Policy::has_built_in_id) says.
+    pub fn has_built_in_id(&self) -> bool {
+        self.id.as_uuid() == built_in_id("role", self.name.as_str())
+    }
+
     /// Rebuilds a role from storage. For repository adapters only.
     pub fn restore(
         id: RoleId,
@@ -255,6 +261,8 @@ mod tests {
         let built_in = Role::built_in(name(), "Support staff.", 1);
 
         assert_eq!(built_in.id(), Role::built_in(name(), "Anything", 2).id());
+        assert!(built_in.has_built_in_id());
+        assert!(!Role::create(name(), "").unwrap().has_built_in_id());
         assert_ne!(
             Role::create(name(), "").unwrap().id(),
             Role::create(name(), "").unwrap().id()

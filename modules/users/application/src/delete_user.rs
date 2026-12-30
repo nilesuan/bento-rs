@@ -188,6 +188,10 @@ mod tests {
             self.users.find_by_id(id).await
         }
 
+        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+            self.users.among(ids).await
+        }
+
         async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
             self.users.find_by_email(email).await
         }
@@ -224,6 +228,10 @@ mod tests {
             Ok(found)
         }
 
+        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+            self.0.among(ids).await
+        }
+
         async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
             self.0.find_by_email(email).await
         }
@@ -249,6 +257,10 @@ mod tests {
 
         async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
             self.0.find_by_id(id).await
+        }
+
+        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+            self.0.among(ids).await
         }
 
         async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {

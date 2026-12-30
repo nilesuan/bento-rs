@@ -23,6 +23,14 @@ impl ServiceAccountDirectory for ServiceAccountDirectoryService {
     async fn service_account_exists(&self, id: Uuid) -> Result<bool, AppError> {
         Ok(self.accounts.find(id).await?.is_some())
     }
+
+    async fn service_accounts_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        self.accounts.among(ids).await
+    }
+
+    async fn service_accounts_ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        self.accounts.ever_among(ids).await
+    }
 }
 
 #[cfg(test)]
@@ -46,5 +54,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            directory
+                .service_accounts_among(&[Uuid::now_v7(), id])
+                .await
+                .unwrap(),
+            [id]
+        );
+    }
+
+    #[tokio::test]
+    async fn remembers_the_service_accounts_that_are_gone() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        harness
+            .service_accounts
+            .delete_service_account
+            .execute(&harness.admin(), id)
+            .await
+            .unwrap();
+        let directory = ServiceAccountDirectoryService::new(Arc::new(harness.store.clone()));
+        let asked = [Uuid::now_v7(), id];
+
+        let there = directory.service_accounts_among(&asked).await.unwrap();
+        let ever = directory.service_accounts_ever_among(&asked).await.unwrap();
+
+        assert_eq!((there, ever), (Vec::new(), vec![id]));
     }
 }
