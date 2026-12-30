@@ -28,6 +28,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 | Set who a feature is on for (`'{}'`: no one) | `cargo run -p server -- set-rollout identity:ConnectedApps '{"percent": 10}'` |
 | Show the keys that encrypt and sign, or change them | `cargo run -p server -- keys list`, or `keys rotate <module>` or `--all`, or `keys relock` |
 | Find someone, or correct their address or name | `cargo run -p server -- users find`, or `users find <id>`, or `users correct <id> --email` or `--name`: it asks for the address or the name |
+| See what became of emails | `cargo run -p server -- emails list`, which asks for an address, or `emails list <id>`, or `emails list --failing` |
 | Name each row that does not count, which something other than the server wrote | `cargo run -p server -- keys check`, or `keys check <module>` |
 | Empty what a user, a role or a group holds whose row does not count | `cargo run -p server -- clear-grants access.principals <id>`, as `keys check` names it |
 | List who is an admin, and through what | `cargo run -p server -- admins` |
@@ -79,6 +80,7 @@ tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANS
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/runbook.rs       on Postgres, the query that docs/product/runbook.md gives names who holds the migration lock
+tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensitive-data.md has a module copy do what its tests ask for
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 

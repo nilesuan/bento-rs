@@ -180,6 +180,10 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not put the job off; …`, of each job put off while the queue takes none back | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | WARN | `stopping before the job queue has taken every job; …`, once, as a process ends while the queue does not answer | `jobs`, how many it leaves | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
+| ERROR | `a job does not open, and was set aside: …`, each time that a worker meets it: again after an hour, a quarter of one on SQS, or a minute, where its key may still come back or another instance may have it; in the first case, that doubles each time in a broker, up to a quarter of an hour ([RB-05](runbook.md#rb-05-handle-dead-jobs)) | `job.id`, `job.kind`, `error` (why, and nothing of what it holds) | [jobs keys.rs] |
+| WARN | `a job that does not open could not be sent again; …`, as while RabbitMQ is short of memory or its queue is full; on SQS also `a job that arrived early could not be sent again; …` | `job.id` (`message.id` of one that arrived early), `error` | [sqs.rs], [rabbitmq.rs] |
+| ERROR | `a dead job was left out of the list, since its row does not open`, each time that the list is read ([RB-05](runbook.md#rb-05-handle-dead-jobs)) | `job.id`, `job.kind`, `error` (as above) | [jobs postgres.rs] |
+| ERROR | `a file was left out of its owner's list, since its row is broken`, each time that the list is read: its name does not open, or is not one | `file.id`, `error` (as above) | [files postgres.rs] |
 | WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
 | WARN | `could not remove the content of a file whose record …` | `key`, `error` | [upload_file.rs] |
@@ -312,7 +316,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id`, `principal.id` and, for a change to a user, `resource` in `change recorded`, `principal` where a revocation could not be listed, `user.id` where a password hash was not replaced, where a user was corrected, left out of a list or not found by their address, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. To stdout, `bento grant-role` prints the user's address, and `bento dead-jobs show` a dead job's payload, which holds one for a deleted user's erasure |
 | The caller's address and headers | Some headers | The server records `x-request-id`; and, while traces are exported, `traceparent`, whose ids the spans take, and `tracestate`, in which the caller may write up to 32 entries of 512 characters. A job keeps the last two. Not the address; Sentry's `send_default_pii` is off |
-| File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
+| File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`, encrypted; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
 | Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
 | A caller's `baggage` | No | The server reads it by default, and records it nowhere: a job keeps `traceparent` and `tracestate` alone ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)), and the log leaves out what the SDK says of a header that it cannot read, which holds it whole |
@@ -452,6 +456,9 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
 [sqs.rs]: ../../modules/jobs/infrastructure/src/sqs.rs
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
+[jobs keys.rs]: ../../modules/jobs/infrastructure/src/keys.rs
+[jobs postgres.rs]: ../../modules/jobs/infrastructure/src/postgres.rs
+[files postgres.rs]: ../../modules/files/infrastructure/src/postgres.rs
 [places.rs]: ../../modules/files/api/src/places.rs
 [large_answers.rs]: ../../framework/src/large_answers.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs

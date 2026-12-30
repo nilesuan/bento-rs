@@ -197,6 +197,11 @@ impl Standing {
     }
 }
 
+/// The highest number that [`RootKeys::own_number`] looks for of those that
+/// no row names. The server counts from 1, and one on with each change of the
+/// key: so many are enough for one a week over nineteen years.
+const LAST_OWN_NUMBER: i32 = 1_000;
+
 /// What locks the modules' keys, and nothing else: the root key, and those
 /// that it replaced, which still open what they locked.
 pub(super) struct RootKeys {
@@ -273,6 +278,15 @@ impl RootKeys {
                     previous,
                 })
             })
+    }
+
+    /// The number of a version that does not open under the one that its row
+    /// has: the one that the server gave it, which somebody has changed there
+    /// since. `None` if no root key opens it under any that may be its own.
+    /// `named` are the numbers that rows name.
+    pub fn own_number(&self, module: &str, locked: &[u8], named: &[i32]) -> Option<i32> {
+        let mut numbers = named.iter().copied().chain(1..=LAST_OWN_NUMBER);
+        numbers.find(|&number| self.open(module, number, locked).is_some())
     }
 
     /// Locks what [`open`](Self::open) opened, as `standing` from now on,
@@ -490,6 +504,27 @@ pub(super) mod tests {
     }
 
     /// Else the next release would find no row that this one wrote.
+    #[test]
+    fn a_version_whose_number_was_changed_is_found_by_its_own() {
+        let root = RootKeys::random();
+        for (number, standing) in [
+            (1, Standing::Live),
+            (3, Standing::Retired),
+            (LAST_OWN_NUMBER, Standing::Live),
+        ] {
+            let locked = root.lock("orders", number, standing, &DataSecret::random());
+            assert_eq!(root.own_number("orders", &locked, &[]), Some(number));
+            assert_eq!(root.own_number("files", &locked, &[number]), None);
+            let another = RootKeys::random();
+            assert_eq!(another.own_number("orders", &locked, &[number]), None);
+        }
+        // One so high is found by the rows that name it.
+        let high = LAST_OWN_NUMBER + 1;
+        let locked = root.lock("orders", high, Standing::Live, &DataSecret::random());
+        assert_eq!(root.own_number("orders", &locked, &[]), None);
+        assert_eq!(root.own_number("orders", &locked, &[2, high]), Some(high));
+    }
+
     #[test]
     fn a_fingerprint_is_the_same_in_every_release() {
         const EMAIL: EncryptedColumn =

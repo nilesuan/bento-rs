@@ -2,7 +2,7 @@
 
 use super::*;
 
-async fn check(keys: &ModuleKeys) -> Checked {
+pub(super) async fn check(keys: &ModuleKeys) -> Checked {
     let mut checked = Checked::default();
     let done = keys.check_rows(&mut checked).await;
     done.expect("over every row");

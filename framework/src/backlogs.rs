@@ -470,6 +470,14 @@ mod tests {
         async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
             unreachable!("a gauge only counts")
         }
+
+        async fn latest(
+            &self,
+            _: &notifications_domain::WhichEmails,
+            _: u32,
+        ) -> Result<Vec<notifications_domain::EmailRecord>, AppError> {
+            unreachable!("a gauge only counts")
+        }
     }
 
     /// The gauges, on metrics of the test's own that go out when it says so,

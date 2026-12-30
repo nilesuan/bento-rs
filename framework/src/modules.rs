@@ -190,7 +190,8 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .access(files_domain::authorization::MODULE_ACCESS)
             .features(files_domain::features::FEATURES)
             .jobs(files_domain::jobs::JOBS)
-            .migrations(&files_infrastructure::MIGRATOR),
+            .migrations(&files_infrastructure::MIGRATOR)
+            .encrypted(files_infrastructure::ENCRYPTED),
         Manifest::new("features")
             .always_on()
             .access(features_domain::authorization::MODULE_ACCESS)
@@ -216,7 +217,8 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
         Manifest::new("jobs")
             .always_on()
             .access(jobs_domain::authorization::MODULE_ACCESS)
-            .migrations(&jobs_infrastructure::MIGRATOR),
+            .migrations(&jobs_infrastructure::MIGRATOR)
+            .encrypted(jobs_infrastructure::ENCRYPTED),
         Manifest::new("audit")
             .always_on()
             .access(audit_domain::authorization::MODULE_ACCESS),
@@ -667,8 +669,9 @@ impl Program {
         let access = PgAccessStore::new(database("access")?, own_keys("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?, own_keys("users")?);
-        let files = PgFileRepository::new(database(FILES)?);
-        let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
+        // None where the module is off and never ran.
+        let files = PgFileRepository::new(database(FILES)?, keys.get(FILES).cloned());
+        let dead_jobs = PgDeadJobRepository::new(database("jobs")?, own_keys("jobs")?);
         let (identity, identity_keys) = (database("identity")?, own_keys("identity")?);
         let identity_cache = resources.module("identity")?.cache_server;
         // Apart from the list of revoked tokens, which each signed-in
@@ -730,7 +733,7 @@ impl Program {
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
             // Whatever the queue, unique keys stay in the jobs database.
-            job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?)),
+            job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?, own_keys("jobs")?)),
         };
         let stores = |module: &str| -> anyhow::Result<Stores> {
             let resources = resources.module(module)?;

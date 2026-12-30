@@ -1,6 +1,6 @@
 # Send email through a provider
 
-The notifications module puts every email in an outbox ([ADR 0010](../adr/0010-notifications-module.md)), its text [encrypted](encrypt-sensitive-data.md), and a [background job](run-work-in-the-background.md) sends it ([ADR 0103](../adr/0103-send-email-through-jobs.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
+The notifications module puts every email in an outbox ([ADR 0010](../adr/0010-notifications-module.md)), [encrypted](encrypt-sensitive-data.md), and a [background job](run-work-in-the-background.md) sends it ([ADR 0103](../adr/0103-send-email-through-jobs.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
 - through any SMTP server, which every provider runs;
 - or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend or Amazon SES.
 
@@ -210,13 +210,11 @@ An email is refused for its recipient, such as an invalid or suppressed address,
 
 Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` Sent and failed emails are deleted, with their addresses, `MAIL_RETENTION_DAYS` after their last try (30 days by default; [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). To see the latest that failed, or that are still `pending` and wait to be tried again:
 
-```sql
-SELECT status, recipient, subject, attempts, last_error, created_at
-FROM notifications.notifications
-WHERE last_error IS NOT NULL
-ORDER BY created_at DESC
-LIMIT 20;
+```sh
+cargo run -p server -- emails list --failing
 ```
+
+It prints whom each is to, its subject, its tries and the last reason, and never its text. `emails list` alone asks for an address, and shows the latest emails to it, sent or not, and `emails list <id>` shows the one that a dead job names. For a deployment, run it with the service's image ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)). SQL shows none of this, since [it is encrypted](encrypt-sensitive-data.md) in the outbox.
 
 Where metrics are exported, `notifications.pending.count` says how many emails wait, whatever for, and `notifications.pending.longest_wait` for how long the first of them has ([observability](observability.md#what-is-recorded)). An email's eight tries end within 40 minutes: one that has waited for longer waits for its turn behind many others, for a job, or for the provider to accept the sender.
 
@@ -226,7 +224,7 @@ Delivery is at least once. An email can go out twice if the server stops between
 
 A provider that does not accept your key, password, account or address refuses every email until you put that right. So the server keeps the emails, and sends them once it does ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)):
 
-- **The log says so**, in an error with the `provider` and the `status`: `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`. The provider's own words are in `last_error`, with the email that it refused: the query above shows them.
+- **The log says so**, in an error with the `provider` and the `status`: `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`. The provider's own words are with the email that it refused: the command above shows them.
 - **After a refusal, a process holds its other emails for a minute**, then tries again with the first that is due. Each waits for as long as it has waited already, from 1 minute to 15, and no attempt counts. Unless your login itself was refused (401, 534, 535 or 538), the refusal may be about one recipient alone. So it then holds only those that have waited before, and none for 16 minutes after the provider took an email.
 - **A 403 or a 530 about one recipient counts as one about the sender.** Its email waits for a day, then fails, and meanwhile the log has the error above. It holds up no other email but one that has waited for the provider before, as while your key was wrong, and only until the provider takes another. A provider answers so for each address that it does not let you write to: Mailgun from a [sandbox domain](#mailgun), Resend [before your domain is verified](#resend), SES under a policy with [`ses:Recipients`](#amazon-ses), and a mail server that asks for a login only to send outside its own domains. Where strangers can sign up, send in none of these ways.
 - **Put the cause right.** For a new key or password, change the setting and restart the processes that run the workers. A permission, a domain, a plan or a list of the servers that may send, such as [Brevo's](https://help.brevo.com/hc/en-us/articles/115000188150), is put right at the provider, and needs no restart. The emails then go within about 15 minutes.

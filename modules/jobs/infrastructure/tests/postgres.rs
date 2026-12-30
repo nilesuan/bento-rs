@@ -13,9 +13,14 @@ use std::{
 };
 
 use jobs_domain::{DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
-use jobs_infrastructure::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
+use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
-use platform::database::{Database, PgTimestamp};
+use platform::{
+    config::EncryptionMode,
+    crypto::ModuleKeys,
+    database::{Database, PgTimestamp},
+    testing::module_keys,
+};
 use sqlx::{
     PgPool, PgTransaction,
     postgres::{PgPoolOptions, PgSslMode},
@@ -26,6 +31,12 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
+
+/// The key of the module in `pool`'s database, for an instance as the
+/// settings make it by default.
+async fn keys_of(pool: &PgPool) -> ModuleKeys {
+    module_keys(pool, "jobs", ENCRYPTED, EncryptionMode::On).await
+}
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -45,9 +56,10 @@ mod postgres {
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_job_takes_its_key_with_it_when_it_leaves_the_queue(pool: PgPool) {
+        let secret = keys_of(&pool).await;
         let (queue, keys) = (
-            PgJobQueue::new(pool.clone()),
-            PgUniqueKeys::new(pool.clone()),
+            PgJobQueue::new(pool.clone(), secret.clone()),
+            PgUniqueKeys::new(pool.clone(), secret),
         );
         let key = UniqueKey::of("reports/1");
         let (job, other) = (JobId::generate(), JobId::generate());
@@ -87,7 +99,7 @@ mod postgres {
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn jobs_end_while_the_keys_are_locked(pool: PgPool) {
-        let queue = PgJobQueue::new(pool.clone());
+        let queue = PgJobQueue::new(pool.clone(), keys_of(&pool).await);
         let now = SystemClock.now();
         for key in [None, Some(UniqueKey::of("reports/1"))] {
             let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None);
@@ -114,6 +126,7 @@ mod postgres {
     async fn a_count_stops_at_a_hundred_thousand_jobs_and_still_finds_the_longest_wait(
         pool: PgPool,
     ) {
+        let keys = keys_of(&pool).await;
         let now = SystemClock.now();
         for rows in [
             // The one due the longest is the last to be stored.
@@ -134,8 +147,9 @@ mod postgres {
         let analyzed = sqlx::query("ANALYZE jobs.jobs").execute(&pool);
         analyzed.await.expect("analyze");
 
-        let backlog = PgJobQueue::new(pool.clone()).backlog(now).await;
-        let dead = PgDeadJobRepository::new(pool).count().await;
+        let queue = PgJobQueue::new(pool.clone(), keys.clone());
+        let backlog = queue.backlog(now).await;
+        let dead = PgDeadJobRepository::new(pool, keys).count().await;
 
         let backlog = backlog.expect("backlog");
         assert_eq!(backlog.due, 100_000);
@@ -150,13 +164,14 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_count_gives_up_on_a_locked_table(pool: PgPool) {
         const LOCKED: &str = "LOCK TABLE jobs.jobs, jobs.dead_jobs IN ACCESS EXCLUSIVE MODE";
+        let keys = keys_of(&pool).await;
         let lock = hold(&pool, LOCKED).await;
         let within = Duration::from_secs(5);
 
-        let queue = PgJobQueue::new(pool.clone());
+        let queue = PgJobQueue::new(pool.clone(), keys.clone());
         let backlog = tokio::time::timeout(within, queue.backlog(SystemClock.now()));
         assert!(backlog.await.expect("it ends").is_err());
-        let store = PgDeadJobRepository::new(pool);
+        let store = PgDeadJobRepository::new(pool, keys);
         let dead = tokio::time::timeout(within, store.count());
         assert!(dead.await.expect("it ends").is_err());
 
@@ -171,11 +186,12 @@ mod postgres {
     async fn the_backlog_is_read_from_the_writer_and_the_dead_jobs_from_a_replica(pool: PgPool) {
         let gone = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
         gone.close().await;
+        let keys = keys_of(&pool).await;
 
-        let queue = PgJobQueue::new(Database::new(pool.clone(), gone.clone()));
+        let queue = PgJobQueue::new(Database::new(pool.clone(), gone.clone()), keys.clone());
         let backlog = queue.backlog(SystemClock.now()).await;
         assert_eq!(backlog.expect("from the writer").due, 0);
-        let store = PgDeadJobRepository::new(Database::new(gone, pool));
+        let store = PgDeadJobRepository::new(Database::new(gone, pool), keys);
         assert_eq!(store.count().await.expect("from the replica"), 0);
     }
 
@@ -193,7 +209,7 @@ mod postgres {
     async fn a_key_that_could_not_be_kept_in_seconds_is_kept_once_the_database_answers(
         pool: PgPool,
     ) {
-        let keys = PgUniqueKeys::new(pool.clone());
+        let keys = PgUniqueKeys::new(pool.clone(), keys_of(&pool).await);
         let (key, first, second) = (
             UniqueKey::of("reports/1"),
             JobId::generate(),
@@ -222,7 +238,7 @@ mod postgres {
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn keys_that_could_not_be_released_are_free_once_the_database_answers(pool: PgPool) {
-        let keys = PgUniqueKeys::new(pool.clone());
+        let keys = PgUniqueKeys::new(pool.clone(), keys_of(&pool).await);
         let (first, second) = (JobId::generate(), JobId::generate());
         let held = ["reports/1", "reports/2"].map(|key| (SWEEP, UniqueKey::of(key), first));
         let now = SystemClock.now();
@@ -266,7 +282,7 @@ mod postgres {
             .max_connections(2)
             .acquire_timeout(Duration::from_secs(3))
             .connect_lazy_with((*pool.connect_options()).clone());
-        let keys = PgUniqueKeys::new(two.clone());
+        let keys = PgUniqueKeys::new(two.clone(), keys_of(&pool).await);
         let (key, first, second) = (
             UniqueKey::of("reports/1"),
             JobId::generate(),
@@ -359,7 +375,8 @@ mod postgres {
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_job_whose_end_has_no_answer_is_not_said_to_be_another_claims(pool: PgPool) {
-        let queue = PgJobQueue::new(pool.clone());
+        let keys = keys_of(&pool).await;
+        let queue = PgJobQueue::new(pool.clone(), keys.clone());
         let now = SystemClock.now();
         let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None)
             .with_unique_key(Some(UniqueKey::of("reports/1")));
@@ -368,7 +385,8 @@ mod postgres {
         let claimed = queue.claim(now, until, 1).await.expect("claim");
 
         let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
-        let ended = PgJobQueue::new(deaf.clone()).complete(&claimed[0]).await;
+        let ended = PgJobQueue::new(deaf.clone(), keys);
+        let ended = ended.complete(&claimed[0]).await;
 
         ended.expect_err("no answer");
         assert_eq!(jobs_left(&pool).await, 0, "it ended all the same");
@@ -389,7 +407,8 @@ mod postgres {
         let now = SystemClock.now();
         let until = now + TimeDelta::hours(1);
 
-        let keys = PgUniqueKeys::new(deaf.clone());
+        let secret = keys_of(&pool).await;
+        let keys = PgUniqueKeys::new(deaf.clone(), secret.clone());
         let take = keys.take(SWEEP, key, first, now, until);
         let (taken, holder) =
             tokio::join!(tokio::time::timeout(Duration::from_secs(10), take), async {
@@ -406,7 +425,7 @@ mod postgres {
             "taken all the same"
         );
 
-        let holder = PgUniqueKeys::new(pool.clone())
+        let holder = PgUniqueKeys::new(pool.clone(), secret)
             .take(SWEEP, key, second, now, until)
             .await;
         assert_eq!(holder.expect("take"), second);

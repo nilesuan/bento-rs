@@ -6,7 +6,8 @@
 //! and on one with the default, where they give nothing and the log names the
 //! row. What was right once counts until the keys have changed, which refuses
 //! nobody else ([`keys`]), and commands find what does not count and put it
-//! right ([`repair`]).
+//! right ([`repair`]). And whoever only reads the database, or the logs, finds
+//! nothing there of what people gave the server ([`readers`], issue #461).
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -18,6 +19,7 @@ mod database;
 #[path = "../support/http.rs"]
 mod http;
 mod keys;
+mod readers;
 mod repair;
 mod ways;
 mod world;

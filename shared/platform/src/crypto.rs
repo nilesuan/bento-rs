@@ -161,6 +161,15 @@ impl EncryptedColumn {
     /// would come back. `platform::testing::encrypted_columns_are_there` asks
     /// for it, and docs/guides/encrypt-sensitive-data.md has one to copy.
     ///
+    /// It does the same where the `UPDATE` changes a column that the value is
+    /// [tied to](Self::tied_to), if the readable one holds the value too.
+    /// Else the encrypted one would open no more, and keep the readable one
+    /// from counting. Where that one holds none, the trigger leaves what is
+    /// encrypted: it does not open, so whoever has changed the other column
+    /// gains nothing. Nothing tells an empty text from none here, so it is
+    /// lost with such a change: where a release from before makes one, take
+    /// [`in_place_of_nullable`](Self::in_place_of_nullable).
+    ///
     /// The rows that a table has when this is set are encrypted by
     /// `keys rotate --all`, while `APP_ENCRYPTION` is `both` (ADR 0181). A
     /// start with `on` stops until they are.
@@ -221,20 +230,50 @@ impl EncryptedColumn {
 
     /// The value counts only beside what `columns` of its row held when it
     /// was written: a link, say, only beside the address that it goes to.
-    /// They stay readable, but whoever changes one with SQL takes the value
-    /// away with it. Code that changes one writes the value again.
+    /// Whoever changes one with SQL takes the value away with it. Code that
+    /// changes one writes the value again.
+    ///
+    /// A release from before knows of no such value, and writes none again.
+    /// Where a readable column holds it too, it counts there from then on
+    /// ([`in_place_of`](Self::in_place_of)). Where none does, it is lost. So
+    /// tie a value that has no readable copy to nothing that the release
+    /// before changes.
+    ///
+    /// The list is fixed once a row holds a value: with a column more, one
+    /// less, or the same in another order, none that was written before opens.
     ///
     /// Each is a `UUID`, a `TEXT` or a `VARCHAR` without a length. The code
     /// gives the [bytes that Postgres sends](Tie) for it, and of another type,
     /// such as a time, it would easily give others: then the value opens
     /// until the module's key is changed, and never again.
     ///
-    /// None of them is a column that is written anew with the module's key: a
-    /// start refuses that. What is encrypted in the same row needs no tie: it
-    /// opens in no other row, and nobody else can make one.
+    /// Either it stays readable, or it is the readable column whose place
+    /// another encrypted one of the table takes
+    /// ([`in_place_of`](Self::in_place_of)). Then the tie is to the value that
+    /// counts there, whichever of the two holds it, so that neither a new key
+    /// nor another `APP_ENCRYPTION` changes it: open that one first, and give
+    /// what it says. Where that is nothing, and the readable column may not be
+    /// null, give an empty text, as that column holds, and not a null. That it
+    /// is encrypted is not enough: while
+    /// `APP_ENCRYPTION` is `both`, an instance encrypts what it finds
+    /// readable, so also an address that somebody else put there.
+    ///
+    /// A start refuses a tie to any other column that is written anew with the
+    /// module's key, to one whose encrypted value has ties itself, and to an
+    /// encrypted value where this one has a fingerprint.
     pub const fn tied_to(mut self, columns: &'static [&'static str]) -> Self {
+        assert!(
+            self.ties.is_empty(),
+            "a column has one list of what its values are tied to: name all of it at once"
+        );
         self.ties = columns;
         self
+    }
+
+    /// Whether its values take the place of those of the readable column
+    /// `name`.
+    pub(crate) fn stands_for(&self, name: &str) -> bool {
+        self.replaces.is_some_and(|readable| readable.name == name)
     }
 
     /// The table it is in, with its schema.
@@ -292,10 +331,18 @@ impl Protected {
                 let columns = self.encrypted.iter();
                 columns.filter(|other| other.table == column.table)
             };
-            // The value would no longer open once the other is written anew.
+            // The value would no longer open once the other is written anew,
+            // unless the tie is to what that one says, which opens by itself.
+            // What finds a row by a fingerprint reads no other value.
             let tie = column.ties.iter().find(|tie| {
+                let mut others =
+                    of_its_table().filter(|other| rewritten(other).any(|name| name == **tie));
                 **tie == "key_version"
-                    || of_its_table().flat_map(rewritten).any(|name| name == **tie)
+                    || others.any(|other| {
+                        !other.stands_for(tie)
+                            || !other.ties.is_empty()
+                            || column.fingerprint.is_some()
+                    })
             });
             let unique = |column: &EncryptedColumn| column.fingerprint.filter(|it| it.unique);
             let name = column.full_name();

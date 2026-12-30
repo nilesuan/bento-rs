@@ -716,7 +716,8 @@ mod binary {
 
         first(&database, "ALTER TABLE features.rollouts RENAME TO away");
         run_what_waits(&database);
-        let failed = "SELECT kind FROM jobs.jobs WHERE last_error IS NOT NULL AND lease IS NULL";
+        let failed = "SELECT kind FROM jobs.jobs \
+                      WHERE encrypted_last_error IS NOT NULL AND lease IS NULL";
         wait_until("a page fails", || first(&database, failed).is_some());
         assert!(unused.exists());
         first(&database, "ALTER TABLE features.away RENAME TO rollouts");
@@ -744,7 +745,8 @@ mod binary {
         let delete = format!("DELETE /api/v1/users/{}", ada.id);
         let (status, body) = serving.json(&delete, Some(&serving.sign_in(&admin)), &Value::Null);
         assert_eq!(status, 204, "{body}");
-        let failed = "SELECT kind FROM jobs.jobs WHERE last_error LIKE '%data in files;%'";
+        let failed = "SELECT kind FROM jobs.jobs \
+                      WHERE kind = 'users:EraseUserData' AND encrypted_last_error IS NOT NULL";
         wait_until("the erasure fails", || first(&database, failed).is_some());
         let record = "SELECT blob_key FROM files.files";
         let key = first(&database, record).expect("its record stays too");
@@ -754,6 +756,7 @@ mod binary {
             &lines,
             "could not erase a deleted user's data in a module; the job tries again",
         );
+        assert_eq!(why["fields"]["module"], "files");
         let error = why["fields"]["error"].as_str().expect("a reason");
         let says = format!("nothing is stored under {key} where this server looks");
         assert!(error.contains(&says), "{error}");
@@ -787,7 +790,8 @@ mod binary {
         let (status, body) = without.json(&delete, Some(&admin), &Value::Null);
         assert_eq!(status, 204, "{body}");
 
-        let failed = "SELECT kind FROM jobs.jobs WHERE last_error LIKE '%data in files;%'";
+        let failed = "SELECT kind FROM jobs.jobs \
+                      WHERE kind = 'users:EraseUserData' AND encrypted_last_error IS NOT NULL";
         wait_until("the erasure fails", || first(&database, failed).is_some());
         assert_eq!(contents(dir.path()), 1);
         let lines = without.stop();
@@ -795,6 +799,7 @@ mod binary {
             &lines,
             "could not erase a deleted user's data in a module; the job tries again",
         );
+        assert_eq!(why["fields"]["module"], "files");
         let error = why["fields"]["error"].as_str().expect("a reason");
         let says = "the files module has run since this process started without it: start this \
                     process again, with FILES_ENABLED as the other processes have it";

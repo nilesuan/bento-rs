@@ -1,28 +1,48 @@
 //! What a command prints of a text that somebody else may have chosen, such
-//! as the message of an exception that a trigger in the database raises. A
-//! terminal obeys the control characters in what it shows: they can move up
-//! a line, and write another over it.
+//! as the subject of an email, or the message of an exception that a trigger
+//! in the database raises. A terminal obeys the control characters in what it
+//! shows: they can move up a line, and write another over it.
 
-/// `text` on one line, with each character that a terminal may obey, or does
-/// not show, as Rust spells it: `\u{1b}`, or `\n` for the end of a line.
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
+
+/// Whether `c` could change what a terminal shows of the text around it: a
+/// control character; one that Unicode has to format text, which could turn
+/// the order of what follows it around, or hide in a word; and a separator
+/// where some programs break the line. No letter is, nor a mark on one, in
+/// whatever script.
+fn is_obeyed(c: char) -> bool {
+    matches!(
+        c.general_category(),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
+}
+
+/// `text` on one line, as it reads, with each character that a terminal could
+/// [obey](is_obeyed) as Rust spells it: `\u{1b}`, or `\n` for the end of a
+/// line.
 pub(crate) fn on_one_line(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     for c in text.chars() {
-        match c {
-            '"' | '\'' | '\\' => plain.push(c),
-            _ => plain.extend(c.escape_debug()),
+        if is_obeyed(c) {
+            plain.extend(c.escape_default());
+        } else {
+            plain.push(c);
         }
     }
     plain
 }
 
 /// `json`, which says the same, with each character of its texts that a
-/// terminal may obey, or does not show, by its number: `\u009b`. `serde_json`
-/// writes out only those below U+0020.
+/// terminal could [obey](is_obeyed) by its number: `\u009b`. `serde_json`
+/// writes out only those below U+0020, and puts such a one between two
+/// values alone, to break the line.
 pub(crate) fn plain_json(json: &str) -> String {
     let mut plain = String::with_capacity(json.len());
     for c in json.chars() {
-        if c != '\u{7f}' && (c.is_ascii() || c.escape_debug().eq([c])) {
+        if c < '\u{20}' || !is_obeyed(c) {
             plain.push(c);
             continue;
         }
@@ -63,11 +83,31 @@ mod tests {
             ),
             ("a\u{1b}[1A\u{1b}[2Kb", "a\\u{1b}[1A\\u{1b}[2Kb"),
             ("one\r\ntwo\tthree\u{7f}", "one\\r\\ntwo\\tthree\\u{7f}"),
-            // The same as `ESC[`, in one character, and one that turns the
-            // order of what follows around.
+            // The same as `ESC[`, in one character, one that turns the order
+            // of what follows around, one that hides in a word, and two where
+            // some programs break the line.
             ("a\u{9b}2Jb\u{202e}c", "a\\u{9b}2Jb\\u{202e}c"),
+            (
+                "a\u{200b}b\u{2028}c\u{2029}",
+                "a\\u{200b}b\\u{2028}c\\u{2029}",
+            ),
         ] {
             assert_eq!(on_one_line(text), printed);
+        }
+    }
+
+    /// In whatever script it is, a text stays what it is: with the marks on
+    /// its letters, and the spaces that do not break.
+    #[test]
+    fn a_text_reads_as_it_was_written() {
+        for text in [
+            "Zoe\u{308} a dit\u{a0}: \"non\\oui\"",
+            "हिन्दी में",
+            "ที่อยู่อีเมล",
+            "שלום",
+        ] {
+            assert_eq!(on_one_line(text), text);
+            assert_eq!(plain_json(text), text);
         }
     }
 

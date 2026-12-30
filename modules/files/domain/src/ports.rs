@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
-use crate::{BlobKey, Content, File, FileId, OwnerId};
+use crate::{BlobKey, Content, File, FileId, FileToErase, OwnerId};
 
 /// Where file records are kept. Implemented in `files-infrastructure`.
 #[async_trait]
@@ -13,10 +13,13 @@ pub trait FileRepository: Send + Sync {
     /// blob because a saved record may already reference it.
     async fn insert(&self, file: &File) -> Result<(), AppError>;
 
+    /// The file with this id. Fails where its record is broken, such as one
+    /// whose name does not open (ADR 0184): it is not served.
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError>;
 
     /// A page of an owner's files, newest first: by when they were
-    /// uploaded, then by id ([`TimeAndId`](kernel::TimeAndId)).
+    /// uploaded, then by id ([`TimeAndId`](kernel::TimeAndId)). One whose
+    /// record is broken is left out, with others in its place, and logged.
     async fn list_by_owner(
         &self,
         owner_id: OwnerId,
@@ -33,13 +36,14 @@ pub trait FileRepository: Send + Sync {
     /// Up to `limit` of the owner's files that were created at or before
     /// `until`, to the microsecond, in no set order, read from the writer:
     /// for erasing them, which must miss none that a replica has not seen
-    /// yet. [`Timestamp::MAX`] finds any of them.
+    /// yet, nor one whose record is broken. [`Timestamp::MAX`] finds any of
+    /// them.
     async fn some_of_owner(
         &self,
         owner_id: OwnerId,
         until: Timestamp,
         limit: u32,
-    ) -> Result<Vec<File>, AppError>;
+    ) -> Result<Vec<FileToErase>, AppError>;
 
     /// Which of `keys` a file record names, in no set order, read from the
     /// writer: whoever removes the content of the others must not miss a

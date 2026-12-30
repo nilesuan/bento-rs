@@ -48,7 +48,8 @@ pub trait JobQueue: Send + Sync {
     ///
     /// Jobs come roughly in the order they fell due, but no queue promises
     /// it. A claim can take fewer jobs than are due, or none at all, while
-    /// another claim holds them; the worker claims again.
+    /// another claim holds them, or where many that do not open are due
+    /// before them; the worker claims again.
     async fn claim(
         &self,
         now: Timestamp,
@@ -118,7 +119,8 @@ pub struct Backlog {
 /// Where the keys of unique jobs are kept, whatever queue the jobs wait in:
 /// a key of a kind is held by one job at a time, until it is released or
 /// expires. Implemented in `jobs-infrastructure` (Postgres and in-memory).
-/// Keys are kept as hashes ([`UniqueKey`]).
+/// Keys are kept as hashes or as codes of them ([`UniqueKey`]): one that was
+/// taken in either form is held in both.
 #[async_trait]
 pub trait UniqueKeys: Send + Sync {
     /// Takes `key` of `kind` for `job`, which is about to be queued, to

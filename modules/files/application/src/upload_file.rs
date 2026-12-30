@@ -187,7 +187,7 @@ mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use files_domain::{BlobKey, FileId, StoredBlob, authorization::SIZE};
+    use files_domain::{BlobKey, FileId, FileToErase, StoredBlob, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Change, ErrorKind, Page, PageRequest, TimeDelta, Timestamp,
@@ -623,7 +623,7 @@ mod tests {
             _: OwnerId,
             _: Timestamp,
             _: u32,
-        ) -> Result<Vec<File>, AppError> {
+        ) -> Result<Vec<FileToErase>, AppError> {
             Ok(Vec::new())
         }
 

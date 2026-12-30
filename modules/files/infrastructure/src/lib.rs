@@ -18,7 +18,7 @@ mod s3;
 
 pub use local::LocalBlobStore;
 pub use memory::{InMemoryBlobStore, InMemoryFileRepository};
-pub use postgres::PgFileRepository;
+pub use postgres::{ENCRYPTED, PgFileRepository};
 pub use s3::{S3BlobStore, S3Settings};
 
 use sqlx::migrate::Migrator;

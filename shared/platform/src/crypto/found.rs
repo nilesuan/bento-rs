@@ -320,6 +320,41 @@ impl ModuleKeys {
         }))
     }
 
+    /// A code of `parts` that only this module's key makes, and that stays as
+    /// it is when the key changes: for what others may guess, and rows are
+    /// found by for a while, where nothing keeps the value itself, from which
+    /// a [fingerprint](EncryptedColumn::found_by) would be made anew. `None`
+    /// while `APP_ENCRYPTION` is `off`.
+    ///
+    /// ```
+    /// # use kernel::AppError;
+    /// # use platform::crypto::ModuleKeys;
+    /// # async fn code(keys: &ModuleKeys, phone: &str) -> Result<(), AppError> {
+    /// let code = keys.lasting_code(&[b"customers.calls", phone.as_bytes()]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The oldest version that opens makes it, whether that one still counts
+    /// or not. So whoever has got hold of that version can check a guess, as
+    /// long as the module has it, however often the key has changed since.
+    /// Begin `parts` with the name of what holds the code. Ask for it before
+    /// a transaction begins: it may take a connection of its own.
+    pub async fn lasting_code(&self, parts: &[&[u8]]) -> Result<Option<[u8; 32]>, AppError> {
+        if self.mode() == EncryptionMode::Off {
+            return Ok(None);
+        }
+        let versions = self.recent(None).await?;
+        let oldest = versions.found.values().find_map(|version| match version {
+            Version::Open(_, key) => Some(key),
+            Version::Locked { .. } => None,
+        });
+        let module = self.module();
+        let key = oldest.ok_or(KeysError::NoVersion { module })?;
+        let code = key.fingerprints.sign(parts);
+        Ok(Some(*code.first_chunk().expect("a code has 32 bytes")))
+    }
+
     fn wanted<'v>(
         &self,
         column: &EncryptedColumn,

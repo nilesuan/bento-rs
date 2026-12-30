@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -7,8 +8,8 @@ use std::{
 use async_trait::async_trait;
 use kernel::{AppError, TimeDelta, Timestamp};
 use notifications_domain::{
-    Backlog, Claim, DeliveryHold, Message, Notification, NotificationId, NotificationRepository,
-    NotificationStatus,
+    Backlog, Claim, DeliveryHold, EmailRecord, Message, Notification, NotificationId,
+    NotificationRepository, NotificationStatus, WhichEmails,
 };
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
@@ -299,7 +300,48 @@ impl NotificationRepository for InMemoryNotificationRepository {
         let first = pending.iter().min();
         Ok(Backlog {
             pending: pending.len() as u64,
-            longest_wait: first.map_or(TimeDelta::zero(), |first| now - *first),
+            longest_wait: first
+                .map_or(TimeDelta::zero(), |first| now - *first)
+                .max(TimeDelta::zero()),
         })
+    }
+
+    async fn latest(&self, which: &WhichEmails, limit: u32) -> Result<Vec<EmailRecord>, AppError> {
+        let is_one = |stored: &&Notification| {
+            let Message::Email(email) = stored.message();
+            match which {
+                WhichEmails::WithId(id) => stored.id() == *id,
+                WhichEmails::To(address) => {
+                    email.to().as_str().to_lowercase() == address.as_str().to_lowercase()
+                }
+                WhichEmails::Failing => stored.last_error().is_some(),
+            }
+        };
+        let mut found: Vec<Notification> = {
+            let notifications = self
+                .notifications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            notifications.iter().filter(is_one).cloned().collect()
+        };
+        found.sort_by_key(|stored| Reverse((stored.created_at(), stored.id())));
+        found.truncate(limit as usize);
+        Ok(found.iter().map(record).collect())
+    }
+}
+
+fn record(stored: &Notification) -> EmailRecord {
+    let Message::Email(email) = stored.message();
+    EmailRecord {
+        id: stored.id(),
+        account_id: stored.account_id(),
+        status: stored.status(),
+        attempts: stored.attempts(),
+        to: Ok(email.to().as_str().to_owned()),
+        subject: Ok(email.subject().as_str().to_owned()),
+        last_error: stored.last_error().map(|error| Ok(error.to_owned())),
+        created_at: stored.created_at(),
+        next_attempt_at: stored.next_attempt_at(),
+        sent_at: stored.sent_at(),
     }
 }

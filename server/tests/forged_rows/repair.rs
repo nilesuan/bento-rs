@@ -25,11 +25,12 @@ impl Reader {
     /// Lets it into the database of `world`. The URL that it goes by.
     fn let_in(&self, world: &World) -> String {
         let name = &self.name;
+        let schemas = "access, identity, jobs, notifications, users, files";
         world.sql(&format!(
             "DROP ROLE IF EXISTS {name};
              CREATE ROLE {name} LOGIN PASSWORD 'reader';
-             GRANT USAGE ON SCHEMA access, identity, notifications, users TO {name};
-             GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, notifications, users TO {name}"
+             GRANT USAGE ON SCHEMA {schemas} TO {name};
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schemas} TO {name}"
         ));
         let (_, server) = world.database.url.split_once('@').expect("a login");
         format!("postgres://{name}:reader@{server}")
@@ -104,11 +105,12 @@ mod binary {
         // As a scheduler runs it, with a login of its own.
         let owner = world.database.url.clone();
         let read_only = reader.let_in(&world);
+        // The files module's rows are looked at once it is off, too.
         for files in ["true", "false"] {
             world.set("DATABASE_URL", Some(&read_only));
             world.set("FILES_ENABLED", Some(files));
             let said = world.done(&["keys", "check"]);
-            assert_eq!(said.matches("that do not count: 0").count(), 4, "{said}");
+            assert_eq!(said.matches("that do not count: 0").count(), 6, "{said}");
         }
 
         world.sql(&format!(

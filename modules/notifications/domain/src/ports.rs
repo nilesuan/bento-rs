@@ -1,8 +1,10 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use kernel::{AppError, TimeDelta, Timestamp};
 use uuid::Uuid;
 
-use crate::{DeliveryError, Email, Notification, NotificationId};
+use crate::{DeliveryError, Email, EmailAddress, Notification, NotificationId, NotificationStatus};
 
 /// What a worker holds while it sends a notification that it claimed:
 /// until it is dropped, a deletion of the notification waits. See
@@ -139,6 +141,70 @@ pub trait NotificationRepository: Send + Sync {
     /// for often: Postgres stops counting at 100,000 emails, those due the
     /// longest, and the longest wait is then among those.
     async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError>;
+
+    /// The latest emails that `which` names, up to `limit`, the newest
+    /// first, whatever their status, for an operator to see what became of
+    /// them. It changes nothing, and waits for no send.
+    async fn latest(&self, which: &WhichEmails, limit: u32) -> Result<Vec<EmailRecord>, AppError>;
+}
+
+/// Which emails an operator asks for.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WhichEmails {
+    /// The one with this id.
+    WithId(NotificationId),
+    /// Those to this address, in any letter case.
+    To(EmailAddress),
+    /// Those whose last try failed: they were given up on, or wait for the
+    /// next.
+    Failing,
+}
+
+/// Written by hand so that no address reaches the logs.
+impl fmt::Debug for WhichEmails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WithId(id) => f.debug_tuple("WithId").field(id).finish(),
+            Self::To(_) => f.debug_tuple("To").field(&"<redacted>").finish(),
+            Self::Failing => f.write_str("Failing"),
+        }
+    }
+}
+
+/// What the outbox holds of an email, but for its text, which may hold a link
+/// with a token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmailRecord {
+    pub id: NotificationId,
+    /// The account that it is about, if any.
+    pub account_id: Option<Uuid>,
+    pub status: NotificationStatus,
+    pub attempts: u32,
+    pub to: Shown,
+    pub subject: Shown,
+    /// Why its last try failed, if it did, as whoever refused it said it: it
+    /// may repeat the address.
+    pub last_error: Option<Shown>,
+    pub created_at: Timestamp,
+    /// When it may be tried next, while it is pending.
+    pub next_attempt_at: Timestamp,
+    pub sent_at: Option<Timestamp>,
+}
+
+/// A value of an email; or, where it cannot be read, why not, which holds
+/// nothing of it.
+pub type Shown = Result<String, String>;
+
+/// Written by hand so that whom an email is to, and about what, never reach
+/// the logs.
+impl fmt::Debug for EmailRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailRecord")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What waits in the outbox at one moment.
@@ -149,7 +215,8 @@ pub struct Backlog {
     /// refuses the sender.
     pub pending: u64,
     /// For how long the one of them that was queued first has waited since
-    /// then: zero when none is pending.
+    /// then: zero when none is pending, or when it is from a time to come, as
+    /// one is from an instance whose clock is ahead.
     pub longest_wait: TimeDelta,
 }
 

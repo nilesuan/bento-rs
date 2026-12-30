@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
-    Backlog, Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
-    NotificationRepository, NotificationStatus, Subject,
+    Backlog, Claim, DeliveryError, Email, EmailAddress, EmailRecord, Message, Notification,
+    NotificationId, NotificationRepository, NotificationStatus, Subject, WhichEmails,
 };
 use notifications_infrastructure::{
     ENCRYPTED, InMemoryNotificationRepository, PgNotificationRepository,
@@ -42,6 +42,8 @@ kernel::contract_tests! {
         a_send_that_outlives_its_claim_keeps_other_workers_away,
         deletes_what_was_settled_first_and_nothing_pending,
         the_backlog_is_the_emails_that_are_pending,
+        an_email_from_a_clock_that_is_ahead_has_waited_for_no_time,
+        shows_the_latest_to_an_address_and_those_that_failed,
     ];
 
     #[tokio::test]
@@ -58,8 +60,8 @@ async fn postgres_outbox(pool: PgPool, mode: EncryptionMode) -> PgNotificationRe
     PgNotificationRepository::new(with_read_only_reader(pool), keys)
 }
 
-/// What becomes of an email's body, with `APP_ENCRYPTION` set to `both`: it
-/// is stored encrypted and readable.
+/// What becomes of what an email holds, with `APP_ENCRYPTION` set to `both`:
+/// it is stored encrypted and readable.
 mod both {
     use super::*;
 
@@ -68,6 +70,8 @@ mod both {
             claims_a_due_notification_once_and_saves_its_outcome,
             a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count,
             a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
+            deletes_every_email_addressed_to_someone,
+            shows_the_latest_to_an_address_and_those_that_failed,
         ];
 
         #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
@@ -85,6 +89,8 @@ mod off {
             claims_a_due_notification_once_and_saves_its_outcome,
             a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count,
             a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
+            deletes_every_email_addressed_to_someone,
+            shows_the_latest_to_an_address_and_those_that_failed,
         ];
 
         #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
@@ -186,7 +192,8 @@ async fn a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count(
         .expect("hold")
         .expect("still claimed once its try is counted");
     drop(sending);
-    attempt.record_failure(&DeliveryError::temporary("timeout"), now);
+    // As a proxy may answer, with a page that is compressed.
+    attempt.record_failure(&DeliveryError::temporary("502: \u{1f}\0"), now);
     assert!(
         outbox
             .update(&attempt, lease, now)
@@ -207,7 +214,7 @@ async fn a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count(
     let retry = claim(outbox, notification.id(), due_at, lease).await;
     assert_eq!(retry.status(), NotificationStatus::Pending);
     assert_eq!(retry.attempts(), 1);
-    assert_eq!(retry.last_error(), Some("timeout"));
+    assert_eq!(retry.last_error(), Some("502: \u{1f}\u{fffd}"));
     assert_eq!(retry.message(), notification.message(), "with its body");
 }
 
@@ -838,6 +845,23 @@ async fn the_backlog_is_the_emails_that_are_pending(outbox: &dyn NotificationRep
     assert_eq!(longest_wait.num_minutes(), 30, "the one queued first");
 }
 
+/// Two instances' clocks are never quite the same.
+async fn an_email_from_a_clock_that_is_ahead_has_waited_for_no_time(
+    outbox: &dyn NotificationRepository,
+) {
+    let now = SystemClock.now();
+    let queued = email_at("ada@example.com", now + TimeDelta::seconds(2));
+    outbox.insert(&queued).await.expect("insert");
+
+    let backlog = outbox.backlog(now).await;
+
+    let just_queued = Backlog {
+        pending: 1,
+        longest_wait: TimeDelta::zero(),
+    };
+    assert_eq!(backlog.expect("backlog"), just_queued);
+}
+
 /// How long it waits for whoever holds a notification.
 mod patience {
     use super::*;
@@ -905,4 +929,74 @@ mod patience {
 
         assert!(saved.expect("it waits"), "saved");
     }
+}
+
+/// What an operator asks for: what became of the emails to someone, in any
+/// letter case, of one email, and of those that no provider takes.
+async fn shows_the_latest_to_an_address_and_those_that_failed(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let at = |minutes| now - TimeDelta::minutes(minutes);
+    let oldest = email_at("ada@example.com", at(9));
+    let refused = email_at("Ada@Example.com", at(8)).for_account(Some(ada));
+    let bobs = email_at("bob@example.com", at(7));
+    let sent = email_at("ada@example.com", at(6));
+    for email in [&oldest, &refused, &bobs, &sent] {
+        outbox.insert(email).await.expect("insert");
+    }
+    let lease = now + TimeDelta::minutes(5);
+    for (email, outcome) in [
+        (&refused, Some(DeliveryError::permanent("no such mailbox"))),
+        (&bobs, Some(DeliveryError::temporary("busy"))),
+        (&sent, None),
+    ] {
+        let mut claimed = claim(outbox, email.id(), now, lease).await;
+        assert!(claimed.start_try());
+        match outcome {
+            Some(error) => claimed.record_failure(&error, now),
+            None => claimed.record_delivery(now),
+        }
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+    }
+    let show = async |which: WhichEmails, limit| -> Vec<EmailRecord> {
+        outbox.latest(&which, limit).await.expect("the emails")
+    };
+    let to = |address| WhichEmails::To(EmailAddress::parse(address).expect("an address"));
+    let ids = |emails: &[EmailRecord]| emails.iter().map(|email| email.id).collect::<Vec<_>>();
+
+    let hers = show(to("ADA@example.com"), 10).await;
+
+    assert_eq!(ids(&hers), [sent.id(), refused.id(), oldest.id()]);
+    assert_eq!(
+        ids(&show(to("ada@example.com"), 2).await),
+        [sent.id(), refused.id()]
+    );
+    let failing = show(WhichEmails::Failing, 10).await;
+    assert_eq!(
+        ids(&failing),
+        [bobs.id(), refused.id()],
+        "sent or not yet tried: no"
+    );
+    let one = show(WhichEmails::WithId(refused.id()), 10).await;
+    assert_eq!(ids(&one), [refused.id()]);
+    let expected = EmailRecord {
+        id: refused.id(),
+        account_id: Some(ada),
+        status: NotificationStatus::Failed,
+        attempts: 1,
+        to: Ok("Ada@Example.com".to_owned()),
+        subject: Ok("Hello".to_owned()),
+        last_error: Some(Ok("no such mailbox".to_owned())),
+        created_at: refused.created_at(),
+        next_attempt_at: lease,
+        sent_at: None,
+    };
+    assert!(one == [expected], "all of it, as it was");
+    assert_eq!(hers[0].sent_at, Some(now));
+    assert_eq!(hers[0].last_error, None);
+
+    let nobody = show(to("carol@example.com"), 10).await;
+    assert_eq!(nobody, []);
+    let unknown = show(WhichEmails::WithId(NotificationId::generate()), 10).await;
+    assert_eq!(unknown, []);
 }

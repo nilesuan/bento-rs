@@ -94,7 +94,7 @@ impl DeleteFile {
     }
 
     async fn remove_content(&self, file: &File) -> Result<(), AppError> {
-        self.jobs.enqueue(removal_of(file)?).await?;
+        self.jobs.enqueue(removal_of(file.blob_key())?).await?;
         Ok(())
     }
 }
@@ -102,7 +102,7 @@ impl DeleteFile {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use files_domain::{BlobKey, BlobStore, ChangeLog, OwnerId, jobs::DELETE_CONTENT};
+    use files_domain::{BlobKey, BlobStore, ChangeLog, FileToErase, OwnerId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Author, ChangeFilter, FixedClock, Page, PageRequest, Timestamp,
@@ -200,7 +200,7 @@ mod tests {
             owner_id: OwnerId,
             until: kernel::Timestamp,
             limit: u32,
-        ) -> Result<Vec<File>, AppError> {
+        ) -> Result<Vec<FileToErase>, AppError> {
             self.0.some_of_owner(owner_id, until, limit).await
         }
 

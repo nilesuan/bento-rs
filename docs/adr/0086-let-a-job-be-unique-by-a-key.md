@@ -4,6 +4,7 @@
 - Date: 2026-12-22
 - Amends [0019](0019-background-jobs.md) and [0020](0020-jobs-on-sqs.md)
 - Amended by [0103](0103-send-email-through-jobs.md): a dispatch fails once the queue has not answered for 6 seconds, or for half of the request's timeout, while queuing its job goes on, as it now does for every job
+- Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): in place of the hash stands a code that only the jobs module's key can make, and one short transaction takes a key, not one statement
 
 ## Context
 
