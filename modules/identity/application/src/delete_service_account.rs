@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use identity_domain::{
-    IdentityError, PrincipalGrants, RevokedTokens, ServiceAccountRepository, UserAccounts,
+    ClientSecret, ClientSecretRepository, IdentityError, PrincipalGrants, RevokedTokens,
+    ServiceAccountRepository, SessionId, UserAccounts,
     authorization::{self, DELETE_SERVICE_ACCOUNT},
 };
 use kernel::{Actor, AppError, Authorizer, Change, Clock, TimeDelta};
@@ -19,12 +20,14 @@ use crate::{IdentityPorts, accounts::find_account, sessions::deleted_principal_r
 ///
 /// One whose row somebody changed in the database goes as well, though
 /// nothing else finds it (ADR 0182). But where that row has the id of a user,
-/// somebody added it, and it goes alone: what that id was given is the
-/// user's, and so are its tokens.
+/// somebody added it, and it goes alone, with its secrets and the tokens that
+/// they bought: what that id was given is the user's, and so are its other
+/// tokens.
 #[derive(Clone)]
 pub struct DeleteServiceAccount {
     authorizer: Arc<dyn Authorizer>,
     accounts: Arc<dyn ServiceAccountRepository>,
+    secrets: Arc<dyn ClientSecretRepository>,
     users: Arc<dyn UserAccounts>,
     grants: Arc<dyn PrincipalGrants>,
     revoked: Arc<dyn RevokedTokens>,
@@ -42,6 +45,7 @@ impl DeleteServiceAccount {
         Self {
             authorizer: ports.authorizer.clone(),
             accounts: ports.service_accounts.clone(),
+            secrets: ports.client_secrets.clone(),
             users: ports.accounts.clone(),
             grants: ports.grants.clone(),
             revoked: ports.revoked_tokens.clone(),
@@ -67,7 +71,17 @@ impl DeleteServiceAccount {
         let now = self.clock.now();
         let deletion =
             || Change::new(actor, DELETE_SERVICE_ACCOUNT, resource.clone(), now).principal(id);
-        if !self.is_added_to_a_user(id).await? {
+        if self.is_added_to_a_user(id).await? {
+            // While `APP_ENCRYPTION` is `both` or `off`, its secrets have
+            // bought tokens, which let their holder do what the user may.
+            // They carry the id of the secret as their session.
+            let secrets = self.secrets.list_working(id, now).await?;
+            let sessions = secrets.iter().map(ClientSecret::id);
+            let sessions: Vec<_> = sessions.map(SessionId::from_uuid).collect();
+            self.revoked
+                .revoke_sessions(&sessions, self.revocation)
+                .await?;
+        } else {
             self.revoked.revoke_principal(id, self.revocation).await?;
             self.grants.forget(id, &deletion()).await?;
         }
@@ -79,12 +93,12 @@ impl DeleteServiceAccount {
         Ok(())
     }
 
-    /// Whether the account's row does not count, and a user has its id. No
-    /// service account ever gets the id of a user, so somebody added the row
-    /// in the database, for an admin to find and to delete.
+    /// Whether a user has the account's id, and nothing shows that this module
+    /// wrote its row, be it one that counts while `APP_ENCRYPTION` is `both`.
+    /// No service account ever gets the id of a user, so somebody added the
+    /// row in the database, for an admin to find and to delete.
     async fn is_added_to_a_user(&self, id: Uuid) -> Result<bool, AppError> {
-        Ok(self.accounts.find(id).await?.is_none()
-            && find_account(&*self.users, id).await?.is_some())
+        Ok(!self.accounts.checks_out(id).await? && find_account(&*self.users, id).await?.is_some())
     }
 }
 
@@ -209,6 +223,8 @@ mod tests {
 
     /// Somebody added a service account under her id in the database, for an
     /// admin to find and delete. What she holds in access may bind her too.
+    /// Its secret bought a token meanwhile, as one does while `APP_ENCRYPTION`
+    /// is `both`.
     #[tokio::test]
     async fn an_account_that_somebody_added_under_the_id_of_a_user_goes_alone() {
         let harness = Harness::new();
@@ -220,23 +236,33 @@ mod tests {
             let change = Change::new(&admin, CREATE_SERVICE_ACCOUNT, resource, now);
             let inserted = ServiceAccountRepository::insert(&harness.store, &added, &change);
             inserted.await.unwrap();
+            let secret = harness.secret(id).await.value;
+            let issue = &harness.service_accounts.issue_service_token;
+            let (program, id) = (Actor::anonymous(), id.to_string());
+            let issued = issue.execute(&program, &id, &secret, None).await;
+            issued.unwrap().access_token
         };
 
-        add().await;
+        let bought = add().await;
+        assert!(harness.works(&bought).await);
         let changed = harness.with_changed_service_accounts();
         let delete = &changed.delete_service_account;
         delete.execute(&admin, ada.user_id).await.unwrap();
 
         assert!(!harness.store.is_there(ada.user_id).await.unwrap());
+        assert!(!harness.works(&bought).await, "it is the account's");
         assert!(harness.grants.forgotten().is_empty(), "it is hers");
         assert!(harness.works(&ada.access_token).await, "she is signed in");
 
-        // One that counts is the account's own, and the user was added.
-        add().await;
+        // One that the module wrote is the account's own, and somebody added
+        // the user.
+        let bought = add().await;
         let delete = &harness.service_accounts.delete_service_account;
         delete.execute(&admin, ada.user_id).await.unwrap();
         assert_eq!(harness.grants.forgotten(), [ada.user_id]);
-        assert!(!harness.works(&ada.access_token).await);
+        for token in [&bought, &ada.access_token] {
+            assert!(!harness.works(token).await);
+        }
     }
 
     #[tokio::test]

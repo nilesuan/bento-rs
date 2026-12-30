@@ -17,12 +17,14 @@
 //! (configuration, startup, shutdown, health, and each request's
 //! telemetry).
 
+mod admins;
 mod app;
 mod attempts;
 mod auth;
 mod authorizer;
 mod backlogs;
 mod bridges;
+mod clear_grants;
 mod closing;
 mod commands;
 mod dead_jobs;
@@ -49,6 +51,7 @@ mod seed;
 mod serve;
 mod set_rollout;
 mod switches;
+mod terminal;
 #[cfg(test)]
 mod testing;
 mod time_limit;
@@ -59,6 +62,7 @@ pub use app::App;
 pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
 pub use backlogs::report_backlogs;
+pub use clear_grants::ClearGrants;
 pub use dead_jobs::DeadJobs;
 pub use features::CountedFlags;
 pub use graphql::{AppSchema, build_schema};

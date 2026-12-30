@@ -8,6 +8,7 @@
 - Amended by [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md): `bento grant-role` takes the user's id, and refuses an address
 - Amended by [0129](0129-let-seed-act-as-the-users-it-creates.md): the command line acts as the system, or as a user that it has just created
 - Amended by [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md): what a statement does when the request has no value for its variable
+- Amended by [0183](0183-list-who-may-be-an-admin-in-the-settings.md): where `ACCESS_ADMINS` lists who may be an admin, policies give an admin's power to nobody else
 
 ## Context
 

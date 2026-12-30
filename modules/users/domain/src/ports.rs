@@ -15,6 +15,10 @@ pub trait UserRepository: Send + Sync {
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError>;
 
+    /// Those of `ids` that users have, in any order, whatever else their rows
+    /// hold.
+    async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError>;
+
     async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError>;
 
     /// A page of users, newest first: by when they registered, then by id

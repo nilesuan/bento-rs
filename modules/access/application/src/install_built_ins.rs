@@ -49,6 +49,10 @@ use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, ModuleAccess
 ///   error in the log names the row. The code knows all that a built-in
 ///   policy says, so that one is written again. It does not know which
 ///   policies admins gave a role, so a role is left as it is.
+/// - A built-in's id comes from its name. Another row that has the name, which
+///   somebody gave it in the database, is left as it is, whether it counts or
+///   not, and an error in the log says so: whoever has that one would get what
+///   the built-in gives.
 /// - One that is missing is new only if no start ever made it, as the records
 ///   say ([`ChangeLog::was_ever_installed`]). Else it is gone, and what admins
 ///   had made of it with it: a policy is written again and attached to nothing,
@@ -228,7 +232,7 @@ impl InstallBuiltIns {
             match unless_it_does_not_count(&urn, settle(&urn, install).await)? {
                 Some(Installed::Created) => report.created.push(urn),
                 Some(Installed::Synced(synced)) => report.record(synced, urn, Changes::Updated),
-                Some(Installed::Lost) | None => {}
+                Some(Installed::Left) | None => {}
             }
         }
         for role in self.roles.list_what_counts().await? {
@@ -274,7 +278,7 @@ impl InstallBuiltIns {
                      rows from a backup, or make it again with the one policy that the command \
                      `attach-policy <role> <policy>` names"
                 );
-                Ok(Installed::Lost)
+                Ok(Installed::Left)
             }
             None => {
                 // The built-in policies that exist already and attach to
@@ -285,9 +289,10 @@ impl InstallBuiltIns {
                     .iter()
                     .filter(|policy| policy.attach_to.contains(name))
                     .filter(|policy| {
-                        stored
-                            .iter()
-                            .any(|stored| stored.is_built_in() && stored.name() == &policy.name)
+                        stored.iter().any(|stored| {
+                            let is_its = stored.name() == &policy.name && stored.has_built_in_id();
+                            stored.is_built_in() && is_its
+                        })
                     })
                     .map(|policy| policy.name.clone())
                     .collect();
@@ -307,6 +312,7 @@ impl InstallBuiltIns {
                 Ok(Installed::Synced(Synced::Newer))
             }
             Some(role) if !role.is_built_in() => Err(taken("role", name.as_str())),
+            Some(role) if !role.has_built_in_id() => Ok(leave_another_row(&urn)),
             Some(mut role) => {
                 let synced = role.sync_built_in(Some(description), revision);
                 if synced.needs_saving() || self.lacks_its_record(synced, &urn).await? {
@@ -324,13 +330,14 @@ impl InstallBuiltIns {
         let Some(mut role) = self.roles.find(name).await?.filter(Role::is_built_in) else {
             return Ok(Synced::Unchanged);
         };
+        let urn = authorization::role(name.as_str());
+        if !role.has_built_in_id() {
+            leave_another_row(&urn);
+            return Ok(Synced::Unchanged);
+        }
         let synced = role.sync_built_in(None, self.roles_revision);
         if synced.needs_saving() {
-            let change = recorded(
-                PUT_ROLE,
-                &authorization::role(name.as_str()),
-                self.clock.now(),
-            );
+            let change = recorded(PUT_ROLE, &urn, self.clock.now());
             self.roles.sync(&role, &change).await?;
             change.trace();
         }
@@ -351,7 +358,7 @@ impl InstallBuiltIns {
             match unless_it_does_not_count(&urn, installed)? {
                 Some(Installed::Created) => report.created.push(urn),
                 Some(Installed::Synced(synced)) => report.record(synced, urn, Changes::Updated),
-                Some(Installed::Lost) | None => {}
+                Some(Installed::Left) | None => {}
             }
         }
         for policy in self.policies.list_what_counts().await? {
@@ -371,6 +378,8 @@ impl InstallBuiltIns {
                     // A later revision ships it again: never this one's to
                     // remove.
                     report.newer.push(urn);
+                } else if !policy.has_built_in_id() {
+                    leave_another_row(&urn);
                 } else {
                     let change = recorded(DELETE_POLICY, &urn, self.clock.now());
                     let retired = self.policies.retire(name, revision, &change).await;
@@ -427,6 +436,7 @@ impl InstallBuiltIns {
                 Ok(Installed::Created)
             }
             Some(policy) if !policy.is_built_in() => Err(taken("policy", name.as_str())),
+            Some(policy) if !policy.has_built_in_id() => Ok(leave_another_row(&urn)),
             Some(mut policy) => {
                 let synced = policy.sync_built_in(
                     shipped.description,
@@ -509,8 +519,19 @@ impl InstallBuiltIns {
                 );
                 Ok(Installed::Synced(Synced::Changed))
             }
-            // Its name is on another row, or it is a role that it attaches to
-            // that does not count.
+            Err(refused) if AccessError::name_is_taken(&refused) => {
+                tracing::error!(
+                    error = &err as &dyn Error,
+                    policy = %urn,
+                    "a built-in policy does not count, and cannot be written again: another row \
+                     has its name, which somebody gave it in the database. Give each row its own \
+                     name back, with the SQL in docs/product/runbook.md: each counts again then, if \
+                     nothing else was changed in it. Whoever holds either is refused until then"
+                );
+                Ok(Installed::Left)
+            }
+            // There is no such row: it is gone by now, or it is a role that the
+            // policy attaches to that does not count.
             Err(refused)
                 if AccessError::another_came_first(&refused) || DoesNotCount::caused(&refused) =>
             {
@@ -610,8 +631,22 @@ impl Parsed {
 enum Installed {
     Created,
     Synced(Synced),
-    /// Nothing: a start had made the role, and it is gone.
-    Lost,
+    /// Nothing, and the log says why: a start had made the role, and it is
+    /// gone, or another row has the name.
+    Left,
+}
+
+/// Leaves the row that has the name of the built-in role or policy `urn`, and
+/// not its id, as it is. That counts while `APP_ENCRYPTION` is `both`: written
+/// as the built-in, it would give whoever has it what the built-in gives.
+fn leave_another_row(urn: &str) -> Installed {
+    tracing::error!(
+        built_in = urn,
+        "another row has the name of a built-in role or policy, which somebody gave it in the \
+         database, and is left as it is. Give each row its own name back, with the SQL in \
+         docs/product/runbook.md"
+    );
+    Installed::Left
 }
 
 /// How many times a start decides on one role or policy, each time from a
@@ -1495,6 +1530,8 @@ mod tests {
         /// The names of the roles and policies that do not count, as after
         /// somebody else changed their rows.
         forged: Mutex<BTreeSet<&'static str>>,
+        /// The name that somebody else gave to another policy's row.
+        taken: Option<&'static str>,
         /// Whether reading a policy fails for another reason.
         fails: bool,
     }
@@ -1569,6 +1606,9 @@ mod tests {
         }
 
         async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+            if self.taken == Some(policy.name().as_str()) {
+                return Err(AccessError::NameTaken.into());
+            }
             if !self.is_forged(policy.name().as_str()) {
                 return PolicyRepository::sync(&self.store, policy, change).await;
             }
@@ -1946,6 +1986,108 @@ mod tests {
         assert!(
             attached.contains(&"ReportsSupport".to_owned()),
             "{attached:?}"
+        );
+    }
+
+    /// Somebody gave a built-in policy's name to another row, so neither
+    /// counts, and nothing can be written there. The start says so, once, and
+    /// goes on with all else.
+    #[tokio::test]
+    async fn a_start_goes_on_where_another_row_has_a_built_in_policys_name() {
+        let store = served_by(release(1, REPORTS_V1)).await;
+        let read = policy(&store, "ReportsRead").await;
+        let forged = Arc::new(Interrupted {
+            store: store.clone(),
+            forged: Mutex::new(BTreeSet::from(["ReportsRead"])),
+            taken: Some("ReportsRead"),
+            ..Interrupted::default()
+        });
+        let before = records(&store).await.len();
+
+        let traced = TracedErrors::start();
+        let report = start(forged, release(2, REPORTS_V2));
+        let report = report.execute().await.expect("the server starts");
+
+        let urn = "urn:bento::access:policy/ReportsRead".to_owned();
+        assert_eq!(policy(&store, "ReportsRead").await, read, "left as it is");
+        let changed = [&report.created, &report.updated, &report.removed];
+        assert!(!changed.into_iter().flatten().any(|of| *of == urn));
+        let recorded = records(&store).await;
+        let new = &recorded[..recorded.len() - before];
+        assert!(!new.iter().any(|change| change.resource == urn), "{new:?}");
+        let events = traced.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].message.contains("another row has its name"));
+        assert_eq!(logged(&traced), [urn]);
+    }
+
+    /// While every row counts, a start finds a built-in by its name, and only
+    /// the row whose id comes from that name is the built-in: whoever has
+    /// another one gets nothing by the start.
+    #[tokio::test]
+    async fn a_start_leaves_another_row_that_has_the_name_of_a_built_in() {
+        let store = InMemoryAccessStore::default();
+        let at = SystemClock.now();
+        let document = PolicyDocument::parse(REPORTS_V1.policies[0].document).unwrap();
+        for name in ["ReportsRead", "ReportsAudit"] {
+            let another = Policy::restore(
+                access_domain::PolicyId::generate(),
+                PolicyName::parse(name).unwrap(),
+                "of others".to_owned(),
+                document.clone(),
+                true,
+                None,
+                at,
+                at,
+            );
+            PolicyRepository::install(&store, &another, &[], &by_system())
+                .await
+                .unwrap();
+        }
+        for name in ["support", "auditor"] {
+            let another = Role::restore(
+                access_domain::RoleId::generate(),
+                RoleName::parse(name).unwrap(),
+                "of others".to_owned(),
+                true,
+                None,
+                Vec::new(),
+            );
+            RoleRepository::install(&store, &another, &[], &by_system())
+                .await
+                .unwrap();
+        }
+        let stored = || async {
+            let mut policies = PolicyRepository::list(&store).await.unwrap();
+            policies.retain(|policy| policy.description() == "of others");
+            let mut roles = RoleRepository::list(&store).await.unwrap();
+            roles.retain(|role| role.description() == "of others");
+            (policies, roles)
+        };
+        let before = stored().await;
+        assert_eq!((before.0.len(), before.1.len()), (2, 2));
+
+        let traced = TracedErrors::start();
+        let mut ships = release(1, REPORTS_V1);
+        ships.catalog = ships.catalog.retiring(&["ReportsAudit"]).unwrap();
+        let mut start = start(Arc::new(store.clone()), ships);
+        start.retired_roles = &["auditor"];
+        let report = start.execute().await.expect("the server starts");
+
+        assert_eq!(stored().await, before, "{report:?}");
+        let logged = traced.events().into_iter().map(|mut event| {
+            assert!(event.message.contains("runbook"), "{event:?}");
+            event.fields.remove("built_in").expect("which one")
+        });
+        let logged: Vec<String> = logged.collect();
+        assert_eq!(
+            logged,
+            [
+                "urn:bento::access:role/support",
+                "urn:bento::access:role/auditor",
+                "urn:bento::access:policy/ReportsRead",
+                "urn:bento::access:policy/ReportsAudit",
+            ]
         );
     }
 

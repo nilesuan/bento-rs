@@ -2,7 +2,7 @@
 
 Some values have to be read back, but should be readable by nobody who gets hold of the database, or of a backup of it. Bento keeps those encrypted ([ADR 0180](../adr/0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md)). Today these are the emails that wait to be sent, whose text may hold a link that signs someone in, the hashes of passwords, which can be guessed at, and what your own modules list.
 
-Other rows may be read there, but say who someone is or what they may do: sessions, emailed links, service accounts and their secrets, connected apps and the links to a provider's users; and policies, roles, groups, and which of them each person holds. Bento signs those, and only what it signed counts ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)). So nobody gives themselves a role or a session with a statement of SQL.
+Other rows may be read there, but say who someone is or what they may do: sessions, emailed links, service accounts and their secrets, connected apps and the links to a provider's users; and policies, roles, groups, and which of them each person holds. Bento signs those, and only what it signed counts ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)). So nobody gives themselves a role or a session with a statement of SQL. [Decide who is an admin](decide-who-is-an-admin.md) says who should be able to write there at all.
 
 Each module encrypts and signs with a key of its own, which it makes by itself and keeps in its table `data_keys`, locked. One key opens those: the root key, `APP_ENCRYPTION_KEY`, which is in the settings and never in the database. Both can be [changed](#4-change-the-keys) while the server runs.
 
@@ -54,19 +54,21 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
        -c "DELETE FROM access.data_keys"
      ```
 
-  5. Look at what is there, since it is signed as it is, whoever wrote it: [who is an admin](../product/runbook.md#cybersecurity-procedure-selection), and that the address of each admin's account in `users.users` is theirs, since the link for a new password goes there; which user of the identity provider signs in as whom, in `identity.external_identities`; what the policies say; which service accounts there are, and when each got its secrets. Put right what is not as it should be.
-  6. With a new root key as `APP_ENCRYPTION_KEY`, run `bento keys rotate --all` with `APP_ENCRYPTION=both`. Then start every instance with the new root key, and without that setting.
+  5. Look at what is there, since it is signed as it is, whoever wrote it: who is an admin, which `bento admins` lists, with a new root key as `APP_ENCRYPTION_KEY` and with `APP_ENCRYPTION=both` ([what it prints](decide-who-is-an-admin.md#2-see-who-is-an-admin)), and that the address of each admin's account in `users.users` is theirs, since the link for a new password goes there; which user of the identity provider signs in as whom, in `identity.external_identities`; what the policies say; which service accounts there are, and when each got its secrets. Put right what is not as it should be.
+  6. Run `bento keys rotate --all` with the same two settings. Then start every instance with the new root key, and without `APP_ENCRYPTION=both`.
 
   The tables of each module of yours that encrypts something go like those of notifications. Where a module has a database of its own, such as `NOTIFICATIONS_DATABASE_URL`'s, its tables are there.
 
 `APP_ENCRYPTION=off` stores everything readable, and signs nothing. It needs no root key while nothing is encrypted or signed yet, and each start warns of it. Use it only where whoever can read the database, or a backup of it, may read all of this too, and whoever can write to it may do all that an admin may.
+
+`APP_ENCRYPTION=both` is for the time of a change from one of the two to the other: every value and every row counts, whoever wrote it. **On a database that has had `on`, set it only where these documents say so, and never to get one command to start.** For as long as an instance or a command has it, whoever can write to the database can be an admin there, and what is signed then stays: a session that begins, or somebody whom such an admin gives a role. A command that stops with `on`, since a row or a value has no signature or is readable, starts again once you have [put that right](../product/runbook.md#cybersecurity-procedure-selection).
 
 ## 2. Bring a database that was used without encryption
 
 A new database needs nothing of this. One that has run a release before 0.5.0, or with `APP_ENCRYPTION=off`, comes to encryption in three steps, and loses no email:
 
 1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send these emails and check these passwords too, and you can go back to that release. Until step 3, whatever is in the tables counts, whoever wrote it, as in that release. Each start warns that it is so. Where this release runs already, with `off` and no root key, give every instance the key first, still with `off`: one without it cannot read what the others then store encrypted alone, such as a column of your own module's, and does not start again.
-2. Once no process of the release before runs any more, `bento work` included, and you will not go back, take out what its workers left encrypted of the emails that they sent: `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;` Then run `bento keys rotate --all`, with the settings that the instances have now. It encrypts every value and signs every row that is there, whoever wrote it. So first look for what you do not expect: see [who is an admin](../product/runbook.md#cybersecurity-procedure-selection), what the policies say, and whether an email waits for somebody that you do not know.
+2. Once no process of the release before runs any more, `bento work` included, and you will not go back, take out what its workers left encrypted of the emails that they sent: `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;` Then run `bento keys rotate --all`, with the settings that the instances have now. It encrypts every value and signs every row that is there, whoever wrote it. So first look for what you do not expect: who is an admin, which [`bento admins`](decide-who-is-an-admin.md#2-see-who-is-an-admin) lists, with the same settings, what the policies say, and whether an email waits for somebody that you do not know.
 3. Unset `APP_ENCRYPTION`, and restart every instance. From now on, only what is encrypted or signed counts. Within minutes, the workers empty the columns that held them readable, and `bento keys rotate --all` does so at once.
 
 **Make sure of the first half of step 2.** No start can see a process of a release before 0.5.0 that still runs, such as a worker with a deployment of its own. Beside instances with `on`, emails come late, or wait:
@@ -77,11 +79,11 @@ A new database needs nothing of this. One that has run a release before 0.5.0, o
 - A session, a link or a client secret that it makes does not count beside `on` either, and it finds no hash of a password that was set or changed with `on`: its answer to that sign-in is a 500.
 - What it changes in `access` once `rotate --all` has signed it, such as the policies of a role, or the roles of somebody who already had one, is no longer what was signed. That stops no start. With `on`, the requests of everyone whom it concerns are refused, and the log names the row. So once that release is gone, run `bento keys rotate --all` again before step 3. After it, the [runbook](../product/runbook.md#cybersecurity-procedure-selection) says how to put the row right.
 
-Once no process of that release runs, step 3 can be done too early without harm: while something is left that is not encrypted or signed, a start stops, names the column or the table, and changes nothing. `bento keys list` counts these rows, on the version `none`. If a start stops for this on a database that has had `on` all along, something other than the server wrote there. Do not set `both`, with which it would count: look at the row, and delete it, or [put it right](../product/runbook.md#cybersecurity-procedure-selection).
+Once no process of that release runs, step 3 can be done too early without harm: while something is left that is not encrypted or signed, a start stops, names the column or the table, and changes nothing. `bento keys list` counts these rows, on the version `none`. If a start stops for this on a database that has had `on` all along, something other than the server wrote there. Do not set `both`, with which it would count. The [runbook](../product/runbook.md#cybersecurity-procedure-selection) has the SQL that lets the server start again though such a row is there, and says what to do about it. [`bento keys check`](#5-find-what-does-not-count) names each, and needs no start.
 
 A value of a module of yours that the release before changed, where an encrypted one already stood beside it, stops no start: `on` goes by the encrypted one, which is the older. The workers leave both where they are, and log an error that names the row, as `bento keys rotate` does. With `both` the readable one counts, and `bento keys rotate --all` encrypts it.
 
-**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then run `bento keys rotate --all`, which stores every value readable as well, and only then:
+**To go back** to `off`, or to a release before 0.5.0, first run [`bento keys check`](#5-find-what-does-not-count), still with `on`, and put right what it names: after the next step, a row counts whoever wrote it. Then set `APP_ENCRYPTION=both`, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then run `bento keys rotate --all`, which stores every value readable as well, and only then:
 
 - deploy the release before 0.5.0. It signs nothing, so to come forward again, take the three steps once more. And it leaves alone an email that is still encrypted alone, which the command has named, also when it erases the person whom the email is for;
 - or set `APP_ENCRYPTION=off`, restart every instance, and run `bento keys rotate --all` once more. Now every value is readable, nothing is encrypted or signed, and nothing needs the root key any more. **Keep it all the same**: the modules' keys are still locked with it, and a start with `on` or `both` needs it again. To begin anew with another one, see with `bento keys list` that no row is on a version, and empty each module's table `data_keys` first.
@@ -279,7 +281,88 @@ Where all instances stop before the first one starts again, begin with step 2. *
 **After a leak**, what was leaked says what to do:
 
 - **The root key**: the four steps, and `bento keys rotate --all` after the third. The new root key alone is not enough: whoever has the old one, and a copy of the database, has the modules' keys too, until those have changed. What they can read in that copy stays readable to them: whatever you do here changes only the database as it is from now on.
-- **The database, to write in**: once nobody has that access any more, look at what counts now, and put it right. A row that was right once, and that somebody put back since, still opens, and gets the new key like any other. Then run `bento keys rotate --all`. When `bento keys list` shows that every older version is retired, change the root key too. From then on, rows and keys that somebody kept from before no longer count, even if they are put back.
+- **The database, to write in**: once nobody has that access any more, look at what counts now, [who is an admin](decide-who-is-an-admin.md#2-see-who-is-an-admin) first, and put it right. A row that was right once, and that somebody put back since, still opens, and gets the new key like any other. Then run `bento keys rotate --all`. When `bento keys list` shows that every older version is retired, change the root key too. From then on, rows and keys that somebody kept from before no longer count, even if they are put back.
+
+## 5. Find what does not count
+
+What somebody else wrote in a row that a module signs, or encrypts something in, gives nobody anything. But whoever it is about may have their requests refused, and nobody knows of it until then. `bento keys check` looks at every row that a module encrypts something in or signs, and names each that does not count, by its table, its id and the reason: up to 1,000 in each module, and how many more there are. `bento keys check access` looks at that module alone. It says, for example:
+
+```text
+notifications: rows looked at: 118, and that do not count: 0
+access: does not count: the row 0192f0c1-2d3e-7a4b-8c5d-6e7f80910a1b of access.principals is not what was signed with version 2 of the module's key: it was changed, or is from another row, or something was put on one of its lists or taken off
+access: rows looked at: 1204, and that do not count: 1
+identity: rows looked at: 5310, and that do not count: 0
+```
+
+It ends with exit code 1 if a row does not count, or if it could not look at them all, and with 0 otherwise. It changes nothing, and holds up nobody: it takes no lock, and rests between two reads. So run it at any time, also while a key changes.
+
+**While `APP_ENCRYPTION` is `both` or `off`, a signed row counts, whatever was done to it.** So the check says of one that is not as it was signed that it counts now, and will not once that is `on`. The release before 0.5.0 leaves such rows while a rollout goes on: it gives somebody a role, and signs nothing. `bento clear-grants` takes nothing away then. Look at what each gives, take away over the API what should not be there, and have [`bento keys rotate --all`](#2-bring-a-database-that-was-used-without-encryption) sign the rest as it is, before you set `on`.
+
+**What to do about such a row** is in the runbook: for one of [`access`, or of `identity`](../product/runbook.md#cybersecurity-procedure-selection), and for [an email](../product/runbook.md#rb-06-email-that-is-not-delivered). If it is of a module of yours, look at the row, then delete it, or have the person enter the value again.
+
+**Run it on a schedule**, such as each night, once `APP_ENCRYPTION` is `on`, with the settings that the instances have. An exit code other than 0 is the alert: have somebody told of it, and also of a check that did not run.
+
+- With cron, on a machine that has Docker, this line in a file in `/etc/cron.d` sends an email when the check fails, and none when all is well:
+
+  ```text
+  MAILTO=ops@example.com
+  15 3 * * * root out=$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file /etc/bento/keys-check.env <image>@sha256:<digest> keys check 2>&1) || echo "$out"
+  ```
+
+- In Kubernetes, a CronJob does it. Its Job fails when the check does, so alert on that:
+
+  ```yaml
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: bento-keys-check
+  spec:
+    schedule: "15 3 * * *"
+    timeZone: Etc/UTC
+    concurrencyPolicy: Forbid
+    jobTemplate:
+      spec:
+        # What does not count is still there at a second try.
+        backoffLimit: 0
+        template:
+          spec:
+            restartPolicy: Never
+            automountServiceAccountToken: false
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65532
+              runAsGroup: 65532
+              seccompProfile: { type: RuntimeDefault }
+            containers:
+              - name: keys-check
+                image: ghcr.io/<owner>/<repo>@sha256:<digest>
+                args: ["keys", "check"]
+                envFrom:
+                  - secretRef: { name: bento }
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: ["ALL"] }
+  ```
+
+**It can have a login of its own, which only reads.** An administrator makes it with psql, and runs the two grants in the database of each module. Add the schema of each module of yours that encrypts or signs something:
+
+```sql
+CREATE ROLE app_check LOGIN;
+\password app_check
+GRANT USAGE ON SCHEMA access, identity, notifications TO app_check;
+GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, notifications TO app_check;
+```
+
+Name it in `DATABASE_URL`, and in each `<MODULE>_DATABASE_URL`, of the check's settings. The second grant covers the tables that are there, so run it again after a release that adds one: until then, the check fails with "permission denied for table". The check needs the root key as well, so whoever has its settings can read all that is encrypted: keep them as you keep those of the instances.
+
+**What it says besides:**
+
+- **While `APP_ENCRYPTION` is `both` or `off`**, it counts the rows that nothing has encrypted or signed on a line of their own, and does not fail for them, since they count there. It still names what was encrypted or signed, and was changed since. During a rollout, that is also a row that the release before changed.
+- **While it is `on`**, a line may count the rows that still have a readable copy beside the encrypted value, as `both` left them. The workers take these away within minutes.
+- **Where it cannot tell what counts**, it says why, and names no row of that module: without the right root key, or once a newer release has changed the module's tables. The other modules are checked all the same.
+
+**What it does not find:** a row that was right once and was put back, until [the key has changed](#4-change-the-keys); that somebody's row was deleted with all that they held ([KI-72](../product/known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once)); and what is neither encrypted nor signed, such as the users and their addresses. For a user whom somebody added with the id of a service account, see [who is an admin](decide-who-is-an-admin.md#2-see-who-is-an-admin).
 
 **A copy of production**, such as a backup that is restored for a test, gets keys of its own before anybody uses it. It comes with production's, so what it encrypts or signs would count in production too. Whoever can write to production's database could carry over the row that makes them an admin in the copy, or the password that they set there. While no instance of the copy runs:
 

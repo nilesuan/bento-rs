@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Effect, Policy};
+use crate::{Effect, Policy, document::Statement};
 
 /// The id of the signed-in user making the request. Missing for anonymous
 /// callers. `urn:bento::users:user/${principal:Id}` is the caller's own user.
@@ -88,10 +88,22 @@ pub fn evaluate<'a>(
     resource: &str,
     context: &Context,
 ) -> Verdict {
+    evaluate_with(policies, action, resource, context, |_| true)
+}
+
+/// As [`evaluate`], where a statement that `counts` is false for says
+/// nothing. It is asked about those that apply alone.
+pub(crate) fn evaluate_with<'a>(
+    policies: impl IntoIterator<Item = &'a Policy>,
+    action: &str,
+    resource: &str,
+    context: &Context,
+    counts: impl Fn(&Statement) -> bool,
+) -> Verdict {
     let mut allowed = None;
     for policy in policies {
         for statement in policy.document().statements() {
-            if !statement.applies(action, resource, context) {
+            if !statement.applies(action, resource, context) || !counts(statement) {
                 continue;
             }
             match statement.effect {

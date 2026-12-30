@@ -1,11 +1,13 @@
+mod clear;
 mod rows;
+mod stored;
 
 use std::{collections::BTreeSet, error::Error};
 
 use access_domain::{
-    AccessError, CallerPolicies, ChangeLog, DoesNotCount, GrantRepository, Group, GroupName,
-    GroupRepository, Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleName,
-    RoleRepository,
+    AccessError, BrokenHolder, CallerPolicies, ChangeLog, DoesNotCount, Emptied, EmptyHolder,
+    GrantRepository, Group, GroupName, GroupRepository, HolderId, Member, Policy, PolicyName,
+    PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
     authorization::{self, PUTS},
 };
 use async_trait::async_trait;
@@ -22,14 +24,15 @@ pub use rows::SIGNED;
 use rows::{
     AnyRow, Checked, GROUP_MEMBERS, GROUP_POLICIES, GROUP_ROLES, GROUPS, GroupRow, Named, POLICIES,
     PRINCIPAL_POLICIES, PRINCIPALS, PolicyRow, ROLE_ASSIGNMENTS, ROLE_POLICIES, ROLES, RoleRow,
-    called, does_not_count, group_name, group_rows, groups_found, listed, not_asked_for, not_given,
-    policy_name, policy_rows, principal_rows, role_name, role_rows, roles_found, sorted,
-    unless_it_counts,
+    called, does_not_count, group_name, group_rows, groups_found, links_of_another, listed,
+    not_asked_for, not_given, policy_name, policy_rows, principal_rows, role_name, role_rows,
+    roles_found, sorted, unless_it_counts,
 };
 
 /// The access ports backed by Postgres: [`PolicyRepository`],
-/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`] and
-/// [`ChangeLog`] over the tables of the `access` schema.
+/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`],
+/// [`StoredGrants`](access_domain::StoredGrants) and [`ChangeLog`] over the
+/// tables of the `access` schema.
 ///
 /// Each write runs in a transaction that also saves its [`Change`] in
 /// `access.changes`, when it changed anything (ADR 0041).
@@ -223,7 +226,8 @@ const POLICY_OF_PRINCIPAL: Link = link!(
 const AT_ONCE: usize = 500;
 
 /// A change to who may do what: its transaction, and the key that signs what
-/// it writes.
+/// it writes. It signs nothing once it went by a row that does not
+/// [check out](Self::check).
 ///
 /// So that no two wait for each other, each locks rows in the order policies,
 /// roles, groups, principals, and those of one table in the order of their
@@ -312,6 +316,11 @@ impl Edit {
     /// count. In a statement of its own, which sees each as it is now with
     /// its lists: one that also locked it could see the row after a change,
     /// and the lists before.
+    ///
+    /// While `APP_ENCRYPTION` is `both`, one counts that does not check out.
+    /// Somebody may have given it the name by which the change found it, and
+    /// give it back its own later. So nothing that the change writes is signed
+    /// then: with `on`, it would have been refused.
     async fn check<T: Named>(&mut self, ids: &[Uuid]) -> Result<Vec<T>, AppError> {
         let rows: Vec<Signed<T>> = sqlx::query_as(T::BY_ID)
             .bind(ids)
@@ -322,6 +331,9 @@ impl Edit {
         let opener = self.keys.to_read_on(&mut self.tx, versions).await?;
         let mut checked = Vec::new();
         for row in rows {
+            if !opener.checks_out(&row) {
+                self.key.sign_nothing();
+            }
             let row = opener.signed(row).map_err(unless_it_counts)?;
             if !ids.contains(&row.id()) {
                 return Err(not_asked_for(&T::TABLE, row.id()));
@@ -508,11 +520,10 @@ impl Edit {
             .fetch_all(&mut *self.tx)
             .await
             .map_err(AppError::internal)?;
-        if let Some(other) = deleted.iter().find(|deleted| **deleted != id) {
-            let why = format!("the database gave the links of {other} for those of {id}");
-            return Err(DoesNotCount::new(why).into());
+        match deleted.iter().find(|deleted| **deleted != id) {
+            Some(other) => Err(links_of_another(*other, id)),
+            None => Ok(deleted.len()),
         }
-        Ok(deleted.len())
     }
 
     /// Saves the change with its record: both, or neither.
@@ -565,7 +576,15 @@ fn saved(rows: u64) -> Result<(), AppError> {
     }
 }
 
-/// Which stored built-ins, and which others, an update changes.
+/// The row of a policy, a role or a group was to get a name that another has.
+fn name_taken(err: sqlx::Error) -> AppError {
+    match err.as_database_error() {
+        Some(db) if db.is_unique_violation() => AccessError::NameTaken.into(),
+        _ => AppError::internal(err),
+    }
+}
+
+/// Which stored roles an update changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
     Any,
@@ -607,6 +626,16 @@ fn role_row(role: &Role) -> Result<SignedRow, AppError> {
     )
 }
 
+fn group_row(group: &Group) -> Result<SignedRow, AppError> {
+    GROUPS.new_row(
+        group.id().as_uuid(),
+        &[
+            ("name", &group.name().as_str()),
+            ("description", &group.description()),
+        ],
+    )
+}
+
 /// What writes the rows of policies, roles and groups.
 impl Edit {
     /// Adds `policy`, unless its name or its id is taken. No index is named,
@@ -644,7 +673,6 @@ impl Edit {
         &mut self,
         mut stored: SignedRow,
         policy: &Policy,
-        of: Of,
     ) -> Result<(), AppError> {
         let document = policy.document().to_value().to_string();
         let revision = revision_column(policy.built_in_revision())?;
@@ -658,7 +686,7 @@ impl Edit {
             "UPDATE access.policies \
              SET description = $3, document = $4::json, built_in = $5, built_in_revision = $6, \
                  updated_at = $7 \
-             WHERE id = $1 AND name = $2 AND (built_in OR NOT $8) \
+             WHERE id = $1 AND name = $2 \
                  AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1)",
         )
         .bind(policy.id().as_uuid())
@@ -668,7 +696,6 @@ impl Edit {
         .bind(policy.is_built_in())
         .bind(revision)
         .bind(updated_at)
-        .bind(of == Of::BuiltIns)
         .execute(&mut *self.tx)
         .await
         .map_err(AppError::internal)?;
@@ -676,41 +703,48 @@ impl Edit {
         self.sign(&POLICIES, &[stored]).await
     }
 
-    /// Writes all of `policy` over the row with its id, whatever that holds:
-    /// nothing of it is left to be signed.
-    async fn rewrite_policy(&mut self, policy: &Policy) -> Result<(), AppError> {
-        let Signature { version, code } = self.key.sign(&policy_row(policy)?)?;
-        let written = sqlx::query(
+    /// Writes all of `policy`, a built-in one, over the row with its id, which
+    /// is locked, and signs it. The code knows all that such a policy says, so
+    /// nothing that somebody else put there is left to be signed with it, also
+    /// while `APP_ENCRYPTION` is `both`, where such a row counts.
+    ///
+    /// One that `counts` keeps the time of its creation. It is left as it is
+    /// once it is no built-in of this name any more, or a later revision wrote
+    /// it. Fails with `access.name_taken` where another row has the name.
+    async fn write_built_in(&mut self, policy: &Policy, counts: bool) -> Result<(), AppError> {
+        let id = policy.id().as_uuid();
+        let written: Vec<(Uuid, PgTimestamp)> = sqlx::query_as(
             "UPDATE access.policies \
              SET name = $2, description = $3, document = $4::json, built_in = $5, \
-                 built_in_revision = $6, created_at = $7, updated_at = $8, key_version = $9, \
-                 signature = $10 \
-             WHERE id = $1",
+                 built_in_revision = $6, updated_at = $7, \
+                 created_at = CASE WHEN $9 THEN created_at ELSE $8 END \
+             WHERE id = $1 \
+                 AND (NOT $9 OR (name = $2 AND built_in \
+                                 AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1))) \
+             RETURNING id, created_at",
         )
-        .bind(policy.id().as_uuid())
+        .bind(id)
         .bind(policy.name().as_str())
         .bind(policy.description())
         .bind(policy.document().to_value().to_string())
         .bind(policy.is_built_in())
         .bind(revision_column(policy.built_in_revision())?)
-        .bind(PgTimestamp::from(policy.created_at()))
         .bind(PgTimestamp::from(policy.updated_at()))
-        .bind(version)
-        .bind(code)
-        .execute(&mut *self.tx)
+        .bind(PgTimestamp::from(policy.created_at()))
+        .bind(counts)
+        .fetch_all(&mut *self.tx)
         .await
-        .map_err(|err| {
-            // Its name is on another row, so that one was renamed as well.
-            let taken = err
-                .as_database_error()
-                .is_some_and(|db| db.is_unique_violation());
-            if taken {
-                AccessError::ChangedConcurrently.into()
-            } else {
-                AppError::internal(err)
-            }
-        })?;
-        saved(written.rows_affected())
+        .map_err(name_taken)?;
+        if let Some((other, _)) = written.iter().find(|(written, _)| *written != id) {
+            return Err(not_asked_for(&POLICIES, *other));
+        }
+        let (_, created_at) = written
+            .into_iter()
+            .next()
+            .ok_or(AccessError::ChangedConcurrently)?;
+        let mut row = policy_row(policy)?;
+        row.set("created_at", &created_at)?;
+        self.sign(&POLICIES, &[row]).await
     }
 
     /// As [`add_policy`](Self::add_policy), with `row`, which has its lists.
@@ -819,7 +853,7 @@ impl PolicyRepository for PgAccessStore {
             // Another id has the name when this one is not there.
             let stored = edit.lock(&POLICIES, policy.id().as_uuid()).await?;
             let stored = stored.ok_or(AccessError::ChangedConcurrently)?;
-            edit.update_policy(stored, policy, Of::Any).await?;
+            edit.update_policy(stored, policy).await?;
         }
         edit.save(change).await.map(drop)
     }
@@ -855,13 +889,13 @@ impl PolicyRepository for PgAccessStore {
         // An update, not an upsert: another server may have retired the
         // policy since it was read, and an insert would bring it back
         // without its attachments.
+        if !policy.has_built_in_id() {
+            return Err(AccessError::NameTaken.into());
+        }
         let mut edit = self.begin().await?;
         let mut stored = edit.lock_all(&POLICIES, &[policy.id().as_uuid()]).await?;
-        match stored.pop() {
-            None => return Err(AccessError::ChangedConcurrently.into()),
-            Some(Ok(stored)) => edit.update_policy(stored, policy, Of::BuiltIns).await?,
-            Some(Err(_)) => edit.rewrite_policy(policy).await?,
-        }
+        let stored = stored.pop().ok_or(AccessError::ChangedConcurrently)?;
+        edit.write_built_in(policy, stored.is_ok()).await?;
         edit.save(change).await.map(drop)
     }
 
@@ -898,7 +932,7 @@ impl PolicyRepository for PgAccessStore {
         .fetch_optional(&mut *edit.tx)
         .await
         .map_err(AppError::internal)?;
-        let Some(id) = id else {
+        let Some(id) = id.filter(|id| *id == Policy::built_in_id(name).as_uuid()) else {
             return edit.leave().await;
         };
         let held = edit.held::<PolicyRow>(&[id]).await?;
@@ -1062,6 +1096,9 @@ impl RoleRepository for PgAccessStore {
     async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
         // As for a policy: an update, which brings nothing back. An admin may
         // have deleted a role once another server had retired it.
+        if !role.has_built_in_id() {
+            return Err(AccessError::NameTaken.into());
+        }
         let mut edit = self.begin().await?;
         edit.update_role(role, Of::BuiltIns).await?;
         edit.save(change).await.map(drop)
@@ -1192,13 +1229,7 @@ impl GroupRepository for PgAccessStore {
 
     async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError> {
         let id = group.id().as_uuid();
-        let row = GROUPS.new_row(
-            id,
-            &[
-                ("name", &group.name().as_str()),
-                ("description", &group.description()),
-            ],
-        )?;
+        let row = group_row(group)?;
         let mut edit = self.begin().await?;
         let Signature { version, code } = edit.key.sign(&row)?;
         let added = sqlx::query(
@@ -1490,6 +1521,14 @@ impl GrantRepository for PgAccessStore {
         // It may have had a row all the same, with nothing left on its lists.
         edit.tx.commit().await.map_err(AppError::internal)?;
         Ok(false)
+    }
+
+    async fn find_broken(&self, holder: HolderId) -> Result<BrokenHolder, AppError> {
+        clear::find_broken(self, holder).await
+    }
+
+    async fn clear(&self, holder: &EmptyHolder, change: &Change) -> Result<Emptied, AppError> {
+        clear::clear(self, holder, change).await
     }
 }
 

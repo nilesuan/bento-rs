@@ -11,7 +11,7 @@ use kernel::{
 };
 use platform::{
     config::EncryptionMode,
-    crypto::{Encryption, KeysError, ModuleKeys, Renewed, RootKey, VersionStanding},
+    crypto::{Checked, Encryption, KeysError, ModuleKeys, Renewed, RootKey, VersionStanding},
 };
 
 use crate::time_limit::within;
@@ -25,9 +25,11 @@ pub enum Keys {
     Rotate(Which),
     /// Every version locked with the current root key.
     Relock,
+    /// Each row that does not count, by name. Nothing is changed.
+    Check(Which),
 }
 
-/// Whose key to change.
+/// Whose key to change, or whose rows to check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Which {
     All,
@@ -39,7 +41,8 @@ impl Keys {
     pub fn usage(program: &str) -> String {
         format!(
             "usage: {program} keys list, or {program} keys rotate <module>, or {program} keys \
-             rotate --all, or {program} keys relock"
+             rotate --all, or {program} keys relock, or {program} keys check, or {program} keys \
+             check <module>"
         )
     }
 
@@ -55,6 +58,10 @@ impl Keys {
             ["rotate", module] if !module.starts_with('-') => {
                 Some(Self::Rotate(Which::Module((*module).to_owned())))
             }
+            ["check"] => Some(Self::Check(Which::All)),
+            ["check", module] if !module.starts_with('-') => {
+                Some(Self::Check(Which::Module((*module).to_owned())))
+            }
             _ => None,
         }
     }
@@ -62,7 +69,8 @@ impl Keys {
     /// Does it with `keys`, those of every module that has any, and gives
     /// what to print to `say`, a line at a time: a change of the keys of
     /// large tables takes a while, and what was done until it failed counts.
-    /// It fails if something was left out, once it has done the rest.
+    /// It fails if something was left out, or does not count, once it has done
+    /// the rest.
     ///
     /// Listing and locking take no longer than `limit`. Going over the rows
     /// takes as long as there are rows, and each transaction has limits of
@@ -77,6 +85,7 @@ impl Keys {
             Self::List => within(limit, list(keys, say)).await,
             Self::Rotate(which) => rotate(&chosen(keys, which)?, say).await,
             Self::Relock => within(limit, relock(keys, say)).await,
+            Self::Check(which) => check(&chosen(keys, which)?, say).await,
         }
     }
 }
@@ -238,6 +247,97 @@ async fn relock(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Re
     Ok(())
 }
 
+/// Looks at the rows of each module in turn. One that fails holds up no
+/// other: what is wrong with the rest is worth as much.
+async fn check(keys: &[&ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Result<(), AppError> {
+    // Every module has the same setting. What is said of several rows, and of
+    // how many there are:
+    let mode = keys.first().map_or(EncryptionMode::On, |keys| keys.mode());
+    let (those, in_all) = match mode {
+        EncryptionMode::On => ("do not count", "do not count"),
+        EncryptionMode::Both | EncryptionMode::Off => (
+            "do not count, or will not once APP_ENCRYPTION is `on`",
+            "are not as they were encrypted or signed",
+        ),
+    };
+    let mut do_not_count = 0;
+    let mut failure: Option<AppError> = None;
+    for keys in keys {
+        let module = keys.module();
+        let mut checked = Checked::default();
+        let done = keys.check_rows(&mut checked).await;
+        let broken = checked.do_not_count();
+        for row in &checked.broken {
+            let this_one = if row.counts_until_on {
+                "counts now, and will not once APP_ENCRYPTION is `on`"
+            } else {
+                "does not count"
+            };
+            say(format!("{module}: {this_one}: {row}"));
+        }
+        if checked.more_broken > 0 {
+            say(format!("{module}: {those}: {} more", checked.more_broken));
+        }
+        // Else none that does not count would read as if all were well.
+        let looked_at = match done {
+            Ok(()) => "rows looked at",
+            Err(_) => "rows looked at before it failed",
+        };
+        say(format!(
+            "{module}: {looked_at}: {}, and that {in_all}: {broken}",
+            checked.rows
+        ));
+        if checked.unprotected > 0 {
+            let rows = checked.unprotected;
+            say(match mode {
+                EncryptionMode::On => format!(
+                    "{module}: rows with a readable copy of an encrypted value: {rows}. The \
+                     workers take the copies away, as `keys rotate {module}` does"
+                ),
+                EncryptionMode::Both | EncryptionMode::Off => format!(
+                    "{module}: rows that nothing has encrypted or signed, which count until \
+                     APP_ENCRYPTION is `on`: {rows}"
+                ),
+            });
+        }
+        if let Some(first) = checked.broken.first() {
+            tracing::error!(
+                module,
+                rows = broken,
+                table = first.table,
+                row = %first.row,
+                error = %first,
+                "rows {those}, each for a reason of its own: this is the first, and the command \
+                 prints them all"
+            );
+        }
+        do_not_count += broken;
+        if let Err(error) = done {
+            tracing::error!(
+                module,
+                error = std::error::Error::source(&error).unwrap_or(&error),
+                details = ?error,
+                "checking the module's rows failed"
+            );
+            failure.get_or_insert(error);
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if do_not_count > 0 {
+        return Err(AppError::new(
+            ErrorKind::Conflict,
+            "keys.rows_do_not_count",
+            format!(
+                "rows that {those}, for the reasons above: {do_not_count}. \
+                 docs/guides/encrypt-sensitive-data.md says what to do about them"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Says, as a process starts, which of the root keys that
 /// `APP_ENCRYPTION_PREVIOUS_KEYS` lists still lock something, by their number
 /// in the list: an operator who has changed the root key waits for the answer
@@ -312,7 +412,12 @@ mod tests {
         assert_eq!(read("list"), Some(Keys::List));
         assert_eq!(read("relock"), Some(Keys::Relock));
         assert_eq!(read("rotate --all"), Some(Keys::Rotate(Which::All)));
-        assert_eq!(read("rotate notifications"), Some(Keys::Rotate(module)));
+        assert_eq!(
+            read("rotate notifications"),
+            Some(Keys::Rotate(module.clone()))
+        );
+        assert_eq!(read("check"), Some(Keys::Check(Which::All)));
+        assert_eq!(read("check notifications"), Some(Keys::Check(module)));
     }
 
     #[test]
@@ -326,6 +431,8 @@ mod tests {
             "rotate notifications --all",
             "list notifications",
             "relock --all",
+            "check --all",
+            "check notifications identity",
             "retire",
         ] {
             assert_eq!(read(line), None, "{line:?}");

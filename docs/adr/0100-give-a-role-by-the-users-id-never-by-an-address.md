@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Amends [0009](0009-access-module.md)
 - Amended by [0127](0127-refuse-invisible-characters-in-email-addresses.md): sign-up no longer accepts characters that are invisible; one that an earlier release stored is still printed by its number
+- Amended by [0183](0183-list-who-may-be-an-admin-in-the-settings.md): where `ACCESS_ADMINS` lists who may be an admin, `bento grant-role` refuses anybody else a role with an admin's power
 
 ## Context
 

@@ -15,6 +15,7 @@
 //!   `Allow`. Use cases never see this: they ask `kernel::Authorizer`,
 //!   which the access application layer implements.
 
+mod admins;
 pub mod authorization;
 mod built_in;
 mod catalog;
@@ -24,13 +25,16 @@ mod error;
 mod evaluation;
 mod glob;
 mod group;
+mod holder;
 mod id;
 mod pattern;
 mod policy;
 mod ports;
 mod principal;
 mod role;
+mod stored;
 
+pub use admins::{Admins, Power, Powers};
 pub use built_in::Synced;
 pub use catalog::Catalog;
 pub use document::{Effect, PolicyDocument, VERSION};
@@ -40,6 +44,7 @@ pub use evaluation::{
     Verdict, evaluate,
 };
 pub use group::{Group, GroupName, Member};
+pub use holder::{BrokenHolder, Emptied, EmptyHolder, GrantKind, HolderId, TakenAway};
 pub use id::{GroupId, PolicyId, RoleId};
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
@@ -48,3 +53,4 @@ pub use ports::{
 };
 pub use principal::Principal;
 pub use role::{Role, RoleName};
+pub use stored::{Holds, Standing, Stored, StoredGrants, StoredPolicy};

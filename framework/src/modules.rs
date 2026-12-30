@@ -1,9 +1,16 @@
-use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+    sync::Arc,
+    time::Duration,
+};
 
-use access_application::{AccessGrantsService, AccessPorts, AccessUseCases, PolicyAuthorizer};
+use access_application::{
+    AccessGrantsService, AccessPorts, AccessUseCases, ClearGrants, PolicyAuthorizer,
+};
 use access_domain::{
-    ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository, PolicySource,
-    RoleRepository,
+    Admins, ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository,
+    PolicySource, RoleRepository, StoredGrants,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
@@ -63,6 +70,7 @@ use users_application::{
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::{ChangeLog as UserChangeLog, Erasures as UserErasures, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
+use uuid::Uuid;
 
 use crate::{
     MailerHost, Program,
@@ -248,6 +256,9 @@ pub struct Settings {
     /// Whether the modules encrypt the columns that they list, and the root
     /// keys that lock their keys.
     pub encryption: Encryption,
+    /// The ids of the users and service accounts that may be admins
+    /// (`ACCESS_ADMINS`, ADR 0183). None lets whoever holds the role be one.
+    pub admins: Option<BTreeSet<Uuid>>,
     /// Where the project's own modules, and what it answers in the
     /// framework's place, read their settings.
     pub environment: Environment,
@@ -414,6 +425,7 @@ impl Settings {
             ),
             dead_job_retention: retention(config.jobs.dead_retention),
             encryption: Encryption::new(&config.encryption)?,
+            admins: config.admins.clone(),
             environment: Environment::process(),
             off: OffModules::default(),
         })
@@ -447,6 +459,7 @@ impl Settings {
             emails_at_once: NonZeroU32::new(16).expect("not zero"),
             dead_job_retention: TimeDelta::days(90),
             encryption: Encryption::for_tests(),
+            admins: None,
             environment: Environment::default(),
             off: OffModules::default(),
         }
@@ -538,6 +551,7 @@ struct Adapters {
     groups: Arc<dyn GroupRepository>,
     grants: Arc<dyn GrantRepository>,
     policy_source: Arc<dyn PolicySource>,
+    stored_grants: Arc<dyn StoredGrants>,
     access_changes: Arc<dyn AccessChangeLog>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -601,6 +615,13 @@ struct Stores {
     database: Option<Database>,
     keys: Option<ModuleKeys>,
     cache: Arc<dyn Cache>,
+}
+
+/// What the `clear-grants` command runs, on the access module's `database` and
+/// with its `keys`, and nothing else.
+pub(crate) fn clear_grants(database: Database, keys: ModuleKeys) -> ClearGrants {
+    let store = Arc::new(PgAccessStore::new(database, keys));
+    ClearGrants::new(store, Arc::new(SystemClock))
 }
 
 impl Program {
@@ -675,6 +696,7 @@ impl Program {
             groups: Arc::new(access.clone()),
             grants: Arc::new(access.clone()),
             access_changes: Arc::new(access.clone()),
+            stored_grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(
                 identity.clone(),
@@ -770,6 +792,7 @@ impl Program {
             groups: Arc::new(access.clone()),
             grants: Arc::new(access.clone()),
             access_changes: Arc::new(access.clone()),
+            stored_grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(credentials.clone()),
             connected_apps: Arc::new(InMemoryConnectedAppRepository::new(
@@ -828,7 +851,11 @@ impl Program {
         let service_account_directory = Arc::new(ServiceAccountDirectoryService::new(
             adapters.service_accounts.clone(),
         ));
-        let policies = PolicyAuthorizer::new(adapters.policy_source, clock.clone());
+        let catalog = self.catalog_without(off)?;
+        let admins = settings.admins.clone();
+        let admins = admins.map(|listed| Arc::new(Admins::new(listed, &catalog)));
+        let policies = PolicyAuthorizer::new(adapters.policy_source, clock.clone())
+            .with_admins(admins.clone());
         let access = AccessUseCases::new(
             Arc::new(CountedAuthorizer::new(Arc::new(policies))),
             AccessPorts {
@@ -840,9 +867,11 @@ impl Program {
                     user_directory.clone(),
                     service_account_directory,
                 )),
+                stored: adapters.stored_grants,
                 clock: clock.clone(),
+                admins,
             },
-            self.catalog_without(off)?,
+            catalog,
         );
         let authorizer = access.authorizer.clone();
 

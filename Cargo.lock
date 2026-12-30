@@ -5118,6 +5118,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bento-access-application",
+ "bento-access-infrastructure",
  "bento-files-application",
  "bento-files-domain",
  "bento-files-infrastructure",

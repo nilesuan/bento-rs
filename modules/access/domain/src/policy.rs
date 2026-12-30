@@ -101,11 +101,24 @@ impl Policy {
         now: Timestamp,
     ) -> Result<Self, AccessError> {
         Ok(Self {
-            id: PolicyId::from_uuid(built_in_id("policy", name.as_str())),
+            id: Self::built_in_id(&name),
             built_in: true,
             built_in_revision: Some(revision),
             ..Self::create(name, description, document, now)?
         })
+    }
+
+    /// The id that the built-in policy called `name` has, wherever it is
+    /// installed.
+    pub fn built_in_id(name: &PolicyName) -> PolicyId {
+        PolicyId::from_uuid(built_in_id("policy", name.as_str()))
+    }
+
+    /// Whether its id is that of the built-in policy of its name. Whoever
+    /// writes to the database can call another policy so, and mark it as built
+    /// in: it is not that one all the same.
+    pub fn has_built_in_id(&self) -> bool {
+        self.id == Self::built_in_id(&self.name)
     }
 
     /// Rebuilds a policy from storage. For repository adapters only.

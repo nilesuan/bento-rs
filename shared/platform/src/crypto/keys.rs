@@ -184,8 +184,9 @@ pub enum KeysError {
          on. If an earlier release or another APP_ENCRYPTION wrote them, set it to `both`: it \
          encrypts what is written, and still reads the others. Then encrypt what is there, with \
          `keys rotate --all`, and set it back: docs/guides/encrypt-sensitive-data.md has the \
-         steps. If neither did, something else put them into the database, and `both` would \
-         count them: look at them first"
+         steps. If neither did, something else put them into the database. Do not set `both` \
+         then, for no command either, since it would count them: docs/product/runbook.md says \
+         how to start again"
     )]
     ReadableValues { column: EncryptedColumn },
     #[error(
@@ -194,7 +195,8 @@ pub enum KeysError {
          what is written, and still counts the others. Then look at who is an admin, sign what \
          is there, with `keys rotate --all`, and set it back: \
          docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
-         them into the database, and `both` would count them: look at them first"
+         them into the database. Do not set `both` then, for no command either, since it would \
+         count them: docs/product/runbook.md has the SQL with which this starts again"
     )]
     UnsignedRows { table: &'static str },
     #[error(
@@ -203,8 +205,9 @@ pub enum KeysError {
          it, set it to `both`: that signs what is written, and still counts the rest. Then look \
          at who is an admin, sign what is there, with `keys rotate --all`, and set it back: \
          docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
-         it into the database, or deleted the row, and `both` would count what is there: look at \
-         it first"
+         it into the database, or deleted the row. Do not set `both` then, for no command either, \
+         since it would count what is there: docs/product/runbook.md has the SQL with which this \
+         starts again"
     )]
     UnsignedList {
         list: &'static str,
@@ -212,7 +215,8 @@ pub enum KeysError {
     },
     #[error(
         "{table} has rows that were encrypted or signed with a key which {module}.data_keys does \
-         not hold. Restore that table, from the same backup as the rows"
+         not hold. Restore that table, from the same backup as the rows. If it never held that \
+         key, something else wrote the number of one into the rows: `keys check` names them"
     )]
     LostKey {
         module: &'static str,
@@ -233,8 +237,9 @@ pub enum KeysError {
     #[error(
         "a newer release has changed the tables of the {module} module: \
          {module}._sqlx_migrations holds a migration that this build of the program does not \
-         have. It may encrypt or sign what this one knows nothing of, and would leave behind. \
-         Change the key with that release, once every process runs it"
+         have. It may encrypt or sign what this one knows nothing of, and would leave behind, or \
+         take for broken. Change the key, and check the rows, with that release, once every \
+         process runs it"
     )]
     NewerTables { module: &'static str },
     #[error(
@@ -286,6 +291,12 @@ pub enum KeysError {
          signature, and give each row once"
     )]
     NotSaved { table: &'static str },
+    #[error("the row {row} of {table} holds what the code cannot read: {source}")]
+    Unreadable {
+        table: &'static str,
+        row: Uuid,
+        source: Arc<sqlx::Error>,
+    },
     #[error(
         "Postgres left rows of {table} as they were that were to be written anew, or made \
          something else of them, and gave no error"
@@ -470,7 +481,7 @@ impl ModuleKeys {
     }
 
     /// Whether every version in use opens.
-    async fn check(&self, versions: &Versions) -> Result<(), KeysError> {
+    pub(super) async fn check(&self, versions: &Versions) -> Result<(), KeysError> {
         for (version, found) in &versions.found {
             if !matches!(found, Version::Locked { retired: false }) {
                 continue;
@@ -540,7 +551,7 @@ impl ModuleKeys {
     }
 
     /// Whether `condition` is true of a row of `table`: both are from code.
-    async fn finds(
+    pub(super) async fn finds(
         &self,
         table: &str,
         condition: &str,
@@ -763,6 +774,7 @@ impl ModuleKeys {
             keys: self.clone(),
             key,
             read_at: versions.read_at,
+            signs_nothing: false,
         })
     }
 
@@ -841,8 +853,24 @@ impl ModuleKeys {
         Ok((opener, sealer))
     }
 
+    /// As [`to_renew_on`](Self::to_renew_on), for who changes nothing: only
+    /// what is encrypted or signed counts, whatever `APP_ENCRYPTION` is.
+    pub(super) async fn to_check_on(
+        &self,
+        conn: &mut PgConnection,
+        versions: impl IntoIterator<Item: Into<Option<i32>>>,
+    ) -> Result<Opener, KeysError> {
+        Ok(Opener {
+            module: self.0.module,
+            protected: self.0.protected,
+            mode: EncryptionMode::On,
+            versions: self.with(&needed(versions), Some(conn)).await?,
+            refused: None,
+        })
+    }
+
     /// The versions at hand, read again if one of `needed` is not among them.
-    async fn with(
+    pub(super) async fn with(
         &self,
         needed: &BTreeSet<i32>,
         mut on: Option<&mut PgConnection>,
@@ -1031,7 +1059,7 @@ fn code_of(error: &sqlx::Error) -> Option<Cow<'_, str>> {
 
 /// The versions of the module's key that rows need. Without one, or with 0,
 /// a row's values are not encrypted.
-fn needed(versions: impl IntoIterator<Item: Into<Option<i32>>>) -> BTreeSet<i32> {
+pub(super) fn needed(versions: impl IntoIterator<Item: Into<Option<i32>>>) -> BTreeSet<i32> {
     versions
         .into_iter()
         .filter_map(Into::into)
@@ -1084,6 +1112,8 @@ pub struct Sealer {
     pub(super) key: Option<(i32, Arc<DataKey>)>,
     /// When the read of the versions began that `key` is the newest of.
     pub(super) read_at: Instant,
+    /// Whether it leaves each row that it is to sign without a signature.
+    pub(super) signs_nothing: bool,
 }
 
 impl Sealer {

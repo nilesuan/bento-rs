@@ -2,12 +2,14 @@
 //! an access token at the OAuth token endpoint, does what its roles, groups
 //! and policies allow, and rotates its own secrets.
 
+use access_application::Principal;
 use axum::{
     body::Body,
     http::{HeaderName, Method, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity_infrastructure::testing::FakeProvider;
+use kernel::Actor;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -291,6 +293,61 @@ async fn a_service_account_rotates_its_own_secrets_and_no_one_elses() {
     ] {
         assert_eq!(response.status, StatusCode::FORBIDDEN, "{response:?}");
     }
+}
+
+/// Whatever policies say, only who the settings list may make service accounts
+/// and their secrets (ADR 0183). A service account that rotates its own gives
+/// nobody anything new.
+#[tokio::test]
+async fn a_service_account_rotates_its_own_secrets_where_the_settings_list_the_admins() {
+    let app = TestApp::with_admins([]).await;
+    let accounts = app.modules().identity.service_accounts();
+    let accounts = accounts.expect("this server keeps the accounts");
+    let made = async |name: &str| {
+        let system = Actor::system();
+        let account = accounts.create_service_account.execute(&system, name, "");
+        let id = account.await.expect("a service account").id;
+        let secret = accounts.create_client_secret.execute(&system, id, None);
+        let secret = secret.await.expect("a client secret");
+        Account {
+            id: id.to_string(),
+            secret_id: secret.secret.id.to_string(),
+            client_secret: secret.value,
+        }
+    };
+    let (account, other) = (made("billing-worker").await, made("crm-sync").await);
+    let id = Uuid::parse_str(&account.id).expect("an id");
+    let admin = app.modules().access.assign_role.clone();
+    admin
+        .execute(&Actor::system(), Principal::ServiceAccount(id), "admin")
+        .await
+        .expect("the role");
+    let worker = signed_in(&app, &account.id, &account.client_secret).await;
+    let secrets = |of: &Account| format!("/api/v1/service-accounts/{}/secrets", of.id);
+
+    for response in [
+        app.post_as(&worker, &secrets(&other), json!({})).await,
+        app.delete_as(&worker, &format!("{}/{}", secrets(&other), other.secret_id))
+            .await,
+        app.post_as(
+            &worker,
+            "/api/v1/service-accounts",
+            json!({ "name": "mine" }),
+        )
+        .await,
+        app.delete_as(&worker, &format!("/api/v1/service-accounts/{}", account.id))
+            .await,
+    ] {
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{response:?}");
+    }
+
+    let next = app.post_as(&worker, &secrets(&account), json!({})).await;
+    assert_eq!(next.status, StatusCode::CREATED, "{next:?}");
+    let next = next.body["clientSecret"].as_str().expect("the secret");
+    let worker = signed_in(&app, &account.id, next).await;
+    let old = format!("{}/{}", secrets(&account), account.secret_id);
+    let revoked = app.delete_as(&worker, &old).await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{revoked:?}");
 }
 
 #[tokio::test]

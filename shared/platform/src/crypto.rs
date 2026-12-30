@@ -14,6 +14,8 @@
 //! - **When a key changes** (ADR 0181): `keys rotate` makes a new version, and
 //!   the command and the workers write anew what an older one encrypted or
 //!   signed ([`ModuleKeys::renew`], [`ModuleKeys::tend`]).
+//! - **What does not count**: `keys check` names each such row
+//!   ([`ModuleKeys::check_rows`]).
 
 mod cipher;
 mod keys;
@@ -33,7 +35,9 @@ use crate::config::{EncryptionConfig, EncryptionMode};
 use cipher::RootKeys;
 
 pub use keys::{InPlace, KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sealer, Tie};
-pub use renew::{KeyStatus, LeftOut, Relocked, Renewed, RootKey, VersionStanding, VersionStatus};
+pub use renew::{
+    Checked, KeyStatus, LeftOut, Relocked, Renewed, RootKey, VersionStanding, VersionStatus,
+};
 pub use signed::{OfSignedTable, Signature, Signed, SignedList, SignedRow, SignedTable, Unsigned};
 
 /// A column whose values are encrypted, which a module's Postgres code

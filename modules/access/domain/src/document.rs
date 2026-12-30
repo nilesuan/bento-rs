@@ -22,7 +22,7 @@
 use serde_json::{Map, Value};
 
 use crate::{
-    AccessError, Context, condition,
+    AccessError, Context, PRINCIPAL_ID, condition,
     condition::Condition,
     pattern::{Pattern, Syntax},
 };
@@ -124,6 +124,22 @@ impl Statement {
 
     fn variables_resolve(&self, context: &Context) -> bool {
         self.variables().all(|key| context.single(key).is_some())
+    }
+
+    /// Whether it is about `action`, on whatever and under whatever
+    /// condition: an action has no variables, so no request matters.
+    pub(crate) fn names(&self, action: &str) -> bool {
+        self.actions.matches(action, &Context::new(), true)
+    }
+
+    /// Whether every resource that it is about has the caller's id in its
+    /// name, `${principal:Id}`: their own account, and nobody else's.
+    pub(crate) fn is_about_the_caller(&self) -> bool {
+        let own = |resource: &Pattern| {
+            let mut variables = resource.variables();
+            variables.any(|key| key.eq_ignore_ascii_case(PRINCIPAL_ID))
+        };
+        !self.resources.not && self.resources.patterns.iter().all(own)
     }
 
     /// The keys of every variable the statement uses.

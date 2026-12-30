@@ -6,11 +6,12 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - everything is denied unless a statement allows it;
   - a statement that denies it wins over any that allows it;
   - a variable that the request has no value for, such as `${principal:Id}` for an anonymous caller, matches nothing in a `Deny`, and an `Allow` that uses it never applies, which is stricter than IAM ([ADR 0140](../../docs/adr/0140-follow-iam-in-a-deny-whose-variable-has-no-value.md));
-  - `Actor::system()` is allowed everything.
+  - `Actor::system()` is allowed everything;
+  - with `ACCESS_ADMINS` set, nobody else gets what allows every action, or one marked `decides_access()` (ADR 0183).
 
   Changing any of these needs an ADR.
 - **The facts about the caller come from here.** `PolicyAuthorizer` sets `principal:Id`, `principal:Role`, `principal:Group`, `request:CurrentTime` and `request:SourceIp` itself, so no request can forge them. A module's own condition keys come from its use case.
-- **`framework` makes the authorizer**, a `PolicyAuthorizer` inside one that counts denials, and gives it to every module ([ADR 0133](../../docs/adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)).
+- **`framework` makes the authorizer**, a `PolicyAuthorizer` inside one that counts denials (ADR 0133).
 - **A policy is checked when it is written** (`Catalog::validate`).
   - An action, resource type or condition key that no module declares is an error, not a statement that never applies, which matters most in a `Deny`.
   - Never loosen the catalog to accept a document. Fix the document, or declare the name in its module.
@@ -26,4 +27,4 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 - **Changes apply from the caller's next request.** Never cache a decision: it could outlive a permission.
 - **Every change is recorded** ([ADR 0041](../../docs/adr/0041-record-changes-to-who-may-do-what.md)): each write saves the use case's `kernel::Change` in its transaction, or returns `false` and saves none. In Postgres it goes through `Edit`, which locks, checks and signs the rows: [no others count](../../docs/architecture.md#what-they-may-do).
 - **A principal is a user or a service account**, known through the port `KnownPrincipals`, which a bridge answers. Never read their tables.
-- **Lockouts are repaired from the command line**, which acts as the system: `attach-policy admin AdministratorAccess`, `detach-policy` and `grant-role`.
+- **Lockouts are repaired from the command line**: `attach-policy admin AdministratorAccess`, `detach-policy`, `grant-role` and `clear-grants`.

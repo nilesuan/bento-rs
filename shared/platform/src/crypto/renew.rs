@@ -7,6 +7,8 @@
 //! by what this process alone knows, and whatever it leaves half done, the
 //! next one goes on with.
 
+mod check;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error as _,
@@ -27,7 +29,7 @@ use super::{
     cipher::Standing,
     keys::{
         BEGIN_CHANGE, KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version,
-        error_chain,
+        error_chain, needed,
     },
     signed::{StoredRow, bytes_of},
 };
@@ -35,6 +37,8 @@ use crate::{
     config::EncryptionMode,
     database::{PgTimestamp, list_changes_in},
 };
+
+pub use check::Checked;
 
 /// How many rows one transaction writes at most. It writes fewer where
 /// Postgres takes too long for as many, as with very long lists.
@@ -137,13 +141,20 @@ impl Renewed {
 pub struct LeftOut {
     pub table: &'static str,
     pub row: Uuid,
+    /// Whether it counts all the same until `APP_ENCRYPTION` is `on`, for one
+    /// that [`check_rows`](ModuleKeys::check_rows) names.
+    pub counts_until_on: bool,
     why: String,
 }
 
 impl LeftOut {
     fn new(table: &'static str, row: Uuid, why: impl fmt::Display) -> Self {
-        let why = why.to_string();
-        Self { table, row, why }
+        Self {
+            table,
+            row,
+            counts_until_on: false,
+            why: why.to_string(),
+        }
     }
 }
 

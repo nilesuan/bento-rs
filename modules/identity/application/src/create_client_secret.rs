@@ -39,15 +39,18 @@ impl CreateClientSecret {
         service_account_id: Uuid,
         lifetime_days: Option<u32>,
     ) -> Result<NewClientSecret, AppError> {
-        let account = authorization::service_account(service_account_id);
-        self.authorizer
-            .authorize(actor, &CREATE_CLIENT_SECRET.on(&account))
-            .await?;
+        let request = authorization::on_secrets_of(service_account_id, CREATE_CLIENT_SECRET, actor);
+        self.authorizer.authorize(actor, &request).await?;
         let now = self.clock.now();
         let (secret, value) = ClientSecret::issue(service_account_id, lifetime_days, now)?;
-        let change = Change::new(actor, CREATE_CLIENT_SECRET, account, now)
-            .related(authorization::client_secret(secret.id()))
-            .principal(service_account_id);
+        let change = Change::new(
+            actor,
+            CREATE_CLIENT_SECRET,
+            authorization::service_account(service_account_id),
+            now,
+        )
+        .related(authorization::client_secret(secret.id()))
+        .principal(service_account_id);
         self.secrets.insert(&secret, &change).await?;
         change.trace();
         Ok(NewClientSecret {

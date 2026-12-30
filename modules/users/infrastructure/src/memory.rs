@@ -96,6 +96,12 @@ impl UserRepository for InMemoryUserRepository {
         Ok(users.iter().find(|user| user.id() == id).cloned())
     }
 
+    async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let known = state.users.iter().map(User::id);
+        Ok(known.filter(|id| ids.contains(id)).collect())
+    }
+
     async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let users = &state.users;

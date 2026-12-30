@@ -62,7 +62,8 @@
 //! request would while another session keeps the rollout locked, and refuses
 //! a rollout that is not one, with its usage, before it reaches anything.
 //! `keys` never migrates either, and runs while both are down; a call that is
-//! not whole gets its usage before it reaches anything. `seed` fills a new
+//! not whole gets its usage before it reaches anything. `admins` never
+//! migrates either, and runs while both are down. `seed` fills a new
 //! database once, even where a replica has yet to hear of it, prints the
 //! addresses that it made, and nowhere the password, and ends once each of its
 //! emails has a job; without `SEED_PASSWORD` it stops before it reaches
@@ -796,17 +797,40 @@ mod binary {
     }
 
     /// What `child` wrote, once it ends, within a minute. Killed if it is
-    /// still running then. What it writes must fit in its pipes meanwhile.
+    /// still running then. What it writes is read meanwhile: a pipe holds 64
+    /// KiB, less than a command logs at the debug level, and a child with
+    /// more to write waits until somebody has read it.
     fn output_once_ended(mut child: Child) -> Output {
+        let stdout = child.stdout.take().map(read_to_the_end);
+        let stderr = child.stderr.take().map(read_to_the_end);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while child.try_wait().expect("its status").is_none() {
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("its status") {
+                break status;
+            }
             if Instant::now() > deadline {
                 let _ = child.kill();
                 panic!("it is still running after a minute");
             }
             thread::sleep(Duration::from_millis(50));
+        };
+        let written = |pipe: Option<thread::JoinHandle<Vec<u8>>>| {
+            pipe.map_or_else(Vec::new, |pipe| pipe.join().expect("its output"))
+        };
+        Output {
+            status,
+            stdout: written(stdout),
+            stderr: written(stderr),
         }
-        child.wait_with_output().expect("its output")
+    }
+
+    /// Reads `pipe` on a thread of its own, until whoever writes to it ends.
+    fn read_to_the_end(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut written = Vec::new();
+            pipe.read_to_end(&mut written).expect("it can be read");
+            written
+        })
     }
 
     /// Runs `command` until it logs a line that holds `said`, within a minute,
@@ -1041,6 +1065,29 @@ mod binary {
                 "{NOBODY}\tnotifications:SendEmail\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
             )]
         );
+        // Whoever can change the table cannot have it write a line of its own.
+        execute(
+            &database,
+            "UPDATE jobs.dead_jobs SET kind = E'a\\nb',
+                 error = E'x\\x1b[2J\\ny: \\u009b' || error",
+        );
+        let forged = stdout_lines(&run(&["dead-jobs", "list"], &outage));
+        assert_eq!(
+            forged,
+            [format!(
+                "{NOBODY}\ta\\nb\t1\t2026-12-09T09:48:11Z\tx\\u{{1b}}[2J\\ny"
+            )]
+        );
+        let shown = run(&["dead-jobs", "show", NOBODY], &outage);
+        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+        assert!(shown.contains(r"x\u001b[2J\ny: \u009b"), "{shown}");
+        let obeyed = shown.chars().find(|c| c.is_control() && *c != '\n');
+        assert_eq!(obeyed, None, "{shown:?}");
+        execute(
+            &database,
+            "UPDATE jobs.dead_jobs SET kind = 'notifications:SendEmail',
+                 error = substr(error, strpos(error, ': ') + 3)",
+        );
 
         let retry = run(&["dead-jobs", "retry", NOBODY], &outage);
         let stderr = String::from_utf8_lossy(&retry.stderr);
@@ -1094,7 +1141,7 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn keys_never_migrates_and_runs_while_the_provider_and_rabbitmq_are_down() {
+    fn keys_and_clear_grants_never_migrate_and_run_while_the_provider_and_rabbitmq_are_down() {
         let database = Database::create(
             "keys",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
@@ -1110,11 +1157,16 @@ mod binary {
             .collect();
         let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &outage);
 
-        // On a new database it has nothing to read, and makes nothing.
+        let nobody = Uuid::nil().to_string();
+        let clear_grants = ["clear-grants", "access.principals", nobody.as_str()];
+
+        // On a new database they have nothing to read, and make nothing.
         for args in [
             &["keys", "list"][..],
             &["keys", "rotate", "--all"],
             &["keys", "relock"],
+            &["keys", "check"],
+            &clear_grants,
         ] {
             let new = run(args);
             let stderr = String::from_utf8_lossy(&new.stderr);
@@ -1147,6 +1199,19 @@ mod binary {
             stderr.contains("Error: keys.no_such_module: no module of that name"),
             "{stderr}"
         );
+        // Nor has any built in anything that would be signed.
+        let checked = run(&["keys", "check", "access"]);
+        let stderr = String::from_utf8_lossy(&checked.stderr);
+        assert!(checked.status.success(), "{stderr}");
+        let none = "access: rows looked at: 0, and that do not count: 0";
+        assert_eq!(stdout_lines(&checked), [none]);
+        let rotated = run(&["keys", "rotate", "access"]);
+        assert!(rotated.status.success(), "{rotated:?}");
+        let cleared = run(&clear_grants);
+        let stderr = String::from_utf8_lossy(&cleared.stderr);
+        assert_eq!(cleared.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Error: access.no_such_row: "), "{stderr}");
+        assert!(stdout_lines(&cleared).is_empty(), "{cleared:?}");
     }
 
     #[test]
@@ -1227,6 +1292,38 @@ mod binary {
             stderr.contains("Error: features.unknown_feature: no feature has that name"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn admins_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates() {
+        let database = Database::create(
+            "admins",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let env: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+
+        // On a new database there is nobody to list, and it makes nothing.
+        assert_eq!(run(&["admins"]).status.code(), Some(1));
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        for args in [["migrate"], ["admins"]] {
+            let output = run(&args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            if args == ["admins"] {
+                assert_eq!(output.stdout, b"nobody has an admin's power\n");
+            }
+        }
     }
 
     const SEED_PASSWORD: (&str, &str) = ("SEED_PASSWORD", "a password for the seed's tests");

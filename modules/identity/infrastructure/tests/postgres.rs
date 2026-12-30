@@ -21,7 +21,7 @@ use identity_domain::{
     ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
     PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, ReturnAddress,
     Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId, TokenHash,
-    TokenPurpose,
+    TokenPurpose, authorization::CREATE_SERVICE_ACCOUNT,
 };
 use identity_infrastructure::{
     ENCRYPTED, PgConnectedAppRepository, PgCredentialRepository, PgExternalIdentityRepository,
@@ -533,6 +533,69 @@ mod postgres {
         assert!(!is_there().await);
         let left = stores.value::<i64>("SELECT count(*) FROM identity.client_secrets");
         assert_eq!(left.await, 0, "its secrets went with it");
+    }
+
+    /// With `both` and `off`, one that somebody added counts, as every row
+    /// does. It still tells: nothing shows that the module wrote it.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_service_account_that_somebody_added_never_checks_out(pool: PgPool) {
+        for mode in [On, Both, Off] {
+            let stores = stores(&pool, mode).await;
+            let own = stores.add_account("worker", SystemClock.now()).await;
+            let added = "INSERT INTO identity.service_accounts (id, name, description, created_at) \
+                         SELECT gen_random_uuid(), 'etl', 'Nightly.', now()";
+            stores.run(added).await;
+            let added = "SELECT id FROM identity.service_accounts WHERE name = 'etl'";
+            let added: Uuid = stores.value(added).await;
+
+            let accounts = &stores.accounts;
+            let found = accounts.find(added).await.expect("find");
+            assert_eq!(found.is_some(), mode != On, "{mode:?}");
+            let checks_out = async |id| accounts.checks_out(id).await.expect("ask");
+            assert!(!checks_out(added).await, "{mode:?}");
+            assert_eq!(checks_out(own).await, mode != Off, "{mode:?}");
+            stores.run("DELETE FROM identity.service_accounts").await;
+        }
+    }
+
+    /// Whoever adds a user with the id of a service account can change that
+    /// one's row, or delete it, so that nothing gives the account any more.
+    /// That it had the id is known all the same.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_service_account_that_somebody_changed_or_deleted_ever_had_its_id(pool: PgPool) {
+        let stores = stores(&pool, On).await;
+        let now = SystemClock.now();
+        let account = ServiceAccount::create("nightly", "", now).expect("an account");
+        let id = account.id();
+        // From when the names of the project's resources began with its own.
+        let resource = format!("urn:my-api::identity:service-account/{id}");
+        let made = Change::new(&Actor::system(), CREATE_SERVICE_ACCOUNT, resource, now);
+        let made = made.principal(id);
+        let accounts = &stores.accounts;
+        let added = ServiceAccountRepository::insert(accounts, &account, &made).await;
+        added.expect("an account");
+        let unrecorded = stores.add_account("unrecorded", now).await;
+        let among = async || {
+            let ids = [id, unrecorded, NOBODY];
+            let mut there = accounts.among(&ids).await.expect("those that count");
+            there.sort();
+            let mut ever = accounts.ever_among(&ids).await.expect("ever");
+            ever.sort();
+            (there, ever)
+        };
+        let mut both = vec![id, unrecorded];
+        both.sort();
+        assert_eq!(among().await, (both.clone(), both.clone()));
+
+        stores
+            .run("UPDATE identity.service_accounts SET description = 'Mine.'")
+            .await;
+        assert_eq!(among().await, (Vec::new(), both));
+
+        stores.run("DELETE FROM identity.service_accounts").await;
+        assert_eq!(among().await, (Vec::new(), vec![id]));
     }
 
     /// Way 7 of #462: the hash of a password that one knows, on the account of
@@ -1482,6 +1545,21 @@ mod postgres {
         lies.ask("a service account", an_account, async |stores, _, _| {
             let found = ServiceAccountRepository::find(&stores.accounts, NOBODY).await;
             found.expect("find").is_none()
+        })
+        .await;
+        lies.ask(
+            "whether one checks out",
+            an_account,
+            async |stores, _, _| {
+                let checks_out = stores.accounts.checks_out(NOBODY).await;
+                !checks_out.expect("ask")
+            },
+        )
+        .await;
+        lies.ask("which are there", an_account, async |stores, _, _| {
+            let found = stores.accounts.among(&[NOBODY]).await;
+            let ever = stores.accounts.ever_among(&[NOBODY]).await;
+            found.expect("find").is_empty() && ever.expect("find").is_empty()
         })
         .await;
         lies.ask("to add a secret", an_account, async |stores, _, _| {

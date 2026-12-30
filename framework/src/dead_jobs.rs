@@ -9,7 +9,10 @@ use jobs_application::JobsUseCases;
 use kernel::{Actor, AppError, PageRequest, SecondsFormat};
 use uuid::Uuid;
 
-use crate::time_limit::within;
+use crate::{
+    terminal::{on_one_line, plain_json},
+    time_limit::within,
+};
 
 /// What to do with the dead jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +97,11 @@ impl DeadJobs {
                     let died_at = job.died_at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
                     let why = job.error.split(": ").next().unwrap_or_default();
                     lines.push_str(&format!(
-                        "{}\t{}\t{}\t{died_at}\t{why}\n",
-                        job.id, job.kind, job.attempts
+                        "{}\t{}\t{}\t{died_at}\t{}\n",
+                        job.id,
+                        on_one_line(&job.kind),
+                        job.attempts,
+                        on_one_line(why)
                     ));
                 }
                 if let Some(next) = page.next_cursor() {
@@ -106,7 +112,7 @@ impl DeadJobs {
             Self::Show(id) => {
                 let job = DeadJobDto::from(jobs.get_dead_job.execute(&system, *id).await?);
                 let job = serde_json::to_string_pretty(&job).map_err(AppError::internal)?;
-                Ok(format!("{job}\n"))
+                Ok(format!("{}\n", plain_json(&job)))
             }
             Self::Retry(id) => {
                 jobs.retry_dead_job.execute(&system, *id).await?;

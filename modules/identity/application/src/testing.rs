@@ -842,7 +842,7 @@ impl RevokedTokens for NotedRevocations {
 }
 
 /// The service accounts of a store whose rows somebody changed in the
-/// database: they are there, and none counts (ADR 0182).
+/// database: they are there, and none checks out or counts (ADR 0182).
 struct ChangedServiceAccounts(Arc<dyn ServiceAccountRepository>);
 
 #[async_trait]
@@ -855,12 +855,24 @@ impl ServiceAccountRepository for ChangedServiceAccounts {
         Ok(None)
     }
 
+    async fn among(&self, _: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        Ok(Vec::new())
+    }
+
+    async fn ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        self.0.ever_among(ids).await
+    }
+
     async fn list(&self, _: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
         Ok(Page::empty())
     }
 
     async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
         self.0.is_there(id).await
+    }
+
+    async fn checks_out(&self, _: Uuid) -> Result<bool, AppError> {
+        Ok(false)
     }
 
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {

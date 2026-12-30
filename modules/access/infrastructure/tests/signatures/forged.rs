@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use access_domain::{
-    DoesNotCount, GroupRepository, PolicyRepository, Role, RoleName, RoleRepository,
+    AccessError, DoesNotCount, GroupRepository, PolicyRepository, Role, RoleName, RoleRepository,
+    Standing, StoredGrants,
 };
 use access_infrastructure::SIGNED;
 use kernel::{
@@ -123,7 +124,7 @@ const WAYS: &[Way] = ways! {
         => ["roles" "support", "roles" "admin"], &[MALLORY, ADA];
     "UPDATE access.roles SET name = 'was_everyones' WHERE id = $authenticated;
      UPDATE access.roles SET name = 'authenticated' WHERE id = $admin"
-        => ["roles" "admin"], EVERYONE;
+        => ["roles" "admin", "roles" "authenticated"], EVERYONE;
     "UPDATE access.roles SET description = 'Mine.' WHERE id = $support"
         => ["roles" "support"], &[MALLORY];
     "UPDATE access.roles SET built_in = true WHERE id = $support"
@@ -203,6 +204,19 @@ impl World {
     async fn nobody_refused(&self, why: &str) -> Vec<Vec<String>> {
         let callers = self.callers().await.into_iter();
         callers.map(|found| found.expect(why)).collect()
+    }
+
+    /// Whether the database says that somebody was given anything.
+    async fn holds_anything(&self, somebody: Uuid) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM access.role_assignments WHERE principal_id = $1)
+                 OR EXISTS (SELECT FROM access.group_members WHERE principal_id = $1)
+                 OR EXISTS (SELECT FROM access.principal_policies WHERE principal_id = $1)",
+        )
+        .bind(somebody)
+        .fetch_one(&self.pool)
+        .await
+        .expect("what they were given")
     }
 
     /// What each may do once `honest` has been made to a world that nobody
@@ -392,6 +406,58 @@ mod postgres {
                             "{caller:?} is refused, and {honest:?} changed nothing"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Whoever looks at what is stored reads all of it, and is told of each
+    /// row that does not count, and of no other.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn whoever_looks_is_told_which_rows_do_not_count(pool: PgPool) {
+        let world = World::new(pool).await;
+        let ids = |names: &[&str]| names.iter().map(|name| id(name)).collect::<Vec<_>>();
+        let roles = ids(&["authenticated", "admin", "support", "clerk"]);
+        let groups = ids(&["staff", "night"]);
+        let policies = ids(&["Everything", "NoUploads", "Profile", "Spare", "Reports"]);
+        let mut looking = Vec::new();
+        for mode in [
+            EncryptionMode::On,
+            EncryptionMode::Both,
+            EncryptionMode::Off,
+        ] {
+            looking.push((mode, store(&world.pool, mode).await));
+        }
+
+        for way in WAYS {
+            world.put_back().await;
+            world.run(way.sql).await;
+            for (mode, store) in &looking {
+                let after = format!("with {mode:?} after {}", way.sql);
+                let stored = store.all().await.expect(&after);
+                let holders = store.holders(&roles, &groups, &policies).await;
+                let named = stored.roles.into_iter().chain(stored.groups);
+                let holds = named.chain(holders.expect(&after));
+                let mut looked: BTreeMap<Uuid, Standing> =
+                    holds.map(|holds| (holds.id, holds.standing)).collect();
+                let of_policies = stored.policies.into_iter();
+                looked.extend(of_policies.map(|policy| (policy.id, policy.standing)));
+
+                for (table, name) in way.rows {
+                    let row = format!("the row {} of {table} ", id(name));
+                    match (mode, looked.remove(&id(name))) {
+                        (EncryptionMode::On, Some(Standing::DoesNotCount(why)))
+                        | (EncryptionMode::Both, Some(Standing::NotSigned(why))) => {
+                            assert!(why.starts_with(&row), "{after}: {why}");
+                        }
+                        (EncryptionMode::Off, Some(Standing::Counts)) => {}
+                        (_, None) if !world.holds_anything(id(name)).await => {}
+                        (_, other) => panic!("{name} {after}: {other:?}"),
+                    }
+                }
+                for (id, standing) in looked {
+                    assert_eq!(standing, Standing::Counts, "{id} {after}");
                 }
             }
         }
@@ -627,11 +693,12 @@ mod postgres {
 
     /// The code knows all that a built-in policy says, so a start writes it
     /// anew, whatever somebody else made of it. But not where they gave its
-    /// name to another row.
+    /// name to another row: both count once each has its own again.
     #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_start_writes_a_built_in_policy_anew(pool: PgPool) {
         let world = World::new(pool).await;
+        let before = world.nobody_refused("the world as it was made").await;
         let start = Honest::Sync("Reports");
         assert!(start.make(&world.store).await.expect("in step"));
         let after = world.nobody_refused("in step").await;
@@ -649,12 +716,52 @@ mod postgres {
         world
             .run(
                 "UPDATE access.policies SET name = 'aside' WHERE id = $Reports;
-                 UPDATE access.policies SET name = 'Reports' WHERE id = $Spare",
+                 UPDATE access.policies SET name = 'Reports' WHERE id = $Spare;
+                 UPDATE access.policies SET name = 'Spare' WHERE id = $Reports",
             )
             .await;
+        let swapped = world.stored().await;
         let refused = start.make(&world.store).await;
-        let refused = refused.expect_err("its name is taken");
-        assert_eq!(refused.code(), "access.changed_concurrently");
+        let refused = refused.expect_err("another row has its name");
+        assert!(AccessError::name_is_taken(&refused), "{refused:?}");
+        assert_eq!(world.stored().await, swapped);
+        world
+            .run(
+                "UPDATE access.policies SET name = 'aside' WHERE id = $Spare;
+                 UPDATE access.policies SET name = 'Reports' WHERE id = $Reports;
+                 UPDATE access.policies SET name = 'Spare' WHERE id = $Spare",
+            )
+            .await;
+        let own = "each has its own name again";
+        assert_eq!(world.nobody_refused(own).await, before);
+    }
+
+    /// While every row counts, a start signs the built-in policy that it
+    /// writes, whoever changed it before: it writes all that the row says.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_start_signs_the_built_in_policy_that_it_writes_while_every_row_counts(pool: PgPool) {
+        let world = World::new(pool).await;
+        let start = Honest::Sync("Reports");
+        assert!(start.make(&world.store).await.expect("in step"));
+        let after = world.nobody_refused("in step").await;
+        let both = store(&world.pool, EncryptionMode::Both).await;
+        for sql in [
+            "UPDATE access.policies SET key_version = NULL, signature = NULL WHERE id = $Reports",
+            "UPDATE access.policies SET signature = '\\x00' WHERE id = $Reports",
+            r#"UPDATE access.policies
+               SET document = '{"Statement":{"Effect":"Allow","Action":"*","Resource":"*"}}'
+               WHERE id = $Reports"#,
+            "UPDATE access.policies SET created_at = now() WHERE id = $Reports",
+        ] {
+            world.put_back().await;
+            world.run(sql).await;
+            let refused = world.policies_for(Some(MALLORY)).await;
+            let refused = refused.expect_err("nobody signed that");
+            assert!(DoesNotCount::caused(&refused), "{sql}: {refused:?}");
+            assert!(start.make(&both).await.expect("in step"), "{sql}");
+            assert_eq!(world.nobody_refused(sql).await, after, "{sql}");
+        }
     }
 
     /// What is deleted goes, whoever has it. A holder that did not count
@@ -807,7 +914,7 @@ mod postgres {
             UPDATE access.groups SET key_version = NULL, signature = NULL;
             UPDATE access.principals SET key_version = NULL, signature = NULL;
             DELETE FROM access.principals WHERE id = $ada";
-        let signed = "SELECT count(*) FROM (
+        let signed = "SELECT id FROM (
                 SELECT id, key_version, signature FROM access.policies
                 UNION ALL SELECT id, key_version, signature FROM access.roles
                 UNION ALL SELECT id, key_version, signature FROM access.groups
@@ -832,14 +939,20 @@ mod postgres {
                     .await;
                 assert_eq!(&found, after, "{mode:?}: {honest:?}");
                 // What was not signed is not signed by a change, for nobody
-                // knows who wrote it. What the change made is.
+                // knows who wrote it. What the change made is, unless it put
+                // on a list what was not. So is a built-in policy, of which a
+                // start writes all that it says.
                 if mode == EncryptionMode::Both {
-                    let wrong: i64 = sqlx::query_scalar(signed)
+                    let wrong: Vec<Uuid> = sqlx::query_scalar(signed)
                         .bind(version)
-                        .fetch_one(&pool)
+                        .fetch_all(&pool)
                         .await
                         .expect("the rows");
-                    assert_eq!(wrong, 0, "{mode:?}: {honest:?}");
+                    let whole = match honest {
+                        Honest::Sync(name) => vec![id(name)],
+                        _ => Vec::new(),
+                    };
+                    assert_eq!(wrong, whole, "{mode:?}: {honest:?}");
                 }
             }
         }

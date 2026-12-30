@@ -19,6 +19,16 @@ use uuid::Uuid;
 pub trait ServiceAccountDirectory: Send + Sync {
     /// Whether a service account has this id.
     async fn service_account_exists(&self, id: Uuid) -> Result<bool, AppError>;
+
+    /// Those of `ids` that service accounts have, in any order: one call for
+    /// many. Fails if one of them cannot be read.
+    async fn service_accounts_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;
+
+    /// Those of `ids` that a service account has or ever had, in any order.
+    /// Whoever writes to the database can change the row of an account, so
+    /// that it does not count, or delete it. What the program may do goes by
+    /// its id, and stays.
+    async fn service_accounts_ever_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError>;
 }
 
 /// Lets other modules stop a user's access tokens: the users module, as it

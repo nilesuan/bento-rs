@@ -28,6 +28,12 @@ impl UserDirectory for UserDirectoryService {
         Ok(user.as_ref().map(summary))
     }
 
+    async fn users_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        let ids: Vec<UserId> = ids.iter().copied().map(UserId::from_uuid).collect();
+        let users = self.users.among(&ids).await?;
+        Ok(users.into_iter().map(UserId::as_uuid).collect())
+    }
+
     async fn find_user_by_email(&self, email: &str) -> Result<Option<UserSummary>, AppError> {
         // As a stored one: whoever signed up on an earlier release, with an
         // address that no new user may have, still finds their account by
@@ -134,11 +140,18 @@ mod tests {
                 .find_user_by_email("ADA@example.com")
                 .await
                 .unwrap(),
-            Some(ada)
+            Some(ada.clone())
         );
         assert_eq!(
             directory.find_user_by_email("not an email").await.unwrap(),
             None
+        );
+        assert_eq!(
+            directory
+                .users_among(&[Uuid::now_v7(), ada.id])
+                .await
+                .unwrap(),
+            [ada.id]
         );
     }
 

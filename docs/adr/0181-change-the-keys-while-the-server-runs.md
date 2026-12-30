@@ -20,6 +20,7 @@ Not taken:
 - **Retiring a version as soon as the command has found no row on it.** An instance that has not heard of the new one still writes with it.
 - **Deleting a version that no row needs.** Rows that somebody puts back from an older copy would look like rows whose key was lost, and stop every start.
 - **A new key for every module each month, by itself.** The maintainer asked for a change on demand. A scheduler can run the command.
+- **Having the workers look for rows that do not count.** Every instance would read every table whole, again and again, and an error in a log still needs somebody who looks for it. A command runs when a project wants it, on one machine, and its exit code tells.
 
 ## Decision
 
@@ -45,7 +46,14 @@ So a row that somebody forged is never signed by a new key. A table that has row
 
 **`bento keys relock` locks every version with `APP_ENCRYPTION_KEY`**, those that are retired too, where a key of `APP_ENCRYPTION_PREVIOUS_KEYS` locked it before. It writes no row of data. A new root key takes four steps: tell every instance of it, make it the current one, lock the versions anew, and take the old one away. A start logs which of the previous keys are still needed.
 
-**`bento keys list` shows each version**: how it stands, how many rows are on it, when it was made, and which root key locks it. It works where a start stops because of a row, or of a version that no key opens. None of the three commands migrates, and none needs the job queue or the identity provider.
+**`bento keys list` shows each version**: how it stands, how many rows are on it, when it was made, and which root key locks it. It works where a start stops because of a row, or of a version that no key opens. None of the commands migrates, and none needs the job queue or the identity provider.
+
+**`bento keys check`, for all modules or for one, names every row that does not count**, before a request finds it: by its table, its id and the reason, up to 1,000 a module, and the number of the others. It also names whoever has something on a list, but no row that signs it (ADR 0182). It ends with exit code 1 if there is one, so a scheduler can run it, and tell somebody when it fails.
+
+- **It changes nothing, and holds up nobody.** It takes no lock, and reads up to 500 rows at a time, fewer where Postgres takes too long for so many, with a rest between two reads, as `rotate` does. A login that may only read is enough.
+- **It looks twice before it names a row.** The row may have moved to a new version between two reads, and that is no finding.
+- **With `both` or `off`, a row that nothing encrypted or signed is counted, and is no finding**, since it counts there. What was encrypted or signed, and is not as it was, is named all the same: something else has written it.
+- **Where it could not tell, it fails, and names no row**: without the root key of a version in use, or once a newer release has changed the tables. Every row would look broken. It also fails where the database gives it a row that it did not ask for, which could stand in for one that does not count ([ADR 0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)). One module that fails holds up no other.
 
 **Each new version is a change that admins read**, in the one list of changes: `<module>:MakeKey`, on `urn:bento::<module>:key/<version>`, by the system. It is saved in the transaction that makes the version, and holds nothing of the key. So each module that encrypts or signs needs a table `<module>.changes`, and a start stops where there is none. `notifications` has one now. For a module that offers no records of changes itself, the framework puts these in the list, and nothing else that its table holds: what a module does not offer, such as identity's records behind an identity provider, stays with the module.
 
