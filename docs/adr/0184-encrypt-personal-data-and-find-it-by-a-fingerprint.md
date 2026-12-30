@@ -3,8 +3,11 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md): personal data is encrypted too, and a value that is encrypted can be looked for, and kept unique. With `both`, a readable value and an encrypted one in one row must be the same, and a trigger sees to it
+- Amends [0181](0181-change-the-keys-while-the-server-runs.md): with `both`, a row whose readable value and encrypted one are not the same does not count, so the command leaves it, and names it. A retired version still opens a message in SQS or RabbitMQ. A change of the key makes the fingerprints anew, and `bento keys check` names those that are missing or wrong
+- Amends [0016](0016-email-providers.md) and [0042](0042-erase-a-user-in-every-module.md): what an email provider answered is encrypted, and `bento emails` shows it, and the emails to an address are found by a fingerprint of it
 - Amends [0020](0020-jobs-on-sqs.md), [0021](0021-jobs-on-rabbitmq.md) and [0086](0086-let-a-job-be-unique-by-a-key.md): what a job carries, and why it failed, are encrypted in a broker's messages too, and what a job is unique by is kept as a code that only the jobs module's key can make, not as a hash
 - Amended by [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): a correction of an address ends the person's sessions, and the links in emails that they were sent
+- Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
 
 ## Context
 

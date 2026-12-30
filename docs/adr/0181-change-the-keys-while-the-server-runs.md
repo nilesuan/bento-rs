@@ -5,7 +5,9 @@
 - Amends [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md): a command and the workers go over the rows that a table has, so a key can be changed, and a column that holds readable values can be encrypted
 - Amends [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): the same command signs the rows that were there before
 - Amends [0047](0047-one-list-of-every-modules-changes.md): the one list of changes also has the new versions of the modules' keys
+- Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): with `both`, a row whose readable value and encrypted one are not the same does not count, so the command leaves it, and names it. A retired version still opens a message in SQS or RabbitMQ. A change of the key makes the fingerprints anew, and `bento keys check` names those that are missing or wrong
 - Amended by [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md): what no row is to blame for ends the table that it is about, and not the run
+- Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
 
 ## Context
 

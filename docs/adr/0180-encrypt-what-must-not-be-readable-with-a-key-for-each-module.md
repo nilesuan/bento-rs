@@ -6,6 +6,7 @@
 - Amended by [0181](0181-change-the-keys-while-the-server-runs.md): a command and the workers go over the rows that a table has, so a key can be changed, and a column that holds readable values can be encrypted
 - Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a module's key also signs the rows that say who someone is or what they may do
 - Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): personal data is encrypted too, and a value that is encrypted can be looked for, and kept unique. With `both`, a readable value and an encrypted one in one row must be the same, and a trigger sees to it
+- Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
 
 ## Context
 
