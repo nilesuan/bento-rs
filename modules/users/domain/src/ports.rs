@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
 
-use crate::{Email, User, UserId};
+use crate::{Corrected, Correction, Email, StoredAddress, User, UserId};
 
 /// Where users are kept. Implemented in `users-infrastructure` (Postgres and
 /// in-memory); every implementation must behave the same.
@@ -14,6 +14,12 @@ pub trait UserRepository: Send + Sync {
     async fn insert(&self, user: &User) -> Result<(), AppError>;
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError>;
+
+    /// The address of the user with this id, whatever else is stored of
+    /// them: all that a deletion needs. That nobody can read it any more is
+    /// an answer, so that a user of whom nothing can be read can still be
+    /// deleted.
+    async fn address_of(&self, id: UserId) -> Result<Option<StoredAddress>, AppError>;
 
     /// Those of `ids` that users have, in any order, whatever else their rows
     /// hold.
@@ -30,6 +36,21 @@ pub trait UserRepository: Send + Sync {
     /// there was one: deleting a user who is gone already changes nothing,
     /// and saves no record.
     async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError>;
+
+    /// Puts `correction` in the place of the user's address or name, and
+    /// saves `change`, the record of the action that did, in the same
+    /// transaction. Returns what that left of them, or `None` for one who is
+    /// not there, for whom it saves nothing. Fails with
+    /// [`UserError::EmailTaken`](crate::UserError::EmailTaken) if another
+    /// user has the address. It needs only the address of a user to give
+    /// them another name, and neither to give them another address, so that
+    /// a stored user of whom nothing can be read can be put right.
+    async fn correct(
+        &self,
+        id: UserId,
+        correction: &Correction,
+        change: &Change,
+    ) -> Result<Option<Corrected>, AppError>;
 }
 
 /// A deleted user's erasure, as [`Erasures`] keeps it (ADR 0094): from the
@@ -136,8 +157,8 @@ pub trait Erasures: Send + Sync {
     async fn forget_ended(&self, window: TimeDelta, limit: u32) -> Result<u64, AppError>;
 }
 
-/// The records of the users that were deleted (ADR 0049). Read only:
-/// nothing changes or deletes a record.
+/// The records of the users that were deleted, and of those corrected
+/// (ADR 0049). Read only: nothing changes or deletes a record.
 #[async_trait]
 pub trait ChangeLog: Send + Sync {
     /// The changes that `filter` lists, the newest first, a page at a time.
@@ -160,4 +181,37 @@ pub trait UserSessions: Send + Sync {
     /// refused from now on, until it would have expired. Fails when they
     /// cannot be ended. Ending them again does no harm.
     async fn end_all(&self, id: UserId) -> Result<(), AppError>;
+}
+
+/// Which ids are those of service accounts, the programs that sign in.
+///
+/// What somebody may do goes by their id alone, and Bento gives no person the
+/// id of a program's account. So where a stored user has one, somebody else
+/// wrote the one or the other: whoever got in as such a user would do what the
+/// program may, and erasing them takes that away from it.
+///
+/// Users states what it needs in its own terms; it does not depend on the
+/// module that keeps those accounts. In the server, the identity module
+/// answers, through a bridge (`framework/src/bridges/users.rs`).
+#[async_trait]
+pub trait ServiceAccounts: Send + Sync {
+    /// What there is of a service account with the id.
+    async fn with_id(&self, id: UserId) -> Result<OfServiceAccount, AppError>;
+}
+
+/// What there is of a service account with a user's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfServiceAccount {
+    /// Nothing says that there ever was one.
+    Nothing,
+    /// Only a record that one was made with it. It was deleted since, over
+    /// the API, or by somebody in the database, where what it may do stays.
+    /// Or there never was one: whoever can write to the database can add such
+    /// a record about a person.
+    Record,
+    /// A row that does not count: somebody changed it, or added it.
+    BrokenRow,
+    /// One that counts, which nobody but the server makes while
+    /// `APP_ENCRYPTION` is `on`.
+    Account,
 }

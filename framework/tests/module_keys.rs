@@ -252,8 +252,8 @@ mod postgres {
         assert!(!is_readable_in(&pool, "customers.customers", "555-0100").await);
     }
 
-    /// Once each: access and identity offer their records themselves, and of
-    /// the other two the framework lists these.
+    /// Once each: access, identity and users offer their records themselves,
+    /// and of the other two the framework lists these.
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn each_new_version_is_in_the_admins_one_list_of_changes(pool: PgPool) {
@@ -262,7 +262,7 @@ mod postgres {
 
         let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
 
-        for module in ["customers", "notifications", "access", "identity"] {
+        for module in ["customers", "notifications", "access", "identity", "users"] {
             let filter = ChangeFilter {
                 resource: Some(format!("urn:bento::{module}:key/1")),
                 ..ChangeFilter::default()
@@ -320,7 +320,8 @@ mod postgres {
             [
                 "customers:MakeKey",
                 "identity:MakeKey",
-                "notifications:MakeKey"
+                "notifications:MakeKey",
+                "users:MakeKey"
             ]
         );
     }
@@ -576,7 +577,8 @@ mod postgres {
     /// admin and of somebody whom a policy denies something, for an admin to
     /// find there and to delete. What the two hold is theirs, and stays: it is
     /// all that lets the one in, and all that keeps the other out. So it is
-    /// with `both`, where such an account counts.
+    /// with `both`, where such an account counts, and where they have broken
+    /// the user's row too, so that nobody can read whose it is.
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn an_account_added_under_the_id_of_a_user_takes_nothing_of_theirs_with_it(pool: PgPool) {
@@ -601,19 +603,21 @@ mod postgres {
 
         let added = "INSERT INTO identity.service_accounts (id, name, description, created_at) \
                      SELECT id, 'etl-' || id, 'Nightly.', now() FROM access.principals";
-        for mode in [EncryptionMode::On, EncryptionMode::Both] {
+        let broken = "UPDATE users.users SET encrypted_email = '\\x01'";
+        let (on, both) = (EncryptionMode::On, EncryptionMode::Both);
+        for (mode, also) in [(on, ""), (both, ""), (on, broken), (both, broken)] {
             let settings = Settings {
                 encryption: Encryption::for_tests().with_mode(mode),
                 ..Settings::for_tests()
             };
             let modules = start_with(&pool, Customers::Encrypts, &settings).await;
             let modules = modules.expect("it starts");
-            migrate(&pool, &[added]).await;
+            migrate(&pool, &[added, also]).await;
             let accounts = modules.identity.service_accounts().expect("they are there");
             for person in &people {
                 let id = person.require_user().expect("a user");
                 let found = accounts.get_service_account.execute(&system, id).await;
-                assert_eq!(found.is_ok(), mode == EncryptionMode::Both);
+                assert_eq!(found.is_ok(), mode == both);
                 let deleted = accounts.delete_service_account.execute(&system, id).await;
                 deleted.expect("an admin found it");
             }
@@ -625,10 +629,13 @@ mod postgres {
                 .expect("how many");
             assert_eq!(left, 0);
             // Whoever gives the role again gives nobody back what was denied.
-            let assign = &modules.access.assign_role;
-            let assigned = assign.execute(&system, denied, "support").await;
-            assigned.expect("they have it still");
-            assert_eq!(may_list(&modules, &people).await, may, "{mode:?}");
+            // It takes a user who can be read.
+            if also.is_empty() {
+                let assign = &modules.access.assign_role;
+                let assigned = assign.execute(&system, denied, "support").await;
+                assigned.expect("they have it still");
+            }
+            assert_eq!(may_list(&modules, &people).await, may, "{mode:?}: {also}");
         }
     }
 

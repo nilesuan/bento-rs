@@ -57,6 +57,10 @@ impl UserAccounts for UsersAccounts {
         Ok(self.directory.find_user(id).await?.map(account))
     }
 
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        Ok(!self.directory.users_among(&[id]).await?.is_empty())
+    }
+
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
         Ok(self.directory.find_user_by_email(email).await?.map(account))
     }

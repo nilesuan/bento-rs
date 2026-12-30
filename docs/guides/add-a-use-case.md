@@ -55,7 +55,7 @@ pub const UPDATE_USER: Action = Action::new("users:UpdateUser");
 ```rust
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "users",
-    actions: &[GET_USER, LIST_USERS, DELETE_USER, UPDATE_USER],
+    actions: &[GET_USER, LIST_USERS, DELETE_USER, CORRECT_USER, UPDATE_USER],
     // ...
 ```
 
@@ -85,7 +85,7 @@ and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. T
 
 ## 2. Domain: the port
 
-The repository can insert but not update. A rename of someone else is recorded, and the record is saved in the rename's own transaction, as a deletion's is, so the new method takes it too. In `modules/users/domain/src/ports.rs`, add to `trait UserRepository`:
+The repository can correct a user, which is an operator's to do, and always recorded, but not update one. A rename of someone else is recorded, and the record is saved in the rename's own transaction, as a deletion's is, so the new method takes it too. In `modules/users/domain/src/ports.rs`, add to `trait UserRepository`:
 
 ```rust
 /// Saves the changes to an existing user, and `change`, the record of the
@@ -97,25 +97,16 @@ async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppEr
 
 ## 3. Infrastructure: both adapters, and a test
 
-`modules/users/infrastructure/src/postgres.rs`, in `impl UserRepository for PgUserRepository`. It saves the record with `record_change`, in the rename's transaction, as `delete` does:
+`modules/users/infrastructure/src/postgres.rs`, in `impl UserRepository for PgUserRepository`. A name is encrypted, together with the address in the same row, so an `UPDATE` of the name alone would leave a row that does not open ([encrypt sensitive data](encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module)). The adapter has a method that writes both, `put`, which saves the record in the same transaction, and which `correct` calls too:
 
 ```rust
 async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppError> {
-    let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-    let result = sqlx::query("UPDATE users.users SET name = $2 WHERE id = $1")
-        .bind(user.id().as_uuid())
-        .bind(user.name().as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-    if result.rows_affected() == 0 {
-        return Err(UserError::NotFound.into());
+    let name = Correction::Name(user.name().clone());
+    if self.put(user.id(), &name, change).await? {
+        Ok(())
+    } else {
+        Err(UserError::NotFound.into())
     }
-    if let Some(change) = change {
-        record_change(&mut tx, CHANGES, change).await?;
-    }
-    tx.commit().await.map_err(AppError::internal)?;
-    Ok(())
 }
 ```
 
@@ -246,7 +237,7 @@ kernel::contract_tests! {
     // ...
 ```
 
-No migration is needed because the `name` column exists. A schema change would be a new migration, which `cargo xtask new-migration users <description>` starts, written as [Change the database schema](change-the-database-schema.md) says.
+No migration is needed, because the columns for the name exist. A schema change would be a new migration, which `cargo xtask new-migration users <description>` starts, written as [Change the database schema](change-the-database-schema.md) says.
 
 ## 4. Application: the use case
 

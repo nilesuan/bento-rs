@@ -79,7 +79,7 @@ use crate::{
     bridges::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
-        users::IdentityUserSessions,
+        users::{IdentityServiceAccounts, IdentityUserSessions},
     },
     commands::choose_crypto_provider,
     features::CountedFlags,
@@ -183,7 +183,8 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .always_on()
             .access(users_domain::authorization::MODULE_ACCESS)
             .jobs(users_domain::jobs::JOBS)
-            .migrations(&users_infrastructure::MIGRATOR),
+            .migrations(&users_infrastructure::MIGRATOR)
+            .encrypted(users_infrastructure::ENCRYPTED),
         Manifest::new(FILES)
             .off_until_turned_on()
             .access(files_domain::authorization::MODULE_ACCESS)
@@ -665,7 +666,7 @@ impl Program {
         };
         let access = PgAccessStore::new(database("access")?, own_keys("access")?);
         let features = PgFeatureStore::new(database("features")?);
-        let users = PgUserRepository::new(database("users")?);
+        let users = PgUserRepository::new(database("users")?, own_keys("users")?);
         let files = PgFileRepository::new(database(FILES)?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let (identity, identity_keys) = (database("identity")?, own_keys("identity")?);
@@ -865,7 +866,7 @@ impl Program {
                 changes: adapters.access_changes,
                 principals: Arc::new(UsersAndServiceAccounts::new(
                     user_directory.clone(),
-                    service_account_directory,
+                    service_account_directory.clone(),
                 )),
                 stored: adapters.stored_grants,
                 clock: clock.clone(),
@@ -928,7 +929,8 @@ impl Program {
         // module, through the erasers collected below, and ends their
         // sessions at once, through a bridge to the identity module, which
         // lists them as its eraser does (ADR 0074). The job ends them too,
-        // before it deletes the account (ADR 0144).
+        // before it deletes the account (ADR 0144). Another bridge to it
+        // tells the ids of programs, which are no person's (ADR 0184).
         let token_revocation = Arc::new(TokenRevocationService::new(
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
@@ -945,6 +947,7 @@ impl Program {
             adapters.users,
             adapters.user_changes,
             adapters.user_erasures,
+            Arc::new(IdentityServiceAccounts::new(service_account_directory)),
             Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),

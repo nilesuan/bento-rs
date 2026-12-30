@@ -14,10 +14,15 @@
 //! - **When a key changes** (ADR 0181): `keys rotate` makes a new version, and
 //!   the command and the workers write anew what an older one encrypted or
 //!   signed ([`ModuleKeys::renew`], [`ModuleKeys::tend`]).
+//! - **To find a row by an encrypted value** (ADR 0184), a fingerprint of the
+//!   value stands beside it ([`EncryptedColumn::found_by`],
+//!   [`ModuleKeys::find`]), which keeps it unique as well
+//!   ([`EncryptedColumn::unique_by`], [`ModuleKeys::claim`]).
 //! - **What does not count**: `keys check` names each such row
 //!   ([`ModuleKeys::check_rows`]).
 
 mod cipher;
+mod found;
 mod keys;
 mod renew;
 mod signed;
@@ -33,7 +38,8 @@ use uuid::Uuid;
 
 use crate::config::{EncryptionConfig, EncryptionMode};
 use cipher::RootKeys;
-
+pub(crate) use found::Fingerprint;
+pub use found::{Claimed, Same};
 pub use keys::{InPlace, KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sealer, Tie};
 pub use renew::{
     Checked, KeyStatus, LeftOut, Relocked, Renewed, RootKey, VersionStanding, VersionStatus,
@@ -60,9 +66,43 @@ pub struct EncryptedColumn {
     /// The table's primary key, a UUID.
     pub(crate) id: &'static str,
     pub(crate) name: &'static str,
-    pub(crate) replaces: Option<&'static str>,
+    pub(crate) replaces: Option<Replaced>,
     pub(crate) mark: Option<&'static Mark>,
+    pub(crate) fingerprint: Option<Fingerprint>,
     pub(crate) ties: &'static [&'static str],
+}
+
+/// A readable column whose place an encrypted one takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Replaced {
+    pub(crate) name: &'static str,
+    /// Whether it may be null, and is where it holds no value. A `TEXT NOT
+    /// NULL` holds an empty text then, which counts as none.
+    pub(crate) nullable: bool,
+}
+
+impl Replaced {
+    /// What the column holds where it holds no value.
+    pub(crate) fn emptied(self) -> Option<&'static str> {
+        if self.nullable { None } else { Some("") }
+    }
+
+    /// The value that `stored`, what the column holds, is. `None` for none.
+    pub(crate) fn value(self, stored: Option<&str>) -> Option<&str> {
+        stored.filter(|stored| self.nullable || !stored.is_empty())
+    }
+
+    /// As [`value`](Self::value), for Postgres: whether the column holds a
+    /// value. It is always true or false, and never null, so that `NOT` turns
+    /// it round.
+    pub(crate) fn holds_a_value(self) -> String {
+        let name = self.name;
+        if self.nullable {
+            format!("{name} IS NOT NULL")
+        } else {
+            format!("{name} <> ''")
+        }
+    }
 }
 
 /// Another column of a row, which says how the row holds a value that has a
@@ -96,6 +136,7 @@ impl EncryptedColumn {
             name,
             replaces: None,
             mark: None,
+            fingerprint: None,
             ties: &[],
         }
     }
@@ -110,13 +151,34 @@ impl EncryptedColumn {
     /// The column takes the place of `readable`, a `TEXT NOT NULL` that held
     /// the value before it was encrypted. That one stays empty while
     /// `APP_ENCRYPTION` is `on`, and does not count. While it is `both` or
-    /// `off`, it is filled as before, and what it holds counts.
+    /// `off`, it is filled as before, and what it holds counts
+    /// ([how](RowOpener::open_in_place)).
+    ///
+    /// The table has a trigger: where an `UPDATE` changes the readable column
+    /// and leaves the encrypted one as it was, it empties that, and its
+    /// fingerprint. A release from before this one changes a value like that.
+    /// Without the trigger, the row would hold two values, and the one before
+    /// would come back. `platform::testing::encrypted_columns_are_there` asks
+    /// for it, and docs/guides/encrypt-sensitive-data.md has one to copy.
     ///
     /// The rows that a table has when this is set are encrypted by
     /// `keys rotate --all`, while `APP_ENCRYPTION` is `both` (ADR 0181). A
     /// start with `on` stops until they are.
-    pub const fn in_place_of(mut self, readable: &'static str) -> Self {
-        self.replaces = Some(readable);
+    pub const fn in_place_of(self, readable: &'static str) -> Self {
+        self.replacing(readable, false)
+    }
+
+    /// As [`in_place_of`](Self::in_place_of), where `readable` is a `TEXT`
+    /// that may be null: it is null, and not empty, where it holds no value.
+    /// So an empty text is a value like any other, and an earlier release,
+    /// which knows of no null there, fails on the row and does not take an
+    /// empty text for what it holds.
+    pub const fn in_place_of_nullable(self, readable: &'static str) -> Self {
+        self.replacing(readable, true)
+    }
+
+    const fn replacing(mut self, name: &'static str, nullable: bool) -> Self {
+        self.replaces = Some(Replaced { name, nullable });
         self
     }
 
@@ -129,6 +191,34 @@ impl EncryptedColumn {
         self
     }
 
+    /// Rows are found by the whole value ([`ModuleKeys::find`]). `fingerprint`
+    /// is a `BYTEA` that may be null, with an index: it holds a code of the
+    /// value, which the module's key makes, always the same for values that
+    /// are the `same`, and which says nothing of the value to anybody who
+    /// lacks the key. Without it, nothing could find the row, since a value
+    /// looks different each time that it is encrypted.
+    ///
+    /// Only for a column that takes a readable one's place, which is searched
+    /// while `APP_ENCRYPTION` is `both` or `off`, and has an index too.
+    pub const fn found_by(self, fingerprint: &'static str, same: Same) -> Self {
+        self.fingerprinted(fingerprint, same, false)
+    }
+
+    /// As [`found_by`](Self::found_by), for a value that one row alone may
+    /// have, such as the address that someone signs in with. Whoever writes
+    /// it claims it first ([`ModuleKeys::claim`]). Both indexes are unique.
+    ///
+    /// A table has one such column at most. Its values are the `same` only to
+    /// the letter: a start refuses [`Same::AnyCase`] here.
+    pub const fn unique_by(self, fingerprint: &'static str, same: Same) -> Self {
+        self.fingerprinted(fingerprint, same, true)
+    }
+
+    const fn fingerprinted(mut self, name: &'static str, same: Same, unique: bool) -> Self {
+        self.fingerprint = Some(Fingerprint { name, same, unique });
+        self
+    }
+
     /// The value counts only beside what `columns` of its row held when it
     /// was written: a link, say, only beside the address that it goes to.
     /// They stay readable, but whoever changes one with SQL takes the value
@@ -138,6 +228,10 @@ impl EncryptedColumn {
     /// gives the [bytes that Postgres sends](Tie) for it, and of another type,
     /// such as a time, it would easily give others: then the value opens
     /// until the module's key is changed, and never again.
+    ///
+    /// None of them is a column that is written anew with the module's key: a
+    /// start refuses that. What is encrypted in the same row needs no tie: it
+    /// opens in no other row, and nobody else can make one.
     pub const fn tied_to(mut self, columns: &'static [&'static str]) -> Self {
         self.ties = columns;
         self
@@ -147,9 +241,30 @@ impl EncryptedColumn {
     pub const fn table(&self) -> &'static str {
         self.table
     }
+
+    /// Which column it is, for an error.
+    pub(crate) const fn full_name(&self) -> ColumnName {
+        ColumnName {
+            table: self.table,
+            name: self.name,
+        }
+    }
 }
 
 impl fmt::Display for EncryptedColumn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.full_name().fmt(f)
+    }
+}
+
+/// Which column an error is about, as `customers.customers.phone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnName {
+    table: &'static str,
+    name: &'static str,
+}
+
+impl fmt::Display for ColumnName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.table, self.name)
     }
@@ -170,6 +285,35 @@ impl Protected {
         self.encrypted.is_empty() && self.signed.is_empty()
     }
 
+    /// What the list of encrypted columns says that cannot work.
+    pub(crate) fn mistake(&self) -> Option<KeysError> {
+        self.encrypted.iter().find_map(|column| {
+            let of_its_table = || {
+                let columns = self.encrypted.iter();
+                columns.filter(|other| other.table == column.table)
+            };
+            // The value would no longer open once the other is written anew.
+            let tie = column.ties.iter().find(|tie| {
+                **tie == "key_version"
+                    || of_its_table().flat_map(rewritten).any(|name| name == **tie)
+            });
+            let unique = |column: &EncryptedColumn| column.fingerprint.filter(|it| it.unique);
+            let name = column.full_name();
+            if let Some(tie) = tie {
+                Some(KeysError::WronglyTied { column: name, tie })
+            } else if column.fingerprint.is_some() && column.replaces.is_none() {
+                Some(KeysError::NothingReadable { column: name })
+            } else if unique(column).is_some_and(|it| it.same == Same::AnyCase) {
+                Some(KeysError::UniqueInAnyCase { column: name })
+            } else if of_its_table().filter_map(unique).count() > 1 {
+                let table = column.table;
+                Some(KeysError::TwoUnique { table })
+            } else {
+                None
+            }
+        })
+    }
+
     /// Whether `module` signs `table`: what changes its key goes over that
     /// list, and would miss it otherwise.
     fn signs(&self, module: &'static str, table: &SignedTable) -> Result<(), KeysError> {
@@ -187,6 +331,16 @@ impl Protected {
             .chain(self.signed.iter().map(|table| table.name))
             .collect()
     }
+}
+
+/// The columns that hold something else once the value of `column` is
+/// written anew.
+fn rewritten(column: &EncryptedColumn) -> impl Iterator<Item = &'static str> {
+    let readable = column.replaces.map(|readable| readable.name);
+    let mark = column.mark.map(|mark| mark.column);
+    let fingerprint = column.fingerprint.map(|fingerprint| fingerprint.name);
+    let all = [Some(column.name), readable, mark, fingerprint];
+    all.into_iter().flatten()
 }
 
 impl From<&'static [EncryptedColumn]> for Protected {
@@ -335,12 +489,28 @@ impl Unopened {
     pub fn is_for_good(&self) -> bool {
         match self.why {
             Why::Readable
+            | Why::NoVersion
             | Why::NoSuchVersion(_)
             | Why::LockedVersion(_)
+            | Why::GivenUpVersion(_)
             | Why::NotTied(_)
-            | Why::Differs => false,
+            | Why::Differs
+            | Why::NoFingerprint
+            | Why::OtherFingerprint => false,
             Why::RetiredVersion(_) | Why::Changed(_) | Why::NoText => true,
         }
+    }
+
+    /// Whether it only takes a root key that this process was not given. That
+    /// says nothing against the value: with it, the value may count as it is.
+    ///
+    /// Not where `data_keys` calls the version retired, while
+    /// `APP_ENCRYPTION` is `on`: a retired one counts for nothing then,
+    /// whatever opens it. An operator marks one like that which nothing opens
+    /// any more (docs/product/runbook.md), so that what needs it can be
+    /// replaced.
+    pub fn lacks_a_root_key(&self) -> bool {
+        matches!(self.why, Why::LockedVersion(_))
     }
 }
 
@@ -355,10 +525,20 @@ impl From<Unopened> for AppError {
 enum Why {
     #[error("is stored readable, which does not count while APP_ENCRYPTION is on")]
     Readable,
+    #[error(
+        "is encrypted, and its row names no version of the module's key, so that nothing opens \
+         it: somebody has changed the row's key_version"
+    )]
+    NoVersion,
     #[error("needs version {0} of the module's key, which is not in its data_keys")]
     NoSuchVersion(i32),
     #[error("needs version {0} of the module's key, which no root key in the settings opens")]
     LockedVersion(i32),
+    #[error(
+        "needs version {0} of the module's key, which no root key in the settings opens, and \
+         which its data_keys calls retired"
+    )]
+    GivenUpVersion(i32),
     #[error("needs version {0} of the module's key, which was retired")]
     RetiredVersion(i32),
     #[error(
@@ -371,10 +551,17 @@ enum Why {
     #[error("is no text")]
     NoText,
     #[error(
-        "is not the text that the readable column holds whose place it takes: an instance that \
-         knows of no encryption may have changed that one"
+        "is not the text that the readable column holds whose place it takes: no instance leaves \
+         the two like that, so somebody else has changed one of them"
     )]
     Differs,
+    #[error("has no fingerprint, so nothing finds the row by it: `keys rotate` makes one")]
+    NoFingerprint,
+    #[error(
+        "has a fingerprint that is not its own, so nothing finds the row by it, and it may be in \
+         the way of the row whose it is: `keys rotate` puts it right"
+    )]
+    OtherFingerprint,
 }
 
 impl Why {
@@ -383,11 +570,11 @@ impl Why {
     fn name(&self) -> Option<&'static str> {
         match self {
             Self::Readable => Some("readable"),
-            Self::NoSuchVersion(_) => Some("unknown_key"),
-            Self::LockedVersion(_) => Some("locked_key"),
+            Self::NoVersion | Self::NoSuchVersion(_) => Some("unknown_key"),
+            Self::LockedVersion(_) | Self::GivenUpVersion(_) => Some("locked_key"),
             Self::RetiredVersion(_) => Some("retired_key"),
-            Self::Changed(_) => Some("changed"),
-            Self::NotTied(_) | Self::NoText | Self::Differs => None,
+            Self::Changed(_) | Self::Differs => Some("changed"),
+            Self::NotTied(_) | Self::NoText | Self::NoFingerprint | Self::OtherFingerprint => None,
         }
     }
 }

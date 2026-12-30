@@ -507,7 +507,7 @@ impl HashRow {
         }
         let row = keys.row(user_id, self.key_version);
         let sealed = self.encrypted_password_hash.as_deref();
-        match row.open_in_place(&PASSWORD_HASH, sealed, &self.password_hash) {
+        match row.open_in_place(&PASSWORD_HASH, sealed, Some(&self.password_hash)) {
             Ok(hash) => hash
                 .filter(|hash| !hash.is_empty())
                 .map(PasswordHash::from_phc),

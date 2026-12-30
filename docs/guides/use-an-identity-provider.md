@@ -37,7 +37,7 @@ sequenceDiagram
 | `AUTH_OIDC_NAME_CLAIM` | `name` | The user's name. Without one, the user is named after their address (`ada` for `ada@example.com`) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the keys are, for a provider without a discovery document |
 
-`AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last. `APP_ENCRYPTION_KEY` is needed all the same, to sign each user's link to their identity, and for the emails that your modules send ([encrypt sensitive data](encrypt-sensitive-data.md)).
+`AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last. `APP_ENCRYPTION_KEY` is needed all the same, to sign each user's link to their identity, and for the names and addresses that are copied here and the emails that your modules send ([encrypt sensitive data](encrypt-sensitive-data.md)).
 
 `bento serve` reads the discovery document and the keys as it starts. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. `bento work` and the one-off commands, such as `grant-role`, check no token, and start without reaching the provider. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
 
@@ -249,7 +249,7 @@ Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, 
 
    ```sql
    INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
-   VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
+   VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id here>', now());
    ```
 
 5. Run `bento keys rotate identity`, also with `APP_ENCRYPTION=both`. It signs what this module has there as it is, whoever wrote it, and leaves the other modules' rows alone.
@@ -257,9 +257,11 @@ Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, 
 
 `uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here.
 
+`GET /api/v1/users` lists everyone's id, address and name to an admin, a page at a time, for the import and for this. The table `users.users` shows neither an address nor a name, since both are encrypted there.
+
 Passwords are stored as Argon2id hashes in `identity.credentials`, encrypted. Between steps 5 and 6, `password_hash` there holds each of them readable too, for a provider that can import them. Whether one can varies; if it cannot, users set a new password at the provider.
 
-Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare `users.users` with the provider's export, and update each address that differs.
+Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare what `GET /api/v1/users` lists with the provider's export, and correct each address that differs, with [`bento users correct <id> --email`](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name).
 
 ## Tokens are not revoked
 

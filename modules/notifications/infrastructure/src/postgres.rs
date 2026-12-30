@@ -192,7 +192,8 @@ impl NotificationRow {
                     .map_err(|_| corrupt("subject"))?;
                 let ties = ties(&self.recipient, self.subject.as_deref());
                 let row = keys.row(self.id, self.key_version).tied_to(&ties);
-                let body = row.open_in_place(&BODY, self.encrypted_body.as_deref(), &self.body)?;
+                let body =
+                    row.open_in_place(&BODY, self.encrypted_body.as_deref(), Some(&self.body))?;
                 let body = body.ok_or_else(|| match self.key_version {
                     // An email without a text, from while such emails counted.
                     None | Some(0) => Unreadable::ForNow(AppError::internal(format!(

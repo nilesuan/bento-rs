@@ -78,7 +78,7 @@ In the other order, the command refuses, names the setting and changes nothing. 
 
 **It does not stop:**
 
-- somebody who signs in as a person on the list, with their session, their password or a link that was sent to them. Keep [`APP_ENCRYPTION`](encrypt-sensitive-data.md) on, which keeps whoever can write to the database from making one of those. One way is left where this server keeps the passwords, until addresses are encrypted too ([#461](https://github.com/nilesuan/bento-rs/issues/461)): they change an admin's address to their own, or add a user with an address of their own and the id of a service account that is an admin, and ask for a new password;
+- somebody who signs in as a person on the list, with their session, their password or a link that was sent to them. Keep [`APP_ENCRYPTION`](encrypt-sensitive-data.md) on, which keeps whoever can write to the database from making one of those, from putting an address of their own on an admin's account, to have the link sent there, and from adding a user with an address of their own and the id of a service account that is an admin;
 - whoever can change the settings, or run a command with them;
 - a policy that allows much, and leaves out one action. It is a policy like any other, and shows whoever has it all that it allows. But it does not let them change who may do what.
 

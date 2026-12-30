@@ -490,6 +490,10 @@ mod tests {
             Ok(found)
         }
 
+        async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+            self.0.users.is_there(id).await
+        }
+
         async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
             self.0.users.find_by_email(email).await
         }

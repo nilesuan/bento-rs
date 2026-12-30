@@ -88,6 +88,8 @@ EXPOSE 8080
 # APP_HEALTH_PORT when that is set; `bento grant-role`,
 # `bento attach-policy` and `bento detach-policy` change who may do what,
 # `bento dead-jobs` handles the jobs that died, `bento set-rollout` sets who a
-# feature is on for, `bento keys` changes the keys that encrypt and sign, and
-# `bento seed` fills a development database, and they exit.
+# feature is on for, `bento keys` changes the keys that encrypt and sign,
+# `bento users` finds and corrects someone's account, by what it reads from
+# standard input (`docker run -i`), and `bento seed` fills a development
+# database, and they exit.
 ENTRYPOINT ["/usr/local/bin/bento"]

@@ -1565,7 +1565,9 @@ dependencies = [
  "bento-platform",
  "bento-users-domain",
  "sqlx",
+ "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

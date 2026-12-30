@@ -1206,18 +1206,13 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use kernel::Timestamp;
-    use opentelemetry::metrics::MeterProvider as _;
-    use opentelemetry_sdk::metrics::{
-        InMemoryMetricExporter, SdkMeterProvider,
-        data::{AggregatedMetrics, MetricData},
-    };
 
     use super::*;
     use crate::{
         crypto::{
             EncryptedColumn,
             cipher::{DataKey, RootKeys, tests::unhex},
-            keys::tests::{CHANGES, DATA_KEYS, counted_opener, opener, version},
+            keys::tests::{CHANGES, DATA_KEYS, counted, counted_opener, opener, version},
         },
         database::PgTimestamp,
         testing::unread_module_keys,
@@ -1680,10 +1675,6 @@ mod tests {
 
     #[test]
     fn what_does_not_count_is_counted_by_table_and_reason() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_periodic_exporter(exporter.clone())
-            .build();
         let root = RootKeys::random();
         let (live, retired) = (
             version(&root, 2, Standing::Live),
@@ -1692,41 +1683,26 @@ mod tests {
         let (new, old) = (key(&live), key(&retired));
         let locked = Version::Locked { retired: true };
         let found = [(1, retired), (2, live), (3, locked)];
-        let keys = counted_opener(EncryptionMode::On, found, &provider.meter("test"));
         let (team, other) = (a_team(Uuid::now_v7()), a_team(Uuid::now_v7()));
 
-        for (row, version, key, signed) in [
-            (&team, 2, &new, &team),
-            (&team, 2, &new, &other),
-            (&team, 2, &new, &other),
-            (&team, 1, &old, &team),
-            (&team, 0, &new, &team),
-            (&team, 3, &new, &team),
-            (&team, 9, &new, &team),
-        ] {
-            let _ = keys.check(stored(row, version, key, signed));
-        }
-        let _ = keys.unsigned(&TEAMS, Uuid::now_v7(), WhyUnsigned::NoRow);
-        let column = crate::crypto::EncryptedColumn::new("things.others", "name");
-        let _ = keys.row(Uuid::now_v7(), 2).open(&column, b"changed");
-        provider.force_flush().expect("flushed");
-
-        let mut counts = Vec::new();
-        for resource in exporter.get_finished_metrics().expect("the metrics") {
-            for metric in resource.scope_metrics().flat_map(|scope| scope.metrics()) {
-                assert_eq!(metric.name(), "crypto.refused");
-                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
-                    panic!("not a sum: {metric:?}");
-                };
-                for point in sum.data_points() {
-                    let mut attributes: Vec<_> =
-                        point.attributes().map(|kv| kv.value.to_string()).collect();
-                    attributes.sort();
-                    counts.push((attributes.join(" "), point.value()));
-                }
+        let counts = counted(|meter| {
+            let keys = counted_opener(EncryptionMode::On, found, meter);
+            for (row, version, key, signed) in [
+                (&team, 2, &new, &team),
+                (&team, 2, &new, &other),
+                (&team, 2, &new, &other),
+                (&team, 1, &old, &team),
+                (&team, 0, &new, &team),
+                (&team, 3, &new, &team),
+                (&team, 9, &new, &team),
+            ] {
+                let _ = keys.check(stored(row, version, key, signed));
             }
-        }
-        counts.sort();
+            let _ = keys.unsigned(&TEAMS, Uuid::now_v7(), WhyUnsigned::NoRow);
+            let column = crate::crypto::EncryptedColumn::new("things.others", "name");
+            let _ = keys.row(Uuid::now_v7(), 2).open(&column, b"changed");
+        });
+
         assert_eq!(
             counts,
             [
@@ -3023,7 +2999,7 @@ mod tests {
                 ("key_version = NULL", "things.passes has rows that are not"),
                 ("key_version = 0", "things.passes has rows that are not"),
                 ("key_version = -1", "things.passes has rows that are not"),
-                ("key_version = 2", "a key which things.data_keys does not"),
+                ("key_version = 2", "'s key which things.data_keys does not"),
             ] {
                 let change = format!("UPDATE things.passes SET {change}");
                 sqlx::query(AssertSqlSafe(change.clone()))
