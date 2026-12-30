@@ -273,9 +273,9 @@ impl<Modules: List> Bento<Modules> {
 
 /// The stack of the thread that runs a command, in bytes: what Linux and
 /// macOS give a program's first thread. Windows gives that one 1 MiB, which
-/// a debug build overflows before it reaches the database. To box the futures
-/// that take the room would not last: each module that a project adds makes
-/// them larger.
+/// a debug build overflows before it reaches the database. To box the
+/// framework's futures would not be enough for every project: its modules
+/// are built on this stack too, with whatever their code takes of it.
 const STACK: usize = 8 * 1024 * 1024;
 
 /// Does `work` on a thread of its own, which has [`STACK`], and returns its

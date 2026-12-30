@@ -298,8 +298,8 @@ mod binary {
     }
 
     /// Windows gives that thread 1 MiB, an eighth of what Linux and macOS do.
-    /// Half of it here: `serve` took little more than 1 MiB to get this far
-    /// while it ran there.
+    /// It gets half of that here, since `serve` took no more than 1.2 MiB to
+    /// get this far while it ran on that thread.
     #[test]
     fn serve_reaches_its_database_where_the_first_thread_has_little_stack() {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
