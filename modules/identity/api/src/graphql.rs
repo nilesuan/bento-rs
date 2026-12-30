@@ -1,6 +1,6 @@
 use async_graphql::{Context, Object, Result, connection::Connection};
 use identity_application::{
-    AccountUseCases, ConnectedAppUseCases, IdentityUseCases, ServiceAccountUseCases,
+    AccountUseCases, ConnectedAppUseCases, IdentityUseCases, ServiceAccountUseCases, SessionId,
 };
 use kernel::{ChangeFilter, ErrorKind};
 use uuid::Uuid;
@@ -328,10 +328,12 @@ impl IdentityMutation {
         ctx: &Context<'_>,
         input: ChangePasswordRequest,
     ) -> Result<SessionDto> {
+        // `framework` adds it to each request's data, as it does the actor.
+        let asking = ctx.data_opt::<SessionId>().copied();
         let session = self
             .accounts()?
             .change_password
-            .execute(graphql_actor(ctx), input.into())
+            .execute(graphql_actor(ctx), asking, input.into())
             .await
             .map_err(graphql_error)?;
         Ok(session.into())

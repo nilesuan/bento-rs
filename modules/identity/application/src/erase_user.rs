@@ -727,13 +727,14 @@ mod tests {
 
         async fn change_password(
             &self,
+            asking: SessionId,
             current: &PasswordHash,
             new: PasswordHash,
             first: &RefreshToken,
             issued_since: Timestamp,
         ) -> Result<PasswordChange, AppError> {
             self.inner
-                .change_password(current, new, first, issued_since)
+                .change_password(asking, current, new, first, issued_since)
                 .await
         }
 

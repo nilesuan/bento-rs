@@ -407,6 +407,7 @@ mod tests {
 
         async fn change_password(
             &self,
+            _: SessionId,
             _: &PasswordHash,
             _: PasswordHash,
             _: &RefreshToken,

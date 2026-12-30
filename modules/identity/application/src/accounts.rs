@@ -143,7 +143,7 @@ mod tests {
                 "change the password",
                 flows
                     .change_password
-                    .execute(&as_bob, another_password)
+                    .execute(&as_bob, harness.in_session(&bob), another_password)
                     .await
                     .map(drop),
             ),

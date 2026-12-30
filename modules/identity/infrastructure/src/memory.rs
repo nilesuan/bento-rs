@@ -351,6 +351,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
 
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
@@ -368,10 +369,14 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         else {
             return Ok(PasswordChange::OtherHash);
         };
-        let one_goes_on = refresh
+        let mut of_it = refresh
             .values()
-            .any(|token| token.user_id() == user_id && token.revoked_at().is_none());
-        if !one_goes_on {
+            .filter(|token| token.user_id() == user_id && token.session_id() == asking);
+        // A session's tokens are revoked together, so any one tells.
+        if of_it
+            .next()
+            .is_none_or(|token| token.revoked_at().is_some())
+        {
             return Ok(PasswordChange::SignedOut);
         }
         // On a copy, so that a first token that cannot be stored leaves

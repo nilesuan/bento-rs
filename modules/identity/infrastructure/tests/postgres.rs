@@ -635,8 +635,9 @@ mod postgres {
                     .credentials
                     .replace_password_hash(admin, &known, new.clone(), now);
             assert!(!replaced.await.expect("replace"), "{forgery}");
-            let first = token(admin, SessionId::new(), now);
-            let changed = stores.links.change_password(&known, new, &first, now);
+            let (asking, first) = (SessionId::new(), token(admin, SessionId::new(), now));
+            let links = &stores.links;
+            let changed = links.change_password(asking, &known, new, &first, now);
             let changed = changed.await.expect("change");
             assert_eq!(changed, PasswordChange::OtherHash, "{forgery}");
             if !forgery.ends_with("hash = NULL") {
@@ -672,10 +673,14 @@ mod postgres {
              FROM identity.refresh_tokens",
         ] {
             stores.run(forgery).await;
+            let latest = "SELECT session_id FROM identity.refresh_tokens \
+                          ORDER BY token_hash = sha256('mine') DESC LIMIT 1";
+            let asking = SessionId::from_uuid(stores.value(latest).await);
 
             let (known, new) = (phc("$argon2id$one"), phc("$argon2id$two"));
             let first = token(user, SessionId::new(), now);
-            let changed = stores.links.change_password(&known, new, &first, now);
+            let links = &stores.links;
+            let changed = links.change_password(asking, &known, new, &first, now);
             let changed = changed.await.expect("change");
             assert_eq!(changed, PasswordChange::SignedOut, "{forgery}");
             let stored = stores.password(user).await;
@@ -708,12 +713,12 @@ mod postgres {
                 .replace_password_hash(user, &one, two.clone(), now);
             assert!(replaced.await.expect("replace"));
             assert_eq!(readable(&two).await, mode != On);
-            let session = token(user, SessionId::new(), now);
+            let asking = SessionId::new();
+            let session = token(user, asking, now);
             stores.tokens.insert(&session).await.expect("a session");
             let first = token(user, SessionId::new(), now);
-            let changed = stores
-                .links
-                .change_password(&two, three.clone(), &first, now);
+            let links = &stores.links;
+            let changed = links.change_password(asking, &two, three.clone(), &first, now);
             assert!(is_done(&changed.await.expect("change")));
             assert_eq!(readable(&three).await, mode != On);
             let link = link(user, now);
@@ -1133,7 +1138,8 @@ mod postgres {
             };
             let (known, new) = (phc("$argon2id$one"), phc("$argon2id$two"));
             let first = token(user, SessionId::new(), now);
-            let change = stores.links.change_password(&known, new, &first, now);
+            let (links, asking) = (&stores.links, tokens[0].session_id());
+            let change = links.change_password(asking, &known, new, &first, now);
 
             let (used, changed) = tokio::join!(use_them, change);
 
@@ -1503,8 +1509,8 @@ mod postgres {
             admins_user,
             async |stores, admin, me| {
                 let first = token(admin.user, SessionId::new(), now);
-                let links = &stores.links;
-                let changed = links.change_password(&me.password, new(), &first, now);
+                let (links, asking) = (&stores.links, admin.session);
+                let changed = links.change_password(asking, &me.password, new(), &first, now);
                 changed.await.expect("change") == PasswordChange::OtherHash
             },
         )
@@ -1736,7 +1742,7 @@ mod postgres {
                 .err(),
             stores
                 .links
-                .change_password(&ada.password, new(), &first, now)
+                .change_password(ada.session, &ada.password, new(), &first, now)
                 .await
                 .err(),
             stores

@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use files_api::FileLimits;
+use identity_application::SessionId;
 use kernel::AppError;
 use opentelemetry::global;
 use platform::database::{ReadYourWrites, reading_from_writer};
@@ -314,7 +315,8 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 }
 
 /// Runs GraphQL operations as the caller, which resolvers read with
-/// `web::graphql_actor`.
+/// `web::graphql_actor`, and in their session, which identity's resolvers
+/// read.
 ///
 /// The body is read up to [`MAX_BODY_BYTES`], and holds at most
 /// `graphql::MAX_BATCH` operations, which `graphql::read_operations`
@@ -330,6 +332,7 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 async fn graphql(
     State((schema, answers)): State<(AppSchema, LargeAnswers)>,
     CurrentActor(actor): CurrentActor,
+    session: Option<Extension<SessionId>>,
     follows: Option<Extension<Follows>>,
     web::Bytes(body): web::Bytes,
 ) -> Result<Response, ApiError> {
@@ -342,7 +345,10 @@ async fn graphql(
     };
     let writes = holds_mutation(&mut operations);
     let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
-    let operations = operations.data(actor).data(CostlyCalls::default());
+    let mut operations = operations.data(actor).data(CostlyCalls::default());
+    if let Some(Extension(session)) = session {
+        operations = operations.data(session);
+    }
     let execution = schema.execute_batch(operations);
     let answer = if from_writer {
         reading_from_writer(execution).await

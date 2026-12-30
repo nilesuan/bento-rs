@@ -234,16 +234,16 @@ pub trait OneTimeTokenRepository: Send + Sync {
         issued_since: Timestamp,
     ) -> Result<Option<Vec<SessionId>>, AppError>;
 
-    /// Changes the password of a user who gave the one they have, and begins
-    /// a session of theirs, in one transaction, and only while `current`, the
-    /// hash that their password matched, is still the one stored: sets `new`,
-    /// deletes the user's reset links, claimed or not, revokes every token of
-    /// every session of theirs, then stores `first`, the first refresh token
-    /// of the new session, whose user and time of issue are the change's
-    /// (ADR 0155). Returns the sessions that issued a token at or after
-    /// `issued_since`, all but the new one, whether this call revoked them or
-    /// an earlier one did, for the caller to list, as
-    /// [`complete_reset`](Self::complete_reset) does.
+    /// Changes the password of a user who gave the one they have, in their
+    /// session `asking`, and begins a new one, in one transaction, and only
+    /// while `asking` goes on and `current`, the hash that their password
+    /// matched, is still the one stored: sets `new`, deletes the user's reset
+    /// links, claimed or not, revokes every token of every session of theirs,
+    /// then stores `first`, the first refresh token of the new session, whose
+    /// user and time of issue are the change's (ADR 0155). Returns the
+    /// sessions that issued a token at or after `issued_since`, all but the
+    /// new one, whether this call revoked them or an earlier one did, for the
+    /// caller to list, as [`complete_reset`](Self::complete_reset) does.
     ///
     /// [`PasswordChange::OtherHash`], having changed nothing, when another
     /// hash is stored: after a reset or another change, whose password must
@@ -252,9 +252,9 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// password tells apart. So too without a credential: one that the
     /// user's erasure deleted must not come back.
     ///
-    /// [`PasswordChange::SignedOut`], having changed nothing, when no session
-    /// of the user goes on any more: whichever asked for the change has
-    /// ended, and nobody turns it into a new one (ADR 0186).
+    /// [`PasswordChange::SignedOut`], having changed nothing, when `asking` is
+    /// no session of the user that goes on: one that has ended must not go on
+    /// as a new one (ADR 0186).
     ///
     /// Changes and resets of one user take turns. So of a change and a reset
     /// at once, the first to complete sets the password, and the other
@@ -263,6 +263,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// writes the same three stores.
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
@@ -315,7 +316,8 @@ pub enum PasswordChange {
     Done { ended: Vec<SessionId> },
     /// Another hash is stored, or none. Nothing changed.
     OtherHash,
-    /// No session of the user goes on. Nothing changed.
+    /// The session that asked has ended, or is not the user's. Nothing
+    /// changed.
     SignedOut,
 }
 

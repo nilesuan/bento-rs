@@ -1605,6 +1605,12 @@ impl Harness {
             .as_uuid()
     }
 
+    /// The session, as the one whose access token comes with a request.
+    pub fn in_session(&self, session: &Session) -> Option<SessionId> {
+        let id = self.session_of(&session.access_token);
+        Some(SessionId::from_uuid(id))
+    }
+
     /// The same use cases and stores, with a list of revoked tokens whose
     /// server has just restarted: it has yet to begin.
     pub fn with_revocations_restarted(&self) -> IdentityUseCases {
@@ -1777,6 +1783,8 @@ impl ProviderHarness {
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Actor, AppError> {
-        self.use_cases.authenticate.execute(token).await
+        let caller = self.use_cases.authenticate.execute(token).await?;
+        assert_eq!(caller.session, None, "its sessions are the provider's");
+        Ok(caller.actor)
     }
 }

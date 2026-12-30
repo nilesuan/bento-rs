@@ -316,7 +316,8 @@ mod tests {
                     };
                     let change = &harness.accounts.change_password;
                     let user = Actor::user(ada.user_id);
-                    change.execute(&user, input).await.unwrap();
+                    let asking = harness.in_session(&ada);
+                    change.execute(&user, asking, input).await.unwrap();
                 }
                 "signed out everywhere else" => {
                     let others = &harness.accounts.sign_out_other_sessions;

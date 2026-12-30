@@ -174,13 +174,13 @@ mod tests {
 
         assert!(!session.email_verified);
         assert_eq!(session.expires_in_secs, 15 * 60);
-        let actor = harness
+        let caller = harness
             .use_cases
             .authenticate
             .execute(&session.access_token)
             .await
             .unwrap();
-        assert!(actor.is(session.user_id));
+        assert!(caller.actor.is(session.user_id));
         assert!(
             harness
                 .mailer

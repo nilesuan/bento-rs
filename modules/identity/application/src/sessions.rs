@@ -309,7 +309,9 @@ mod tests {
                         new_password: Uuid::now_v7().to_string(),
                     };
                     let ada = Actor::user(self.ada.user_id);
-                    accounts.change_password.execute(&ada, input).await?
+                    let asking = self.harness.in_session(&self.ada);
+                    let change = &accounts.change_password;
+                    change.execute(&ada, asking, input).await?
                 }
                 _ => {
                     let bought = use_cases

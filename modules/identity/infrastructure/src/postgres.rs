@@ -349,14 +349,14 @@ pub(crate) async fn end_session_in(
 }
 
 /// Revokes every token of every session of the user, in `tx`, which holds
-/// their lock. Returns whether that ended any: whether one went on.
+/// their lock. Returns the sessions that it ended: those that went on.
 async fn end_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     keys: &ModuleKeys,
     key: &Sealer,
     user_id: Uuid,
     at: Timestamp,
-) -> Result<bool, AppError> {
+) -> Result<BTreeSet<Uuid>, AppError> {
     let tokens = QueryBuilder::new(REFRESH_TOKEN)
         .push(" WHERE user_id = $1 AND revoked_at IS NULL ORDER BY id FOR NO KEY UPDATE")
         .build_query_as()
@@ -365,7 +365,7 @@ async fn end_every_session(
         .await
         .map_err(AppError::internal)?;
     let theirs = |token: &RefreshTokenRow| token.user_id == user_id;
-    Ok(!revoke(tx, keys, key, tokens, theirs, at).await?.is_empty())
+    revoke(tx, keys, key, tokens, theirs, at).await
 }
 
 /// The user's sessions that issued a token at or after `issued_since`,
@@ -1130,6 +1130,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
 
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
@@ -1159,7 +1160,8 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         if row.open(&keys, user_id).as_ref() != Some(current) {
             return Ok(PasswordChange::OtherHash);
         }
-        if !end_every_session(&mut tx, &self.keys, &key, user_id, at).await? {
+        let went_on = end_every_session(&mut tx, &self.keys, &key, user_id, at).await?;
+        if !went_on.contains(&asking.as_uuid()) {
             return Ok(PasswordChange::SignedOut);
         }
         let ended = sessions_since(&mut tx, user_id, issued_since).await?;

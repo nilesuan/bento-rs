@@ -1085,17 +1085,18 @@ async fn a_change_sets_the_password_and_leaves_no_session_but_the_new_one(stores
     let bob = stores.user(began).await;
     let first = refresh_token(id, SessionId::new(), now);
 
+    let asking = ada.session.session_id();
     let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
     let changed = stores
         .links
-        .change_password(&current, new.clone(), &first, since)
+        .change_password(asking, &current, new.clone(), &first, since)
         .await
         .expect("change");
 
     // Each session that issued a token at or after `since` once, ended
     // before or not, and not the new one.
     let listed = by_id(ended_by(changed));
-    assert_eq!(listed, by_id(vec![ada.session.session_id(), ended]));
+    assert_eq!(listed, by_id(vec![asking, ended]));
     for token in tokens.iter().chain([&ada.session]) {
         let state = stores.state(token, now).await;
         assert_eq!(state, RefreshTokenState::Revoked, "each session ends");
@@ -1118,13 +1119,15 @@ async fn a_change_sets_the_password_and_leaves_no_session_but_the_new_one(stores
 async fn a_change_writes_nothing_over_a_hash_that_it_did_not_check(stores: &PasswordStores) {
     let now = SystemClock.now();
     let ada = stores.user(now).await;
+    let asking = ada.session.session_id();
     let nobody = Uuid::now_v7();
     let checked = PasswordHash::from_phc("$argon2id$checked");
 
     for id in [ada.credential.user_id(), nobody] {
         let first = refresh_token(id, SessionId::new(), now);
         let new = PasswordHash::from_phc(NEW);
-        let changed = stores.links.change_password(&checked, new, &first, now);
+        let links = &stores.links;
+        let changed = links.change_password(asking, &checked, new, &first, now);
         assert_eq!(changed.await.expect("change"), PasswordChange::OtherHash);
         let stored = stores.sessions.find(first.hash()).await.expect("find");
         assert_eq!(stored, None, "no session begins");
@@ -1135,42 +1138,39 @@ async fn a_change_writes_nothing_over_a_hash_that_it_did_not_check(stores: &Pass
     assert_eq!(credential, None, "none is made where there was none");
 }
 
-/// Whoever asks for a change has the access token of a session. Once each of
-/// the user's has ended, theirs has too, and does not go on as a new one.
-async fn a_change_once_every_session_has_ended_writes_nothing(stores: &PasswordStores) {
+/// Whoever asks for a change has the access token of a session. Once that one
+/// has ended, it does not go on as a new one, whichever others go on.
+async fn a_change_whose_session_has_ended_writes_nothing(stores: &PasswordStores) {
     let now = SystemClock.now();
     let ada = stores.user(now).await;
     let id = ada.credential.user_id();
     let bob = stores.user(now).await;
+    let ended = refresh_token(id, SessionId::new(), now);
+    stores.sessions.insert(&ended).await.expect("insert");
+    let revoked = stores.sessions.revoke_session(ended.session_id(), now);
+    assert!(revoked.await.expect("end it"));
     let first = refresh_token(id, SessionId::new(), now);
     let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
-    let change = async || {
+    let change = async |asking| {
         let links = &stores.links;
-        let changed = links.change_password(&current, new.clone(), &first, now);
+        let changed = links.change_password(asking, &current, new.clone(), &first, now);
         changed.await.expect("change")
     };
 
-    let session = ada.session.session_id();
-    let ended = stores.sessions.revoke_session(session, now).await;
-    assert!(ended.expect("end it"));
-    assert_eq!(change().await, PasswordChange::SignedOut);
-    stores.sessions.delete_all(id).await.expect("delete it");
-    assert_eq!(change().await, PasswordChange::SignedOut, "none is kept");
-
+    for (asking, whose) in [
+        (ended.session_id(), "one that has ended"),
+        (bob.session.session_id(), "someone else's"),
+        (SessionId::new(), "one that is not kept"),
+    ] {
+        assert_eq!(change(asking).await, PasswordChange::SignedOut, "{whose}");
+        assert!(stores.left_alone(&ada, now).await, "{whose}");
+    }
     let stored = stores.sessions.find(first.hash()).await.expect("find");
     assert_eq!(stored, None, "no session begins");
-    let credential = stores.credentials.find(id).await.expect("find");
-    assert_eq!(credential, Some(ada.credential), "the password stays");
-    assert!(stores.keeps(&ada.link).await, "and so does the reset link");
-    assert!(stores.left_alone(&bob, now).await, "whose session goes on");
+    assert!(stores.left_alone(&bob, now).await);
 
-    let later = refresh_token(id, SessionId::new(), now);
-    stores.sessions.insert(&later).await.expect("insert");
-    assert_eq!(
-        ended_by(change().await),
-        [later.session_id()],
-        "one is enough"
-    );
+    let asking = ada.session.session_id();
+    assert!(is_done(&change(asking).await), "in hers that goes on");
 }
 
 async fn a_change_whose_session_cannot_begin_writes_nothing(stores: &PasswordStores) {
@@ -1188,8 +1188,10 @@ async fn a_change_whose_session_cannot_begin_writes_nothing(stores: &PasswordSto
     );
 
     for first in [of_a_session_it_ends, stored_already] {
+        let asking = ada.session.session_id();
         let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
-        let changed = stores.links.change_password(&current, new, &first, now);
+        let links = &stores.links;
+        let changed = links.change_password(asking, &current, new, &first, now);
         assert!(changed.await.is_err());
         assert!(stores.left_alone(&ada, now).await);
     }
@@ -1203,14 +1205,14 @@ async fn of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone(
     let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
     let from_reset = PasswordHash::from_phc("$argon2id$reset");
     for change_completes_first in [true, false] {
-        let id = stores.user(now).await.credential.user_id();
+        let user = stores.user(now).await;
+        let (id, asking) = (user.credential.user_id(), user.session.session_id());
         // Claimed by a reset, which hashes, as the change does.
         let claimed = stores.claimed_link(id, now).await;
         let first = refresh_token(id, SessionId::new(), now);
         let change = async || {
-            let change = stores
-                .links
-                .change_password(&current, new.clone(), &first, now);
+            let links = &stores.links;
+            let change = links.change_password(asking, &current, new.clone(), &first, now);
             is_done(&change.await.expect("change"))
         };
         let reset = async || {
@@ -1325,14 +1327,16 @@ async fn a_reset_in_flight_writes_nothing_once_the_address_is_corrected(stores: 
 
 async fn of_the_changes_made_at_once_one_writes(stores: &PasswordStores) {
     let now = SystemClock.now();
-    let id = stores.user(now).await.credential.user_id();
+    let user = stores.user(now).await;
+    let (id, asking) = (user.credential.user_id(), user.session.session_id());
     let current = PasswordHash::from_phc(OLD);
     let change = async |new: &str| {
         let (new, first) = (
             PasswordHash::from_phc(new),
             refresh_token(id, SessionId::new(), now),
         );
-        let change = stores.links.change_password(&current, new, &first, now);
+        let links = &stores.links;
+        let change = links.change_password(asking, &current, new, &first, now);
         let changed = is_done(&change.await.expect("change"));
         let session = stores.sessions.find(first.hash()).await.expect("find");
         assert_eq!(session.is_some(), changed);
@@ -2423,7 +2427,7 @@ mod password_changes {
         checks: [
             a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
             a_change_writes_nothing_over_a_hash_that_it_did_not_check,
-            a_change_once_every_session_has_ended_writes_nothing,
+            a_change_whose_session_has_ended_writes_nothing,
             a_change_whose_session_cannot_begin_writes_nothing,
             of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
             of_the_changes_made_at_once_one_writes,
@@ -2596,7 +2600,7 @@ mod both {
             checks: [
                 a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
                 a_change_writes_nothing_over_a_hash_that_it_did_not_check,
-                a_change_once_every_session_has_ended_writes_nothing,
+                a_change_whose_session_has_ended_writes_nothing,
                 a_change_whose_session_cannot_begin_writes_nothing,
                 of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
                 of_the_changes_made_at_once_one_writes,
@@ -2753,7 +2757,7 @@ mod off {
             checks: [
                 a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
                 a_change_writes_nothing_over_a_hash_that_it_did_not_check,
-                a_change_once_every_session_has_ended_writes_nothing,
+                a_change_whose_session_has_ended_writes_nothing,
                 a_change_whose_session_cannot_begin_writes_nothing,
                 of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
                 of_the_changes_made_at_once_one_writes,
@@ -3328,18 +3332,21 @@ mod postgres {
         assert!(waiting, "nothing waited for the lock within 10 seconds");
     }
 
-    /// Changes the password of the user of `first`, from [`OLD`] to [`NEW`],
-    /// in a task of its own.
+    /// Changes the password of `user`, from [`OLD`] to [`NEW`], as they ask
+    /// for it in their session, in a task of its own.
     fn change_on(
         pool: &PgPool,
-        first: RefreshToken,
+        user: &User,
+        now: Timestamp,
     ) -> tokio::task::JoinHandle<Result<PasswordChange, AppError>> {
+        let asking = user.session.session_id();
+        let first = refresh_token(user.credential.user_id(), SessionId::new(), now);
         let links = one_time_tokens(pool.clone(), Both);
         tokio::spawn(async move {
             let links = links.await;
             let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
-            let since = first.issued_at();
-            links.change_password(&current, new, &first, since).await
+            let changed = links.change_password(asking, &current, new, &first, now);
+            changed.await
         })
     }
 
@@ -3523,19 +3530,29 @@ mod postgres {
         let mut holder = pool.begin().await.expect("begin");
         lock_user(&mut holder, id).await;
 
-        let change = change_on(&pool, refresh_token(id, SessionId::new(), now));
+        let change = change_on(&pool, &user, now);
         a_session_waits_for_the_users_lock(&pool).await;
         sqlx::query("UPDATE identity.refresh_tokens SET revoked_at = issued_at WHERE user_id = $1")
             .bind(id)
             .execute(&mut *holder)
             .await
             .expect("end the sessions");
+        let since = sign_in_as(&user.session, &mut holder).await;
         holder.commit().await.expect("release the lock");
 
         let changed = change.await.expect("the change ran").expect("change");
         assert_eq!(changed, PasswordChange::SignedOut);
         let credential = stores.credentials.find(id).await.expect("find");
         assert_eq!(credential, Some(user.credential));
+        let going: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT session_id FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .expect("read the sessions");
+        assert_eq!(going, [since.as_uuid()], "whoever signed in since stays so");
     }
 
     /// `change_password` ends the user's sessions only once it holds their
@@ -3552,7 +3569,7 @@ mod postgres {
         let mut holder = pool.begin().await.expect("begin");
         lock_user(&mut holder, id).await;
 
-        let change = change_on(&pool, refresh_token(id, SessionId::new(), now));
+        let change = change_on(&pool, &user, now);
         a_session_waits_for_the_users_lock(&pool).await;
         let signed_in = sign_in_as(&user.session, &mut holder).await;
         holder.commit().await.expect("release the lock");
@@ -3623,7 +3640,8 @@ mod postgres {
         let stores = PasswordStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         for commits in [true, false] {
-            let id = stores.user(now).await.credential.user_id();
+            let user = stores.user(now).await;
+            let id = user.credential.user_id();
             let mut holder = pool.begin().await.expect("begin");
             sqlx::query("UPDATE identity.credentials SET password_hash = $2 WHERE user_id = $1")
                 .bind(id)
@@ -3632,7 +3650,7 @@ mod postgres {
                 .await
                 .expect("hash it again");
 
-            let change = change_on(&pool, refresh_token(id, SessionId::new(), now));
+            let change = change_on(&pool, &user, now);
             a_session_waits(
                 &pool,
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
