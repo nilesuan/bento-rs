@@ -72,7 +72,8 @@
 //! behind an identity provider, down or not, it makes no user. Where the
 //! database, or the role in it, runs transactions at another isolation level
 //! than `read committed`, every command that connects to it stops, and says
-//! so.
+//! so. A command gets as far where a program's first thread has as little
+//! stack as Windows gives it.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -292,6 +293,33 @@ mod binary {
             let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
             assert_eq!(refused, stops, "{command}: {stderr}");
         }
+    }
+
+    /// Windows gives a program's first thread 1 MiB, an eighth of what Linux
+    /// and macOS do.
+    #[test]
+    fn a_command_reaches_the_database_with_the_stack_that_windows_gives() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let serve = command(&["serve"], &pooler, dir.path(), dir.path(), &[JWT_SECRET]);
+        let env = serve.get_envs();
+
+        let output = Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#])
+            .arg(serve.get_program())
+            .args(serve.get_args())
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(env.filter_map(|(name, value)| Some((name, value?))))
+            .output()
+            .expect("the shell runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // Not killed: it asked the database, and stops for its answer.
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("names a connection pooler"), "{stderr}");
     }
 
     #[test]

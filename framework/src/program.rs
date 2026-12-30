@@ -1,7 +1,9 @@
 //! A project's program: what it is called, which modules it adds to the
 //! framework's, and what it answers in the framework's place (ADR 0134).
 
-use std::{collections::BTreeSet, marker::PhantomData, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeSet, marker::PhantomData, panic::resume_unwind, pin::Pin, sync::Arc, thread,
+};
 
 use access_domain::Catalog;
 use anyhow::{Context as _, bail, ensure};
@@ -269,6 +271,11 @@ impl<Modules: List> Bento<Modules> {
     }
 }
 
+/// The stack of the thread that runs a command, in bytes: what Linux and
+/// macOS give a program's first thread. Windows gives that one 1 MiB, which
+/// a debug build overflows before it reaches the database.
+const STACK: usize = 8 * 1024 * 1024;
+
 /// A project's program: the framework's modules and its own. `main` [runs]
 /// its commands, and tests build it [in memory].
 ///
@@ -283,8 +290,19 @@ impl Program {
     /// Reads the command line and does what it asks: serves the API, unless
     /// it names another command. See `commands.rs`. `main` returns the error,
     /// which prints it: nothing in it is obeyed by a terminal.
+    ///
+    /// It does so on a thread of its own, with the same stack on every
+    /// system.
     pub fn run(self) -> anyhow::Result<()> {
-        crate::commands::run(&self).map_err(printable)
+        let command = thread::Builder::new()
+            // What the message of a panic there calls it.
+            .name("main".to_owned())
+            .stack_size(STACK)
+            .spawn(move || crate::commands::run(&self).map_err(printable))
+            .context("starting the thread that runs the command")?;
+        // A panic there ends the process as one here would: it has printed
+        // its message.
+        command.join().unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     /// What the program is called, and which build of it this is.
