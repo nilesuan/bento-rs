@@ -283,6 +283,17 @@ mod postgres {
         }
     }
 
+    /// Waits until a claim that failed has let go of the row `id`: its
+    /// connection rolls back once the pool has it back, which is later than
+    /// the answer.
+    async fn let_go(pool: &PgPool, id: Uuid) {
+        sqlx::query("SELECT id FROM notifications.notifications WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("the row is free");
+    }
+
     /// What the row of `notification` holds of its text: readable, and in
     /// the encrypted column.
     async fn stored(pool: &PgPool, notification: &Notification) -> (String, Option<Vec<u8>>) {
@@ -476,14 +487,64 @@ mod postgres {
             assert_eq!(stored(&pool, &queued).await, (String::new(), None));
         }
 
-        // Beside the text that Bento wrote, one put there changes nothing.
-        sqlx::query("UPDATE notifications.notifications SET body = 'click here'")
-            .execute(&pool)
-            .await
-            .expect("edit");
+        // A readable text that somebody puts beside the one that Bento wrote
+        // is not sent either. The database takes it for what a release from
+        // before writes: the email waits, and a start says why.
+        let put_there = "UPDATE notifications.notifications SET body = 'click here' \
+                         WHERE status = 'pending'";
+        let edited = sqlx::query(put_there).execute(&pool).await;
+        edited.expect(put_there);
+        let now = SystemClock.now();
+        let waits = outbox.claim(another.id(), now, now + TimeDelta::minutes(5));
+        let waits = waits.await.expect_err("it does not count");
+        let logged = std::error::Error::source(&waits).expect("why").to_string();
+        assert!(logged.contains("is stored readable"), "{logged}");
+        let on = Encryption::for_tests();
+        let started = ModuleKeys::start("notifications", pool.clone().into(), ENCRYPTED, &on);
+        started.await.expect_err("a start says so");
+        // Nor does it count where the database lets the encrypted one be.
+        sqlx::raw_sql(
+            "DELETE FROM notifications.notifications; \
+             ALTER TABLE notifications.notifications \
+                 DISABLE TRIGGER notifications_drop_the_value_before",
+        )
+        .execute(&pool)
+        .await
+        .expect("no trigger");
+        let another = email("bob@example.com", "Hi Bob");
+        outbox.insert(&another).await.expect("insert");
+        let edited = sqlx::query(put_there).execute(&pool).await;
+        edited.expect(put_there);
         let now = SystemClock.now();
         let claimed = claim(&outbox, another.id(), now, now + TimeDelta::minutes(5)).await;
         assert_eq!(text(&claimed), "Hi Bob");
+    }
+
+    /// While a deployment replaces the release before, an email of ours that
+    /// one of its workers sends is without a text: what was encrypted of it
+    /// is gone too, or it would be a waiting email's once only encrypted ones
+    /// count.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn nothing_is_left_of_the_text_of_an_email_that_an_earlier_release_sent(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::Both).await;
+        let ours = email("ada@example.com", "https://example.com/reset#token=secret");
+        outbox.insert(&ours).await.expect("insert");
+        assert!(stored(&pool, &ours).await.1.is_some());
+
+        // As 0.4.0 saves that it sent one.
+        sqlx::query(
+            "UPDATE notifications.notifications \
+             SET status = 'sent', attempts = 1, next_attempt_at = now(), sent_at = now(), \
+                 last_error = NULL, body = '' \
+             WHERE id = $1",
+        )
+        .bind(ours.id().as_uuid())
+        .execute(&pool)
+        .await
+        .expect("sent");
+
+        assert_eq!(stored(&pool, &ours).await, (String::new(), None));
     }
 
     /// The way from 0.4.0 and back: with `both`, each release sends what the
@@ -572,6 +633,7 @@ mod postgres {
                 let right = sqlx::query(put_right).bind(id).execute(&pool).await;
                 right.expect(put_right);
             }
+            let_go(&pool, id).await;
             // At the same moment: nobody held it.
             let claimed = claim(&both, queued.id(), now, lease).await;
             assert_eq!(text(&claimed), "Hi Ada", "{edit}");
@@ -603,6 +665,7 @@ mod postgres {
             assert!(logged.starts_with(&named), "{logged}");
         }
         let both = outbox(&pool, EncryptionMode::Both).await;
+        let_go(&pool, queued.id().as_uuid()).await;
         let claimed = claim(&both, queued.id(), now, lease).await;
         assert_eq!(text(&claimed), "");
     }

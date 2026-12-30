@@ -7,13 +7,7 @@
 // test, as it should (ADR 0063).
 #![allow(clippy::panic)]
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 
 use identity_domain::{
     AppAddress, AppName, ClientSecret, ClientSecretRepository, CodeChallenge, ConnectedApp,
@@ -36,12 +30,10 @@ use platform::{
     crypto::Protected,
     testing::{
         encrypted_columns_are_there, every_column_has_its_place, is_readable_in, module_keys,
-        signed_tables_are_there, with_read_only_reader,
+        signed_tables_are_there, statements_of, with_read_only_reader,
     },
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
-use tracing::{Dispatch, instrument::WithSubscriber as _, level_filters::LevelFilter};
-use tracing_subscriber::{Layer, layer::SubscriberExt as _, registry};
 use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
@@ -696,36 +688,6 @@ mod postgres {
         }
     }
 
-    /// Counts the statements that sqlx logs.
-    #[derive(Clone, Default)]
-    struct Statements(Arc<AtomicUsize>);
-
-    impl<S: tracing::Subscriber> Layer<S> for Statements {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().target() == "sqlx::query" {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    impl Statements {
-        /// What `work` came to, and how many statements it took.
-        async fn of<T>(work: impl Future<Output = T>) -> (T, usize) {
-            let ran = Self::default();
-            // While there is one subscriber, tracing takes the thread that
-            // logs a thing first to speak for all, and that of another test
-            // has none. So there are two, of which this one wants nothing.
-            let _another = Dispatch::new(registry().with(LevelFilter::OFF));
-            let log = Dispatch::new(registry().with(ran.clone()));
-            let done = work.with_subscriber(log).await;
-            (done, ran.0.load(Ordering::SeqCst))
-        }
-    }
-
     /// Lets `minutes` pass.
     async fn pass(minutes: u64) {
         tokio::time::pause();
@@ -759,7 +721,7 @@ mod postgres {
                 for minutes in [2, 0] {
                     let ran = async |user, counts| {
                         pass(minutes).await;
-                        let (found, ran) = Statements::of(stores.credentials.find(user)).await;
+                        let (found, ran) = statements_of(stores.credentials.find(user)).await;
                         assert_eq!(found.expect("find").is_some(), counts);
                         ran
                     };
@@ -769,7 +731,11 @@ mod postgres {
 
                     assert_eq!(for_them, for_nobody, "{mode:?}, after {minutes} minutes");
                     let reads_the_versions = minutes > 0;
-                    assert_eq!(for_them > 1, reads_the_versions, "{mode:?}: {for_them}");
+                    assert_eq!(
+                        for_them.len() > 1,
+                        reads_the_versions,
+                        "{mode:?}: {for_them:?}"
+                    );
                 }
             }
         }

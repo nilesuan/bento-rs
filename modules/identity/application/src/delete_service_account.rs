@@ -8,7 +8,7 @@ use identity_domain::{
 use kernel::{Actor, AppError, Authorizer, Change, Clock, TimeDelta};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, accounts::find_account, sessions::deleted_principal_revocation};
+use crate::{IdentityPorts, sessions::deleted_principal_revocation};
 
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
@@ -96,9 +96,11 @@ impl DeleteServiceAccount {
     /// Whether a user has the account's id, and nothing shows that this module
     /// wrote its row, be it one that counts while `APP_ENCRYPTION` is `both`.
     /// No service account ever gets the id of a user, so somebody added the
-    /// row in the database, for an admin to find and to delete.
+    /// row in the database, for an admin to find and to delete. That is so too
+    /// where nothing of the user can be read: else neither of two broken rows
+    /// could be deleted while the other is there (ADR 0184).
     async fn is_added_to_a_user(&self, id: Uuid) -> Result<bool, AppError> {
-        Ok(!self.accounts.checks_out(id).await? && find_account(&*self.users, id).await?.is_some())
+        Ok(!self.accounts.checks_out(id).await? && self.users.is_there(id).await?)
     }
 }
 

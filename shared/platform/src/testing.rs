@@ -7,15 +7,28 @@
 
 pub mod pooler;
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use kernel::{Action, Actor, Author, Change, ChangeFilter, Clock, PageRequest, SystemClock};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
+use tracing::{Dispatch, field, instrument::WithSubscriber as _, level_filters::LevelFilter};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt as _},
+    registry,
+};
 use uuid::Uuid;
 
 use crate::{
     config::EncryptionMode,
-    crypto::{EncryptedColumn, Encryption, ModuleKeys, Protected, SignedList, SignedTable, Tie},
+    crypto::{
+        EncryptedColumn, Encryption, Fingerprint, ModuleKeys, Protected, Replaced, SignedList,
+        SignedTable, Tie,
+    },
     database::{Database, list_changes, record_change},
 };
 
@@ -31,6 +44,61 @@ pub fn with_read_only_reader(pool: PgPool) -> Database {
         .max_connections(2)
         .connect_lazy_with(options);
     Database::new(pool, reader)
+}
+
+/// Does `work`, and returns what came of it with the statements that it ran,
+/// each as it is, in their order: for a test that something takes the same
+/// for whoever asks, such as a look for an address that nobody has (ADR
+/// 0146). Without those of a task that it spawns, and those that begin and
+/// end a transaction.
+pub async fn statements_of<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    // While there is one subscriber, tracing takes the thread that logs a
+    // thing first to speak for all, and that of another test has none. So
+    // there are two from the start, of which this one wants nothing.
+    let _another = Dispatch::new(registry().with(LevelFilter::OFF));
+    let log = Dispatch::new(registry().with(Statements(ran.clone())));
+    let done = work.with_subscriber(log).await;
+    let mut ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
+    (done, std::mem::take(&mut *ran))
+}
+
+/// Keeps the statements that sqlx logs.
+struct Statements(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut statement = Statement::default();
+        event.record(&mut statement);
+        // sqlx leaves out the whole of one that is as short as its summary.
+        let text = [statement.whole, statement.summary]
+            .into_iter()
+            .find(|text| !text.is_empty());
+        let mut ran = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        ran.push(text.expect("sqlx logs the statement"));
+    }
+}
+
+/// A statement, as sqlx logs one.
+#[derive(Default)]
+struct Statement {
+    summary: String,
+    whole: String,
+}
+
+impl field::Visit for Statement {
+    fn record_str(&mut self, field: &field::Field, value: &str) {
+        match field.name() {
+            "summary" => value.clone_into(&mut self.summary),
+            "db.statement" => value.trim().clone_into(&mut self.whole),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _: &field::Field, _: &dyn fmt::Debug) {}
 }
 
 /// The key of `module` in `pool`'s database, made if it has none, as an
@@ -70,10 +138,14 @@ pub fn unread_module_keys(
 /// key (ADR 0181), and in each table on the list an id, a `key_version` with
 /// an index, the columns themselves, and what they are tied to. Where one
 /// takes the place of a readable column, an index finds the rows in which
-/// that one holds a text. What a value is tied to is of a type whose bytes the
-/// code can give as Postgres sends them, no foreign key changes it behind the
-/// code's back, and no name needs quotes. Each module that encrypts a column
-/// runs it in its Postgres tests.
+/// that one holds a text, and a trigger empties the encrypted one where a
+/// release from before changes that one alone
+/// ([`EncryptedColumn::in_place_of`]). Where rows are found by its value, its
+/// fingerprint has an index, and so has the readable column, and both are
+/// unique where the value is. What a value is tied to is of a type whose bytes
+/// the code can give as Postgres sends them, no foreign key changes it behind
+/// the code's back, and no name needs quotes. Each module that encrypts a
+/// column runs it in its Postgres tests.
 pub async fn encrypted_columns_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -85,11 +157,13 @@ pub async fn encrypted_columns_are_there(
         name,
         replaces,
         mark,
+        fingerprint,
         ties,
     } in columns
     {
         let mut names = vec![*id, *name, "key_version"];
-        names.extend(*replaces);
+        names.extend(replaces.map(|replaced| replaced.name));
+        names.extend(fingerprint.map(|fingerprint| fingerprint.name));
         names.extend(mark.map(|mark| mark.column));
         names.extend(*ties);
         assert_plain(pool, &[*table]).await;
@@ -98,10 +172,30 @@ pub async fn encrypted_columns_are_there(
         assert_type(pool, table, "key_version", &["integer", "integer not null"]).await;
         assert_index(pool, table, "key_version", None).await;
         assert_type(pool, table, name, &["bytea", "bytea not null"]).await;
-        if let Some(readable) = replaces {
-            assert_type(pool, table, readable, &["text not null"]).await;
-            let holds_a_text = format!("({readable} <> ''::text)");
-            assert_index(pool, table, id, Some(&holds_a_text)).await;
+        if let Some(Replaced { name, nullable }) = replaces {
+            // Each as Postgres writes it.
+            let (type_, holds_a_value) = if *nullable {
+                ("text", format!("({name} IS NOT NULL)"))
+            } else {
+                ("text not null", format!("({name} <> ''::text)"))
+            };
+            assert_type(pool, table, name, &[type_]).await;
+            assert_index(pool, table, id, Some(&holds_a_value)).await;
+            if let Some(Fingerprint {
+                name: fingerprint,
+                same,
+                unique,
+            }) = fingerprint
+            {
+                assert_type(pool, table, fingerprint, &["bytea"]).await;
+                for key in [(*fingerprint).to_owned(), same.in_sql(name)] {
+                    if *unique {
+                        assert_unique(pool, table, &key).await;
+                    } else {
+                        assert_index(pool, table, &key, None).await;
+                    }
+                }
+            }
         }
         for tie in *ties {
             let found = type_of(pool, table, tie).await;
@@ -128,6 +222,10 @@ pub async fn encrypted_columns_are_there(
             );
         }
     }
+    let tables: BTreeSet<&str> = columns.iter().map(|column| column.table).collect();
+    for table in tables {
+        assert_no_value_outlives_its_readable_one(pool, table, columns).await;
+    }
 
     // One instance makes the key, and another reads it.
     let keys = module_keys(pool, module, columns, EncryptionMode::On).await;
@@ -136,7 +234,7 @@ pub async fn encrypted_columns_are_there(
     let ties: Vec<Tie<'_>> = column.ties.iter().map(|tie| (*tie, None)).collect();
     let id = Uuid::now_v7();
     let key = keys.to_write().await.expect("the key");
-    let row = key.row(id).tied_to(&ties);
+    let row = key.row_anew(id).tied_to(&ties);
     let sealed = if column.replaces.is_some() {
         let both = row.seal_in_place(column, "a value").expect("sealed");
         both.sealed.expect("it is encrypted")
@@ -147,6 +245,18 @@ pub async fn encrypted_columns_are_there(
     let opened = opener.row(id, 1).tied_to(&ties).open(column, &sealed);
     assert_eq!(opened, Ok(b"a value".to_vec()));
     assert_recorded(&keys).await;
+    // What finds a row knows each of its columns.
+    for mode in [
+        EncryptionMode::On,
+        EncryptionMode::Both,
+        EncryptionMode::Off,
+    ] {
+        let keys = module_keys(pool, module, columns, mode).await;
+        for column in columns.iter().filter(|column| column.fingerprint.is_some()) {
+            let found = keys.find(column, "nobody's").await.expect("an answer");
+            assert!(found.is_empty(), "nobody has it");
+        }
+    }
 
     for (refused, why) in [
         ("version = 0", "a version is above 0"),
@@ -168,6 +278,152 @@ pub async fn encrypted_columns_are_there(
         .execute(pool)
         .await
         .expect("a version says when it was retired");
+}
+
+/// What a row holds in some of its columns, by their names, as text.
+type Held = BTreeMap<String, Option<String>>;
+
+/// Checks that `table` has the trigger that those of `columns` need which take
+/// a readable one's place ([`EncryptedColumn::in_place_of`]), by what it does
+/// to a row: in a copy of the table without its constraints, which goes with
+/// the transaction.
+async fn assert_no_value_outlives_its_readable_one(
+    pool: &PgPool,
+    table: &str,
+    columns: &[EncryptedColumn],
+) {
+    let columns: Vec<_> = columns.iter().filter(|of| of.table == table).collect();
+    let made_of = |column: &EncryptedColumn| {
+        let fingerprint = column.fingerprint.map(|found| found.name);
+        [Some(column.name), fingerprint].into_iter().flatten()
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    copy_as_tried(&mut tx, table).await;
+    for column in &columns {
+        let Some(Replaced { name, nullable }) = column.replaces else {
+            continue;
+        };
+        let of_others: Vec<&str> = columns
+            .iter()
+            .filter(|other| other.name != column.name)
+            .flat_map(|other| made_of(other))
+            .collect();
+        let row = |text: Option<&str>, version: Option<&str>, own, others| {
+            let own = made_of(column).map(|name| (name, own));
+            let others = of_others.iter().map(|name| (*name, others));
+            let held = [(name, text), ("key_version", version)];
+            let held = held.into_iter().chain(own).chain(others);
+            held.map(|(name, value)| (name.to_owned(), value.map(str::to_owned)))
+                .collect::<Held>()
+        };
+        let (first, second) = (Some("\\x01"), Some("\\x02"));
+        let none = (!nullable).then_some("");
+        for (before, after) in [
+            (Some("before"), Some("after")),
+            (Some("before"), none),
+            (none, Some("after")),
+        ] {
+            let encrypted = row(before, Some("1"), first, first);
+            let alone = Held::from([(name.to_owned(), after.map(str::to_owned))]);
+            let version = (!of_others.is_empty()).then_some("1");
+            assert_eq!(
+                once_updated(&mut tx, &encrypted, &alone).await,
+                row(after, version, None, first),
+                "{table}: a release from before writes {name} alone. What was made of the value \
+                 before has to go then, or it would count again, and key_version too once it \
+                 says nothing. The table needs a trigger for that, as \
+                 docs/guides/encrypt-sensitive-data.md has one"
+            );
+
+            // As this release writes it, encrypted anew; and with `off`.
+            let anew = row(after, Some("2"), second, second);
+            let readable = row(after, Some("0"), None, None);
+            let never_encrypted = row(before, Some("0"), None, None);
+            for (row, update) in [
+                (&encrypted, &anew),
+                (&encrypted, &readable),
+                (&never_encrypted, &readable),
+            ] {
+                assert_eq!(
+                    once_updated(&mut tx, row, update).await,
+                    *update,
+                    "{table}: a trigger changes what is written together with {name}"
+                );
+            }
+        }
+    }
+    tx.rollback().await.expect("the copy is gone");
+}
+
+/// Makes the temporary table `tried` of the columns of `table`, any of which
+/// but `key_version` may be null if it could not, with the triggers that may
+/// change a row which an `UPDATE` is about to write.
+async fn copy_as_tried(conn: &mut PgConnection, table: &str) {
+    let copy = format!("CREATE TEMPORARY TABLE tried (LIKE {table}) ON COMMIT DROP");
+    sqlx::query(AssertSqlSafe(copy))
+        .execute(&mut *conn)
+        .await
+        .expect("a copy of the table");
+    // Of a trigger's type, 1 is `FOR EACH ROW`, 2 `BEFORE` and 16 `UPDATE`.
+    let edits: Vec<String> = sqlx::query_scalar(
+        "SELECT format('ALTER TABLE tried ALTER COLUMN %I DROP NOT NULL', attname) \
+         FROM pg_attribute \
+         WHERE attrelid = 'pg_temp.tried'::regclass AND attnum > 0 AND attnotnull \
+           AND attname <> 'key_version' \
+         UNION ALL \
+         SELECT replace(pg_get_triggerdef(oid), ' ON ' || $1 || ' ', ' ON pg_temp.tried ') \
+         FROM pg_trigger \
+         WHERE tgrelid = $1::regclass AND NOT tgisinternal AND tgenabled IN ('O', 'A') \
+           AND (tgtype & 19) = 19",
+    )
+    .bind(table)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("the table's triggers");
+    for edit in edits {
+        sqlx::query(AssertSqlSafe(edit.clone()))
+            .execute(&mut *conn)
+            .await
+            .expect(&edit);
+    }
+}
+
+/// What a row of `tried` that held `row` holds in the same columns after an
+/// `UPDATE` that sets what `update` says.
+async fn once_updated(conn: &mut PgConnection, row: &Held, update: &Held) -> Held {
+    let written = |value: &Option<String>| {
+        let value = value.as_ref();
+        value.map_or("NULL".to_owned(), |value| format!("'{value}'"))
+    };
+    let names: Vec<&str> = row.keys().map(String::as_str).collect();
+    let values: Vec<String> = row.values().map(written).collect();
+    let set: Vec<String> = update
+        .iter()
+        .map(|(name, value)| format!("{name} = {}", written(value)))
+        .collect();
+    for statement in [
+        "DELETE FROM tried".to_owned(),
+        format!(
+            "INSERT INTO tried ({}) VALUES ({})",
+            names.join(", "),
+            values.join(", ")
+        ),
+        format!("UPDATE tried SET {}", set.join(", ")),
+    ] {
+        sqlx::query(AssertSqlSafe(statement.clone()))
+            .execute(&mut *conn)
+            .await
+            .expect(&statement);
+    }
+    let held: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT field.name, field.value \
+         FROM tried, jsonb_each_text(to_jsonb(tried)) AS field (name, value)",
+    )
+    .fetch_all(conn)
+    .await
+    .expect("the row");
+    let of_the_row = held.into_iter().filter(|(name, _)| row.contains_key(name));
+    of_the_row.collect()
 }
 
 /// The types of a column that a value is tied to: the code gives what it
@@ -196,6 +452,51 @@ pub(crate) const SIGNED_TYPES: [&str; 12] = [
     "date",
     "timestamp with time zone",
 ];
+
+/// The trigger that `table` needs for `columns`, all the encrypted ones that
+/// it has, as a module's migration makes it: for the tests of this crate.
+#[cfg(test)]
+pub(crate) fn the_trigger_for(table: &str, columns: &[EncryptedColumn]) -> [String; 2] {
+    let columns = || columns.iter().filter(|column| column.table == table);
+    let (mut drops, mut readable) = (String::new(), Vec::new());
+    for column in columns() {
+        let EncryptedColumn { name, .. } = column;
+        let Some(replaced) = column.replaces.map(|replaced| replaced.name) else {
+            continue;
+        };
+        let fingerprint = column
+            .fingerprint
+            .map(|Fingerprint { name, .. }| format!("NEW.{name} := NULL; "))
+            .unwrap_or_default();
+        drops.push_str(&format!(
+            "IF NEW.{replaced} IS DISTINCT FROM OLD.{replaced} AND NEW.{name} = OLD.{name} THEN \
+                 NEW.{name} := NULL; {fingerprint}dropped := TRUE; \
+             END IF; "
+        ));
+        readable.push(replaced);
+    }
+    let made: Vec<String> = columns()
+        .map(|column| format!("NEW.{}", column.name))
+        .collect();
+    let function = format!("{table}_drop_the_value_before");
+    [
+        format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE dropped BOOLEAN := FALSE; \
+             BEGIN \
+                 {drops} \
+                 IF dropped AND num_nonnulls({}) = 0 THEN NEW.key_version := NULL; END IF; \
+                 RETURN NEW; \
+             END; $$",
+            made.join(", ")
+        ),
+        format!(
+            "CREATE TRIGGER drop_the_value_before BEFORE UPDATE OF {} ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION {function}()",
+            readable.join(", ")
+        ),
+    ]
+}
 
 /// Checks that `module`'s migrations made what its list of signed tables
 /// needs (ADR 0182): in each an `id`, a `key_version` with an index, a
@@ -306,7 +607,8 @@ pub async fn every_column_has_its_place(
     for column in encrypted {
         for name in [
             Some(column.name),
-            column.replaces,
+            column.replaces.map(|readable| readable.name),
+            column.fingerprint.map(|fingerprint| fingerprint.name),
             Some(column.id),
             Some("key_version"),
         ] {
@@ -580,22 +882,40 @@ async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]
 }
 
 /// Checks that an index over the rows of `table` where `condition` holds, or
-/// over every row, begins with `column`.
-async fn assert_index(pool: &PgPool, table: &str, column: &str, condition: Option<&str>) {
+/// over every row, begins with `key`, a column or an expression as Postgres
+/// writes it.
+async fn assert_index(pool: &PgPool, table: &str, key: &str, condition: Option<&str>) {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_index \
-                        JOIN pg_attribute ON attrelid = indrelid AND attnum = indkey[0] \
-                        WHERE indrelid = $1::regclass AND attname = $2 AND indisvalid \
+                        WHERE indrelid = $1::regclass AND indisvalid \
+                          AND pg_get_indexdef(indexrelid, 1, true) = $2 \
                           AND pg_get_expr(indpred, indrelid) IS NOT DISTINCT FROM $3)",
     )
     .bind(table)
-    .bind(column)
+    .bind(key)
     .bind(condition)
     .fetch_one(pool)
     .await
     .expect("the table's indexes");
     let of = condition.unwrap_or("every row");
-    assert!(found, "{table} has an index on {column} of {of}");
+    assert!(found, "{table} has an index on {key} of {of}");
+}
+
+/// Checks that no two rows of `table` can have the same `key`, a column or an
+/// expression as Postgres writes it.
+async fn assert_unique(pool: &PgPool, table: &str, key: &str) {
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_index \
+                        WHERE indrelid = $1::regclass AND indisvalid AND indisunique \
+                          AND indnkeyatts = 1 AND indpred IS NULL \
+                          AND pg_get_indexdef(indexrelid, 1, true) = $2)",
+    )
+    .bind(table)
+    .bind(key)
+    .fetch_one(pool)
+    .await
+    .expect("the table's indexes");
+    assert!(found, "{table} has a unique index on {key} of every row");
 }
 
 /// Checks that `table`, a module's table of changes such as

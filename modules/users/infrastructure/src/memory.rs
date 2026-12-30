@@ -9,7 +9,8 @@ use kernel::{
     AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
 };
 use users_domain::{
-    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserRepository,
+    ChangeLog, Corrected, Correction, Email, Erasure, Erasures, LastPass, StoredAddress, User,
+    UserError, UserId, UserRepository,
 };
 use uuid::Uuid;
 
@@ -20,8 +21,8 @@ use uuid::Uuid;
 /// [`with_clock`](Self::with_clock) gives another.
 #[derive(Clone)]
 pub struct InMemoryUserRepository {
-    /// The users, and the records of those deleted, in one lock, so that a
-    /// deletion and its record are saved together.
+    /// The users, and the records of what was done to them, in one lock, so
+    /// that a deletion or a correction and its record are saved together.
     state: Arc<RwLock<State>>,
     /// When an erasure ends, and how long ago, as the database's clock
     /// tells it in Postgres.
@@ -60,6 +61,20 @@ struct State {
     erasures: HashMap<UserId, Kept>,
 }
 
+impl State {
+    /// Saves `change`, in the lock that what it records is done in.
+    fn record(&mut self, change: &Change) -> Result<(), AppError> {
+        if self.changes.iter().any(|existing| existing.id == change.id) {
+            return Err(AppError::internal(format!(
+                "a change with id {} exists",
+                change.id
+            )));
+        }
+        self.changes.push(change.clone());
+        Ok(())
+    }
+}
+
 /// An erasure, as the store keeps it: with when it began, by the caller's
 /// clock, and when it ended, if it has, by the store's.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +111,11 @@ impl UserRepository for InMemoryUserRepository {
         Ok(users.iter().find(|user| user.id() == id).cloned())
     }
 
+    async fn address_of(&self, id: UserId) -> Result<Option<StoredAddress>, AppError> {
+        let user = self.find_by_id(id).await?;
+        Ok(user.map(|user| StoredAddress::Known(user.email().clone())))
+    }
+
     async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let known = state.users.iter().map(User::id);
@@ -123,19 +143,38 @@ impl UserRepository for InMemoryUserRepository {
         let Some(index) = state.users.iter().position(|user| user.id() == id) else {
             return Ok(false);
         };
-        if state
-            .changes
-            .iter()
-            .any(|existing| existing.id == change.id)
-        {
-            return Err(AppError::internal(format!(
-                "a change with id {} exists",
-                change.id
-            )));
-        }
+        state.record(change)?;
         state.users.remove(index);
-        state.changes.push(change.clone());
         Ok(true)
+    }
+
+    async fn correct(
+        &self,
+        id: UserId,
+        correction: &Correction,
+        change: &Change,
+    ) -> Result<Option<Corrected>, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Correction::Email(email) = correction
+            && state
+                .users
+                .iter()
+                .any(|other| other.id() != id && other.email() == email)
+        {
+            return Err(UserError::EmailTaken.into());
+        }
+        if !state.users.iter().any(|user| user.id() == id) {
+            return Ok(None);
+        }
+        state.record(change)?;
+        for user in state.users.iter_mut().filter(|user| user.id() == id) {
+            let (email, name) = match correction {
+                Correction::Email(email) => (email, user.name()),
+                Correction::Name(name) => (user.email(), name),
+            };
+            *user = User::restore(id, email.clone(), name.clone(), user.created_at());
+        }
+        Ok(Some(Corrected::Whole))
     }
 }
 

@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    EncryptedColumn, Protected, SignedList, SignedRow, SignedTable, Unopened, Why,
+    EncryptedColumn, Protected, Replaced, SignedList, SignedRow, SignedTable, Unopened, Why,
     cipher::Standing,
     keys::{
         BEGIN_CHANGE, KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version,
@@ -270,10 +270,20 @@ struct EncryptedTable {
 struct StoredValues {
     id: Uuid,
     version: Option<i32>,
-    /// For each column what it holds, and the readable one that it takes the
-    /// place of: nothing, where it takes none.
-    values: Vec<(Option<Vec<u8>>, String)>,
+    /// For each encrypted column.
+    values: Vec<StoredValue>,
     ties: Vec<(&'static str, Option<Vec<u8>>)>,
+}
+
+/// What an encrypted column holds, and those that belong to it: nothing,
+/// where it has none.
+#[derive(Default, PartialEq)]
+struct StoredValue {
+    sealed: Option<Vec<u8>>,
+    /// The one that it takes the place of.
+    readable: Option<String>,
+    /// The one that rows are found by.
+    fingerprint: Option<Vec<u8>>,
 }
 
 /// Which rows of a part of a table to look at.
@@ -461,7 +471,17 @@ impl Table {
         };
         match (self, by, mode) {
             // From now on its values are readable, and its rows not signed.
-            (_, _, EncryptionMode::Off) => parts.push("key_version > 0".to_owned()),
+            (Self::Signed(_), _, EncryptionMode::Off) => parts.push("key_version > 0".to_owned()),
+            (Self::Encrypted(table), _, EncryptionMode::Off) => {
+                parts.push("key_version > 0".to_owned());
+                let fingerprints: Vec<String> = table
+                    .fingerprints()
+                    .map(|name| format!("{name} IS NOT NULL"))
+                    .collect();
+                if !fingerprints.is_empty() {
+                    parts.push(format!("{NONE} AND {}", joined(fingerprints, " OR ")));
+                }
+            }
             // Every row counts.
             (Self::Signed(_), By::Operator, EncryptionMode::Both) => {
                 parts.push("TRUE".to_owned());
@@ -475,7 +495,7 @@ impl Table {
                 parts.extend(is_older);
                 let readable = table.readable();
                 let holds_a_text =
-                    joined(readable.iter().map(|name| format!("{name} <> ''")), " OR ");
+                    joined(readable.iter().map(|column| column.holds_a_value()), " OR ");
                 if !readable.is_empty() {
                     // One that `on` finds beside its encrypted value was left
                     // by `both`.
@@ -489,13 +509,17 @@ impl Table {
                         (By::Worker, _) => {}
                     }
                 }
-                let others = table
-                    .columns
-                    .iter()
-                    .filter(|column| column.replaces.is_none());
-                let others: Vec<String> = others
-                    .map(|column| format!("{} IS NOT NULL", column.name))
-                    .collect();
+                // A fingerprint without a value is nobody's, and in the way of
+                // the value whose it is.
+                let others = table.columns.iter().filter_map(|column| {
+                    match (column.replaces, column.fingerprint) {
+                        (None, _) => Some(column.name),
+                        (Some(_), Some(fingerprint)) => Some(fingerprint.name),
+                        (Some(_), None) => None,
+                    }
+                });
+                let others: Vec<String> =
+                    others.map(|name| format!("{name} IS NOT NULL")).collect();
                 if by == By::Operator && !others.is_empty() {
                     let mut part = format!("{NONE} AND {}", joined(others, " OR "));
                     if !readable.is_empty() {
@@ -516,9 +540,10 @@ impl Table {
                 table.columns.iter().map(|column| {
                     let name = column.name;
                     match column.replaces {
-                        Some(readable) => {
-                            format!("({readable} <> '' AND ({name} IS NULL OR {NONE}))")
-                        }
+                        Some(readable) => format!(
+                            "({} AND ({name} IS NULL OR {NONE}))",
+                            readable.holds_a_value()
+                        ),
                         None => format!("({name} IS NOT NULL AND {NONE})"),
                     }
                 }),
@@ -532,9 +557,10 @@ impl Table {
         match self {
             Self::Signed(_) => "0::bigint".to_owned(),
             Self::Encrypted(table) => {
+                let readable = table.readable();
                 let names = table.columns.iter().map(|column| column.name);
                 let sizes = names
-                    .chain(table.readable())
+                    .chain(readable.iter().map(|column| column.name))
                     .map(|name| format!("coalesce(octet_length({name})::bigint, 0)"));
                 joined(sizes, " + ")
             }
@@ -544,9 +570,24 @@ impl Table {
 
 impl EncryptedTable {
     /// The readable columns that encrypted ones take the place of.
-    fn readable(&self) -> Vec<&'static str> {
+    fn readable(&self) -> Vec<Replaced> {
         let columns = self.columns.iter();
         columns.filter_map(|column| column.replaces).collect()
+    }
+
+    /// The columns that rows are found by.
+    fn fingerprints(&self) -> impl Iterator<Item = &'static str> {
+        let columns = self.columns.iter();
+        columns.filter_map(|column| Some(column.fingerprint?.name))
+    }
+
+    /// Whether `stored` has an encrypted value that nothing finds it by, as
+    /// where the column had no fingerprint yet.
+    fn lacks_a_fingerprint(&self, stored: &StoredValues) -> bool {
+        let mut values = self.columns.iter().zip(&stored.values);
+        values.any(|(column, stored)| {
+            column.fingerprint.is_some() && stored.sealed.is_some() && stored.fingerprint.is_none()
+        })
     }
 
     /// The columns that values are tied to, each once.
@@ -561,7 +602,9 @@ impl EncryptedTable {
         let (name, id) = (self.name, self.id);
         let mut selected = vec![id, "key_version"];
         for column in &self.columns {
-            selected.extend([column.name, column.replaces.unwrap_or("''::text")]);
+            let readable = column.replaces.map_or("NULL::text", |found| found.name);
+            let fingerprint = column.fingerprint.map_or("NULL::bytea", |found| found.name);
+            selected.extend([column.name, readable, fingerprint]);
         }
         selected.extend(self.ties());
         // ast-grep-ignore: no-formatted-sql (every name is from code)
@@ -583,7 +626,13 @@ impl EncryptedTable {
             values: self
                 .columns
                 .iter()
-                .map(|_| Ok((row.try_get(next())?, row.try_get(next())?)))
+                .map(|_| {
+                    Ok(StoredValue {
+                        sealed: row.try_get(next())?,
+                        readable: row.try_get(next())?,
+                        fingerprint: row.try_get(next())?,
+                    })
+                })
                 .collect::<sqlx::Result<_>>()?,
             ties: self
                 .ties()
@@ -610,34 +659,58 @@ impl EncryptedTable {
             .map(|(name, value)| (*name, value.as_deref()))
             .collect();
         let held = opener.row(stored.id, stored.version).tied_to(&ties);
-        let row = sealer.row(stored.id).tied_to(&ties);
+        let anew = sealer.row_anew(stored.id).tied_to(&ties);
+        let row = stored.id;
         let mut values = Vec::new();
-        let mut is_done = stored.version == Some(row.version());
-        for (column, (sealed, readable)) in self.columns.iter().zip(&stored.values) {
-            let sealed = sealed.as_deref();
+        let mut is_done = stored.version == Some(anew.version());
+        for (column, stored) in self.columns.iter().zip(&stored.values) {
+            let sealed = stored.sealed.as_deref();
+            let readable = stored.readable.as_deref();
             let value = match value(&held, column, sealed, readable, opener.mode, by) {
                 Ok(value) => value,
                 Err(unopened) => return Ok(Err(unopened)),
             };
-            let Some(value) = value else {
-                values.push((None, String::new()));
-                continue;
+            let made = match (&value, column.replaces) {
+                (None, replaced) => StoredValue {
+                    readable: replaced.and_then(Replaced::emptied).map(str::to_owned),
+                    ..StoredValue::default()
+                },
+                (Some(value), None) => StoredValue {
+                    sealed: Some(anew.seal(column, value)?),
+                    ..StoredValue::default()
+                },
+                (Some(value), Some(_)) => {
+                    let value = str::from_utf8(value).map_err(AppError::internal)?;
+                    let made = anew.seal_in_place(column, value)?;
+                    StoredValue {
+                        sealed: made.sealed,
+                        readable: made.readable.map(str::to_owned),
+                        fingerprint: made.fingerprint,
+                    }
+                }
             };
-            let anew = if column.replaces.is_some() {
-                let value = str::from_utf8(&value).map_err(AppError::internal)?;
-                let anew = row.seal_in_place(column, value)?;
-                (anew.sealed, anew.readable.to_owned())
-            } else {
-                (Some(row.seal(column, &value)?), String::new())
-            };
-            let opens =
-                sealed.is_some_and(|sealed| held.open(column, sealed).as_ref() == Ok(&value));
-            is_done = is_done && opens && *readable == anew.1;
-            values.push(anew);
+            let opened = sealed.and_then(|sealed| held.open(column, sealed).ok());
+            let own = opened
+                .as_ref()
+                .and_then(|value| held.fingerprint(column, value));
+            let may_tell = own.is_some() || sealed.is_none();
+            if may_tell && stored.fingerprint.is_some() && own != stored.fingerprint {
+                tracing::error!(
+                    table = self.name,
+                    %row,
+                    "a row had the fingerprint of a value that it does not hold, which nothing \
+                     in Bento wrote, and nothing found it by its own: it is put right"
+                );
+            }
+            is_done = is_done
+                && opened == value
+                && stored.readable == made.readable
+                && stored.fingerprint == made.fingerprint;
+            values.push(made);
         }
         Ok(Ok((!is_done).then(|| StoredValues {
             id: stored.id,
-            version: Some(row.version()),
+            version: Some(anew.version()),
             values,
             ties: stored.ties.clone(),
         })))
@@ -671,10 +744,12 @@ impl EncryptedTable {
             }
             given.push(format!("${number}::bytea[]"));
             made.push(format!("v{number}"));
-            if let Some(readable) = column.replaces {
-                let number = number + 1;
-                set.push(format!("{readable} = made.v{number}"));
-                given.push(format!("${number}::text[]"));
+            let readable = column.replaces.map(|readable| (readable.name, "text"));
+            let fingerprint = column.fingerprint.map(|found| (found.name, "bytea"));
+            for (name, type_) in readable.into_iter().chain(fingerprint) {
+                let number = given.len() + 1;
+                set.push(format!("{name} = made.v{number}"));
+                given.push(format!("${number}::{type_}[]"));
                 made.push(format!("v{number}"));
             }
         }
@@ -693,11 +768,12 @@ impl EncryptedTable {
             .bind(rows.iter().map(|row| row.version).collect::<Vec<_>>());
         for (index, column) in self.columns.iter().enumerate() {
             let values = || rows.iter().filter_map(|row| row.values.get(index));
-            let sealed: Vec<Option<Vec<u8>>> = values().map(|(sealed, _)| sealed.clone()).collect();
-            update = update.bind(sealed);
+            update = update.bind(values().map(|v| v.sealed.clone()).collect::<Vec<_>>());
             if column.replaces.is_some() {
-                let readable: Vec<String> = values().map(|(_, text)| text.clone()).collect();
-                update = update.bind(readable);
+                update = update.bind(values().map(|v| v.readable.clone()).collect::<Vec<_>>());
+            }
+            if column.fingerprint.is_some() {
+                update = update.bind(values().map(|v| v.fingerprint.clone()).collect::<Vec<_>>());
             }
         }
         let updated = update.execute(&mut *conn).await;
@@ -726,30 +802,29 @@ fn value(
     held: &RowOpener<'_>,
     column: &EncryptedColumn,
     sealed: Option<&[u8]>,
-    readable: &str,
+    readable: Option<&str>,
     mode: EncryptionMode,
     by: By,
 ) -> Result<Option<Vec<u8>>, Unopened> {
-    if column.replaces.is_none() {
+    let Some(replaced) = column.replaces else {
         return sealed.map(|sealed| held.open(column, sealed)).transpose();
-    }
+    };
     if by == By::Operator && mode != EncryptionMode::On {
         let text = held.open_in_place(column, sealed, readable)?;
         return Ok(text.map(String::into_bytes));
     }
+    let readable = replaced.value(readable);
     let Some(sealed) = sealed else {
-        let text = held.open_in_place(column, None, readable)?;
         // Without an encrypted value beside it, nothing shows who wrote it.
-        return match text {
-            Some(text) if !text.is_empty() => Err(held.unopened(column, Why::Readable)),
-            _ => Ok(None),
+        return match readable {
+            Some(_) => Err(held.unopened(column, Why::Readable)),
+            None => Ok(None),
         };
     };
     let text = held.open_text(column, sealed)?;
-    // Somebody wrote it after the encrypted one, as an earlier release does
-    // that knows of no other. Which of them is right, only a person can say:
-    // `on` goes by the encrypted one, but emptying the other would lose it.
-    if !readable.is_empty() && readable != text {
+    // Which of them is right, only a person can say: `on` goes by the
+    // encrypted one, but emptying the other would lose it.
+    if readable.is_some_and(|readable| readable != text) {
         return Err(held.unopened(column, Why::Differs));
     }
     Ok(Some(text.into_bytes()))
@@ -786,7 +861,13 @@ impl fmt::Display for Refusal {
             Self::Error {
                 code, constraint, ..
             } => {
-                write!(f, "Postgres refuses it ({code}")?;
+                let why = if code == "23505" {
+                    "another row holds a value of it that one row alone may have, so change or \
+                     delete one of the two"
+                } else {
+                    "Postgres refuses it"
+                };
+                write!(f, "{why} ({code}")?;
                 if let Some(constraint) = constraint {
                     write!(f, ", for {constraint}")?;
                 }
@@ -946,8 +1027,14 @@ async fn rest(began: Instant) {
 
 impl ModuleKeys {
     /// Goes on only while this program knows all that the module's key
-    /// encrypts and signs ([`check_history`](Self::check_history)).
+    /// encrypts and signs ([`check_history`](Self::check_history)), and its
+    /// list says nothing that cannot work, which no [`start`](Self::start) may
+    /// have looked at: with a value tied to what is written anew, each row
+    /// would lose it here, without an error.
     async fn check_tables(&self) -> Result<(), KeysError> {
+        if let Some(mistake) = self.0.protected.mistake() {
+            return Err(mistake);
+        }
         let mut tx = self.begin(BEGIN_LOOK).await?;
         self.check_history(&mut tx).await?;
         tx.commit().await.map_err(|error| self.failed(error))
@@ -984,8 +1071,9 @@ impl ModuleKeys {
     ///
     /// - While `APP_ENCRYPTION` is `on`, what does not count is left as it
     ///   is. It also empties the readable columns that `both` filled.
-    /// - While it is `both`, every row counts, and is encrypted or signed as
-    ///   it is, whoever wrote it. So look first at what is there.
+    /// - While it is `both`, what is readable or not signed counts too, and is
+    ///   encrypted or signed as it is, whoever wrote it. So look first at what
+    ///   is there.
     /// - While it is `off`, values are written readable, and signatures taken
     ///   away.
     ///
@@ -1520,6 +1608,15 @@ impl ModuleKeys {
         }
         if !anew.is_empty() || rows.is_empty() {
             table.save(conn, &anew, opener.mode).await?;
+        }
+        let without = rows.iter().filter(|row| table.lacks_a_fingerprint(row));
+        let without = without.count();
+        if without > 0 && opener.mode != EncryptionMode::Off {
+            tracing::warn!(
+                table = table.name,
+                rows = without,
+                "rows had no fingerprint to be found by, and get one"
+            );
         }
         Ok(batch)
     }
@@ -2116,10 +2213,9 @@ impl EncryptedTable {
             .collect();
         let held = opener.row(stored.id, stored.version).tied_to(&ties);
         let mut values = self.columns.iter().zip(&stored.values);
-        values.any(|(column, (sealed, _))| {
-            sealed
-                .as_deref()
-                .is_some_and(|sealed| held.open(column, sealed).is_ok())
+        values.any(|(column, stored)| {
+            let sealed = stored.sealed.as_deref();
+            sealed.is_some_and(|sealed| held.open(column, sealed).is_ok())
         })
     }
 }

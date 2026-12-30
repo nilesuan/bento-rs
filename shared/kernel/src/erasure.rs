@@ -29,7 +29,7 @@ pub struct ErasedUser {
     pub id: Uuid,
     /// Their email address, lower-cased, as the users module kept it: what
     /// a module that keeps addresses, such as an email outbox, finds their
-    /// data by.
+    /// data by. Where nobody could read it any more, one that nobody has.
     pub email: String,
     /// Until when what a module keeps under the address alone, naming no
     /// account, counts as theirs: on the job's first pass, a moment before

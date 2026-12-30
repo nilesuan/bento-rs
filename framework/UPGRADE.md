@@ -30,6 +30,10 @@ ignore = [
 
 One deploy takes a project here from 0.4.0 or later.
 
-Nothing to do.
-
 This is the first release that a project can take as packages. A project that is a copy of Bento's repository moves to them once: make a new project with `cargo bento new`, and move the modules of your own there.
+
+### Encrypt and sign what the database holds already
+
+- **Likely to matter:** to a project whose database holds accounts from before 0.5.0: one made from a commit of `main` before that was out, or one that was a copy of Bento's repository and keeps its database. One made from 0.5.0 has nothing to do. Only what the server encrypted or signed itself counts from now on, everyone's address and name included, and it does not start on a database that holds anything else: it says that a column "has values that are not encrypted", or that a table "has rows that are not signed".
+- **Search for:** nothing in the project, but for each database that its server has run on: the one that `docker compose` starts on your machine, and any that you deployed to.
+- **Do:** set `APP_ENCRYPTION_KEY`, if it is not set yet, to what `openssl rand -base64 48` prints. Where the data may go, `docker compose down --volumes` leaves you an empty database. Otherwise set `APP_ENCRYPTION=both` in the environment, and start the server with it. See with `cargo run -p server -- admins` that nobody is an admin who should not be, since the next command signs what is there. Run `cargo run -p server -- keys rotate --all`, also with that setting, and then start the server without it. [Bento's guide](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption) says how to do that while an older version still runs.

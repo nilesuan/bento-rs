@@ -431,6 +431,10 @@ impl UserAccounts for Accounts {
         Ok(self.all().into_iter().find(|account| account.id == id))
     }
 
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        Ok(self.all().iter().any(|account| account.id == id))
+    }
+
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
         Ok(self
             .all()
@@ -958,6 +962,10 @@ impl UserAccounts for FoundThenDeleted {
         Ok(found)
     }
 
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        self.0.is_there(id).await
+    }
+
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
         self.0.find_by_email(email).await
     }
@@ -984,6 +992,10 @@ pub struct AnswersWith(pub Account);
 impl UserAccounts for AnswersWith {
     async fn find(&self, _: Uuid) -> Result<Option<Account>, AppError> {
         Ok(Some(self.0.clone()))
+    }
+
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        Ok(self.0.id == id)
     }
 
     async fn find_by_email(&self, _: &str) -> Result<Option<Account>, AppError> {

@@ -115,7 +115,7 @@ mod tests {
     use kernel::{
         Change, ErrorKind, FixedClock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
     };
-    use users_domain::LastPass;
+    use users_domain::{Corrected, Correction, LastPass, StoredAddress};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -269,6 +269,10 @@ mod tests {
             self.inner.find_by_id(id).await
         }
 
+        async fn address_of(&self, id: UserId) -> Result<Option<StoredAddress>, AppError> {
+            self.inner.address_of(id).await
+        }
+
         async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
             self.inner.among(ids).await
         }
@@ -286,6 +290,15 @@ mod tests {
 
         async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
             self.inner.delete(id, change).await
+        }
+
+        async fn correct(
+            &self,
+            id: UserId,
+            correction: &Correction,
+            change: &Change,
+        ) -> Result<Option<Corrected>, AppError> {
+            self.inner.correct(id, correction, change).await
         }
     }
 

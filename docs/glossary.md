@@ -54,7 +54,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Built-in** | A role or a policy that comes with the code, such as `admin` or `AdministratorAccess`. Over the API, nobody can edit or delete one, but a system admin can attach policies to a built-in role, and detach them. A newer release brings each up to date as it starts. |
 | **`authenticated`**, **`service`**, **`anonymous`** | Three built-in roles that nobody has to be given, also called **implicit**. Every signed-in user has the first, every service account the second, and every caller without a token the third. |
 | **Default policy** | A built-in policy that comes attached to one of those three, such as the one that lets people change their own password. A system admin can [change what applies](guides/change-the-default-policies.md), for everybody or for some. |
-| **Record of a change** | Who did what to which resource, and when. The modules that come with Bento leave one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. In a module of yours, [that is yours to write](guides/add-a-module.md#7-record-who-changes-what). Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**. |
+| **Record of a change** | Who did what to which resource, and when. The modules that come with Bento leave one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. In a module of yours, [that is yours to write](guides/add-a-module.md#7-record-who-changes-what). Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**, which leaves out what `identity` recorded of accounts and secrets before an identity provider kept the accounts. |
 
 ## What is on, and for whom
 
@@ -89,7 +89,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 
 ## Data, files and keys
 
-[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details. The last three of these words are as described while `APP_ENCRYPTION` is `on`, as by default. With `off`, everything is stored readable, and nothing is signed. `both` is for the time of a change between the two, and keeps most of it readable too. With either, every row counts, whoever wrote it.
+[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details. The last four of these words are as described while `APP_ENCRYPTION` is `on`, as by default. With `off`, everything is stored readable, and nothing is signed. `both` is for the time of a change between the two, and keeps most of it readable too. With either, every row counts, whoever wrote it.
 
 | Word | What it means |
 | --- | --- |
@@ -99,12 +99,13 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Writer**, **reader** | The writer is the database that takes every change. The reader answers what may be a moment old, such as lists: it is a **replica**, a copy that follows the writer, or the writer itself where there is none. |
 | **File** | What a user uploaded: a **record** in the database, with its name and its owner, and its **content**. |
 | **Blob store** | Where the contents of files are: a directory, or S3. |
-| **Root key** | The secret that opens the keys of all modules. It is a setting, `APP_ENCRYPTION_KEY`, and never in the database. Without it, what is encrypted is lost, every password too, and what is signed counts for nothing. So keep a copy, apart from the backups of the database. |
+| **Root key** | The secret that opens the keys of all modules. It is a setting, `APP_ENCRYPTION_KEY`, and never in the database. Without it, what is encrypted is lost, everyone's password, address and name too, and what is signed counts for nothing. So keep a copy, apart from the backups of the database. |
 | **Module's key** | What a module encrypts and signs its rows with. The module makes it, and keeps it in the database, locked with the root key. |
 | **Rotate**, **relock** | To rotate a module's key is to make a new version of it, and to write the module's rows anew with that. To relock the keys is to lock them with a new root key. |
-| **Encrypted** | Nobody can read it who has only the database, or a backup of it. The hashes of passwords are encrypted, and so is the text of each email that waits. |
+| **Encrypted** | Nobody can read it who has only the database, or a backup of it. Everyone's address and name are encrypted, and so are the hashes of passwords, and the text of each email that waits. |
+| **Fingerprint** | What a row is found by where its value is encrypted, such as a person by their address: a code that only the module's key can make of that value. |
 | **Signed** | Anybody with the database can read it, but what they change or make up there does not count. Policies are signed, and so are roles, and who holds them. |
-| **Counts** | Of what is encrypted or signed, only what Bento itself wrote counts. A row of it that somebody made up or changed gives nobody anything, and the log names it. Whoever can write to the database can still [do harm](guides/decide-who-is-an-admin.md#1-let-few-write-to-the-database), such as by putting back a row that was right once, or by changing what is not signed, such as a user's address. |
+| **Counts** | Of what is encrypted or signed, only what Bento itself wrote counts. A row of it that somebody made up or changed gives nobody anything, and the log names it. Whoever can write to the database can still [do harm](guides/decide-who-is-an-admin.md#1-let-few-write-to-the-database), such as by putting back a row that was right once, or by changing what is neither encrypted nor signed, such as what an order costs. |
 
 ## How the code is put together
 
@@ -196,7 +197,7 @@ The documents number what they hold, so that others can point to it.
 | T-01, DEF-01, GAP-01 | A test and its result, a defect that was found, and what was not tested | [Test report](product/test-report.md) |
 | E-1, S-1, T-1 | What one review found: a letter, and a number without a zero. Another review may use the same ones | Where the review is, such as the [threat model](product/threat-model.md#verification-and-security-review) |
 | SLI-01 | Something to measure how well the service does (service level indicator) | [Observability plan](product/observability-plan.md#candidate-service-level-indicators) |
-| C-WORK, M-ORDERS, S-PG, REL-01 | Parts of the system in the architecture's drawings, and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
+| C-WORK, M-ORDERS, S-PG, REL-01 | In the architecture's drawings, a part of Bento, a system beside it such as Postgres, and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
 | ADR 0001 | A decision, and why it was made (architecture decision record) | [Decision records](adr/README.md) |
 | Rule 1 | A rule that all code follows | [AGENTS.md](../AGENTS.md#rules) |
 | #88 | An issue or a pull request on GitHub | [Issues](https://github.com/nilesuan/bento-rs/issues) |

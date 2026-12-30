@@ -612,13 +612,16 @@ mod tests {
         testing::{FakeAuthorizer, FakeJobs, FakeUserEraser},
     };
     use tracing::instrument::WithSubscriber as _;
-    use users_domain::{ChangeLog, Email, Erasure, User, jobs::ERASE_USER_DATA};
+    use users_domain::{
+        ChangeLog, Corrected, Correction, Email, Erasure, StoredAddress, User,
+        jobs::ERASE_USER_DATA,
+    };
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
     use crate::{
         DeleteUser, RegisterUser, RegisterUserInput,
-        testing::{ManualClock, Sessions},
+        testing::{ManualClock, Programs, Sessions},
     };
 
     const DELETED_AT: &str = "2026-01-01T00:00:00Z";
@@ -1382,6 +1385,10 @@ mod tests {
             Err(down())
         }
 
+        async fn address_of(&self, _: UserId) -> Result<Option<StoredAddress>, AppError> {
+            Err(down())
+        }
+
         async fn among(&self, _: &[UserId]) -> Result<Vec<UserId>, AppError> {
             Err(down())
         }
@@ -1395,6 +1402,15 @@ mod tests {
         }
 
         async fn delete(&self, _: UserId, _: &Change) -> Result<bool, AppError> {
+            Err(down())
+        }
+
+        async fn correct(
+            &self,
+            _: UserId,
+            _: &Correction,
+            _: &Change,
+        ) -> Result<Option<Corrected>, AppError> {
             Err(down())
         }
     }
@@ -1641,6 +1657,7 @@ mod tests {
             Arc::new(FakeAuthorizer::allow_all()),
             users.clone(),
             users.clone(),
+            Arc::new(Programs::default()),
             Arc::new(Sessions::default()),
             jobs.clone(),
             Arc::new(FixedClock(DELETED_AT.parse().unwrap())),

@@ -618,6 +618,11 @@ pub trait UserAccounts: Send + Sync {
     /// which takes no other account than the one that was asked for (ADR 0182).
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
 
+    /// Whether a user has this id, also one of whom nothing can be read,
+    /// since somebody changed them in the database: [`find`](Self::find)
+    /// fails for that one.
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError>;
+
     /// `None` when no user has this email, in any letter case.
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError>;
 }

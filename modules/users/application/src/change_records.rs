@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, ChangeRecords, Page, PageRequest};
 use users_domain::ChangeLog;
 
-/// The records of the users that were deleted, as the audit module reads
-/// them for its one list (ADR 0047). It asks the authorizer nothing: the
-/// audit module authorized its caller.
+/// The records of the users that were deleted or corrected, as the audit
+/// module reads them for its one list (ADR 0047). It asks the authorizer
+/// nothing: the audit module authorized its caller.
 pub(crate) struct Records(pub(crate) Arc<dyn ChangeLog>);
 
 #[async_trait]
@@ -30,7 +30,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{RegisterUserInput, UsersUseCases, testing::Sessions};
+    use crate::{
+        RegisterUserInput, UsersUseCases,
+        testing::{Programs, Sessions},
+    };
 
     #[tokio::test]
     async fn the_audit_module_reads_the_users_that_were_deleted() {
@@ -40,6 +43,7 @@ mod tests {
             users.clone(),
             users.clone(),
             users,
+            Arc::new(Programs::default()),
             Arc::new(Sessions::default()),
             Arc::new(FakeJobs::new()),
             Arc::new(SystemClock),

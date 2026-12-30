@@ -164,6 +164,8 @@ pub(super) struct DataKey {
     pub values: Cipher,
     /// Signs the module's rows.
     pub rows: Signer,
+    /// Makes the fingerprints that rows are found by.
+    pub fingerprints: Signer,
 }
 
 impl DataKey {
@@ -171,6 +173,7 @@ impl DataKey {
         Self {
             values: Cipher::new(&derived(&secret.0, "values")),
             rows: Signer::new(&derived(&secret.0, "signatures")),
+            fingerprints: Signer::new(&derived(&secret.0, "fingerprints")),
         }
     }
 }
@@ -307,6 +310,7 @@ pub(super) struct Unlocked {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::crypto::{EncryptedColumn, Same};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -485,6 +489,21 @@ pub(super) mod tests {
         }
     }
 
+    /// Else the next release would find no row that this one wrote.
+    #[test]
+    fn a_fingerprint_is_the_same_in_every_release() {
+        const EMAIL: EncryptedColumn =
+            EncryptedColumn::new("customers.customers", "encrypted_email")
+                .found_by("email_fingerprint", Same::AnyCase);
+        let key = DataKey::new(&DataSecret([7; KEY_BYTES]));
+        let fingerprint = EMAIL.fingerprint.expect("it has one");
+
+        assert_eq!(
+            hex(&fingerprint.of(&key, &EMAIL, "Ada@Example.com")),
+            "29cb56b6dee836d652377af178e057766e580454d783aab3b7bccf1ec5761cb5"
+        );
+    }
+
     /// Else what one use gives away would weaken the other.
     #[test]
     fn each_use_of_a_secret_has_a_key_of_its_own() {
@@ -493,5 +512,10 @@ pub(super) mod tests {
         assert_ne!(derived(&secret, "one use"), derived(&secret, "another"));
         assert_ne!(derived(&secret, "one use"), secret);
         assert_eq!(derived(&secret, "one use"), derived(&secret, "one use"));
+        let key = DataKey::new(&DataSecret(secret));
+        assert_ne!(
+            key.rows.sign(&[b"a row"]),
+            key.fingerprints.sign(&[b"a row"])
+        );
     }
 }

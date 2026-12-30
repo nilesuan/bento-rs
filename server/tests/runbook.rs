@@ -8,10 +8,10 @@
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
-    use std::time::Duration;
+    use std::{collections::BTreeSet, time::Duration};
 
     use platform::database::MIGRATION_LOCK;
-    use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row as _};
+    use sqlx::{AssertSqlSafe, Column as _, PgConnection, PgPool, Row as _};
     use uuid::Uuid;
 
     /// The pid of `connection`'s session.
@@ -36,8 +36,11 @@ mod postgres {
         runbook()
             .split("<<'SQL'")
             // What the shell does with the answer is on the same line.
-            .filter_map(|rest| rest.split_once('\n')?.1.split_once("     SQL\n"))
-            .map(|(statements, _)| statements.to_owned())
+            .filter_map(|rest| rest.split_once('\n'))
+            .map(|(_, rest)| {
+                let lines = rest.lines().take_while(|line| line.trim() != "SQL");
+                lines.collect::<Vec<_>>().join("\n")
+            })
             .find(|statements| statements.contains(part))
             .unwrap_or_else(|| panic!("the runbook gives no statement with {part}"))
     }
@@ -80,13 +83,16 @@ mod postgres {
     async fn the_search_for_a_database_that_lies_shows_what_somebody_put_there(pool: PgPool) {
         migrated(&pool).await;
 
-        // On a new database it shows what the runbook says is Bento's, and
-        // nothing else. A setting may be one of this server's, for a role.
+        // On a new database it shows what the runbook says is Bento's, by the
+        // end of its name, and nothing else. A setting may be one of this
+        // server's, for a role.
         let shipped = [
             "changes_refuse_edits",
-            "credentials_drop_the_hash_before",
+            "_drop_the_hash_before",
+            "_drop_the_value_before",
             "refuse_change_edits()",
-            "identity.drop_the_hash_before()",
+            "drop_the_hash_before()",
+            "drop_the_value_before()",
         ];
         let lines = what_can_stand_in_the_way(&pool).await;
         for name in shipped {
@@ -163,6 +169,80 @@ mod postgres {
         .await
         .expect("one index of that name");
         assert_eq!(went, "identity.moved");
+    }
+
+    /// Whoever could write to the database can have given another login what
+    /// it takes to go on, in ways that a list of rights to whole tables does
+    /// not show. The logins go with the transaction, which nobody else sees.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_list_of_who_may_write_names_every_login_that_may_or_can_come_to(pool: PgPool) {
+        migrated(&pool).await;
+        let mut tx = pool.begin().await.expect("begin");
+        let mark = Uuid::new_v4().simple().to_string();
+        let role = |name: &str| format!("runbook_{name}_{mark}");
+        let may_write = [
+            ("rows", "GRANT INSERT ON access.role_assignments TO"),
+            (
+                "columns",
+                "GRANT INSERT (id, kind, payload) ON jobs.jobs TO",
+            ),
+            (
+                "one_column",
+                "GRANT UPDATE (encrypted_email) ON users.users TO",
+            ),
+            ("deletes", "GRANT DELETE ON users.changes TO"),
+            ("empties", "GRANT TRUNCATE ON users.changes TO"),
+            ("listens", "GRANT TRIGGER ON identity.credentials TO"),
+            ("makes", "GRANT CREATE ON SCHEMA identity TO"),
+            ("beside", "GRANT UPDATE ON access.alike TO"),
+            ("gives", "ALTER ROLE"),
+        ];
+        let made = "CREATE VIEW access.alike AS SELECT * FROM access.role_assignments";
+        sqlx::query(made).execute(&mut *tx).await.expect("a view");
+        let mut statements = Vec::new();
+        for (name, grant) in may_write {
+            let role = role(name);
+            statements.push(format!("CREATE ROLE {role} LOGIN"));
+            let all = if name == "gives" { " CREATEROLE" } else { "" };
+            statements.push(format!("{grant} {role}{all}"));
+        }
+        let (group, member, reads, sleeps) =
+            (role("group"), role("member"), role("reads"), role("sleeps"));
+        statements.extend([
+            format!("CREATE ROLE {group}"),
+            format!("GRANT UPDATE ON access.policies TO {group}"),
+            // It has to say `SET ROLE` first.
+            format!("CREATE ROLE {member} LOGIN NOINHERIT IN ROLE {group}"),
+            format!("CREATE ROLE {reads} LOGIN"),
+            format!("GRANT USAGE ON SCHEMA access, identity, jobs, users TO {reads}"),
+            format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, jobs, users TO {reads}"
+            ),
+            format!("CREATE ROLE {sleeps}"),
+            format!("GRANT ALL ON ALL TABLES IN SCHEMA access TO {sleeps}"),
+        ]);
+        for statement in statements {
+            sqlx::query(AssertSqlSafe(statement.clone()))
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+
+        let listed: Vec<String> = sqlx::query_scalar(AssertSqlSafe(statements_with("pg_has_role")))
+            .fetch_all(&mut *tx)
+            .await
+            .expect("the list");
+
+        let ours = listed.iter().filter(|name| name.ends_with(&mark));
+        let ours: BTreeSet<&str> = ours.map(String::as_str).collect();
+        let expected: Vec<String> = may_write
+            .iter()
+            .map(|(name, _)| role(name))
+            .chain([member])
+            .collect();
+        assert_eq!(ours, expected.iter().map(String::as_str).collect());
+        tx.rollback().await.expect("the logins are gone");
     }
 
     /// A record of `action` on `resource`, made in the order of the calls,
@@ -335,6 +415,190 @@ mod postgres {
         .await
         .expect("each module's trigger");
         assert!(ways.iter().all(|way| way == "A"), "as they shipped");
+    }
+
+    /// Where nothing tells whose an id is that both a user and a service
+    /// account have, it is left nothing, and nobody else loses anything.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_id_that_both_have_is_left_nothing_that_it_may_do(pool: PgPool) {
+        migrated(&pool).await;
+        let [both, ada] = [(); 2].map(|()| Uuid::now_v7());
+        let who = format!("(VALUES ('{both}'::uuid), ('{ada}')) AS who (id)");
+        let granted = format!(
+            r#"INSERT INTO access.roles (id, name, description, built_in)
+                 VALUES (gen_random_uuid(), 'admin', '', true);
+               INSERT INTO access.groups (id, name, description)
+                 VALUES (gen_random_uuid(), 'operators', '');
+               INSERT INTO access.policies
+                   (id, name, description, document, built_in, created_at, updated_at)
+                 SELECT gen_random_uuid(), name, '', document::json, false, now(), now()
+                   FROM (VALUES ('ReadsAll', '{{}}'), ('Named', '{{"Id": "{both}"}}'),
+                                ('NamesAda', '{{"Id": "{ada}"}}')) AS made (name, document);
+               INSERT INTO access.role_assignments (principal_id, role_id, assigned_at)
+                 SELECT who.id, roles.id, now() FROM access.roles, {who};
+               INSERT INTO access.group_members (principal_id, group_id, added_at)
+                 SELECT who.id, groups.id, now() FROM access.groups, {who};
+               INSERT INTO access.principal_policies (principal_id, policy_id, attached_at)
+                 SELECT who.id, policies.id, now() FROM access.policies, {who}
+                   WHERE policies.name = 'ReadsAll';"#
+        );
+        sqlx::raw_sql(AssertSqlSafe(granted))
+            .execute(&pool)
+            .await
+            .expect("both hold the same");
+
+        let taken = statements_with("AS policy_with_the_id").replace(":'id'", &format!("'{both}'"));
+        let printed: Vec<(String, String)> = sqlx::raw_sql(AssertSqlSafe(taken))
+            .fetch_all(&pool)
+            .await
+            .expect("the runbook's statements run")
+            .iter()
+            .map(|row| (row.column(0).name().to_owned(), row.get(0)))
+            .collect();
+
+        let printed: Vec<_> = printed
+            .iter()
+            .map(|(what, name)| (what.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                ("role", "admin"),
+                ("member_of", "operators"),
+                ("policy", "ReadsAll"),
+                ("policy_with_the_id", "Named")
+            ]
+        );
+        for table in ["role_assignments", "group_members", "principal_policies"] {
+            let left = format!("SELECT principal_id FROM access.{table}");
+            let left: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(left))
+                .fetch_all(&pool)
+                .await
+                .expect("who holds what");
+            assert_eq!(left, [ada], "{table}");
+        }
+    }
+
+    /// Adds a way into `user`'s account of each kind that there is.
+    async fn add_every_way_in(pool: &PgPool, user: Uuid) {
+        let some = format!("sha256('{user}'::text::bytea)");
+        let added = format!(
+            "INSERT INTO identity.credentials (user_id, password_hash, created_at, updated_at)
+               VALUES ('{user}', 'a hash', now(), now());
+             INSERT INTO identity.refresh_tokens
+                 (id, token_hash, session_id, user_id, issued_at, expires_at)
+               VALUES (gen_random_uuid(), {some}, gen_random_uuid(), '{user}', now(), now());
+             INSERT INTO identity.one_time_tokens
+                 (id, token_hash, user_id, purpose, issued_at, expires_at)
+               VALUES (gen_random_uuid(), {some}, '{user}', 'reset_password', now(), now());
+             INSERT INTO identity.connected_apps
+                 (id, user_id, address, resource, return_address, code_challenge,
+                  connected_at, expires_at)
+               VALUES (gen_random_uuid(), '{user}', 'https://app.example.com/', '', '',
+                       {some}, now(), now());
+             INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+               VALUES (gen_random_uuid(), 'https://id.example.com/', '{user}', '{user}', now());"
+        );
+        sqlx::raw_sql(AssertSqlSafe(added))
+            .execute(pool)
+            .await
+            .expect("a way in of each kind");
+    }
+
+    /// The tables that say whose a password, a session, a link or a secret
+    /// is: one that a later migration adds too, which the runbook then has to
+    /// name as well.
+    async fn tables_of_the_ways_in(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.columns \
+                 WHERE table_schema = 'identity' \
+                     AND column_name IN ('user_id', 'service_account_id') ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("the module's tables")
+    }
+
+    /// Whoever wrote in the row of somebody's account may have added a way
+    /// into it too, which lets them in whatever its address is. So RB-12
+    /// takes each out, before it gives the account an address.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn every_way_into_a_broken_account_is_taken_out_and_into_no_other(pool: PgPool) {
+        migrated(&pool).await;
+        let [broken, ada] = [(); 2].map(|()| Uuid::now_v7());
+        for user in [broken, ada] {
+            add_every_way_in(&pool, user).await;
+        }
+
+        let taken = statements_with("DELETE FROM identity.credentials");
+        let taken = taken.replace(":'id'", &format!("'{broken}'"));
+        sqlx::raw_sql(AssertSqlSafe(taken))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statements run");
+
+        let tables = tables_of_the_ways_in(&pool).await;
+        assert!(tables.len() >= 6, "{tables:?}");
+        for table in tables {
+            // A program's, which is nobody's account.
+            if table == "client_secrets" {
+                continue;
+            }
+            let left = format!("SELECT user_id FROM identity.{table}");
+            let left: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(left))
+                .fetch_all(&pool)
+                .await
+                .expect("whose the rows are");
+            assert!(left == [ada], "{table} keeps Ada's row, and no other");
+        }
+    }
+
+    /// An older password, session or client secret that somebody put back
+    /// counts, and looks like any other. So where somebody could write to the
+    /// database, the runbook takes out every way in that there is, whosever.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn no_way_in_is_left_where_somebody_could_put_an_older_one_back(pool: PgPool) {
+        migrated(&pool).await;
+        for user in [(); 2].map(|()| Uuid::now_v7()) {
+            add_every_way_in(&pool, user).await;
+        }
+        let program = Uuid::now_v7();
+        let added = format!(
+            "INSERT INTO identity.service_accounts (id, name, description, created_at)
+               VALUES ('{program}', 'reporting', '', now());
+             INSERT INTO identity.client_secrets
+                 (id, service_account_id, token_hash, created_at, expires_at)
+               VALUES (gen_random_uuid(), '{program}', sha256('x'::bytea), now(), now());"
+        );
+        sqlx::raw_sql(AssertSqlSafe(added))
+            .execute(&pool)
+            .await
+            .expect("a program with its way in");
+        let counted = async |table: &str| -> i64 {
+            let rows = format!("SELECT count(*) FROM identity.{table}");
+            sqlx::query_scalar(AssertSqlSafe(rows))
+                .fetch_one(&pool)
+                .await
+                .expect("how many rows the table has")
+        };
+        let tables = tables_of_the_ways_in(&pool).await;
+        for table in &tables {
+            assert_ne!(counted(table).await, 0, "{table} holds a way in");
+        }
+
+        let taken = statements_with("DELETE FROM identity.credentials;");
+        sqlx::raw_sql(AssertSqlSafe(taken))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statements run");
+
+        for table in &tables {
+            assert_eq!(counted(table).await, 0, "{table}");
+        }
+        assert_eq!(counted("service_accounts").await, 1, "the program stays");
     }
 
     #[sqlx::test]

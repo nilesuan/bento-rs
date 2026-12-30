@@ -4,7 +4,7 @@ mod memory;
 mod postgres;
 
 pub use memory::InMemoryUserRepository;
-pub use postgres::PgUserRepository;
+pub use postgres::{ENCRYPTED, PgUserRepository};
 
 use sqlx::migrate::Migrator;
 
