@@ -76,7 +76,7 @@ gh repo create my-api --private --source . --push
 - **Who keeps the accounts, and how emails are sent**, with the rest of [section 4](#4-configure-sign-in-and-email), before real users arrive: some of it is hard to change once they have.
 - **What `main` lets in.** CI has four checks: `Format, lint and test`, `Migrations`, `Dependencies` and `Image`. Require them, as [section 7](#7-protect-the-repository) says. Leave out what it says of other checks, and of the `release` environment and its keys, which a copy has: your CI builds the image, and publishes none.
 - **Who watches Bento's releases.** Until Bento is on crates.io, nothing warns you of a flaw in it: the databases that `cargo deny` and Dependabot read hold the crates of crates.io alone. On [Bento's page](https://github.com/nilesuan/bento-rs), choose **Watch**, **Custom**, then **Releases**. `cargo update` never moves your project to another release: [`cargo bento update`](#take-a-newer-release) does.
-- **The licence**, if others may use your code. The project has none.
+- **The licence**, if others may use your code. The project has none. What `cargo bento new` writes is yours, to use under any licence and without Bento's notice, and so is what `cargo xtask new-module`, `new-use-case` and `new-migration` write. Bento's packages stay under the [MIT licence](../../LICENSE).
 
 ## Take the example out
 

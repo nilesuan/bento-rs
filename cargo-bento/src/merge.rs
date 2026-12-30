@@ -379,10 +379,12 @@ mod tests {
             one(Some(own), Some(old), Some("one\ntwo\nthree\n4")),
             ("1\r\ntwo\r\nthree\r\n4".into(), Some(Fate::Merged))
         );
-        // One that mixes them is as it is.
+        // One that mixes them is as it is, line by line.
+        let mixed = "1\r\ntwo\nthree\nfour";
+        assert_eq!(one(Some(mixed), Some(old), Some(old)), (mixed.into(), None));
         assert_eq!(
-            one(Some("1\r\ntwo\nthree\nfour"), Some(old), Some(old)),
-            ("1\r\ntwo\nthree\nfour".into(), None)
+            one(Some(mixed), Some(old), Some("one\ntwo\nthree\n4")),
+            ("1\r\ntwo\nthree\n4".into(), Some(Fate::Merged))
         );
     }
 
@@ -408,9 +410,11 @@ mod tests {
         let (root, _) = merged(&[old[0], old[1], ("a/own.txt", "mine\n")], &old, &[]);
         assert!(!root.path().join("a/b").exists());
         assert!(root.path().join("a/own.txt").exists());
-        let (root, _) = merged(&old, &old, &[]);
-        assert!(!root.path().join("a").exists());
-        assert!(root.path().exists());
+        for old in [&old[..], &old[..1]] {
+            let (root, _) = merged(old, old, &[]);
+            assert!(!root.path().join("a").exists(), "{old:?}");
+            assert!(root.path().exists());
+        }
     }
 
     /// Such as a `CLAUDE.md` that is one to `AGENTS.md`.

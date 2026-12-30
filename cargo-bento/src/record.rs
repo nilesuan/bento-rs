@@ -198,6 +198,10 @@ mod tests {
         // Whatever tag the manifest names by now.
         let git = framework("git = \"https://example.com\", tag = \"v0.7.0\"");
         assert_eq!(record(&git), Ok(of(Source::Tag("v0.5.1".to_owned()))));
+        // One may say both, and Cargo takes it from git.
+        let both =
+            framework("version = \"0.5.1\", git = \"https://example.com\", tag = \"v0.5.1\"");
+        assert_eq!(record(&both), Ok(of(Source::Tag("v0.5.1".to_owned()))));
         let registry = framework("version = \"0.5.1\"");
         assert_eq!(
             record(&registry),
@@ -253,11 +257,15 @@ mod tests {
         let here = tempfile::tempdir().expect("a temporary folder");
         let member = here.path().join("modules/orders/domain/src");
         fs::create_dir_all(&member).expect("make the folder");
-        let refused = Project::find(&member).expect_err("no project");
-        assert!(refused.contains("there is no project in"), "{refused}");
+        let none = || {
+            let refused = Project::find(&member).expect_err("no project");
+            assert!(refused.contains("there is no project in"), "{refused}");
+        };
+        none();
 
         let package = member.parent().expect("a folder").join("Cargo.toml");
         fs::write(package, "[package]\nname = \"orders-domain\"\n").expect("write a manifest");
+        none();
         fs::write(here.path().join("Cargo.toml"), "[workspace]\n").expect("write a manifest");
         let refused = Project::find(&member).expect_err("no record");
         assert!(refused.contains("does not say which release"), "{refused}");
