@@ -74,7 +74,8 @@
 //! behind an identity provider, down or not, it makes no user. Where the
 //! database, or the role in it, runs transactions at another isolation level
 //! than `read committed`, every command that connects to it stops, and says
-//! so.
+//! so. `serve` reaches its database too where the program's first thread has
+//! little stack, as on Windows.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -294,6 +295,34 @@ mod binary {
             let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
             assert_eq!(refused, stops, "{command}: {stderr}");
         }
+    }
+
+    /// Windows gives that thread 1 MiB, an eighth of what Linux and macOS do.
+    /// It gets half of that here, since `serve` took no more than 1.2 MiB to
+    /// get this far while it ran on that thread.
+    #[test]
+    fn serve_reaches_its_database_where_the_first_thread_has_little_stack() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let serve = command(&["serve"], &pooler, dir.path(), dir.path(), &[JWT_SECRET]);
+        let env = serve.get_envs();
+
+        let output = Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -s 512 && exec "$0" "$@""#])
+            .arg(serve.get_program())
+            .args(serve.get_args())
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(env.filter_map(|(name, value)| Some((name, value?))))
+            .output()
+            .expect("the shell runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // Not killed: it asked the database, and stops for its answer.
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("names a connection pooler"), "{stderr}");
     }
 
     #[test]

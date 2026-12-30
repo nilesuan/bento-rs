@@ -143,6 +143,14 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Fixed
 
+- **The server starts on Windows too** (#242): a build for development, which is what `cargo run -p server` makes, ended there with a stack overflow as it started, and so did every other command that uses the database. Windows gives a program's first thread 1 MiB of stack, an eighth of what Linux and macOS do. Now each command runs on a thread of its own, with 8 MiB on every system, whatever `ulimit -s` says. CI still builds and tests Bento on Linux alone.
+
+  A project made from an earlier commit takes `Program::run`, `on_its_own_thread` and `STACK` from `framework/src/program.rs`.
+
+- **A test of the local file store no longer fails on a Mac, nor on Windows** (#242): `a_list_leaves_out_temporary_files_and_what_is_not_a_key`, in `modules/files/infrastructure/src/local.rs`, wrote a file `A`, then made a directory `a`, which is the same name where a file system ignores case. The directory is called `c` now.
+
+  Nothing in the server changes. A project that has a copy of the test takes the new one.
+
 - **One row with a time such as `infinity` no longer fails a whole list, or holds up the jobs** (#461). Postgres holds times that Bento does not, and an import or somebody with SQL can give a row one. The next page of a list starts after the last row of the one before, and that failed for such a time: one account took the list of users from every admin, one file its owner's list, one dead job the list of those, and one job that waits kept all that were claimed with it from running, time and again. One email stopped the search for those whose job was lost, which then were never sent, and the count of those that wait. Bento gives no row such a time. Now the lists do not read these rows, such a job runs as one that was queued now, and an email with any time is found, counted and erased as the others are.
 
   A project made from an earlier commit takes the condition on `created_at` in `list` and `list_by_owner`, in `infrastructure/src/postgres.rs` of the users and files modules, those on `died_at`, `enqueued_at` and `passed_over_at` in that of jobs, and `within!` and what uses it in that of notifications. It gives the lists of its own modules the same.
