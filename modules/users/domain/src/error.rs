@@ -23,7 +23,7 @@ pub enum UserError {
     /// whoever can write there can add about a person, too.
     #[error(
         "the database says that a service account had this id, and whoever can write there can \
-         have it say so of a person. Make sure of it, as docs/product/runbook.md says in RB-12"
+         have it say so of a person. RB-12 of docs/product/runbook.md says what to do first"
     )]
     SaidToBeServiceAccount,
 }

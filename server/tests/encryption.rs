@@ -40,6 +40,7 @@ use identity_domain::{ExternalIdentity, TokenHash};
 use identity_infrastructure::testing::{AUDIENCE, FakeProvider};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -500,6 +501,51 @@ mod binary {
             }
         }
         statements
+    }
+
+    /// Once the root key is lost, nothing shows which links to a provider's
+    /// users the server made, and the next step signs each that is there. So
+    /// the guide lists those that lead to another account than the server's.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn links_that_the_server_did_not_make_are_listed_once_the_root_key_is_lost() {
+        const ISSUER: &str = "https://id.example.com/";
+        let (database, _dir) = migrated("lost_root_key_links");
+        let own = |issuer: &str, subject: &str| {
+            let [issuer, subject] = [issuer, subject].map(str::to_owned);
+            ExternalIdentity { issuer, subject }.account_id()
+        };
+        let link = |issuer: &str, subject: &str, user: Uuid| {
+            let insert = format!(
+                "INSERT INTO identity.external_identities \
+                     (id, issuer, subject, user_id, linked_at) \
+                 VALUES (gen_random_uuid(), '{issuer}', '{subject}', '{user}', now())"
+            );
+            assert_eq!(execute(&database, &insert), 1, "{subject}");
+        };
+        // The server's own: enough of them for each kind of id that it makes,
+        // and one whose names are more bytes than characters.
+        for number in 0..40 {
+            let subject = format!("user-{number}");
+            link(ISSUER, &subject, own(ISSUER, &subject));
+        }
+        let [issuer, subject] = ["https://id.example.com/ünï", "zoë|✓"];
+        link(issuer, subject, own(issuer, subject));
+        // Somebody's, to the account of another, and one that an operator
+        // added, for a user from before the provider.
+        link(ISSUER, "mallory", own(ISSUER, "user-7"));
+        link(ISSUER, "from-before", Uuid::now_v7());
+
+        let statements = statements_for_a_lost_root_key("on");
+        let list = statements
+            .iter()
+            .find(|statement| statement.starts_with("SELECT issuer, subject, user_id FROM"));
+        let list = list.expect("the guide lists them");
+        assert_eq!(execute(&database, list), 2);
+        for subject in ["mallory", "from-before"] {
+            let one = format!("SELECT 1 FROM ({list}) AS listed WHERE subject = '{subject}'");
+            assert_eq!(execute(&database, &one), 1, "{subject}");
+        }
     }
 
     /// The headers of a request as whoever this answer signed in.

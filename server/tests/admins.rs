@@ -468,7 +468,18 @@ mod binary {
             assert!(said.contains(part), "{said}");
         }
 
-        let removed = format!("DELETE FROM users.users WHERE id = '{robot}'");
+        // It is the program's account that counts, so the runbook has the
+        // user taken out.
+        let runbook = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read");
+        let mut code = runbook.split('`');
+        let removed = code.find(|code| code.starts_with("DELETE FROM users.users WHERE id = "));
+        let removed = removed
+            .expect("the statement")
+            .replace("<id>", &robot.to_string());
         block_on(change(&database, &removed));
         assert_eq!(printed(&admins()), alone);
 

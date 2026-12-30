@@ -11,7 +11,7 @@ mod postgres {
     use std::time::Duration;
 
     use platform::database::MIGRATION_LOCK;
-    use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row as _};
+    use sqlx::{AssertSqlSafe, Column as _, PgConnection, PgPool, Row as _};
     use uuid::Uuid;
 
     /// The pid of `connection`'s session.
@@ -36,8 +36,11 @@ mod postgres {
         runbook()
             .split("<<'SQL'")
             // What the shell does with the answer is on the same line.
-            .filter_map(|rest| rest.split_once('\n')?.1.split_once("     SQL\n"))
-            .map(|(statements, _)| statements.to_owned())
+            .filter_map(|rest| rest.split_once('\n'))
+            .map(|(_, rest)| {
+                let lines = rest.lines().take_while(|line| line.trim() != "SQL");
+                lines.collect::<Vec<_>>().join("\n")
+            })
             .find(|statements| statements.contains(part))
             .unwrap_or_else(|| panic!("the runbook gives no statement with {part}"))
     }
@@ -338,6 +341,69 @@ mod postgres {
         .await
         .expect("each module's trigger");
         assert!(ways.iter().all(|way| way == "A"), "as they shipped");
+    }
+
+    /// Where nothing tells whose an id is that both a user and a service
+    /// account have, it is left nothing, and nobody else loses anything.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_id_that_both_have_is_left_nothing_that_it_may_do(pool: PgPool) {
+        migrated(&pool).await;
+        let [both, ada] = [(); 2].map(|()| Uuid::now_v7());
+        let who = format!("(VALUES ('{both}'::uuid), ('{ada}')) AS who (id)");
+        let granted = format!(
+            r#"INSERT INTO access.roles (id, name, description, built_in)
+                 VALUES (gen_random_uuid(), 'admin', '', true);
+               INSERT INTO access.groups (id, name, description)
+                 VALUES (gen_random_uuid(), 'operators', '');
+               INSERT INTO access.policies
+                   (id, name, description, document, built_in, created_at, updated_at)
+                 SELECT gen_random_uuid(), name, '', document::json, false, now(), now()
+                   FROM (VALUES ('ReadsAll', '{{}}'), ('Named', '{{"Id": "{both}"}}'),
+                                ('NamesAda', '{{"Id": "{ada}"}}')) AS made (name, document);
+               INSERT INTO access.role_assignments (principal_id, role_id, assigned_at)
+                 SELECT who.id, roles.id, now() FROM access.roles, {who};
+               INSERT INTO access.group_members (principal_id, group_id, added_at)
+                 SELECT who.id, groups.id, now() FROM access.groups, {who};
+               INSERT INTO access.principal_policies (principal_id, policy_id, attached_at)
+                 SELECT who.id, policies.id, now() FROM access.policies, {who}
+                   WHERE policies.name = 'ReadsAll';"#
+        );
+        sqlx::raw_sql(AssertSqlSafe(granted))
+            .execute(&pool)
+            .await
+            .expect("both hold the same");
+
+        let taken = statements_with("AS policy_with_the_id").replace(":'id'", &format!("'{both}'"));
+        let printed: Vec<(String, String)> = sqlx::raw_sql(AssertSqlSafe(taken))
+            .fetch_all(&pool)
+            .await
+            .expect("the runbook's statements run")
+            .iter()
+            .map(|row| (row.column(0).name().to_owned(), row.get(0)))
+            .collect();
+
+        let printed: Vec<_> = printed
+            .iter()
+            .map(|(what, name)| (what.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                ("role", "admin"),
+                ("member_of", "operators"),
+                ("policy", "ReadsAll"),
+                ("policy_with_the_id", "Named")
+            ]
+        );
+        for table in ["role_assignments", "group_members", "principal_policies"] {
+            let left = format!("SELECT principal_id FROM access.{table}");
+            let left: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(left))
+                .fetch_all(&pool)
+                .await
+                .expect("who holds what");
+            assert_eq!(left, [ada], "{table}");
+        }
     }
 
     #[sqlx::test]

@@ -1512,7 +1512,9 @@ mod binary {
         assert!(done(&["users", "find"], PEOPLE[0].0).starts_with(alice));
 
         // And they add an account under the id of a program, whose own they
-        // deleted there. What was recorded of it stays.
+        // deleted there. What was recorded of it stays. Nothing tells whose
+        // the id is, so the account stays too, with an address that nobody can
+        // have.
         let program = Uuid::now_v7().to_string();
         recorded(&program);
         execute(
@@ -1525,8 +1527,11 @@ mod binary {
         );
         let correct = ["users", "correct", &program, "--email"];
         refused(&correct, "mallory@example.com", why);
-        let taken_out = from_the_runbook("DELETE FROM users.users WHERE id = ", &program);
-        execute(&database, &taken_out);
+        let begins = "DELETE FROM identity.service_accounts WHERE id = ";
+        execute(&database, &from_the_runbook(begins, &program));
+        assert!(runbook.contains("`<id>@lost.invalid`") && runbook.contains("such as `Lost`"));
+        let nobodys = format!("{program}@lost.invalid");
+        give_back(&program, (&nobodys, "Lost"), &["--is-a-person"]);
         done(&["keys", "check", "users"], "");
     }
 
