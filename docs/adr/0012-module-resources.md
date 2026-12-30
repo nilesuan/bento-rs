@@ -9,6 +9,7 @@
 - Amended by [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md): each variable that names a database gets one that sizes its pool, where the consequences below give every pool one size
 - Amended by [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md): what a module keeps on its cache server that is not a cache, such as the list of revoked tokens, goes over a connection of its own, not the one that the modules' caches share
 - Amended by [0135](0135-have-a-remote-postgres-prove-who-it-is.md): a database server on another machine must prove over TLS who it is, unless its URL or `PGSSLMODE` says otherwise
+- Amended by [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md): Bento has one provider for rustls, aws-lc-rs, and the server still installs it at startup, since a project's crate may bring a second one
 
 ## Context
 

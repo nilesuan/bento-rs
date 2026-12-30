@@ -35,6 +35,7 @@ server/tests/api/openapi.rs
 server/tests/api/refusals.rs
 server/tests/api/schema.rs
 server/tests/api/support.rs
+server/tests/api/tls.rs
 xtask/Cargo.toml
 xtask/src/main.rs
 xtask/tests/architecture.rs
