@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Supersedes [0003](0003-modules-communicate-through-contracts.md)
+- Amended by [0025](0025-service-accounts.md): access's port is `KnownPrincipals`, which knows service accounts too, and the bridge that answers it `UsersAndServiceAccounts`
 - Amended by [0134](0134-plug-modules-in-through-one-trait.md): `framework` bridges the modules that come with Bento, in `framework/src/bridges/`, and `server` the project's, each in the file that plugs its module in
 
 ## Context

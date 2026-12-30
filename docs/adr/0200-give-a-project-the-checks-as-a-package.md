@@ -6,6 +6,7 @@
 - Amends [0106](0106-generate-modules-and-use-cases-from-templates.md): the templates are built into the package, and `new-module` writes a project's first module too
 - Amends [0117](0117-ship-bento-as-packages.md): `bento-checks` is built, and the tests of a project's program name a sixth package, `bento-testing`
 - Amends [0134](0134-plug-modules-in-through-one-trait.md): `[workspace.metadata.bento]` holds what `cargo bento` keeps in a project, beside `inner-crates`
+- Amended by [0191](0191-test-the-package-that-makes-projects-with-every-change-that-affects-a-package.md): `cargo-bento` is affected by every change that affects a package too
 
 ## Context
 

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-25
 - Amends [0031](0031-instructions-per-folder.md) and [0089](0089-check-that-markdown-links-resolve.md)
+- Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): a project that takes the checks as a package keeps its uploads in `data`, since it cannot change `UPLOADS`
 
 ## Context
 

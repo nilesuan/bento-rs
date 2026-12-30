@@ -27,7 +27,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Format | `cargo fmt --all` |
 | Architecture check | `cargo xtask architecture` |
 | Prove the contracts in `verus!` blocks, as CI does | `cargo xtask prove` (`-p <crate>` for one) |
-| Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if it does not merge into `main`) |
+| Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if releases are built from another) |
 | Write a module, a use case or a migration | `cargo xtask new-module <module>`, `cargo xtask new-use-case <module> <GetThing>` or `cargo xtask new-migration <module> <description>`, as [modules/AGENTS.md](modules/AGENTS.md) says |
 | Update the GraphQL and OpenAPI snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
 | Give a built checkout's compiled dependencies to a new worktree | `cargo xtask copy-dependencies <new worktree>` |

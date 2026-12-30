@@ -6,6 +6,7 @@
 - Amended by [0089](0089-check-that-markdown-links-resolve.md): a change to a Markdown file outside every package affects `xtask`, whose architecture test checks its links, and nothing else
 - Amended by [0106](0106-generate-modules-and-use-cases-from-templates.md): a change to `shared/`, to `server/`, or to the commands that write a module and a use case tries again what they write
 - Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): CI checks everything when a change touches what `xtask` is built from, and the jobs that ask it restore no cache
+- Amended by [0191](0191-test-the-package-that-makes-projects-with-every-change-that-affects-a-package.md): `cargo-bento` is affected whenever a package is, beside the package in `xtask/`
 - Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): the package that every change affects is the one in `xtask/`, whatever its name, which is `bento-checks` here
 
 ## Context

@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-26
-- Amends [0022](0022-check-what-a-change-affects.md), [0045](0045-test-in-tiers.md), [0059](0059-check-the-workflows-security-with-zizmor.md), [0062](0062-fuzz-the-parsers-of-untrusted-text.md), [0065](0065-test-the-running-server-from-outside.md) and [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)
+- Amends [0022](0022-check-what-a-change-affects.md), [0045](0045-test-in-tiers.md), [0059](0059-check-the-workflows-security-with-zizmor.md), [0062](0062-fuzz-the-parsers-of-untrusted-text.md), [0065](0065-test-the-running-server-from-outside.md), [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) and [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)
 
 ## Context
 
