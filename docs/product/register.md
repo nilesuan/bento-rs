@@ -66,7 +66,7 @@ Every document here is owned by the Maintainer, and was last reviewed on 2026-12
 | DOC-34 | Security assurance case: what is promised about security, and why each promise should hold | [assurance-case.md](assurance-case.md) | Draft | Adopters, reviewers | Each release, and each change to authentication, authorization or a trust boundary |
 | DOC-35 | Glossary: what the words mean, and which are only planned | [glossary.md](../glossary.md) | Current | Everyone | With each new word |
 
-"Current" marks a document that is kept up to date by the definition of done. All but the glossary existed before this register, and were not re-assessed line by line for this release.
+"Current" marks a document that is kept up to date by the definition of done. Those that are older than this register were not re-assessed line by line for this release.
 
 ## Applicability and combinations
 
