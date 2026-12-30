@@ -12,14 +12,20 @@ use identity_domain::{
     StoredConnectedApp, TokenHash,
 };
 use kernel::{AppError, Change, Page, PageRequest, TimeAndId, Timestamp};
-use platform::database::{Database, PgTimestamp, push_page, record_change};
+use platform::{
+    crypto::{ModuleKeys, OfSignedTable, Signed, SignedTable},
+    database::{Database, PgTimestamp, record_change},
+};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
 use crate::{
     InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
     memory::{end_session, first_expired, insert_refresh_token},
-    postgres::{end_session_in, insert_refresh_token as insert_refresh_token_in, lock_user},
+    postgres::{
+        REFRESH_TOKEN, REFRESH_TOKENS, RefreshTokenRow, all_changed, asked_for, end_session_in,
+        insert_refresh_token as insert_refresh_token_in, lock_user, page_of_signed, set_time,
+    },
     service_accounts::CHANGES,
 };
 
@@ -166,17 +172,34 @@ impl ConnectedAppRepository for InMemoryConnectedAppRepository {
 #[derive(Debug, Clone)]
 pub struct PgConnectedAppRepository {
     db: Database,
+    keys: ModuleKeys,
 }
 
 impl PgConnectedAppRepository {
-    pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+    pub fn new(db: impl Into<Database>, keys: ModuleKeys) -> Self {
+        let db = db.into();
+        Self { db, keys }
     }
 }
 
+/// All but when it was last used, which is only shown.
+pub(crate) const CONNECTED_APPS: SignedTable = SignedTable::new(
+    "identity.connected_apps",
+    &[
+        "user_id",
+        "address",
+        "name",
+        "resource",
+        "return_address",
+        "code_challenge",
+        "connected_at",
+        "expires_at",
+    ],
+);
+
 /// What a connected app is read from.
 const APP: &str = "SELECT id, user_id, address, name, resource, return_address, code_challenge, \
-     connected_at, last_used_at, expires_at FROM identity.connected_apps";
+     connected_at, last_used_at, expires_at, key_version, signature FROM identity.connected_apps";
 
 #[derive(sqlx::FromRow)]
 struct AppRow {
@@ -192,6 +215,11 @@ struct AppRow {
     last_used_at: Option<PgTimestamp>,
     #[sqlx(try_from = "PgTimestamp")]
     expires_at: Timestamp,
+}
+
+impl OfSignedTable for AppRow {
+    const TABLE: SignedTable = CONNECTED_APPS;
+    const UNSIGNED: &'static [&'static str] = &["last_used_at"];
 }
 
 impl TryFrom<AppRow> for ConnectedApp {
@@ -225,13 +253,31 @@ impl ConnectedAppRepository for PgConnectedAppRepository {
         code: &RefreshToken,
         change: &Change,
     ) -> Result<(), AppError> {
+        let challenge = app.challenge().as_bytes().as_slice();
+        let connected_at = PgTimestamp::from(app.connected_at());
+        let expires_at = PgTimestamp::from(app.expires_at());
+        let row = CONNECTED_APPS.new_row(
+            app.id().as_uuid(),
+            &[
+                ("user_id", &app.user_id()),
+                ("address", &app.address()),
+                ("name", &app.name()),
+                ("resource", &app.resource()),
+                ("return_address", &app.return_address()),
+                ("code_challenge", &challenge),
+                ("connected_at", &connected_at),
+                ("expires_at", &expires_at),
+            ],
+        )?;
+        let key = self.keys.to_write().await?;
+        let signature = key.sign(&row)?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, app.user_id()).await?;
         sqlx::query(
             "INSERT INTO identity.connected_apps \
                  (id, user_id, address, name, resource, return_address, code_challenge, \
-                  connected_at, last_used_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                  connected_at, last_used_at, expires_at, key_version, signature) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(app.id().as_uuid())
         .bind(app.user_id())
@@ -239,127 +285,147 @@ impl ConnectedAppRepository for PgConnectedAppRepository {
         .bind(app.name())
         .bind(app.resource())
         .bind(app.return_address())
-        .bind(app.challenge().as_bytes().as_slice())
-        .bind(PgTimestamp::from(app.connected_at()))
+        .bind(challenge)
+        .bind(connected_at)
         .bind(app.last_used_at().map(PgTimestamp::from))
-        .bind(PgTimestamp::from(app.expires_at()))
+        .bind(expires_at)
+        .bind(signature.version)
+        .bind(signature.code)
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        insert_refresh_token_in(&mut tx, code).await?;
+        insert_refresh_token_in(&mut tx, &key, code).await?;
         record_change(&mut tx, CHANGES, change).await?;
         tx.commit().await.map_err(AppError::internal)
     }
 
     async fn find(&self, id: SessionId) -> Result<Option<ConnectedApp>, AppError> {
-        QueryBuilder::new(APP)
-            .push(" WHERE id = ")
-            .push_bind(id.as_uuid())
-            .build_query_as::<AppRow>()
+        let row = QueryBuilder::new(APP)
+            .push(" WHERE id = $1")
+            .build_query_as::<Signed<AppRow>>()
+            .bind(id.as_uuid())
             .fetch_optional(self.db.writer())
             .await
-            .map_err(AppError::internal)?
-            .map(ConnectedApp::try_from)
-            .transpose()
+            .map_err(AppError::internal)?;
+        let row = self.keys.signed_rows(row).await?;
+        let row = asked_for(row, |app| app.id == id.as_uuid()).pop();
+        row.map(|(app, _)| app.try_into()).transpose()
     }
 
     async fn exchange(&self, used: &TokenHash, next: &RefreshToken) -> Result<Exchange, AppError> {
         let session = next.session_id().as_uuid();
+        let (at, expires_at) = (next.issued_at(), PgTimestamp::from(next.expires_at()));
+        let key = self.keys.to_write().await?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         // Whatever ends a session of the user, or deletes their tokens or
         // apps, takes this lock, so what is read below holds until the
         // commit.
         lock_user(&mut tx, next.user_id()).await?;
-        let marked = sqlx::query(
-            "UPDATE identity.refresh_tokens SET used_at = $3 \
-             WHERE token_hash = $1 AND session_id = $2 AND used_at IS NULL AND revoked_at IS NULL",
-        )
-        .bind(used.as_bytes().as_slice())
-        .bind(session)
-        .bind(PgTimestamp::from(next.issued_at()))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        if marked.rows_affected() == 0 {
-            let used_before: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM identity.refresh_tokens \
-                 WHERE token_hash = $1 AND session_id = $2 AND revoked_at IS NULL)",
+        let token = QueryBuilder::new(REFRESH_TOKEN)
+            .push(
+                " WHERE token_hash = $1 AND session_id = $2 AND revoked_at IS NULL \
+                 FOR NO KEY UPDATE",
             )
+            .build_query_as::<Signed<RefreshTokenRow>>()
             .bind(used.as_bytes().as_slice())
             .bind(session)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-            return Ok(if used_before {
-                Exchange::UsedBefore
-            } else {
-                Exchange::Ended
-            });
+        let token = self.keys.signed_rows_on(&mut tx, token).await?;
+        let token = asked_for(token, |token| {
+            token.token_hash == used.as_bytes()
+                && (token.session_id, token.user_id) == (session, next.user_id())
+                && token.revoked_at.is_none()
+        });
+        let Some((token, row)) = token.into_iter().next() else {
+            return Ok(Exchange::Ended);
+        };
+        if token.used_at.is_some() {
+            return Ok(Exchange::UsedBefore);
         }
-        let renewed = sqlx::query(
-            "UPDATE identity.connected_apps SET last_used_at = $3, expires_at = $4 \
-             WHERE id = $1 AND user_id = $2",
+        let app = QueryBuilder::new(APP)
+            .push(" WHERE id = $1 AND user_id = $2 FOR NO KEY UPDATE")
+            .build_query_as::<Signed<AppRow>>()
+            .bind(session)
+            .bind(next.user_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        let app = self.keys.signed_rows_on(&mut tx, app).await?;
+        let app = asked_for(app, |app| {
+            (app.id, app.user_id) == (session, next.user_id())
+        });
+        // Deleted, as by the erasure of its user, which has yet to delete
+        // the tokens.
+        let Some((_, mut app)) = app.into_iter().next() else {
+            return Ok(Exchange::Ended);
+        };
+        set_time(&mut tx, &key, &REFRESH_TOKENS, "used_at", [row], at).await?;
+        app.set("expires_at", &expires_at)?;
+        let signature = key.sign(&app)?;
+        sqlx::query(
+            "UPDATE identity.connected_apps \
+             SET last_used_at = $2, expires_at = $3, key_version = $4, signature = $5 \
+             WHERE id = $1",
         )
         .bind(session)
-        .bind(next.user_id())
-        .bind(PgTimestamp::from(next.issued_at()))
-        .bind(PgTimestamp::from(next.expires_at()))
+        .bind(PgTimestamp::from(at))
+        .bind(expires_at)
+        .bind(signature.version)
+        .bind(signature.code)
         .execute(&mut *tx)
         .await
-        .map_err(AppError::internal)?;
-        if renewed.rows_affected() == 0 {
-            // Deleted, as by the erasure of its user, which has yet to
-            // delete the tokens. Nothing is kept of what this began.
-            return Ok(Exchange::Ended);
-        }
-        insert_refresh_token_in(&mut tx, next).await?;
+        .map_err(AppError::internal)
+        .and_then(|done| all_changed(&done, 1, CONNECTED_APPS.name()))?;
+        insert_refresh_token_in(&mut tx, &key, next).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(Exchange::Done)
     }
 
-    // From the reader: a list may lag a moment behind the writes.
     async fn list(
         &self,
         user_id: Uuid,
         now: Timestamp,
         page: PageRequest,
     ) -> Result<Page<ConnectedApp>, AppError> {
-        let mut query = QueryBuilder::new(APP);
-        query
-            .push(" WHERE user_id = ")
-            .push_bind(user_id)
-            .push(
-                " AND EXISTS (SELECT 1 FROM identity.refresh_tokens \
-                 WHERE session_id = identity.connected_apps.id AND revoked_at IS NULL \
-                 AND identity.refresh_tokens.expires_at > ",
-            )
-            .push_bind(PgTimestamp::from(now))
-            .push(")");
-        push_page(&mut query, &page, ("connected_at", "id"), true)?;
-        let apps = query
-            .build_query_as::<AppRow>()
-            .fetch_all(self.db.reader())
-            .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(ConnectedApp::try_from)
-            .collect::<Result<_, _>>()?;
-        Ok(page.page(apps, sort_key))
+        let select = || {
+            let mut query = QueryBuilder::new(APP);
+            query
+                .push(" WHERE user_id = ")
+                .push_bind(user_id)
+                .push(
+                    " AND EXISTS (SELECT 1 FROM identity.refresh_tokens \
+                     WHERE session_id = identity.connected_apps.id AND revoked_at IS NULL \
+                     AND identity.refresh_tokens.expires_at > ",
+                )
+                .push_bind(PgTimestamp::from(now))
+                .push(")");
+            query
+        };
+        let theirs = |app: &AppRow| app.user_id == user_id;
+        let rows: Vec<AppRow> = page_of_signed(
+            &self.db,
+            &self.keys,
+            &page,
+            "connected_at",
+            true,
+            select,
+            theirs,
+        )
+        .await?;
+        let apps = rows.into_iter().map(ConnectedApp::try_from);
+        Ok(page.page(apps.collect::<Result<_, _>>()?, sort_key))
     }
 
     async fn end(&self, id: SessionId, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-        let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM identity.connected_apps WHERE id = $1")
-                .bind(id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::internal)?;
-        let Some(owner) = owner else {
+        let key = self.keys.to_write().await?;
+        let Some(app) = self.find(id).await? else {
             return Ok(false);
         };
-        lock_user(&mut tx, owner).await?;
-        let ended = end_session_in(&mut tx, id, change.at).await?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, app.user_id()).await?;
+        let ended = end_session_in(&mut tx, &self.keys, &key, id, change.at).await?;
         if ended {
             record_change(&mut tx, CHANGES, change).await?;
         }

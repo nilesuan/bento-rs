@@ -48,8 +48,8 @@ pub use memory::{
 pub use oidc::{OidcSettings, OidcSetupError, OidcTokens};
 pub use passwords::Argon2PasswordHasher;
 pub use postgres::{
-    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
-    PgRefreshTokenRepository,
+    ENCRYPTED, PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository, SIGNED,
 };
 pub use revoked_tokens::{InMemoryRevokedTokens, RedisRevokedTokens};
 pub use service_accounts::{InMemoryServiceAccountStore, PgServiceAccountStore};

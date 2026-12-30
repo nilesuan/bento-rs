@@ -94,6 +94,13 @@ pub struct SignedTable {
 /// Who has it is asked after the lock, and not before: somebody may get it
 /// in between, and their row would count no more.
 ///
+/// So whoever changes a list writes only what is new on it, and what goes.
+/// Code that takes everything off, and puts most of it back in the same
+/// transaction, holds the row that the list belongs to and then waits for the
+/// item's, while the deletion holds that one and waits for the other: Postgres
+/// ends one of the two (40P01). Where it cannot write the difference alone, it
+/// locks the items' rows first, `FOR KEY SHARE` and in the order of their ids.
+///
 /// A foreign key must not take the item off in the code's place, since it
 /// signs nothing: leave out `ON DELETE CASCADE`, and Postgres refuses to
 /// delete what is still on a list. `platform::testing::signed_tables_are_there`
@@ -167,7 +174,9 @@ impl SignedTable {
 
     /// The signature of each row covers these lists as well, each in a link
     /// table of its own. Delete a row together with what is on its lists:
-    /// what is left there, nobody signed. And before something that is on
+    /// what is left there, nobody signed. A foreign key may do it, with `ON
+    /// DELETE CASCADE` from the list to the row's `id`, or from both to the
+    /// same row of a third table. And before something that is on
     /// lists goes, such as a role, take it off each of them, and sign whose
     /// they are: [`SignedList`] has the steps.
     pub const fn with_lists(mut self, lists: &'static [SignedList]) -> Self {
@@ -315,6 +324,53 @@ impl SignedTable {
             self.name
         ))
     }
+
+    /// The rows with these `ids`, as they are now, in the order of their ids.
+    pub(super) async fn rows(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<StoredRow>, AppError> {
+        let rows = self.select().build().bind(ids).fetch_all(conn).await;
+        let rows = rows.map_err(AppError::internal)?;
+        let rows = rows.iter().map(|row| self.read(row));
+        rows.collect::<sqlx::Result<_>>()
+            .map_err(AppError::internal)
+    }
+
+    /// Saves the signatures of the rows `ids`, of each the version of the key
+    /// that made it, and its code. Without any it still runs, which shows
+    /// whether the database takes one.
+    pub(super) async fn save(
+        &self,
+        conn: &mut PgConnection,
+        ids: Vec<Uuid>,
+        versions: Vec<Option<i32>>,
+        codes: Vec<Option<Vec<u8>>>,
+    ) -> Result<(), AppError> {
+        let rows = u64::try_from(ids.len());
+        // ast-grep-ignore: no-formatted-sql (the name is from code)
+        let mut update = QueryBuilder::<Postgres>::new(format!(
+            "UPDATE {} AS signed SET key_version = made.key_version, signature = made.signature \
+             FROM UNNEST($1::uuid[], $2::integer[], $3::bytea[]) \
+                 AS made (id, key_version, signature) \
+             WHERE signed.id = made.id",
+            self.name
+        ));
+        let saved = update
+            .build()
+            .bind(ids)
+            .bind(versions)
+            .bind(codes)
+            .execute(conn)
+            .await
+            .map_err(AppError::internal)?
+            .rows_affected();
+        if rows != Ok(saved) {
+            return Err(KeysError::NotSaved { table: self.name }.into());
+        }
+        Ok(())
+    }
 }
 
 /// What Postgres sends for a column of `row`, in binary. `None` for a null.
@@ -378,6 +434,10 @@ impl SignedRow {
     ///
     /// As long as the database still holds it, the row holds what was read:
     /// that is how [a change without a lock](ModuleKeys::signed_rows) knows.
+    /// Not where there is none, as in every row that is written while
+    /// `APP_ENCRYPTION` is `off`: somebody may have changed such a row since,
+    /// and nothing tells. Nor does the change make a signature wrong, since it
+    /// signs nothing then.
     pub fn signature(&self) -> &Signature {
         &self.read
     }
@@ -809,27 +869,7 @@ impl Sealer {
         if ids.is_empty() {
             return Ok(());
         }
-        // ast-grep-ignore: no-formatted-sql (the name is from code)
-        let mut update = QueryBuilder::<Postgres>::new(format!(
-            "UPDATE {} AS signed SET key_version = made.key_version, signature = made.signature \
-             FROM UNNEST($1::uuid[], $2::integer[], $3::bytea[]) \
-                 AS made (id, key_version, signature) \
-             WHERE signed.id = made.id",
-            table.name
-        ));
-        let saved = update
-            .build()
-            .bind(ids)
-            .bind(versions)
-            .bind(codes)
-            .execute(conn)
-            .await
-            .map_err(AppError::internal)?
-            .rows_affected();
-        if u64::try_from(rows.len()) != Ok(saved) {
-            return Err(KeysError::NotSaved { table: table.name }.into());
-        }
-        Ok(())
+        table.save(conn, ids, versions, codes).await
     }
 
     /// As [`ModuleKeys::lock`], for a table whose rows hold their lists
@@ -996,7 +1036,9 @@ impl ModuleKeys {
 
     /// As [`lock`](Self::lock), for the rows with these `ids`, locked in the
     /// order of their ids, and returned in it. One that is not there is left
-    /// out.
+    /// out. One that somebody deleted and made again while this waited for its
+    /// lock is locked after the others: two that wait for such a row may end
+    /// up waiting for each other, and Postgres ends one of them.
     ///
     /// Unless something is on one of its lists, that is: nobody signed that,
     /// so it does not count while `APP_ENCRYPTION` is `on`. In the other modes
@@ -1678,8 +1720,9 @@ mod tests {
             }
         }
 
-        async fn run(pool: &PgPool, statement: &'static str) {
-            sqlx::query(statement).execute(pool).await.expect(statement);
+        async fn run(pool: &PgPool, statements: &'static str) {
+            let done = sqlx::raw_sql(statements).execute(pool).await;
+            done.expect(statements);
         }
 
         async fn keys(pool: &PgPool, mode: EncryptionMode) -> ModuleKeys {
@@ -3190,11 +3233,16 @@ mod tests {
             );
         }
 
+        /// A table that is not signed, and that others refer to.
+        const ACCOUNTS: &str = "CREATE TABLE accounts \
+            (id UUID PRIMARY KEY, club_id UUID UNIQUE, UNIQUE (club_id, id))";
+
         #[sqlx::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn a_module_is_told_what_its_signed_tables_lack(pool: PgPool) {
             const REASONS: &[(&str, &str)] = &[("team_members.added_at", "it sorts a list")];
             migrate(&pool).await;
+            run(&pool, ACCOUNTS).await;
             signed_tables_are_there(&pool, "things", ALL).await;
             every_column_has_its_place(&pool, "things", ALL, REASONS).await;
 
@@ -3220,9 +3268,55 @@ mod tests {
                     "team_members_team_id_fkey has Postgres change a column",
                 ),
                 (
+                    // The team stays, with a signature of what was on it.
+                    "ALTER TABLE things.team_members ADD FOREIGN KEY (team_id) \
+                         REFERENCES things.people ON DELETE CASCADE",
+                    "team_members_team_id_fkey has Postgres empty a list as a row of things.people",
+                ),
+                (
+                    // What names no club stays, with a team that is gone.
+                    "ALTER TABLE things.teams ADD UNIQUE (club_id, id); \
+                     ALTER TABLE things.team_rules ADD COLUMN club_id UUID, \
+                         ADD FOREIGN KEY (club_id, team_id) \
+                             REFERENCES things.teams (club_id, id) ON DELETE CASCADE",
+                    "team_rules_club_id_team_id_fkey has Postgres empty a list as its row in \
+                     things.teams is deleted, but leave what has a null",
+                ),
+                (
+                    // Not the account's lists, but those of whoever has its number.
+                    "ALTER TABLE things.people ADD COLUMN account_id UUID UNIQUE; \
+                     ALTER TABLE things.memberships ADD FOREIGN KEY (person_id) \
+                         REFERENCES things.people (account_id) ON DELETE CASCADE",
+                    "memberships_person_id_fkey has Postgres empty a list as a row of things.people",
+                ),
+                (
+                    // What is on the list stays, and nobody has signed it.
+                    "ALTER TABLE things.people \
+                         ADD FOREIGN KEY (id) REFERENCES accounts ON DELETE CASCADE",
+                    "people_id_fkey has Postgres delete a row, and leave what is on its list in \
+                     things.memberships",
+                ),
+                (
+                    // Of another column, so that they go with other accounts.
+                    "ALTER TABLE things.people \
+                         ADD FOREIGN KEY (id) REFERENCES accounts ON DELETE CASCADE; \
+                     ALTER TABLE things.memberships ADD FOREIGN KEY (person_id) \
+                         REFERENCES accounts (club_id) ON DELETE CASCADE",
+                    "memberships_person_id_fkey has Postgres empty a list as a row of \
+                     public.accounts",
+                ),
+                (
                     "ALTER TABLE things.teams \
                          ADD FOREIGN KEY (club_id) REFERENCES things.people ON DELETE SET NULL",
                     "teams_club_id_fkey has Postgres change a column that a signature covers",
+                ),
+                (
+                    // It says which, and one of them is signed.
+                    "ALTER TABLE things.teams ADD COLUMN owner_id UUID, \
+                         ADD FOREIGN KEY (club_id, owner_id) \
+                             REFERENCES accounts (club_id, id) \
+                             ON DELETE SET NULL (club_id)",
+                    "teams_club_id_owner_id_fkey has Postgres change a column that a signature",
                 ),
                 (
                     "ALTER TABLE things.passes \
@@ -3291,14 +3385,37 @@ mod tests {
                         .with_lists(&[MEMBERS.items_taken_off_first()]),
                 ];
             migrate(&pool).await;
-            for key in [
+            run(&pool, ACCOUNTS).await;
+            for keys in [
                 "ALTER TABLE things.team_members \
                      ADD FOREIGN KEY (team_id) REFERENCES things.teams ON DELETE CASCADE",
                 "ALTER TABLE things.team_members ADD FOREIGN KEY (user_id) REFERENCES things.people",
                 "ALTER TABLE things.teams \
                      ADD FOREIGN KEY (club_id) REFERENCES things.people ON DELETE CASCADE",
+                // Those of the same club alone, of which each has one.
+                "ALTER TABLE things.teams ADD UNIQUE (club_id, id); \
+                 ALTER TABLE things.team_rules ADD COLUMN club_id UUID NOT NULL, \
+                     ADD FOREIGN KEY (club_id, team_id) REFERENCES things.teams (club_id, id) \
+                         ON DELETE CASCADE",
+                // Or without that, where Postgres refuses one that has none.
+                "ALTER TABLE things.team_rules ALTER COLUMN club_id DROP NOT NULL, \
+                     DROP CONSTRAINT team_rules_club_id_team_id_fkey, \
+                     ADD FOREIGN KEY (club_id, team_id) REFERENCES things.teams (club_id, id) \
+                         MATCH FULL ON DELETE CASCADE",
+                // It sets the one that is not signed.
+                "ALTER TABLE things.teams ADD COLUMN owner_id UUID, \
+                     ADD FOREIGN KEY (club_id, owner_id) REFERENCES accounts (club_id, id) \
+                         ON DELETE SET NULL (owner_id)",
+                // A person and what they have both go with their account.
+                "ALTER TABLE things.people \
+                     ADD FOREIGN KEY (id) REFERENCES accounts ON DELETE CASCADE; \
+                 ALTER TABLE things.memberships \
+                     ADD FOREIGN KEY (person_id) REFERENCES accounts ON DELETE CASCADE",
+                // Or what they have goes with the person.
+                "ALTER TABLE things.memberships DROP CONSTRAINT memberships_person_id_fkey, \
+                     ADD FOREIGN KEY (person_id) REFERENCES things.people ON DELETE CASCADE",
             ] {
-                run(&pool, key).await;
+                run(&pool, keys).await;
                 signed_tables_are_there(&pool, "things", ALL).await;
             }
 

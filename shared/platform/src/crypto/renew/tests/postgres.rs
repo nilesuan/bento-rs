@@ -1,8 +1,11 @@
 //! On Postgres: what goes over the rows is mostly SQL.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use kernel::{Author, testing::TracedErrors};
@@ -322,6 +325,39 @@ async fn an_hour_later(pool: &PgPool) {
     pass(UNUSED_FOR).await;
 }
 
+/// A login that may do what an instance does, and owns nothing. A role is
+/// every database's: [`drop_login`] takes it away in the end.
+async fn make_login(pool: &PgPool) -> String {
+    let login = format!("instances_{}", Uuid::new_v4().simple());
+    for statement in [
+        format!("CREATE ROLE {login}"),
+        format!("GRANT USAGE ON SCHEMA things TO {login}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA things TO {login}"),
+    ] {
+        run(pool, statement).await;
+    }
+    login
+}
+
+/// The connections of `login`, each with this `setting`.
+fn connect_as(pool: &PgPool, login: &str, setting: (&str, &str)) -> PgPool {
+    let options = (*pool.connect_options()).clone();
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(options.options([("role", login), setting]))
+}
+
+async fn drop_login(pool: &PgPool, login: &str) {
+    run(pool, format!("DROP OWNED BY {login}")).await;
+    run(pool, format!("DROP ROLE {login}")).await;
+}
+
+/// Why not every table could be gone over.
+fn why_not<T: fmt::Debug>(refused: Result<T, AppError>) -> String {
+    let refused = refused.expect_err("not every table");
+    refused.source().expect("why").to_string()
+}
+
 fn reasons(renewed: &Renewed) -> Vec<String> {
     renewed.left.iter().map(ToString::to_string).collect()
 }
@@ -478,8 +514,14 @@ async fn what_does_not_count_is_left_as_it_is_and_named(pool: PgPool) {
     )
     .await;
     let named = |table: &str, id: Uuid, why: &str| {
-        assert!(!why.contains("forged") && !why.contains("4711"), "{why}");
-        why.contains(table) && why.contains(&id.to_string())
+        // By chance, an id may have the code in it.
+        let (id, code) = (id.to_string(), "4711");
+        let others = why.replace(&id, "");
+        assert!(
+            !others.contains("forged") && !others.contains(code),
+            "{why}"
+        );
+        why.contains(table) && why.contains(&id)
     };
     let before = everything(&pool).await;
 
@@ -797,10 +839,11 @@ async fn one_that_is_cut_off_is_gone_on_with(pool: PgPool) {
     .expect("more notes");
     keys.new_version().await.expect("made");
 
-    // One is told to stop, and one just ends, wherever it is.
+    // One is told to stop, and one just ends, wherever it is. It asks before
+    // it looks for a batch, and before it writes one.
     let asked = AtomicU32::new(0);
     let stopped = keys
-        .tend(&|| asked.fetch_add(1, Ordering::SeqCst) >= 1)
+        .tend(&|| asked.fetch_add(1, Ordering::SeqCst) >= 2)
         .await;
     assert_eq!(stopped.expect("it stops").rows, 500);
     assert_eq!(
@@ -1781,8 +1824,9 @@ async fn a_row_that_a_trigger_stops_holds_up_no_other(pool: PgPool) {
             "Postgres refuses it (42P01)",
         ),
         (4, "RETURN NULL;", "Postgres leaves it as it is"),
+        (5, "RETURN OLD;", "Postgres leaves it as it is"),
         (
-            5,
+            6,
             "RAISE 'too long' USING ERRCODE = 'query_canceled';",
             "Postgres takes longer for it than it may (57014)",
         ),
@@ -1803,51 +1847,832 @@ async fn a_row_that_a_trigger_stops_holds_up_no_other(pool: PgPool) {
     busy.close().await;
 }
 
-/// Nor does it name each row of a table, for what is the fault of none.
+/// A code of its own choice says nothing of the database, and what it quotes
+/// of the row is for no log.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn what_no_row_is_to_blame_for_ends_the_run(pool: PgPool) {
+async fn whatever_code_a_trigger_raises_it_holds_up_one_row(pool: PgPool) {
+    migrate(&pool).await;
+    let both = instance(&pool, BOTH).await;
+    let mut notes = Vec::new();
+    for number in 0..5 {
+        let text = format!("the secret of {number}");
+        notes.push(save_note(&pool, &both, &text, None).await);
+    }
+    save_team(&pool, &both, "sales", &[]).await;
+    let stopped = notes[1];
+    let logged = TracedErrors::start();
+    let codes = [
+        "connection_failure",
+        "read_only_sql_transaction",
+        "serialization_failure",
+        "configuration_limit_exceeded",
+        "object_not_in_prerequisite_state",
+        "admin_shutdown",
+        "io_error",
+    ];
+    for (code, version) in codes.iter().zip(2..) {
+        run(&pool, "DROP FUNCTION IF EXISTS things.stops CASCADE").await;
+        run(
+            &pool,
+            format!(
+                "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                     RAISE 'closed: %', OLD.text USING ERRCODE = '{code}'; END; $$"
+            ),
+        )
+        .await;
+        run(
+            &pool,
+            format!(
+                "CREATE TRIGGER stops BEFORE UPDATE ON things.notes FOR EACH ROW \
+                 WHEN (OLD.id = '{stopped}') EXECUTE FUNCTION things.stops()"
+            ),
+        )
+        .await;
+        both.new_version().await.expect("a new version");
+
+        let tended = tend(&both).await;
+        let later = tend(&both).await;
+        // An operator's does not wait and try again either.
+        let commanded = tokio::time::timeout(Duration::from_secs(1), renew(&both)).await;
+
+        let commanded = commanded.expect("at once");
+        let rows = [tended.rows, later.rows, commanded.rows];
+        assert_eq!(rows, [5, 0, 0], "{code}");
+        for renewed in [&tended, &later, &commanded] {
+            let left: Vec<Uuid> = renewed.left.iter().map(|left| left.row).collect();
+            assert_eq!(left, [stopped], "{code}");
+        }
+        assert_eq!(on_each(&pool).await, [(Some(1), 1), (Some(version), 5)]);
+        // The version that the row needs stays, and no other but the newest.
+        let versions = versions(&pool).await;
+        let unused = versions.iter().filter(|(_, is_unused, _)| *is_unused);
+        let unused: Vec<i32> = unused.map(|(version, ..)| *version).collect();
+        assert_eq!(unused, (2..version).collect::<Vec<_>>(), "{code}");
+    }
+    let logged = format!("{:?}", logged.events());
+    assert!(logged.contains("Postgres refuses it (55000)"), "{logged}");
+    assert!(!logged.contains("the secret of"), "{logged}");
+}
+
+/// Once they are all that is left on an old version, they look as if Postgres
+/// wrote no row at all.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn rows_that_are_refused_each_time_fail_no_later_pass(pool: PgPool) {
+    migrate(&pool).await;
+    let both = instance(&pool, BOTH).await;
+    let lagging = instance(&pool, BOTH).await;
+    let mut refused = Vec::new();
+    for language in ["english", "klingon", "german", "vulcan", "french"] {
+        let id = save_note(&pool, &both, language, None).await;
+        if ["klingon", "vulcan"].contains(&language) {
+            refused.push(id);
+        }
+    }
+    // Undefined, says Postgres of it, as of a column that is not there.
+    run(
+        &pool,
+        "ALTER TABLE things.notes ADD CONSTRAINT notes_text_is_known \
+             CHECK (text::regconfig IS NOT NULL) NOT VALID",
+    )
+    .await;
+    both.new_version().await.expect("a new version");
+    let code = "Postgres refuses it (42704)";
+
+    let first = tend(&both).await;
+    // In a table after that one.
+    save_phone(&pool, &lagging, "+63").await;
+    let later = tend(&both).await;
+    let last = tend(&both).await;
+
+    assert_eq!((first.rows, later.rows, last.rows), (3, 1, 0));
+    for renewed in [&first, &later, &last] {
+        let left: Vec<Uuid> = renewed.left.iter().map(|left| left.row).collect();
+        assert_eq!(left, refused);
+        let reasons = reasons(renewed);
+        assert!(reasons.iter().all(|why| why.contains(code)), "{reasons:?}");
+    }
+    assert_eq!(on_each(&pool).await, [(Some(1), 2), (Some(2), 4)]);
+    // Nor do they keep a version that they do not need.
+    let commanded = rotate(&both).await;
+    assert_eq!((commanded.rows, commanded.left_out()), (4, 2));
+    assert_eq!(tend(&both).await.left_out(), 2);
+    assert_eq!(
+        versions(&pool).await,
+        [(1, false, false), (2, true, false), (3, false, false)]
+    );
+}
+
+/// What is wrong with a table says nothing of the others. It is told in
+/// Postgres's own words, and none of its rows is named.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn what_no_row_is_to_blame_for_ends_the_table_alone(pool: PgPool) {
     migrate(&pool).await;
     let on = instance(&pool, ON).await;
-    save_some(&pool, &on).await;
-    // A role is every database's: one of its own, taken away in the end.
-    let login = format!("instances_{}", Uuid::new_v4().simple());
+    let login = make_login(&pool).await;
     for statement in [
-        format!("CREATE ROLE {login}"),
-        format!("GRANT USAGE ON SCHEMA things TO {login}"),
-        format!("GRANT ALL ON ALL TABLES IN SCHEMA things TO {login}"),
         format!("REVOKE UPDATE ON things.phones FROM {login}"),
         format!("GRANT UPDATE (phone) ON things.phones TO {login}"),
     ] {
         run(&pool, statement).await;
     }
-    let options = (*pool.connect_options()).clone();
-    let theirs = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_lazy_with(options.options([("role", login.as_str())]));
-    let keys = instance(&theirs, ON).await;
-    keys.new_version().await.expect("a new version");
+    let mut refused = Vec::new();
+    // With the second, Postgres says of every error where it was, as it does
+    // of one in a function.
+    for setting in [("jit", "off"), ("log_parameter_max_length_on_error", "64")] {
+        save_some(&pool, &on).await;
+        let theirs = connect_as(&pool, &login, setting);
+        let keys = instance(&theirs, ON).await;
+        keys.new_version().await.expect("a new version");
+        let mut renewed = Renewed::default();
+        let commanded = keys.renew(&mut renewed).await;
+        let tended = keys.tend(&|| false).await;
+        theirs.close().await;
+        refused.push((renewed, commanded, tended));
+    }
+    let noted = versions(&pool).await;
+    // Whether the phones still need the first, nobody knows who may not read
+    // them.
+    run(
+        &pool,
+        format!("REVOKE SELECT ON things.phones FROM {login}"),
+    )
+    .await;
+    let theirs = connect_as(&pool, &login, ("jit", "off"));
+    let keys = ModuleKeys::unread(
+        "things",
+        theirs.clone().into(),
+        ALL,
+        &Encryption::for_tests(),
+    );
+    let unread = keys.tend(&|| false).await;
+    theirs.close().await;
 
+    drop_login(&pool, &login).await;
+    let refused_phones = "not every table could be gone over to its end: things.phones: \
+         permission denied for table phones (42501)";
+    assert_eq!(why_not(unread), refused_phones);
+    // Nothing needs the second.
+    assert_eq!(
+        noted,
+        [(1, false, false), (2, true, false), (3, false, false)]
+    );
+    assert_eq!(versions(&pool).await, noted);
+    for ((renewed, commanded, tended), teams) in refused.into_iter().zip([3, 6]) {
+        assert_eq!(why_not(commanded), refused_phones);
+        assert_eq!(why_not(tended), refused_phones);
+        assert_eq!((renewed.rows, renewed.left_out()), (teams, 0));
+    }
+    assert_eq!(on_each(&pool).await, [(Some(1), 6), (Some(3), 6)]);
+}
+
+/// Also one that shows only once there is a row, as for a function that a
+/// check calls, and where the rows of a table hold only lists, so that it is
+/// gone over twice.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_right_that_the_login_lacks_names_the_table_once(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    save_phones(&pool, &on, 30).await;
+    give_role(&pool, &on, Uuid::now_v7(), Uuid::now_v7()).await;
+    let login = make_login(&pool).await;
+    for statement in [
+        "CREATE FUNCTION things.is_phone(BYTEA) RETURNS boolean LANGUAGE plpgsql \
+             AS $$ BEGIN RETURN true; END; $$"
+            .to_owned(),
+        "ALTER TABLE things.phones ADD CHECK (things.is_phone(phone))".to_owned(),
+        "REVOKE EXECUTE ON FUNCTION things.is_phone FROM PUBLIC".to_owned(),
+        format!("REVOKE SELECT ON things.roles FROM {login}"),
+    ] {
+        run(&pool, statement).await;
+    }
+    let theirs = connect_as(&pool, &login, ("jit", "off"));
+    let (database, encryption) = (theirs.clone().into(), Encryption::for_tests());
+    let keys = ModuleKeys::unread("things", database, ALL, &encryption);
+    keys.new_version().await.expect("a new version");
     let mut renewed = Renewed::default();
-    let refused = keys.renew(&mut renewed).await;
+
+    let commanded = keys.renew(&mut renewed).await;
 
     theirs.close().await;
-    run(&pool, format!("DROP OWNED BY {login}")).await;
-    run(&pool, format!("DROP ROLE {login}")).await;
-    let refused = refused.expect_err("it may not write them");
+    drop_login(&pool, &login).await;
+    assert_eq!(
+        why_not(commanded),
+        "not every table could be gone over to its end: things.phones: none of 4 rows, one after \
+         the other, could be written, as if the database were at fault, and not they. The last: \
+         Postgres refuses it (42501); things.people: permission denied for table roles (42501)"
+    );
+    assert_eq!((renewed.rows, renewed.left_out()), (0, 4));
+    // The same code, where the function chose it, is of each row.
+    run(
+        &pool,
+        "CREATE OR REPLACE FUNCTION things.is_phone(BYTEA) RETURNS boolean LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE 'closed' USING ERRCODE = 'insufficient_privilege'; END; $$",
+    )
+    .await;
+    let tended = tend(&on).await;
+    assert_eq!((tended.rows, tended.left_out()), (1, 30));
+}
+
+/// What a pass does not see it would leave behind, and an hour later retire
+/// the version that it needs. Or it would sign a list without what is hidden.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn what_a_policy_hides_ends_the_table(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    let rows = OfEach::save(&pool, &on).await;
+    let login = make_login(&pool).await;
+    let mut refused = Vec::new();
+    for (policies, table, of) in [
+        // They see no row.
+        (
+            &[
+                "ALTER TABLE things.phones ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY hides ON things.phones USING (false)",
+            ][..],
+            "things.phones",
+            "phones",
+        ),
+        // They see each, and none to change.
+        (
+            &[
+                "DROP POLICY hides ON things.phones",
+                "CREATE POLICY shows ON things.phones FOR SELECT USING (true)",
+                "CREATE POLICY hides ON things.phones FOR UPDATE USING (false)",
+            ],
+            "things.phones",
+            "phones",
+        ),
+        // They see each team, and nobody in it.
+        (
+            &[
+                "ALTER TABLE things.phones DISABLE ROW LEVEL SECURITY",
+                "ALTER TABLE things.members ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY hides ON things.members USING (false)",
+            ],
+            "things.teams",
+            "members",
+        ),
+    ] {
+        for policy in policies {
+            run(&pool, *policy).await;
+        }
+        let theirs = connect_as(&pool, &login, ("jit", "off"));
+        let keys = instance(&theirs, BOTH).await;
+        keys.new_version().await.expect("a new version");
+
+        let commanded = keys.renew(&mut Renewed::default()).await;
+        let tended = keys.tend(&|| false).await.map(|_| ());
+        an_hour_later(&pool).await;
+        let later = keys.tend(&|| false).await.map(|_| ());
+
+        theirs.close().await;
+        for result in [commanded, tended, later] {
+            refused.push((result, table, of));
+        }
+    }
+
+    drop_login(&pool, &login).await;
+    for (refused, table, of) in refused {
+        assert_eq!(
+            why_not(refused),
+            format!(
+                "not every table could be gone over to its end: {table}: query would be affected \
+                 by row-level security policy for table \"{of}\" (42501)"
+            )
+        );
+    }
+    // The team is on the third since the second round, and all else on the
+    // fourth.
+    let is_retired = versions(&pool).await.into_iter().map(|held| held.2);
+    assert_eq!(is_retired.collect::<Vec<_>>(), [true, true, false, false]);
+    rows.is_as_written(&pool, &on).await;
+    // Whom the policies do not bind changes the key.
+    assert_eq!(rotate(&on).await.rows, OfEach::ROWS);
+    assert_eq!(on_each(&pool).await, [(Some(5), 4)]);
+}
+
+/// It cannot change the key, but it reads and writes with it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_login_that_a_policy_binds_makes_the_first_version(pool: PgPool) {
+    migrate(&pool).await;
+    let login = make_login(&pool).await;
+    for table in ["things.data_keys", "things.changes", "things.phones"] {
+        run(
+            &pool,
+            format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+        )
+        .await;
+        run(
+            &pool,
+            format!("CREATE POLICY shows ON {table} USING (true)"),
+        )
+        .await;
+    }
+    let theirs = connect_as(&pool, &login, ("jit", "off"));
+
+    let (database, encryption) = (theirs.clone().into(), Encryption::for_tests());
+    let started = ModuleKeys::start("things", database, ALL, &encryption).await;
+    let read = match &started {
+        Ok(keys) => {
+            let saved = save_phone(&theirs, keys, "+63").await;
+            Some(phone(&theirs, keys, saved).await)
+        }
+        Err(_) => None,
+    };
+
+    theirs.close().await;
+    drop_login(&pool, &login).await;
+    started.expect("it starts");
+    assert_eq!(read, Some(Ok("+63".to_owned())));
+    assert_eq!(versions(&pool).await, [(1, false, false)]);
+}
+
+/// As one that Postgres shows to whoever looks, and not to who would lock it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_row_that_cannot_be_had_is_not_asked_for_again_at_once(pool: PgPool) {
+    migrate(&pool).await;
+    run(&pool, "CREATE SEQUENCE things.tries").await;
+    run(
+        &pool,
+        "CREATE FUNCTION things.is_shown() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN \
+             IF current_setting('transaction_read_only') = 'on' THEN RETURN true; END IF; \
+             PERFORM nextval('things.tries'); RETURN false; END; $$",
+    )
+    .await;
+    let on = instance(&pool, ON).await;
+    let phone = save_phone(&pool, &on, "+63").await;
+    let tables = tables(&on.0.protected);
+    let phones = tables.get(1).expect("the phones");
+    let (mut pace, mut renewed) = (Pace::new(), Renewed::default());
+    let shown = "things.is_shown()";
+
+    let waits = on.wait_for(phones, shown, vec![phone], &mut pace, &mut renewed);
+    let waited = tokio::time::timeout(Duration::from_millis(1_500), waits).await;
+
+    assert!(waited.is_err(), "it goes on waiting");
+    let tries = tries(&pool).await;
+    assert!((2..10).contains(&tries), "{tries}");
+}
+
+/// Of a row that is not as it was written, nothing would open, or count, any
+/// more. One trigger changes it as it is written, one right after, and one
+/// would at the end of the transaction.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn what_a_trigger_makes_of_a_row_is_undone(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    let (mut notes, mut teams) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        notes.push(save_note(&pool, &on, "a secret", None).await);
+        teams.push(save_team(&pool, &on, "sales", &[]).await);
+    }
+    let changed = [notes[1], teams[1]];
+    for (version, timing, waits) in [
+        (2, "TRIGGER tidies BEFORE", ""),
+        (3, "TRIGGER tidies AFTER", ""),
+        (
+            4,
+            "CONSTRAINT TRIGGER tidies AFTER",
+            "DEFERRABLE INITIALLY DEFERRED",
+        ),
+    ] {
+        for ((table, column), id) in [("notes", "reader"), ("teams", "name")].iter().zip(changed) {
+            let body = if version == 2 {
+                format!("NEW.{column} = upper(NEW.{column}); RETURN NEW;")
+            } else {
+                format!(
+                    "UPDATE things.{table} SET {column} = upper({column}) WHERE id = NEW.id; \
+                     RETURN NULL;"
+                )
+            };
+            for statement in [
+                format!("DROP FUNCTION IF EXISTS things.tidies_{table} CASCADE"),
+                format!(
+                    "CREATE FUNCTION things.tidies_{table}() RETURNS trigger LANGUAGE plpgsql \
+                     AS $$ BEGIN {body} END; $$"
+                ),
+                format!(
+                    "CREATE {timing} UPDATE ON things.{table} {waits} FOR EACH ROW \
+                     WHEN (OLD.id = '{id}' AND pg_trigger_depth() = 0) \
+                     EXECUTE FUNCTION things.tidies_{table}()"
+                ),
+            ] {
+                run(&pool, statement).await;
+            }
+        }
+        on.new_version().await.expect("a new version");
+
+        let tended = tend(&on).await;
+
+        assert_eq!((tended.rows, tended.left_out()), (4, 2), "{timing}");
+        for (id, left) in changed.iter().zip(&tended.left) {
+            assert_eq!(left.row, *id);
+            let why = left.to_string();
+            assert!(why.contains("or makes something else of it"), "{why}");
+        }
+        assert_eq!(on_each(&pool).await, [(Some(1), 2), (Some(version), 4)]);
+        let held = note(&pool, &on, notes[1]).await;
+        assert_eq!(held, Ok((Some("a secret".to_owned()), None)), "{timing}");
+        signed(&pool, &on, &TEAMS, teams[1]).await.expect(timing);
+    }
+}
+
+/// It may quote whatever it has read, in words of its own or in Postgres's,
+/// and what is wrong with a table is for the log.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn what_fails_in_a_function_is_told_by_its_code_alone(pool: PgPool) {
+    migrate(&pool).await;
+    let both = instance(&pool, BOTH).await;
+    save_note(&pool, &both, "the secret of one", None).await;
+    let text = "(SELECT text FROM things.notes)";
+    let logged = TracedErrors::start();
+    for (body, code) in [
+        (format!("RAISE 'closed: %', {text};"), "(P0001)"),
+        (format!("ASSERT false, {text};"), "(P0004)"),
+        (format!("PERFORM {text}::integer;"), "(22P02)"),
+        (format!("EXECUTE format('SELECT %I', {text});"), "(42703)"),
+    ] {
+        run(&pool, "DROP FUNCTION IF EXISTS things.stops CASCADE").await;
+        run(
+            &pool,
+            format!(
+                "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN {body} RETURN NULL; END; $$"
+            ),
+        )
+        .await;
+        run(
+            &pool,
+            "CREATE TRIGGER stops BEFORE UPDATE ON things.notes FOR EACH STATEMENT \
+                 EXECUTE FUNCTION things.stops()",
+        )
+        .await;
+        both.new_version().await.expect("a new version");
+
+        let commanded = both.renew(&mut Renewed::default()).await;
+        let tended = both.tend(&|| false).await;
+
+        for why in [why_not(commanded), why_not(tended)] {
+            assert!(why.contains("things.notes: Postgres gives an"), "{why}");
+            assert!(why.ends_with(code), "{why}");
+            assert!(!why.contains("the secret of"), "{why}");
+        }
+    }
+    // A cast that is in no function has no place to tell.
+    let cast = sqlx::query("SELECT 'the secret of one'::text::integer");
+    let error = AppError::internal(cast.execute(&pool).await.expect_err("it is none"));
+    let why = against_a_table(&error).expect("of a statement");
+    assert!(why.ends_with("(22P02)"), "{why}");
+    assert!(!why.contains("the secret of"), "{why}");
+    let logged = format!("{:?}", logged.events());
+    assert!(!logged.contains("the secret of"), "{logged}");
+}
+
+/// It takes each of its statements to the end of its time to find out.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_table_that_somebody_locks_waits_for_the_next_pass(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    save_some(&pool, &on).await;
+    on.new_version().await.expect("a new version");
+    let mut theirs = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE things.phones IN SHARE MODE")
+        .execute(&mut *theirs)
+        .await
+        .expect("the lock");
+
+    let refused = on.tend(&|| false).await.expect_err("it is locked");
+
     let refused = refused.source().expect("why").to_string();
+    assert!(refused.contains("things.phones: "), "{refused}");
+    assert!(refused.contains("(57014)"), "{refused}");
+    assert!(!refused.contains("things.teams"), "{refused}");
+    assert_eq!(on_each(&pool).await, [(Some(1), 3), (Some(2), 3)]);
+    theirs.rollback().await.expect("the lock is gone");
+    let tended = tend(&on).await;
+    assert_eq!((tended.rows, tended.left_out()), (3, 0));
+}
+
+/// Nor is there anything to say of a row then.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_database_that_is_read_only_names_each_table_and_no_row(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    save_some(&pool, &on).await;
+    on.new_version().await.expect("a new version");
+    let options = (*pool.connect_options()).clone();
+    let options = options.options([("default_transaction_read_only", "on")]);
+    let read_only = PgPoolOptions::new().connect_lazy_with(options);
+    let keys = instance(&read_only, ON).await;
+
+    let logged = TracedErrors::start();
+    let refused = keys.tend(&|| false).await.expect_err("it is read-only");
+
+    let refused = refused.source().expect("why").to_string();
+    for table in ["things.phones: cannot", "things.teams: cannot"] {
+        assert!(refused.contains(table), "{refused}");
+    }
     assert!(
-        refused.contains("permission denied for table phones"),
+        refused.contains("read-only transaction (25006)"),
         "{refused}"
     );
-    assert_eq!((renewed.rows, renewed.left_out()), (0, 0));
+    assert_eq!(logged.events().len(), 0, "no row is named");
+    read_only.close().await;
+}
 
-    // Nor where the database is too slow for any of them.
-    let slow = "RAISE 'too long' USING ERRCODE = 'query_canceled';";
-    trigger(&pool, slow, None).await;
-    let tended = on.tend(&|| false).await;
-    assert!(tended.is_err());
+/// A connection that broke says nothing of a row or a table, and the next
+/// table would have none either.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_connection_that_breaks_ends_the_pass(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    let [phone, _] = save_some(&pool, &on).await;
+    let ends = "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NEW;";
+    trigger(&pool, ends, Some(&[phone])).await;
+    on.new_version().await.expect("a new version");
+
+    let broken = on
+        .tend(&|| false)
+        .await
+        .expect_err("its connection is gone");
+
+    let broken = broken.source().expect("why");
+    assert!(broken.is::<sqlx::Error>(), "{broken}");
     assert_eq!(on_each(&pool).await, [(Some(1), 6)]);
+}
+
+/// As many phones, in the order of their ids.
+async fn save_phones(pool: &PgPool, keys: &ModuleKeys, phones: usize) -> Vec<Uuid> {
+    let mut saved = Vec::new();
+    for _ in 0..phones {
+        saved.push(save_phone(pool, keys, "+63").await);
+    }
+    saved
+}
+
+/// The body of a trigger that takes too long, and counts how often it does.
+const TOO_SLOW: &str =
+    "PERFORM nextval('things.tries'); RAISE 'too long' USING ERRCODE = 'query_canceled';";
+
+/// How often something was tried, by the sequence that counts it.
+async fn tries(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT last_value FROM things.tries")
+        .fetch_one(pool)
+        .await
+        .expect("how often")
+}
+
+/// Four in a row look like a slow database, and end the pass. Another begins
+/// with other rows, so that each is tried in the end, wherever it is.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn slow_rows_keep_no_other_from_being_written(pool: PgPool) {
+    migrate(&pool).await;
+    run(&pool, "CREATE SEQUENCE things.tries").await;
+    let on = instance(&pool, ON).await;
+    for slow in [&[0, 1, 2][..], &[0, 1, 2, 8], &[0, 1, 2, 3, 4, 8]] {
+        run(&pool, "DROP FUNCTION IF EXISTS things.stops CASCADE").await;
+        run(&pool, "DELETE FROM things.phones").await;
+        let phones = save_phones(&pool, &on, 9).await;
+        let slow: Vec<Uuid> = slow.iter().map(|number: &usize| phones[*number]).collect();
+        trigger(&pool, TOO_SLOW, Some(&slow)).await;
+        on.new_version().await.expect("a new version");
+        let left = async || -> Vec<Uuid> {
+            let left = "SELECT user_id FROM things.phones WHERE key_version < \
+                 (SELECT max(version) FROM things.data_keys) ORDER BY user_id";
+            let left = sqlx::query_scalar(left).fetch_all(&pool).await;
+            left.expect("the phones")
+        };
+
+        // Three end none. That the first tries of so many passes are all of
+        // slow ones happens once in more than a million times.
+        let passes = if slow.len() < IN_A_ROW { 1 } else { 40 };
+        for _ in 0..passes {
+            let _ = on.tend(&|| false).await;
+            pass(RESTS_FOR).await;
+            if left().await == slow {
+                break;
+            }
+        }
+
+        assert_eq!(left().await, slow);
+        // Now there is no other left to try.
+        let last = on.tend(&|| false).await;
+        if slow.len() > IN_A_ROW {
+            assert!(why_not(last).contains("none of 4 rows"));
+        } else {
+            let last = last.expect("none is left to try");
+            let left: Vec<Uuid> = last.left.iter().map(|left| left.row).collect();
+            assert_eq!((last.rows, left), (0, slow));
+        }
+    }
+}
+
+/// It may have been only a lock. The log says so, and not what a trigger says
+/// of the row.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn an_operator_tries_a_slow_row_again_and_quotes_none(pool: PgPool) {
+    migrate(&pool).await;
+    run(&pool, "CREATE SEQUENCE things.tries").await;
+    let both = instance(&pool, BOTH).await;
+    let id = save_note(&pool, &both, "the secret of one", None).await;
+    run(
+        &pool,
+        "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF nextval('things.tries') < 3 THEN \
+                 RAISE 'too long: %', OLD.text USING ERRCODE = 'query_canceled'; \
+             END IF; RETURN NEW; END; $$",
+    )
+    .await;
+    run(
+        &pool,
+        "CREATE TRIGGER stops BEFORE UPDATE ON things.notes FOR EACH ROW \
+             EXECUTE FUNCTION things.stops()",
+    )
+    .await;
+
+    both.new_version().await.expect("a new version");
+    let tables = tables(&both.0.protected);
+    let notes = tables.first().expect("the notes");
+    let (by, held) = (By::Operator, Held::Skip);
+
+    let refused = both.batch(notes, "TRUE", &[id], by, held).await;
+    let renewed = renew(&both).await;
+
+    let refused = refused.err().expect("it is too slow");
+    let said = refused.source().expect("why").to_string();
+    assert!(said.contains("the secret of one"), "{said}");
+    assert_eq!(told(&refused), Refusal::TooSlow.to_string());
+    assert_eq!((renewed.rows, renewed.left_out()), (1, 0));
+}
+
+/// Each try takes as long as a statement may, and there may be a million.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_table_whose_rows_are_all_too_slow_is_given_up_in_time(pool: PgPool) {
+    migrate(&pool).await;
+    run(&pool, "CREATE SEQUENCE things.tries").await;
+    let on = instance(&pool, ON).await;
+    let phones = save_phones(&pool, &on, 40).await;
+    let team = save_team(&pool, &on, "sales", &[]).await;
+    trigger(&pool, TOO_SLOW, Some(&phones)).await;
+    on.new_version().await.expect("a new version");
+
+    let refused = why_not(on.tend(&|| false).await);
+
+    assert!(
+        refused.contains("things.phones: none of 4 rows"),
+        "{refused}"
+    );
+    assert!(refused.contains("(57014)"), "{refused}");
+    // 40, 20, 10, 5, 2, 1, 1, 3, 1, 2 and 1.
+    assert_eq!(tries(&pool).await, 11);
+    signed(&pool, &on, &TEAMS, team)
+        .await
+        .expect("the next table");
+    assert_eq!(on_each(&pool).await, [(Some(1), 40), (Some(2), 1)]);
+
+    // Also where a batch has become as small as one row.
+    let tables = tables(&on.0.protected);
+    let table = tables.get(1).expect("the phones");
+    let mut pace = Pace::new();
+    let mut fails = Vec::new();
+    for phone in &phones[..6] {
+        let one = slice::from_ref(phone);
+        let batch = on.batch_or_halves(table, "TRUE", one, By::Worker, &mut pace, &|| false);
+        fails.push(batch.await.failed.is_some());
+    }
+    assert_eq!(fails, [false, false, false, false, true, true]);
+}
+
+/// With `both`, each who has something on a list gets a row, and whoever
+/// cannot have one is named: `on` would not start for them.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn whoever_can_have_no_row_is_named_and_holds_up_no_other(pool: PgPool) {
+    migrate(&pool).await;
+    let both = instance(&pool, BOTH).await;
+    let mut people: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
+    for person in &people {
+        run(
+            &pool,
+            format!("INSERT INTO things.roles VALUES ('{person}', gen_random_uuid())"),
+        )
+        .await;
+    }
+    let without = people.remove(1);
+    run(&pool, "CREATE TABLE things.accounts (id UUID PRIMARY KEY)").await;
+    for person in &people {
+        run(
+            &pool,
+            format!("INSERT INTO things.accounts VALUES ('{person}')"),
+        )
+        .await;
+    }
+    run(
+        &pool,
+        "ALTER TABLE things.people ADD CONSTRAINT people_id_fkey \
+             FOREIGN KEY (id) REFERENCES things.accounts",
+    )
+    .await;
+
+    let refused = renew(&both).await;
+
+    let named = |refusal: &str| {
+        format!(
+            "{without} has something in things.roles and no row in things.people, which would \
+             sign it, and none can be made: {refusal}"
+        )
+    };
+    assert_eq!(refused.rows, 3);
+    assert_eq!(
+        reasons(&refused),
+        [named("Postgres refuses it (23503, for people_id_fkey)")]
+    );
+    // One that a trigger passes over, without a word.
+    run(
+        &pool,
+        "ALTER TABLE things.people DROP CONSTRAINT people_id_fkey",
+    )
+    .await;
+    run(
+        &pool,
+        "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RETURN NULL; END; $$",
+    )
+    .await;
+    run(
+        &pool,
+        "CREATE TRIGGER stops BEFORE INSERT ON things.people FOR EACH ROW \
+             EXECUTE FUNCTION things.stops()",
+    )
+    .await;
+    let passed_over = renew(&both).await;
+    assert_eq!(
+        reasons(&passed_over),
+        [named(&Refusal::PassedOver.to_string())]
+    );
+    // Once it can have one, nothing keeps `on` from starting.
+    run(&pool, "DROP FUNCTION things.stops CASCADE").await;
+    let made = renew(&both).await;
+    assert_eq!((made.rows, made.left_out()), (1, 0));
+    instance(&pool, ON).await;
+}
+
+/// Has Postgres take too long for more than two phones or teams at once.
+async fn take_too_long_for_more_than_two(pool: &PgPool) {
+    run(
+        pool,
+        "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF (SELECT count(*) FROM made) > 2 THEN \
+                 RAISE 'too long' USING ERRCODE = 'query_canceled'; \
+             END IF; RETURN NULL; END; $$",
+    )
+    .await;
+    for table in ["things.phones", "things.teams"] {
+        run(
+            pool,
+            format!(
+                "CREATE TRIGGER stops AFTER UPDATE ON {table} REFERENCING NEW TABLE AS made \
+                 FOR EACH STATEMENT EXECUTE FUNCTION things.stops()"
+            ),
+        )
+        .await;
+    }
+}
+
+/// Each try takes seconds, and whoever stops the process waits for it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn once_told_to_stop_a_pass_tries_no_more_rows(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&pool, ON).await;
+    save_phones(&pool, &on, 8).await;
+    take_too_long_for_more_than_two(&pool).await;
+    on.new_version().await.expect("a new version");
+    // It asks before each look, two at the notes and one at the phones, and
+    // before each try: with 8 of them, 4 and 2.
+    let asked = AtomicU32::new(0);
+    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 6;
+
+    let stopped = on.tend(&stop).await.expect("it ends early");
+    let next = tend(&on).await;
+
+    assert_eq!((stopped.rows, stopped.left_out()), (2, 0));
+    assert_eq!((next.rows, next.left_out()), (6, 0));
 }
 
 /// Rows with very long lists: as many as one batch takes would never be done
@@ -1861,24 +2686,7 @@ async fn what_takes_too_long_at_once_is_taken_in_parts(pool: PgPool) {
         save_phone(&pool, &on, "+63").await;
         save_team(&pool, &on, "sales", &[]).await;
     }
-    run(
-        &pool,
-        "CREATE FUNCTION things.stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-             IF (SELECT count(*) FROM made) > 2 THEN \
-                 RAISE 'too long' USING ERRCODE = 'query_canceled'; \
-             END IF; RETURN NULL; END; $$",
-    )
-    .await;
-    for table in ["things.phones", "things.teams"] {
-        run(
-            &pool,
-            format!(
-                "CREATE TRIGGER stops AFTER UPDATE ON {table} REFERENCING NEW TABLE AS made \
-                 FOR EACH STATEMENT EXECUTE FUNCTION things.stops()"
-            ),
-        )
-        .await;
-    }
+    take_too_long_for_more_than_two(&pool).await;
 
     // Without a second try of what took too long, which would take as long.
     let renewed = tokio::time::timeout(Duration::from_secs(5), rotate(&on)).await;
@@ -1893,11 +2701,11 @@ async fn what_takes_too_long_at_once_is_taken_in_parts(pool: PgPool) {
     let phones = tables.get(1).expect("the phones");
     let ids = on.look(phones, "TRUE", Rows::After(None, BATCH)).await;
     let (ids, _) = ids.expect("the phones");
-    let mut at_once = BATCH;
+    let mut pace = Pace::new();
     let mut write = async |ids: &[Uuid]| {
         let by = By::Worker;
-        let batch = on.batch_or_halves(phones, "TRUE", ids, by, &mut at_once);
-        (batch.await.expect("written").from.len(), at_once)
+        let batch = on.batch_or_halves(phones, "TRUE", ids, by, &mut pace, &|| false);
+        (batch.await.from.len(), pace.at_once)
     };
     assert_eq!(write(&ids).await, (7, 2));
     assert_eq!(write(&ids[..2]).await, (0, 4));

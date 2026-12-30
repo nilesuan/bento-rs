@@ -152,6 +152,7 @@ impl AccessUseCases {
                 catalog.clone(),
                 policies.clone(),
                 roles.clone(),
+                changes.clone(),
                 clock.clone(),
             ),
             list_policies: ListPolicies::new(authorizer.clone(), policies.clone()),

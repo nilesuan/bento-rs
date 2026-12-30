@@ -10,9 +10,14 @@ use identity_domain::{
     ServiceAccountRepository, TokenHash,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
-use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
+use platform::{
+    crypto::{ModuleKeys, OfSignedTable, Signed, SignedTable},
+    database::{Database, PgTimestamp, list_changes, record_change},
+};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
+
+use crate::postgres::{asked_for, page_of_signed, set_time};
 
 /// Where the module records its changes.
 pub(crate) const CHANGES: &str = "identity.changes";
@@ -88,6 +93,11 @@ impl ServiceAccountRepository for InMemoryServiceAccountStore {
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
         // Newest first, in Postgres's order.
         page.read(self.state().accounts.iter().cloned(), sort_key)
+    }
+
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        let state = self.state();
+        Ok(state.accounts.iter().any(|account| account.id() == id))
     }
 
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
@@ -239,13 +249,42 @@ impl ChangeLog for InMemoryServiceAccountStore {
 #[derive(Debug, Clone)]
 pub struct PgServiceAccountStore {
     db: Database,
+    keys: ModuleKeys,
 }
 
 impl PgServiceAccountStore {
-    pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+    pub fn new(db: impl Into<Database>, keys: ModuleKeys) -> Self {
+        let db = db.into();
+        Self { db, keys }
     }
 }
+
+/// Its name and description too: admins tell by them which account they give
+/// something to.
+pub(crate) const SERVICE_ACCOUNTS: SignedTable = SignedTable::new(
+    "identity.service_accounts",
+    &["name", "description", "created_at"],
+);
+
+/// All but when it was last used, which is only shown.
+pub(crate) const CLIENT_SECRETS: SignedTable = SignedTable::new(
+    "identity.client_secrets",
+    &[
+        "service_account_id",
+        "token_hash",
+        "created_at",
+        "expires_at",
+        "revoked_at",
+    ],
+);
+
+/// What a service account is read from.
+const ACCOUNT: &str = "SELECT id, name, description, created_at, key_version, signature \
+     FROM identity.service_accounts";
+
+/// What a client secret is read from.
+const SECRET: &str = "SELECT id, service_account_id, token_hash, created_at, expires_at, \
+     last_used_at, revoked_at, key_version, signature FROM identity.client_secrets";
 
 #[derive(sqlx::FromRow)]
 struct AccountRow {
@@ -254,6 +293,10 @@ struct AccountRow {
     description: String,
     #[sqlx(try_from = "PgTimestamp")]
     created_at: Timestamp,
+}
+
+impl OfSignedTable for AccountRow {
+    const TABLE: SignedTable = SERVICE_ACCOUNTS;
 }
 
 impl From<AccountRow> for ServiceAccount {
@@ -273,6 +316,18 @@ struct SecretRow {
     expires_at: Timestamp,
     last_used_at: Option<PgTimestamp>,
     revoked_at: Option<PgTimestamp>,
+}
+
+impl OfSignedTable for SecretRow {
+    const TABLE: SignedTable = CLIENT_SECRETS;
+    const UNSIGNED: &'static [&'static str] = &["last_used_at"];
+}
+
+impl SecretRow {
+    /// Whether it is of `account`, and works at `now`.
+    fn works_for(&self, account: Uuid, now: Timestamp) -> bool {
+        self.service_account_id == account && self.revoked_at.is_none() && self.expires_at > now
+    }
 }
 
 impl TryFrom<SecretRow> for ClientSecret {
@@ -298,15 +353,28 @@ impl TryFrom<SecretRow> for ClientSecret {
 #[async_trait]
 impl ServiceAccountRepository for PgServiceAccountStore {
     async fn insert(&self, account: &ServiceAccount, change: &Change) -> Result<(), AppError> {
+        let created_at = PgTimestamp::from(account.created_at());
+        let row = SERVICE_ACCOUNTS.new_row(
+            account.id(),
+            &[
+                ("name", &account.name()),
+                ("description", &account.description()),
+                ("created_at", &created_at),
+            ],
+        )?;
+        let signature = self.keys.to_write().await?.sign(&row)?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         sqlx::query(
-            "INSERT INTO identity.service_accounts (id, name, description, created_at) \
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO identity.service_accounts \
+                 (id, name, description, created_at, key_version, signature) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(account.id())
         .bind(account.name())
         .bind(account.description())
-        .bind(PgTimestamp::from(account.created_at()))
+        .bind(created_at)
+        .bind(signature.version)
+        .bind(signature.code)
         .execute(&mut *tx)
         .await
         .map_err(|err| {
@@ -324,32 +392,44 @@ impl ServiceAccountRepository for PgServiceAccountStore {
     }
 
     async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError> {
-        let row = sqlx::query_as::<_, AccountRow>(
-            "SELECT id, name, description, created_at FROM identity.service_accounts \
-             WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        Ok(row.map(ServiceAccount::from))
+        let row = QueryBuilder::new(ACCOUNT)
+            .push(" WHERE id = $1")
+            .build_query_as::<Signed<AccountRow>>()
+            .bind(id)
+            .fetch_optional(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let row = self.keys.signed_rows(row).await?;
+        let row = asked_for(row, |account| account.id == id).pop();
+        Ok(row.map(|(account, _)| account.into()))
     }
 
-    // From the reader: a list may lag a moment behind the writes.
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError> {
-        let mut query = QueryBuilder::new(
-            "SELECT id, name, description, created_at FROM identity.service_accounts",
-        );
-        push_page(&mut query, &page, ("created_at", "id"), false)?;
-        let accounts = query
-            .build_query_as::<AccountRow>()
-            .fetch_all(self.db.reader())
-            .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(ServiceAccount::from)
-            .collect();
+        let select = || QueryBuilder::new(ACCOUNT);
+        let every_one = |_: &AccountRow| true;
+        let rows: Vec<AccountRow> = page_of_signed(
+            &self.db,
+            &self.keys,
+            &page,
+            "created_at",
+            false,
+            select,
+            every_one,
+        )
+        .await?;
+        let accounts = rows.into_iter().map(ServiceAccount::from).collect();
         Ok(page.page(accounts, sort_key))
+    }
+
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM identity.service_accounts WHERE id = $1")
+                .bind(id)
+                .fetch_optional(self.db.writer())
+                .await
+                .map_err(AppError::internal)?;
+        // Whatever else the database gives for it, as `asked_for` says.
+        Ok(found == Some(id))
     }
 
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
@@ -373,43 +453,64 @@ impl ServiceAccountRepository for PgServiceAccountStore {
 #[async_trait]
 impl ClientSecretRepository for PgServiceAccountStore {
     async fn insert(&self, secret: &ClientSecret, change: &Change) -> Result<(), AppError> {
+        let hash = secret.hash().as_bytes().as_slice();
+        let created_at = PgTimestamp::from(secret.created_at());
+        let expires_at = PgTimestamp::from(secret.expires_at());
+        let revoked_at = secret.revoked_at().map(PgTimestamp::from);
+        let row = CLIENT_SECRETS.new_row(
+            secret.id(),
+            &[
+                ("service_account_id", &secret.service_account_id()),
+                ("token_hash", &hash),
+                ("created_at", &created_at),
+                ("expires_at", &expires_at),
+                ("revoked_at", &revoked_at),
+            ],
+        )?;
+        let signature = self.keys.to_write().await?.sign(&row)?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         // Locking the account makes inserts for it wait for each other, so
         // that each counts the secrets of the one before.
-        let account =
-            sqlx::query("SELECT id FROM identity.service_accounts WHERE id = $1 FOR UPDATE")
-                .bind(secret.service_account_id())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::internal)?;
-        if account.is_none() {
+        let account = QueryBuilder::new(ACCOUNT)
+            .push(" WHERE id = $1 FOR UPDATE")
+            .build_query_as::<Signed<AccountRow>>()
+            .bind(secret.service_account_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        let account = self.keys.signed_rows_on(&mut tx, account).await?;
+        let asked = secret.service_account_id();
+        if asked_for(account, |account| account.id == asked).is_empty() {
             return Err(IdentityError::UnknownServiceAccount.into());
         }
-        let working: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM identity.client_secrets \
-             WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2",
-        )
-        .bind(secret.service_account_id())
-        .bind(PgTimestamp::from(change.at))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        if usize::try_from(working).unwrap_or(usize::MAX) >= ClientSecret::MAX_WORKING {
+        let working = QueryBuilder::new(SECRET)
+            .push(" WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2")
+            .build_query_as::<Signed<SecretRow>>()
+            .bind(secret.service_account_id())
+            .bind(PgTimestamp::from(change.at))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        let working = self.keys.signed_rows_on(&mut tx, working).await?;
+        let working = asked_for(working, |secret| secret.works_for(asked, change.at));
+        if working.len() >= ClientSecret::MAX_WORKING {
             return Err(IdentityError::TooManyClientSecrets.into());
         }
         sqlx::query(
             "INSERT INTO identity.client_secrets \
                  (id, service_account_id, token_hash, created_at, expires_at, last_used_at, \
-                  revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                  revoked_at, key_version, signature) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(secret.id())
         .bind(secret.service_account_id())
-        .bind(secret.hash().as_bytes().as_slice())
-        .bind(PgTimestamp::from(secret.created_at()))
-        .bind(PgTimestamp::from(secret.expires_at()))
+        .bind(hash)
+        .bind(created_at)
+        .bind(expires_at)
         .bind(secret.last_used_at().map(PgTimestamp::from))
-        .bind(secret.revoked_at().map(PgTimestamp::from))
+        .bind(revoked_at)
+        .bind(signature.version)
+        .bind(signature.code)
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
@@ -418,16 +519,16 @@ impl ClientSecretRepository for PgServiceAccountStore {
     }
 
     async fn find_by_hash(&self, hash: &TokenHash) -> Result<Option<ClientSecret>, AppError> {
-        sqlx::query_as::<_, SecretRow>(concat!(
-            "SELECT id, service_account_id, token_hash, created_at, expires_at, last_used_at, ",
-            "revoked_at FROM identity.client_secrets WHERE token_hash = $1"
-        ))
-        .bind(hash.as_bytes().as_slice())
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .map(ClientSecret::try_from)
-        .transpose()
+        let row = QueryBuilder::new(SECRET)
+            .push(" WHERE token_hash = $1")
+            .build_query_as::<Signed<SecretRow>>()
+            .bind(hash.as_bytes().as_slice())
+            .fetch_optional(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let row = self.keys.signed_rows(row).await?;
+        let row = asked_for(row, |secret| secret.token_hash == hash.as_bytes()).pop();
+        row.map(|(secret, _)| secret.try_into()).transpose()
     }
 
     // From the writer: a service that rotates its secret lists them right
@@ -437,20 +538,21 @@ impl ClientSecretRepository for PgServiceAccountStore {
         service_account_id: Uuid,
         now: Timestamp,
     ) -> Result<Vec<ClientSecret>, AppError> {
-        sqlx::query_as::<_, SecretRow>(concat!(
-            "SELECT id, service_account_id, token_hash, created_at, expires_at, last_used_at, ",
-            "revoked_at FROM identity.client_secrets ",
-            "WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2 ",
-            "ORDER BY created_at DESC, id DESC"
-        ))
-        .bind(service_account_id)
-        .bind(PgTimestamp::from(now))
-        .fetch_all(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(ClientSecret::try_from)
-        .collect()
+        let rows = QueryBuilder::new(SECRET)
+            .push(
+                " WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2 \
+                 ORDER BY created_at DESC, id DESC",
+            )
+            .build_query_as::<Signed<SecretRow>>()
+            .bind(service_account_id)
+            .bind(PgTimestamp::from(now))
+            .fetch_all(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        let rows = self.keys.signed_rows(rows).await?;
+        let rows = asked_for(rows, |secret| secret.works_for(service_account_id, now));
+        let secrets = rows.into_iter().map(|(secret, _)| secret.try_into());
+        secrets.collect()
     }
 
     async fn revoke(
@@ -459,38 +561,38 @@ impl ClientSecretRepository for PgServiceAccountStore {
         secret_id: Uuid,
         change: &Change,
     ) -> Result<Revocation, AppError> {
+        let key = self.keys.to_write().await?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-        let revoked = sqlx::query(
-            "UPDATE identity.client_secrets SET revoked_at = $3 \
-             WHERE id = $1 AND service_account_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(secret_id)
-        .bind(service_account_id)
-        .bind(PgTimestamp::from(change.at))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .rows_affected()
-            > 0;
-        if revoked {
-            record_change(&mut tx, CHANGES, change).await?;
-            tx.commit().await.map_err(AppError::internal)?;
-            return Ok(Revocation::Revoked);
+        let secret = QueryBuilder::new(SECRET)
+            .push(" WHERE id = $1 AND service_account_id = $2 FOR NO KEY UPDATE")
+            .build_query_as::<Signed<SecretRow>>()
+            .bind(secret_id)
+            .bind(service_account_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        let secret = self.keys.signed_rows_on(&mut tx, secret).await?;
+        let secret = asked_for(secret, |secret| {
+            (secret.id, secret.service_account_id) == (secret_id, service_account_id)
+        });
+        let Some((secret, row)) = secret.into_iter().next() else {
+            return Ok(Revocation::Unknown);
+        };
+        if secret.revoked_at.is_some() {
+            return Ok(Revocation::AlreadyRevoked);
         }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM identity.client_secrets \
-             WHERE id = $1 AND service_account_id = $2)",
+        set_time(
+            &mut tx,
+            &key,
+            &CLIENT_SECRETS,
+            "revoked_at",
+            [row],
+            change.at,
         )
-        .bind(secret_id)
-        .bind(service_account_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        Ok(if exists {
-            Revocation::AlreadyRevoked
-        } else {
-            Revocation::Unknown
-        })
+        .await?;
+        record_change(&mut tx, CHANGES, change).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(Revocation::Revoked)
     }
 
     async fn record_use(&self, secret_id: Uuid, at: Timestamp) -> Result<(), AppError> {

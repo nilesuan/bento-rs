@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use kernel::AppError;
 
 /// Everything that can go wrong in the access domain.
@@ -34,6 +36,13 @@ pub enum AccessError {
     UnknownGroup,
     #[error("built-in roles cannot be changed or deleted; create your own role instead")]
     BuiltInRole,
+    /// As [`BuiltInRole`](Self::BuiltInRole), with its code, for one that is
+    /// gone, since somebody deleted it from the database (ADR 0182).
+    #[error(
+        "this role ships with the code, and is gone: an operator makes it again, with the command \
+         `attach-policy <role> <policy>`"
+    )]
+    BuiltInRoleIsGone,
     #[error("built-in policies change with the code; create your own policy instead")]
     BuiltInPolicy,
     #[error(
@@ -42,23 +51,55 @@ pub enum AccessError {
     ImplicitRole,
     #[error("the policy is attached to a role, a group or a user; detach it first")]
     PolicyInUse,
-    /// Another request created a role, a policy or a group of this name
-    /// between this one's lookup and its write: its id is not this one's.
-    /// Or another server, as it started, wrote a built-in between the two.
-    #[error("another request created one of this name at the same moment; try again")]
+    /// Another request created or deleted a role, a policy or a group of this
+    /// name between this one's lookup and its write: its id is not this one's,
+    /// or nothing is called so any more. Or another server, as it started,
+    /// wrote a built-in between the two.
+    #[error("another request created, changed or deleted it at the same moment; try again")]
     ChangedConcurrently,
 }
 
 const CHANGED_CONCURRENTLY: &str = "access.changed_concurrently";
 const UNKNOWN_POLICY: &str = "access.unknown_policy";
+const UNKNOWN_ROLE: &str = "access.unknown_role";
 
 impl AccessError {
     /// Whether `error`, from the write of a role or a policy that was read
     /// just before it, says that another writer came first, so that what the
     /// write was decided on no longer holds: its name or its id is taken, or
-    /// it has changed, or a policy to attach to it is gone.
+    /// it has changed, or the policy to attach to it is gone, or the role to
+    /// attach it to.
     pub fn another_came_first(error: &AppError) -> bool {
-        [CHANGED_CONCURRENTLY, UNKNOWN_POLICY].contains(&error.code())
+        [CHANGED_CONCURRENTLY, UNKNOWN_POLICY, UNKNOWN_ROLE].contains(&error.code())
+    }
+}
+
+/// Why a repository gives nothing for a role, a policy, a group, or what a
+/// principal holds: it is stored, and nothing shows that this module wrote
+/// it, so it counts for nothing (ADR 0182). Its message names the row.
+///
+/// Callers get an internal error, which is no mistake of theirs, and the log
+/// has this as its cause. It is no missing one: what it says may be what
+/// somebody may not do.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct DoesNotCount(Box<dyn Error + Send + Sync>);
+
+impl DoesNotCount {
+    /// `why` names the row, and shows nothing of what it holds.
+    pub fn new(why: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self(why.into())
+    }
+
+    /// Whether `error` is there because of one.
+    pub fn caused(error: &AppError) -> bool {
+        error.source().is_some_and(|source| source.is::<Self>())
+    }
+}
+
+impl From<DoesNotCount> for AppError {
+    fn from(why: DoesNotCount) -> Self {
+        Self::internal(why)
     }
 }
 
@@ -81,7 +122,7 @@ impl From<AccessError> for AppError {
             AccessError::InvalidDescription => {
                 AppError::validation("access.invalid_description", message)
             }
-            AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
+            AccessError::UnknownRole => AppError::not_found(UNKNOWN_ROLE, message),
             AccessError::UnknownPolicy => AppError::not_found(UNKNOWN_POLICY, message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
             AccessError::UnknownServiceAccount => {
@@ -91,7 +132,9 @@ impl From<AccessError> for AppError {
                 AppError::not_found("access.unknown_principal", message)
             }
             AccessError::UnknownGroup => AppError::not_found("access.unknown_group", message),
-            AccessError::BuiltInRole => AppError::conflict("access.built_in_role", message),
+            AccessError::BuiltInRole | AccessError::BuiltInRoleIsGone => {
+                AppError::conflict("access.built_in_role", message)
+            }
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
             AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),

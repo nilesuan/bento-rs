@@ -4,7 +4,8 @@
 //! store no files, still run. While the identity provider or RabbitMQ is
 //! down, `serve`, which checks tokens and queues jobs, refuses to start, and
 //! so does `work` without RabbitMQ, while `work` without the provider, and the
-//! commands that repair access without either, still run. Where SES's
+//! commands that repair access without either, still run: `attach-policy` also
+//! makes a built-in role again that somebody deleted. Where SES's
 //! settings name no region, or the configured sender refuses the SMTP URL,
 //! the sender's address or a provider's API URL, `work`, and `serve` while
 //! it runs the workers, which send email, refuse to start, and say what was
@@ -914,6 +915,58 @@ mod binary {
         let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
+    }
+
+    /// A server that starts does not make `admin` again, since nobody can tell
+    /// what it held. The command does, and it needs that server neither to run
+    /// nor to have an admin.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn an_operator_puts_back_a_built_in_role_that_somebody_deleted() {
+        let database = Database::create(
+            "role_put_back",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str]| run_binary(args, &database.url, dir.path(), &files);
+        // What it says, and the errors in its log.
+        let attach = |role: &str, policy: &str| {
+            let output = run(&["attach-policy", role, policy]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{role}, {policy}: {stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let errors = stderr.lines().filter(|line| line.contains("ERROR"));
+            (stdout, errors.collect::<Vec<_>>().join("\n"))
+        };
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        let (said, errors) = attach("admin", "AdministratorAccess");
+        assert!(said.contains("is attached to admin"), "{said}");
+        assert_eq!(errors, "");
+        execute(&database, "DELETE FROM access.roles WHERE name = 'admin'");
+
+        // Another command starts as a server does, and says what to do.
+        let (_, errors) = attach("support", "OrdersFullAccess");
+        assert!(
+            errors.contains("urn:bento::access:role/admin")
+                && errors.contains("attach-policy <role> <policy>"),
+            "{errors}"
+        );
+        let admins = "SELECT count(*) FROM access.roles WHERE name = 'admin'";
+        assert_eq!(count(&database, admins), 0);
+
+        let (said, _) = attach("admin", "AdministratorAccess");
+        assert!(
+            said.contains("is back with AdministratorAccess alone"),
+            "{said}"
+        );
+        let (said, errors) = attach("admin", "AccessReadOnlyAccess");
+        assert!(said.contains("is attached to admin"), "{said}");
+        assert_eq!(errors, "");
+        assert_eq!(count(&database, admins), 1);
     }
 
     #[test]
@@ -2670,7 +2723,7 @@ mod binary {
         let files = dir.path().join("files");
 
         // Each time on an empty database, where every migration is pending,
-        // five of them building an index concurrently.
+        // those that build an index concurrently among them.
         for run in 1..=5 {
             let database = Database::create(&format!("migrate_at_once_{run}"), &admin);
             let processes: Vec<Child> = (0..3)
@@ -2744,10 +2797,15 @@ mod binary {
             );
             assert!(built_ins > 0);
             assert_eq!(
-                count(&database, "SELECT count(*) FROM access.changes"),
+                count(
+                    &database,
+                    "SELECT count(*) FROM access.changes WHERE action <> 'access:MakeKey'"
+                ),
                 built_ins,
                 "run {run}: each is created, and recorded, once"
             );
+            let keys = "SELECT count(*) FROM access.changes WHERE action = 'access:MakeKey'";
+            assert_eq!(count(&database, keys), 1, "run {run}: one key signs them");
         }
     }
 

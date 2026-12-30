@@ -6,10 +6,10 @@ use std::{
 use access_domain::{
     AccessError, CallerPolicies, ChangeLog, GrantRepository, Group, GroupId, GroupName,
     GroupRepository, Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleId,
-    RoleName, RoleRepository,
+    RoleName, RoleRepository, authorization::PUTS,
 };
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
+use kernel::{AppError, Author, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
 use crate::postgres::member_sort_key;
@@ -85,6 +85,16 @@ fn free(taken: bool) -> Result<(), AppError> {
         Err(AccessError::ChangedConcurrently.into())
     } else {
         Ok(())
+    }
+}
+
+/// What is to be deleted, or what something is to be taken from or off, has
+/// to be there still, as in Postgres.
+fn there(is_there: bool) -> Result<(), AppError> {
+    if is_there {
+        Ok(())
+    } else {
+        Err(AccessError::ChangedConcurrently.into())
     }
 }
 
@@ -202,6 +212,11 @@ impl PolicyRepository for InMemoryAccessStore {
         Ok(self.read().policies.values().cloned().collect())
     }
 
+    // Everything counts here: nobody else can change it.
+    async fn list_what_counts(&self) -> Result<Vec<Policy>, AppError> {
+        PolicyRepository::list(self).await
+    }
+
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
         Ok(self.read().policies.get(name).cloned())
     }
@@ -274,10 +289,10 @@ impl PolicyRepository for InMemoryAccessStore {
         if in_use {
             return Err(AccessError::PolicyInUse.into());
         }
-        let exists = state.policies.contains_key(name);
-        state.record(change, exists)?;
+        there(state.policies.contains_key(name))?;
+        state.record(change, true)?;
         state.policies.remove(name);
-        Ok(exists)
+        Ok(true)
     }
 
     async fn retire(
@@ -336,6 +351,7 @@ impl PolicyRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.policies.contains_key(policy))?;
         let link = (principal_id, policy.clone());
         let held = state.principal_policies.contains(&link);
         state.record(change, held)?;
@@ -353,6 +369,10 @@ impl RoleRepository for InMemoryAccessStore {
             .keys()
             .filter_map(|name| state.role(name))
             .collect())
+    }
+
+    async fn list_what_counts(&self) -> Result<Vec<Role>, AppError> {
+        RoleRepository::list(self).await
     }
 
     async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError> {
@@ -422,13 +442,13 @@ impl RoleRepository for InMemoryAccessStore {
 
     async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
-        let exists = state.roles.contains_key(name);
-        state.record(change, exists)?;
+        there(state.roles.contains_key(name))?;
+        state.record(change, true)?;
         state.roles.remove(name);
         state.attachments.retain(|(role, _)| role != name);
         state.assignments.retain(|(_, role)| role != name);
         state.group_roles.retain(|(_, role)| role != name);
-        Ok(exists)
+        Ok(true)
     }
 
     async fn attach(
@@ -458,6 +478,7 @@ impl RoleRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.roles.contains_key(role) && state.policies.contains_key(policy))?;
         let link = (role.clone(), policy.clone());
         let held = state.attachments.contains(&link);
         state.record(change, held)?;
@@ -499,6 +520,7 @@ impl RoleRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.roles.contains_key(role))?;
         let link = (principal_id, role.clone());
         let held = state.assignments.contains(&link);
         state.record(change, held)?;
@@ -541,13 +563,13 @@ impl GroupRepository for InMemoryAccessStore {
 
     async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
-        let exists = state.groups.contains_key(name);
-        state.record(change, exists)?;
+        there(state.groups.contains_key(name))?;
+        state.record(change, true)?;
         state.groups.remove(name);
         state.group_roles.retain(|(group, _)| group != name);
         state.group_policies.retain(|(group, _)| group != name);
         state.members.retain(|(group, _), _| group != name);
-        Ok(exists)
+        Ok(true)
     }
 
     async fn assign_role(
@@ -575,6 +597,7 @@ impl GroupRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.groups.contains_key(group) && state.roles.contains_key(role))?;
         let link = (group.clone(), role.clone());
         let held = state.group_roles.contains(&link);
         state.record(change, held)?;
@@ -607,6 +630,7 @@ impl GroupRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.groups.contains_key(group) && state.policies.contains_key(policy))?;
         let link = (group.clone(), policy.clone());
         let held = state.group_policies.contains(&link);
         state.record(change, held)?;
@@ -637,6 +661,7 @@ impl GroupRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<bool, AppError> {
         let mut state = self.write();
+        there(state.groups.contains_key(group))?;
         let key = (group.clone(), principal_id);
         let member = state.members.contains_key(&key);
         state.record(change, member)?;
@@ -686,6 +711,14 @@ impl ChangeLog for InMemoryAccessStore {
             .filter(|change| filter.matches(change))
             .cloned();
         page.read(changes, Change::sort_key)
+    }
+
+    async fn was_ever_installed(&self, resource: &str) -> Result<bool, AppError> {
+        Ok(self.read().changes.iter().any(|change| {
+            change.resource == resource
+                && change.by == Author::System
+                && PUTS.iter().any(|put| put.name() == change.action)
+        }))
     }
 }
 

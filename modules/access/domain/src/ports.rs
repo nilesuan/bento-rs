@@ -12,17 +12,34 @@ use crate::{Group, GroupName, Member, Policy, PolicyName, Principal, Role, RoleN
 /// without its record, nor a record without its write. A write that finds
 /// nothing to do, such as attaching a policy twice, returns `false` and
 /// records nothing. A link keeps the change's time as its own.
+///
+/// A write that takes something away returns `false` only where it found the
+/// role, the policy or the group, and saw that the other does not have it:
+/// whoever asked for it is told that it is gone. One that is not there itself
+/// was there when the use case read it, or that had said so. So the write
+/// fails with `access.changed_concurrently`, and changes and records nothing.
+///
+/// What is stored and does not count (ADR 0182) is never returned as if it
+/// were not there, nor changed as if it did: every method that meets it, in
+/// each of these repositories, fails with an internal error that
+/// [`DoesNotCount`](crate::DoesNotCount) caused, but where it says otherwise.
 #[async_trait]
 pub trait PolicyRepository: Send + Sync {
     /// Every policy, by name.
     async fn list(&self) -> Result<Vec<Policy>, AppError>;
 
+    /// As [`list`](Self::list), for a server that starts, which one policy
+    /// that does not count must not stop: that one is left out, and an error
+    /// in the log names it.
+    async fn list_what_counts(&self) -> Result<Vec<Policy>, AppError>;
+
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError>;
 
     /// Inserts the policy, or replaces the one with its name. Fails with
     /// `access.changed_concurrently`, and changes and records nothing, when
-    /// another id holds the name, or when the stored one records a later
-    /// revision of the built-ins than `policy` does.
+    /// another id holds the name, when the stored one records a later
+    /// revision of the built-ins than `policy` does, or when somebody deletes
+    /// it at the same moment.
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
     /// Creates a new policy and its initial attachments atomically, with one
@@ -44,19 +61,24 @@ pub trait PolicyRepository: Send + Sync {
     /// built in, or records a later revision of the built-ins than `policy`
     /// does: an older build never overwrites what a newer one wrote, nor
     /// brings back what it retired, even when both start at once (ADR 0122).
+    ///
+    /// Where the stored one does not count, nothing that it says does, be it
+    /// its revision: the whole of `policy` is written in its place, which
+    /// the code ships, or which counted when it was read.
     async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
-    /// Deletes the policy; a missing one changes nothing. Fails with
-    /// `access.policy_in_use` while the policy is attached to a role, a
-    /// group or a principal.
+    /// Deletes the policy. Fails with `access.policy_in_use` while the policy
+    /// is attached to a role, a group or a principal, and with
+    /// `access.changed_concurrently` when it is gone.
     async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError>;
 
     /// Deletes a built-in policy that left the code, with every attachment,
     /// to roles, groups and principals, and one record for the whole. An
     /// attachment that is made at the same moment goes with it, or fails.
-    /// Changes nothing when the policy is gone, when the one of that name is
-    /// not built in, as an admin's is not, or when it records a later
-    /// revision of the built-ins than `revision`.
+    /// Whoever has it and does not count goes on not counting, as when a
+    /// role is deleted. Changes nothing when the policy is gone, when the one
+    /// of that name is not built in, as an admin's is not, or when it records
+    /// a later revision of the built-ins than `revision`.
     async fn retire(
         &self,
         name: &PolicyName,
@@ -77,7 +99,8 @@ pub trait PolicyRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Detaching a policy that is not attached changes nothing.
+    /// Detaching a policy that is not attached changes nothing. Fails with
+    /// `access.changed_concurrently` when the policy is gone.
     async fn detach_from(
         &self,
         principal_id: Uuid,
@@ -95,14 +118,20 @@ pub trait RoleRepository: Send + Sync {
     /// Every role, by name, with its policies.
     async fn list(&self) -> Result<Vec<Role>, AppError>;
 
+    /// As [`list`](Self::list), for a server that starts, as
+    /// [`PolicyRepository::list_what_counts`]: a role that does not count is
+    /// left out, and so is a policy that does not from the roles that have
+    /// it.
+    async fn list_what_counts(&self) -> Result<Vec<Role>, AppError>;
+
     async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError>;
 
     /// Inserts the role, or updates the description, the built-in flag and
     /// the revision of the built-ins of the one with its name. Its policies
     /// and members are untouched. Fails with `access.changed_concurrently`,
-    /// and changes and records nothing, when another id holds the name, or
-    /// when the stored one records a later revision of the built-ins than
-    /// `role` does.
+    /// and changes and records nothing, when another id holds the name, when
+    /// the stored one records a later revision of the built-ins than `role`
+    /// does, or when somebody deletes it at the same moment.
     async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Creates a new role with these existing policies attached, atomically,
@@ -122,11 +151,14 @@ pub trait RoleRepository: Send + Sync {
     /// read and then changed: into an ordinary role, when the code retires
     /// it. Its policies and members are untouched. Fails with
     /// `access.changed_concurrently`, and changes and records nothing, when
-    /// [`PolicyRepository::sync`] would.
+    /// [`PolicyRepository::sync`] would; and for a role that does not count,
+    /// whose policies the code cannot tell.
     async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Deletes the role with its attachments, and takes it from the
-    /// principals and groups that hold it; a missing one changes nothing.
+    /// principals and groups that hold it. Fails with
+    /// `access.changed_concurrently` when it is gone. A holder that does not
+    /// count goes on not counting, and an error in the log names it.
     async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError>;
 
     /// Attaches an existing policy to an existing role. Attaching twice
@@ -138,7 +170,8 @@ pub trait RoleRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Detaching a policy that is not attached changes nothing.
+    /// Detaching a policy that is not attached changes nothing. Fails with
+    /// `access.changed_concurrently` when the role or the policy is gone.
     async fn detach(
         &self,
         role: &RoleName,
@@ -159,7 +192,8 @@ pub trait RoleRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Taking away a role the principal lacks changes nothing.
+    /// Taking away a role the principal lacks changes nothing. Fails with
+    /// `access.changed_concurrently` when the role is gone.
     async fn revoke(
         &self,
         principal_id: Uuid,
@@ -180,11 +214,15 @@ pub trait GroupRepository: Send + Sync {
     async fn find(&self, name: &GroupName) -> Result<Option<Group>, AppError>;
 
     /// Inserts the group, or updates the description of the one with its
-    /// name. Its members, roles and policies are untouched.
+    /// name. Its members, roles and policies are untouched. Fails with
+    /// `access.changed_concurrently`, and changes and records nothing, when
+    /// another id holds the name, or when somebody deletes it at the same
+    /// moment.
     async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError>;
 
-    /// Deletes the group with its memberships, roles and policies; a
-    /// missing one changes nothing.
+    /// Deletes the group with its memberships, roles and policies. Fails with
+    /// `access.changed_concurrently` when it is gone. A member that does not
+    /// count goes on not counting, as when a role is deleted.
     async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError>;
 
     /// Gives an existing group an existing role. Giving it twice changes
@@ -196,7 +234,8 @@ pub trait GroupRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Taking away a role the group lacks changes nothing.
+    /// Taking away a role the group lacks changes nothing. Fails with
+    /// `access.changed_concurrently` when the group or the role is gone.
     async fn revoke_role(
         &self,
         group: &GroupName,
@@ -213,7 +252,8 @@ pub trait GroupRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Detaching a policy that is not attached changes nothing.
+    /// Detaching a policy that is not attached changes nothing. Fails with
+    /// `access.changed_concurrently` when the group or the policy is gone.
     async fn detach_policy(
         &self,
         group: &GroupName,
@@ -230,7 +270,8 @@ pub trait GroupRepository: Send + Sync {
         change: &Change,
     ) -> Result<bool, AppError>;
 
-    /// Removing a principal that is not a member changes nothing.
+    /// Removing a principal that is not a member changes nothing. Fails with
+    /// `access.changed_concurrently` when the group is gone.
     async fn remove_member(
         &self,
         group: &GroupName,
@@ -260,6 +301,11 @@ pub trait PolicySource: Send + Sync {
     ///   and `implicit`;
     /// - its policies: those attached to any of its roles or groups, or to
     ///   the principal itself.
+    ///
+    /// `implicit` counts by its name where it was never made, as before the
+    /// first start. Where the module had made it and somebody else deleted
+    /// it, it is like one that does not count (ADR 0182): what it denied would
+    /// be allowed.
     async fn policies_for(
         &self,
         principal_id: Option<Uuid>,
@@ -293,7 +339,8 @@ pub trait GrantRepository: Send + Sync {
     /// principal, whose module deleted it, and saves `change` in the same
     /// transaction: one record for all of it, which names who deleted the
     /// principal and with what action. Returns whether it took anything
-    /// away; doing it twice changes nothing and records nothing.
+    /// away; doing it twice changes nothing and records nothing. What the
+    /// principal holds goes whether it counts or not.
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError>;
 }
 
@@ -308,4 +355,15 @@ pub trait ChangeLog: Send + Sync {
         filter: &ChangeFilter,
         page: PageRequest,
     ) -> Result<Page<Change>, AppError>;
+
+    /// Whether a start ever installed the built-in role or policy `resource`:
+    /// whether a record says that the system made one of that name, or changed
+    /// what it says ([`PUTS`](crate::authorization::PUTS)). As current as the
+    /// writes are.
+    ///
+    /// Such a record stays, so this never goes back to no. No other record
+    /// changes the answer, since whoever writes to the database can add one:
+    /// not one of a deletion, whoever it names, nor one of what an admin made,
+    /// who may have had a role of that name before a release shipped it.
+    async fn was_ever_installed(&self, resource: &str) -> Result<bool, AppError>;
 }

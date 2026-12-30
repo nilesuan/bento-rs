@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)
+- Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): what a start had made, and finds gone, it does not make as if it were new: a policy comes back attached to nothing, and a role does not come back
 
 ## Context
 
@@ -43,6 +44,6 @@ Alternatives:
 - Where the two releases attach a policy that both ship to other roles that both know, it stays attached as the older one has it, if that one created it: as after an upgrade, which attaches and detaches nothing that was there.
 - A server that hangs in the transaction that creates a built-in holds up the others that create it, as before: nothing limits that wait by default. It is one transaction, not a whole install.
 - An earlier release still stops when another server writes first, and comes up when it is started again.
-- An admin's role or policy under a built-in name still stops the start, now also when it is made during the start. One case stays as it was. Where a later release has retired a built-in, an admin can put a role or a policy of their own in its place, just after an older release's start has read it. A start attaches by name, so a policy that it then creates goes to the admin's role, and a role that it creates gets the admin's policy. The start stops at theirs when it next reads that name, or else the older release's next start does: the later one leaves what is an admin's alone, and says nothing. If the admin only deletes such a role, the older release's start can stop with `access.unknown_role`, and creates the role again when it is started again.
+- An admin's role or policy under a built-in name still stops the start, now also when it is made during the start. One case stays as it was. Where a later release has retired a built-in, an admin can put a role or a policy of their own in its place, just after an older release's start has read it. A start attaches by name, so a policy that it then creates goes to the admin's role, and a role that it creates gets the admin's policy. The start stops at theirs when it next reads that name, or else the older release's next start does: the later one leaves what is an admin's alone, and says nothing. If the admin only deletes such a role, the older release's start can stop with `access.unknown_role`, and creates the role again when it is started again (it does not, since [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): it goes on without the role, and says so in the log).
 - A rollout that retires a built-in policy still needs older starts blocked, and its attachments left alone, as ADR 0040 says, since an older start may create the policy again. But neither release stops at what the other does.
 - An adapter of these two ports that a project wrote itself gets a `sync`, refuses in it and in `install` what the contract shows, and takes the revision in `retire`.

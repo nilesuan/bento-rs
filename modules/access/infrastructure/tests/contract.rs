@@ -1,7 +1,8 @@
 //! The contract of the access ports, run against both adapters: the
 //! in-memory store, and `PgAccessStore` against a real database (ignored by
-//! default; see `modules/users/infrastructure/tests/contract.rs`). Passing
-//! both shows that the adapters can replace each other.
+//! default; see `modules/users/infrastructure/tests/contract.rs`), with each
+//! `APP_ENCRYPTION`. Passing all shows that the adapters can replace each
+//! other.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -12,12 +13,15 @@ use access_domain::{
     PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
     RoleRepository, Synced,
 };
-use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
+use access_infrastructure::{InMemoryAccessStore, PgAccessStore, SIGNED};
 use kernel::{
     Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
     TimeAndId, TimeDelta, Timestamp,
 };
-use platform::testing::with_read_only_reader;
+use platform::{
+    config::EncryptionMode,
+    testing::{module_keys, with_read_only_reader},
+};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -27,6 +31,7 @@ kernel::contract_tests! {
         policies_round_trip,
         ids_last_and_a_name_has_one,
         roles_and_attachments,
+        a_start_reads_what_admins_do,
         assignments,
         the_policies_of_a_caller,
         groups_with_roles_and_policies,
@@ -41,6 +46,8 @@ kernel::contract_tests! {
         what_a_later_revision_of_the_built_ins_wrote_stays,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
+        what_is_gone_is_not_taken_for_what_someone_lacks,
+        the_records_say_whether_a_start_ever_made_a_role_or_policy,
         a_write_and_its_record_are_saved_together,
         lists_changes_newest_first_narrowed_and_paged,
         a_cursor_from_before_4714_bc_is_older_than_every_change,
@@ -51,7 +58,88 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgAccessStore::new(with_read_only_reader(pool));
+    postgres(pool: PgPool) => postgres_store(pool, EncryptionMode::On).await;
+}
+
+/// The store in `pool`'s database, with `APP_ENCRYPTION` set to `mode`.
+async fn postgres_store(pool: PgPool, mode: EncryptionMode) -> PgAccessStore {
+    let keys = module_keys(&pool, "access", SIGNED, mode).await;
+    PgAccessStore::new(with_read_only_reader(pool), keys)
+}
+
+/// With `APP_ENCRYPTION` set to `both`: what is written is signed, and every
+/// row counts.
+mod both {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            policies_round_trip,
+            ids_last_and_a_name_has_one,
+            roles_and_attachments,
+            a_start_reads_what_admins_do,
+            assignments,
+            the_policies_of_a_caller,
+            groups_with_roles_and_policies,
+            pages_through_group_members_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_member,
+            policies_attached_to_a_principal,
+            a_retired_policy_leaves_every_attachment,
+            a_role_is_installed_with_its_policies_or_not_at_all,
+            an_install_is_refused_once_its_name_or_its_id_is_taken,
+            a_sync_changes_only_the_built_in_that_was_read,
+            a_retirement_deletes_only_what_is_still_built_in,
+            what_a_later_revision_of_the_built_ins_wrote_stays,
+            what_groups_and_principal_policies_give_a_caller,
+            forgetting_a_principal_takes_away_what_it_was_given,
+            what_is_gone_is_not_taken_for_what_someone_lacks,
+            the_records_say_whether_a_start_ever_made_a_role_or_policy,
+            a_write_and_its_record_are_saved_together,
+            lists_changes_newest_first_narrowed_and_paged,
+            a_cursor_from_before_4714_bc_is_older_than_every_change,
+        ];
+
+        #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_store(pool, EncryptionMode::Both).await;
+    }
+}
+
+/// With `APP_ENCRYPTION` set to `off`: nothing is signed.
+mod off {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            policies_round_trip,
+            ids_last_and_a_name_has_one,
+            roles_and_attachments,
+            a_start_reads_what_admins_do,
+            assignments,
+            the_policies_of_a_caller,
+            groups_with_roles_and_policies,
+            pages_through_group_members_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_member,
+            policies_attached_to_a_principal,
+            a_retired_policy_leaves_every_attachment,
+            a_role_is_installed_with_its_policies_or_not_at_all,
+            an_install_is_refused_once_its_name_or_its_id_is_taken,
+            a_sync_changes_only_the_built_in_that_was_read,
+            a_retirement_deletes_only_what_is_still_built_in,
+            what_a_later_revision_of_the_built_ins_wrote_stays,
+            what_groups_and_principal_policies_give_a_caller,
+            forgetting_a_principal_takes_away_what_it_was_given,
+            what_is_gone_is_not_taken_for_what_someone_lacks,
+            the_records_say_whether_a_start_ever_made_a_role_or_policy,
+            a_write_and_its_record_are_saved_together,
+            lists_changes_newest_first_narrowed_and_paged,
+            a_cursor_from_before_4714_bc_is_older_than_every_change,
+        ];
+
+        #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_store(pool, EncryptionMode::Off).await;
+    }
 }
 
 /// The six ports, which both adapters implement on one store.
@@ -92,9 +180,13 @@ async fn listed(store: &dyn AccessStore, filter: &ChangeFilter, page: PageReques
         .into_items()
 }
 
-/// Every change that `filter` lists, the newest first.
+/// Every change that `filter` lists, the newest first, but for that of the
+/// module's key, which a store that signs its rows has made as it started
+/// (ADR 0181).
 async fn recorded(store: &dyn AccessStore, filter: &ChangeFilter) -> Vec<Change> {
-    listed(store, filter, PageRequest::first(100).expect("a page")).await
+    let mut changes = listed(store, filter, PageRequest::first(100).expect("a page")).await;
+    changes.retain(|change| change.action != "access:MakeKey");
+    changes
 }
 
 fn policy_name(name: &str) -> PolicyName {
@@ -292,9 +384,6 @@ async fn policies_round_trip(store: &dyn AccessStore) {
     PolicyRepository::delete(store, &policy_name("alpha"), &change())
         .await
         .expect("delete");
-    PolicyRepository::delete(store, &policy_name("alpha"), &change())
-        .await
-        .expect("deleting a missing policy changes nothing");
     assert_eq!(
         PolicyRepository::find(store, &policy_name("alpha"))
             .await
@@ -489,9 +578,23 @@ async fn roles_and_attachments(store: &dyn AccessStore) {
     PolicyRepository::delete(store, &write, &change())
         .await
         .expect("its attachments went with the role");
-    RoleRepository::delete(store, &support, &change())
+}
+
+/// Where all that is stored counts, a start reads what admins do.
+async fn a_start_reads_what_admins_do(store: &dyn AccessStore) {
+    save_policies(store, &["Reports", "Audits"]).await;
+    save_roles(store, &["support", "clerk"]).await;
+    store
+        .attach(&role_name("support"), &policy_name("Reports"), &change())
         .await
-        .expect("deleting a missing role changes nothing");
+        .expect("attach");
+    let policies = PolicyRepository::list(store).await.expect("the policies");
+    let roles = RoleRepository::list(store).await.expect("the roles");
+    assert_eq!((policies.len(), roles.len()), (2, 2));
+    let counts = PolicyRepository::list_what_counts(store).await;
+    assert_eq!(counts.expect("the policies"), policies);
+    let counts = RoleRepository::list_what_counts(store).await;
+    assert_eq!(counts.expect("the roles"), roles);
 }
 
 async fn assignments(store: &dyn AccessStore) {
@@ -726,9 +829,6 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
     GroupRepository::delete(store, &ops, &change())
         .await
         .expect("delete");
-    GroupRepository::delete(store, &ops, &change())
-        .await
-        .expect("deleting a missing group changes nothing");
     assert_eq!(
         GroupRepository::find(store, &ops).await.expect("find"),
         None
@@ -1135,6 +1235,127 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
     assert_eq!(other.groups, [group_name("ops")], "the others keep theirs");
     assert_eq!(other.roles.len(), 2);
     assert_eq!(other.policies.len(), 1);
+}
+
+/// A role, a policy or a group that is taken away from someone, or deleted,
+/// was there a moment before, when it was looked up. Whoever is told that
+/// somebody no longer has it, while it is only not to be found, would leave
+/// them with it.
+async fn what_is_gone_is_not_taken_for_what_someone_lacks(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_policies(store, &["Read"]).await;
+    save_groups(store, &["ops"]).await;
+    let (support, read, ops) = (role_name("support"), policy_name("Read"), group_name("ops"));
+    let (wizard, magic, nobody) = (
+        role_name("wizard"),
+        policy_name("Magic"),
+        group_name("nobody"),
+    );
+    let (ada, change) = (Uuid::now_v7(), &change());
+    let before = recorded(store, &ChangeFilter::default()).await;
+
+    for (what, lacks) in [
+        ("a role", store.revoke(ada, &support, change).await),
+        ("a policy", store.detach_from(ada, &read, change).await),
+        ("a role's", store.detach(&support, &read, change).await),
+        ("a group", store.remove_member(&ops, ada, change).await),
+        ("a group's", store.revoke_role(&ops, &support, change).await),
+        ("theirs", store.detach_policy(&ops, &read, change).await),
+    ] {
+        assert!(!lacks.expect(what), "{what}: it is not on the list");
+    }
+    for (what, gone) in [
+        ("a role", store.revoke(ada, &wizard, change).await),
+        ("a policy", store.detach_from(ada, &magic, change).await),
+        ("of a role", store.detach(&wizard, &read, change).await),
+        ("off a role", store.detach(&support, &magic, change).await),
+        ("a group", store.remove_member(&nobody, ada, change).await),
+        ("of one", store.revoke_role(&nobody, &support, change).await),
+        ("its role", store.revoke_role(&ops, &wizard, change).await),
+        ("off one", store.detach_policy(&nobody, &read, change).await),
+        (
+            "its policy",
+            store.detach_policy(&ops, &magic, change).await,
+        ),
+        (
+            "the role",
+            RoleRepository::delete(store, &wizard, change).await,
+        ),
+        (
+            "the policy",
+            PolicyRepository::delete(store, &magic, change).await,
+        ),
+        (
+            "the group",
+            GroupRepository::delete(store, &nobody, change).await,
+        ),
+    ] {
+        let gone = gone.expect_err(what);
+        assert_eq!(gone.code(), "access.changed_concurrently", "{what}");
+    }
+    assert_eq!(recorded(store, &ChangeFilter::default()).await, before);
+}
+
+/// How a start tells a built-in that is new from one that is gone: by whether
+/// the system ever made one of its name, or changed what it says. Nothing else
+/// that is done with it counts, nor what an admin does, nor what is done to
+/// another, and no deletion makes it new again.
+async fn the_records_say_whether_a_start_ever_made_a_role_or_policy(store: &dyn AccessStore) {
+    let (support, read) = (role_name("support"), policy_name("Read"));
+    let urns = [
+        "urn:bento::access:role/support",
+        "urn:bento::access:policy/Read",
+    ];
+    let [support_urn, read_urn] = urns;
+    let made = |by: &Actor, action: &'static str, resource: &str| {
+        Change::new(by, Action::new(action), resource, SystemClock.now())
+    };
+    let installed = async || {
+        let mut installed = Vec::new();
+        for urn in urns {
+            installed.push(store.was_ever_installed(urn).await.expect(urn));
+        }
+        installed
+    };
+    let delete_both = async |by: &Actor| {
+        let deleted = made(by, "access:DeleteRole", support_urn);
+        let deleted = RoleRepository::delete(store, &support, &deleted).await;
+        assert!(deleted.expect("delete"));
+        let deleted = made(by, "access:DeletePolicy", read_urn);
+        let deleted = PolicyRepository::delete(store, &read, &deleted).await;
+        assert!(deleted.expect("delete"));
+    };
+    let (system, admin) = (Actor::system(), Actor::user(Uuid::now_v7()));
+    let role = Role::create(support.clone(), "").expect("a role");
+    let policy = policy("Read", "orders:GetOrder");
+    assert_eq!(installed().await, [false, false]);
+
+    // An admin makes both. Nothing that the system does with them makes them
+    // its own: it attaches the one to the other, as an operator's command
+    // does, and deletes both.
+    let put = made(&admin, "access:PutRole", support_urn);
+    let put = RoleRepository::save(store, &role, &put).await;
+    put.expect("save");
+    let put = made(&admin, "access:PutPolicy", read_urn);
+    let put = PolicyRepository::save(store, &policy, &put).await;
+    put.expect("save");
+    let attached = made(&system, "access:AttachRolePolicy", support_urn).related(read_urn);
+    let attached = store.attach(&support, &read, &attached).await;
+    assert!(attached.expect("attach"));
+    delete_both(&system).await;
+    assert_eq!(installed().await, [false, false]);
+
+    // The system makes one, and then the other: each says so for good.
+    let put = made(&system, "access:PutPolicy", read_urn);
+    let put = PolicyRepository::save(store, &policy, &put).await;
+    put.expect("save");
+    assert_eq!(installed().await, [false, true]);
+    let put = made(&system, "access:PutRole", support_urn);
+    let put = RoleRepository::save(store, &role, &put).await;
+    put.expect("save");
+    assert_eq!(installed().await, [true, true]);
+    delete_both(&admin).await;
+    assert_eq!(installed().await, [true, true]);
 }
 
 async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessStore) {
@@ -1650,17 +1871,16 @@ async fn a_write_and_its_record_are_saved_together(store: &dyn AccessStore) {
     let in_use = PolicyRepository::delete(store, &policy_name("Read"), &change())
         .await
         .expect_err("attached");
-    assert!(
-        !RoleRepository::delete(store, &role_name("nobody"), &change())
-            .await
-            .expect("deleting a missing role changes nothing")
-    );
+    let gone = RoleRepository::delete(store, &role_name("nobody"), &change())
+        .await
+        .expect_err("no such role");
     let taken = store
         .assign(bob, &support, &given)
         .await
         .expect_err("a record whose id is taken");
 
     assert_eq!(unknown.code(), "access.unknown_role");
+    assert_eq!(gone.code(), "access.changed_concurrently");
     assert_eq!(in_use.code(), "access.policy_in_use");
     assert_eq!(taken.code(), "internal");
     assert!(

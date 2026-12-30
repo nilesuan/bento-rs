@@ -1,8 +1,9 @@
 //! A project's module that encrypts a column, or signs a table, gets a key of
 //! its own with its database, as Bento's modules do (ADRs 0180 and 0182), and
-//! a start stops where the module's list or its table is missing. The workers
-//! go on with a change of that key, and an operator lists and changes it with
-//! the `keys` command (ADR 0181). Ignored by default, like the contracts'
+//! a start stops where the module's list or its table is missing. It goes on
+//! where a role or a policy does not count, or is gone. The workers go on
+//! with a change of that key, and an operator lists and changes it with the
+//! `keys` command (ADR 0181). Ignored by default, like the contracts'
 //! Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -10,10 +11,13 @@
 #![allow(clippy::indexing_slicing, clippy::panic)]
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
+use access_application::PutPolicyInput;
+use access_domain::Principal;
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     Bento, Host, Keys, Manifest, Module, Modules, NoFields, Off, OffModules, Parts, Service,
@@ -28,13 +32,14 @@ use platform::{
     crypto::{EncryptedColumn, Encryption, ModuleKeys, SignedTable},
     database,
     resources::{Opening, Resources},
-    testing::{is_readable_in, unread_module_keys},
+    testing::{is_readable_in, module_keys, unread_module_keys},
 };
 use sqlx::{
     ConnectOptions as _, PgPool, SqlStr,
     migrate::{Migration, MigrationType, Migrator},
 };
 use tokio::sync::watch;
+use users_application::RegisterUserInput;
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
 
@@ -178,6 +183,39 @@ async fn call(call: Keys, keys: &[ModuleKeys]) -> (Vec<String>, Result<(), AppEr
     (said, done)
 }
 
+/// Somebody for each of `roles`, who holds it and nothing else but what
+/// everybody has.
+async fn holders(modules: &Modules, roles: &[&str]) -> Vec<Actor> {
+    let mut holders = Vec::new();
+    for role in roles {
+        let input = RegisterUserInput {
+            id: None,
+            email: format!("{role}@example.com"),
+            name: (*role).to_owned(),
+        };
+        let person = modules.users.register_user.execute(input).await;
+        let person = person.expect("a user").id;
+        let assign = &modules.access.assign_role;
+        assign
+            .execute(&Actor::system(), Principal::User(person), role)
+            .await
+            .expect(role);
+        holders.push(Actor::user(person));
+    }
+    holders
+}
+
+/// Whether each of `people` may list the users, or the code that refuses it.
+async fn may_list(modules: &Modules, people: &[Actor]) -> Vec<Result<(), &'static str>> {
+    let mut may_list = Vec::new();
+    for person in people {
+        let page = PageRequest::first(10).expect("a page");
+        let listed = modules.users.list_users.execute(person, page).await;
+        may_list.push(listed.map(drop).map_err(|err| err.code()));
+    }
+    may_list
+}
+
 /// The version that each customer's number is encrypted with.
 async fn versions(pool: &PgPool) -> Vec<i32> {
     let versions = "SELECT key_version FROM customers.customers ORDER BY id";
@@ -214,7 +252,8 @@ mod postgres {
         assert!(!is_readable_in(&pool, "customers.customers", "555-0100").await);
     }
 
-    /// The module offers no records of its own, nor does Bento's.
+    /// Once each: access and identity offer their records themselves, and of
+    /// the other two the framework lists these.
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn each_new_version_is_in_the_admins_one_list_of_changes(pool: PgPool) {
@@ -223,7 +262,7 @@ mod postgres {
 
         let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
 
-        for module in ["customers", "notifications"] {
+        for module in ["customers", "notifications", "access", "identity"] {
             let filter = ChangeFilter {
                 resource: Some(format!("urn:bento::{module}:key/1")),
                 ..ChangeFilter::default()
@@ -276,7 +315,14 @@ mod postgres {
         let actions = changes.items().iter().map(|change| change.action.as_str());
         let mut listed: Vec<_> = actions.filter(|a| !a.starts_with("access:")).collect();
         listed.sort_unstable();
-        assert_eq!(listed, ["customers:MakeKey", "notifications:MakeKey"]);
+        assert_eq!(
+            listed,
+            [
+                "customers:MakeKey",
+                "identity:MakeKey",
+                "notifications:MakeKey"
+            ]
+        );
     }
 
     #[sqlx::test]
@@ -332,6 +378,340 @@ mod postgres {
             said.contains("Manifest::encrypted") && said.contains("Manifest::signed"),
             "{said}"
         );
+    }
+
+    /// Whoever can change the database cannot keep a server from starting
+    /// with a role or a policy that does not count: only its holders are
+    /// refused. The code knows what a built-in policy says, and writes it
+    /// again.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_start_goes_on_where_a_role_or_a_policy_does_not_count(pool: PgPool) {
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        let (system, policy) = (Actor::system(), "AccessSelfService");
+        let before = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let before = before.access.get_policy.execute(&system, policy).await;
+        migrate(
+            &pool,
+            &[
+                "UPDATE access.policies SET document = '{}' WHERE name = 'AccessSelfService'",
+                "UPDATE access.roles SET description = 'Mine.' WHERE name = 'support'",
+            ],
+        )
+        .await;
+
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+
+        let written = modules.access.get_policy.execute(&system, policy).await;
+        assert_eq!(
+            written.expect("it counts again").document,
+            before.expect("a policy that ships").document
+        );
+        let anyone = Actor::user(Uuid::now_v7());
+        let asked = modules.access.get_policy.execute(&anyone, policy).await;
+        assert_eq!(
+            asked.expect_err("not an admin").code(),
+            "authorization.denied"
+        );
+        let roles = modules.access.list_roles.execute(&system).await;
+        let refused = format!("{:?}", roles.expect_err("one is left as it is"));
+        assert!(refused.contains("of access.roles is not what"), "{refused}");
+    }
+
+    /// Whoever can change the database deletes a built-in role or policy, and
+    /// waits for a server to start. It makes neither what it was at first,
+    /// which an admin had changed since: the policy is attached to nothing,
+    /// and the role stays away until an operator says what it holds. Whoever
+    /// has it without being given it is refused meanwhile.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_start_gives_nobody_back_what_an_admin_took_away(pool: PgPool) {
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        let (system, anyone) = (Actor::system(), Actor::user(Uuid::now_v7()));
+        let roles = async |modules: &Modules| {
+            let roles = modules.access.list_roles.execute(&system).await;
+            let roles = roles.expect("the roles").into_iter();
+            roles
+                .map(|role| (role.name, role.policies))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        for (role, policy) in [
+            ("authenticated", "FilesSelfService"),
+            ("support", "UsersReadOnlyAccess"),
+        ] {
+            let detach = &modules.access.detach_role_policy;
+            detach.execute(&system, role, policy).await.expect(policy);
+        }
+        let before = roles(&modules).await;
+        migrate(
+            &pool,
+            &[
+                "DELETE FROM access.roles WHERE name = 'authenticated'",
+                "DELETE FROM access.role_policies WHERE policy_id = \
+                     (SELECT id FROM access.policies WHERE name = 'UsersReadOnlyAccess')",
+                "DELETE FROM access.policies WHERE name = 'UsersReadOnlyAccess'",
+            ],
+        )
+        .await;
+
+        // The second start finds what the first has left.
+        for _ in 0..2 {
+            let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+            let after = roles(&modules).await;
+            assert!(!after.contains_key("authenticated"), "{after:?}");
+            assert_eq!(after["support"], before["support"]);
+            let policy = modules.access.get_policy;
+            let policy = policy.execute(&system, "UsersReadOnlyAccess").await;
+            assert!(policy.expect("it is written again").built_in);
+            let refused = modules.access.list_roles.execute(&anyone).await;
+            let refused = refused.expect_err("the role of everybody is gone");
+            assert!(
+                format!("{refused:?}").contains("the role authenticated"),
+                "{refused:?}"
+            );
+        }
+
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let put_back = modules.access.install_built_ins;
+        let put_back = put_back.put_back("authenticated", "AccessSelfService");
+        assert!(put_back.await.expect("an operator says so"));
+
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        assert_eq!(
+            roles(&modules).await["authenticated"],
+            ["AccessSelfService"]
+        );
+        let refused = modules.access.list_roles.execute(&anyone).await;
+        assert_eq!(
+            refused.expect_err("not an admin").code(),
+            "authorization.denied"
+        );
+
+        // Nor does an admin make it: an ordinary role under a name that ships
+        // would stop the next start.
+        migrate(&pool, &["DELETE FROM access.roles WHERE name = 'support'"]).await;
+        let put = &modules.access.put_role;
+        let refused = put.execute(&system, "support", "Ours.").await;
+        assert_eq!(
+            refused.expect_err("the code ships it").code(),
+            "access.built_in_role"
+        );
+        start(&pool, Customers::Encrypts).await.expect("it starts");
+    }
+
+    /// As above, by somebody who adds a record too: it says that Bento deleted
+    /// the policy or the role, as it does where a release retires a policy. An
+    /// admin has taken the policies that ship from two roles, since the people
+    /// who have them were to have less. The start that took a policy for new
+    /// would attach it again, and one of the two would be an admin.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_record_that_somebody_adds_gives_nobody_back_what_an_admin_took_away(pool: PgPool) {
+        const TAKEN: [(&str, &str); 2] = [
+            ("support", "UsersReadOnlyAccess"),
+            ("admin", "AdministratorAccess"),
+        ];
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        let system = Actor::system();
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        // Either policy lets its holder list the users.
+        let people = holders(&modules, &TAKEN.map(|(role, _)| role)).await;
+        assert_eq!(may_list(&modules, &people).await, [Ok(()); 2]);
+        let refused = [Err("authorization.denied"); 2];
+        for (role, policy) in TAKEN {
+            let detach = &modules.access.detach_role_policy;
+            detach.execute(&system, role, policy).await.expect(policy);
+        }
+        assert_eq!(may_list(&modules, &people).await, refused);
+        migrate(
+            &pool,
+            &[
+                "DELETE FROM access.policies \
+                     WHERE name IN ('UsersReadOnlyAccess', 'AdministratorAccess')",
+                "DELETE FROM access.roles WHERE name = 'authenticated'",
+                "INSERT INTO access.changes (id, changed_at, actor_kind, action, resource) \
+                 SELECT gen_random_uuid(), now() + interval '1 hour', 'system', action, \
+                        'urn:bento::access:' || resource \
+                 FROM (VALUES ('access:DeletePolicy', 'policy/UsersReadOnlyAccess'), \
+                              ('access:DeletePolicy', 'policy/AdministratorAccess'), \
+                              ('access:DeleteRole', 'role/authenticated')) \
+                      AS made_up (action, resource)",
+            ],
+        )
+        .await;
+
+        for _ in 0..2 {
+            let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+            let internal = [Err("internal"); 2];
+            assert_eq!(
+                may_list(&modules, &people).await,
+                internal,
+                "without a role of all"
+            );
+            let roles = modules.access.list_roles.execute(&system).await;
+            for role in roles.expect("the roles") {
+                assert_ne!(role.name, "authenticated");
+                for (_, policy) in TAKEN {
+                    assert!(!role.policies.contains(&policy.to_owned()), "{role:?}");
+                }
+            }
+            for (_, policy) in TAKEN {
+                let written = modules.access.get_policy.execute(&system, policy).await;
+                assert!(written.expect("it is written again").built_in);
+            }
+        }
+
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let put_back = modules.access.install_built_ins.clone();
+        let put_back = put_back.put_back("authenticated", "AccessSelfService");
+        assert!(put_back.await.expect("an operator says so"));
+        assert_eq!(may_list(&modules, &people).await, refused);
+    }
+
+    /// Somebody adds service accounts in the database under the ids of an
+    /// admin and of somebody whom a policy denies something, for an admin to
+    /// find there and to delete. What the two hold is theirs, and stays: it is
+    /// all that lets the one in, and all that keeps the other out.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_account_added_under_the_id_of_a_user_takes_nothing_of_theirs_with_it(pool: PgPool) {
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        let (system, may) = (Actor::system(), [Ok(()), Err("authorization.denied")]);
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let people = holders(&modules, &["admin", "support"]).await;
+        let deny = PutPolicyInput {
+            description: "Whoever has left the team.".to_owned(),
+            document: serde_json::json!({
+                "Statement": { "Effect": "Deny", "Action": "users:ListUsers", "Resource": "*" }
+            }),
+        };
+        let put = modules.access.put_policy.execute(&system, "Left", deny);
+        put.await.expect("a policy");
+        let denied = Principal::User(people[1].require_user().expect("a user"));
+        let attach = &modules.access.attach_user_policy;
+        let attached = attach.execute(&system, denied, "Left").await;
+        attached.expect("it binds them");
+        assert_eq!(may_list(&modules, &people).await, may);
+
+        let added = "INSERT INTO identity.service_accounts (id, name, description, created_at) \
+                     SELECT id, 'etl-' || id, 'Nightly.', now() FROM access.principals";
+        migrate(&pool, &[added]).await;
+        let accounts = modules.identity.service_accounts().expect("they are there");
+        for person in &people {
+            let id = person.require_user().expect("a user");
+            let deleted = accounts.delete_service_account.execute(&system, id).await;
+            deleted.expect("an admin found it");
+        }
+
+        let left = "SELECT count(*) FROM identity.service_accounts";
+        let left: i64 = sqlx::query_scalar(left)
+            .fetch_one(&pool)
+            .await
+            .expect("how many");
+        assert_eq!(left, 0);
+        // Whoever gives the role again gives nobody back what was denied.
+        let assign = &modules.access.assign_role;
+        let assigned = assign.execute(&system, denied, "support").await;
+        assigned.expect("they have it still");
+        assert_eq!(may_list(&modules, &people).await, may);
+    }
+
+    /// As above, where no record says under its present name that Bento had
+    /// made what somebody deletes, once `records` has run on a database that
+    /// the release before has served, whose rows nothing has signed. No
+    /// built-in has changed since that release, so none is to be brought in
+    /// step. The first start records each all the same. So neither what it
+    /// ships with, nor what an admin has taken from it, comes back.
+    async fn check_that_the_first_start_records_what_it_finds(pool: PgPool, records: &'static str) {
+        const TAKEN: [(&str, &str); 3] = [
+            ("support", "UsersReadOnlyAccess"),
+            ("admin", "AdministratorAccess"),
+            ("authenticated", "FilesSelfService"),
+        ];
+        let system = Actor::system();
+        migrate(&pool, &CUSTOMERS).await;
+        migrate(&pool, &[DATA_KEYS, CHANGES]).await;
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let people = holders(&modules, &["support", "admin"]).await;
+        migrate(
+            &pool,
+            &[
+                "ALTER TABLE access.changes DISABLE TRIGGER changes_refuse_edits",
+                records,
+                "ALTER TABLE access.changes ENABLE ALWAYS TRIGGER changes_refuse_edits",
+                "UPDATE access.policies SET key_version = NULL, signature = NULL",
+                "UPDATE access.roles SET key_version = NULL, signature = NULL",
+                "UPDATE access.principals SET key_version = NULL, signature = NULL",
+            ],
+        )
+        .await;
+
+        let both = Settings {
+            encryption: Encryption::for_tests().with_mode(EncryptionMode::Both),
+            ..Settings::for_tests()
+        };
+        let modules = start_with(&pool, Customers::Encrypts, &both).await;
+        let modules = modules.expect("it starts with `both`");
+        assert_eq!(may_list(&modules, &people).await, [Ok(()); 2]);
+        let signed = access_infrastructure::SIGNED;
+        let keys = [module_keys(&pool, "access", signed, EncryptionMode::Both).await];
+        let (_, done) = call(Keys::Rotate(Which::All), &keys).await;
+        done.expect("every row is signed");
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        assert_eq!(may_list(&modules, &people).await, [Ok(()); 2]);
+        for (role, policy) in TAKEN {
+            let detach = &modules.access.detach_role_policy;
+            detach.execute(&system, role, policy).await.expect(policy);
+        }
+        let refused = [Err("authorization.denied"); 2];
+        assert_eq!(may_list(&modules, &people).await, refused);
+
+        migrate(
+            &pool,
+            &["DELETE FROM access.policies \
+                   WHERE name IN ('UsersReadOnlyAccess', 'AdministratorAccess')"],
+        )
+        .await;
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        assert_eq!(may_list(&modules, &people).await, refused);
+        for (_, policy) in &TAKEN[..2] {
+            let written = modules.access.get_policy.execute(&system, policy).await;
+            assert!(written.expect("it is written again").built_in);
+        }
+
+        migrate(
+            &pool,
+            &["DELETE FROM access.roles WHERE name = 'authenticated'"],
+        )
+        .await;
+        let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
+        let roles = modules.access.list_roles.execute(&system).await;
+        for role in roles.expect("the roles") {
+            assert_ne!(role.name, "authenticated");
+        }
+    }
+
+    /// The project has moved to `urn:bento:`, from names that began with its
+    /// own.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_is_recorded_under_an_older_name_comes_back_to_nobody(pool: PgPool) {
+        let older = "UPDATE access.changes \
+             SET resource = replace(resource, 'urn:bento:', 'urn:my-api:')";
+        check_that_the_first_start_records_what_it_finds(pool, older).await;
+    }
+
+    /// Records are kept since ADR 0041.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_is_from_before_there_were_records_comes_back_to_nobody(pool: PgPool) {
+        let none = "DELETE FROM access.changes";
+        check_that_the_first_start_records_what_it_finds(pool, none).await;
     }
 
     #[sqlx::test]

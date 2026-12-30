@@ -21,7 +21,9 @@
 //!   `GET /api/v1/users/me`.
 //! - `attach-policy <role> <policy>` and `detach-policy <role> <policy>`:
 //!   the way back when admins have locked themselves out, by detaching
-//!   `AdministratorAccess` from `admin` or attaching a `Deny`.
+//!   `AdministratorAccess` from `admin` or attaching a `Deny`. The first
+//!   also makes a built-in role again that somebody deleted from the
+//!   database, with that policy alone.
 //! - `dead-jobs` lists the jobs that died, and shows, retries or deletes
 //!   one ([`DeadJobs`]). It never migrates.
 //! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
@@ -1224,12 +1226,21 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
                  with their own token, from GET /api/v1/users/me"
             )
         })?;
+    // The role goes to the id that somebody typed, never to one that the
+    // database answers with (ADR 0182).
+    if user.id != id {
+        bail!(
+            "the user {} came back where {id} was asked for, so nobody got the role: somebody \
+             may have changed what the database finds (the runbook says how to look)",
+            user.id
+        );
+    }
     let address = spelled_out(&user.email);
     let role = role.as_str();
     modules
         .access
         .assign_role
-        .execute(&Actor::system(), Principal::User(user.id), role)
+        .execute(&Actor::system(), Principal::User(id), role)
         .await
         .with_context(|| format!("giving {address} the {role} role"))?;
     println!("{address} has the {role} role, from their next request.");
@@ -1253,14 +1264,24 @@ fn spelled_out(address: &str) -> String {
 }
 
 /// Attaches a policy to a role, acting as the system: the way back when
-/// `AdministratorAccess` was detached from `admin`.
+/// `AdministratorAccess` was detached from `admin`, and when a built-in role is
+/// gone, which somebody deleted from the database. No start makes that one
+/// again; this does, with the policy and no other.
 async fn attach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
-    modules
-        .access
+    let access = &modules.access;
+    let what = || format!("attaching {policy:?} to {role:?}");
+    let put_back = access.install_built_ins.put_back(role, policy).await;
+    if put_back.with_context(what)? {
+        println!(
+            "{role} was gone, and is back with {policy} alone. Attach what else belongs to it."
+        );
+        return Ok(());
+    }
+    access
         .attach_role_policy
         .execute(&Actor::system(), role, policy)
         .await
-        .with_context(|| format!("attaching {policy:?} to {role:?}"))?;
+        .with_context(what)?;
     println!("{policy} is attached to {role}, from its holders' next request.");
     Ok(())
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use identity_domain::{
     AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, Resources,
-    RevokedTokens, SessionId, Subject, TokenHash,
+    RevokedTokens, ServiceAccountRepository, SessionId, Subject, TokenHash,
 };
 use kernel::{Actor, AppError, Clock};
 use uuid::Uuid;
@@ -20,7 +20,10 @@ use crate::{
 ///
 /// Needs no permission: the secret is the proof. Fails with
 /// `identity.invalid_client` (401) whatever is wrong, so that a caller
-/// learns nothing about which ids or secrets exist.
+/// learns nothing about which ids or secrets exist. The account is only read
+/// for whoever has its secret. One whose row somebody changed in the
+/// database gets no token, since to everybody else it is not there
+/// (ADR 0182).
 ///
 /// A client may ask for a token for one part of the API alone, by its
 /// address, as OAuth's `resource` (RFC 8707): it opens that part and nothing
@@ -33,6 +36,7 @@ use crate::{
 /// who knows the id could keep its program from getting tokens.
 #[derive(Clone)]
 pub struct IssueServiceToken {
+    accounts: Arc<dyn ServiceAccountRepository>,
     secrets: Arc<dyn ClientSecretRepository>,
     access_tokens: Arc<dyn AccessTokens>,
     revoked: Arc<dyn RevokedTokens>,
@@ -50,6 +54,7 @@ impl IssueServiceToken {
         apps: &AppSettings,
     ) -> Self {
         Self {
+            accounts: ports.service_accounts.clone(),
             secrets: ports.client_secrets.clone(),
             access_tokens: ports.access_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
@@ -91,7 +96,11 @@ impl IssueServiceToken {
             .find_by_hash(&TokenHash::of(client_secret))
             .await?
             .filter(|secret| secret.service_account_id() == id && secret.works_at(now));
-        let Some(secret) = secret else {
+        let account = match &secret {
+            Some(_) => self.accounts.find(id).await?,
+            None => None,
+        };
+        let (Some(secret), Some(_)) = (secret, account) else {
             tracing::info!(client_id = %id, "client credentials refused");
             return Err(IdentityError::InvalidClient.into());
         };
@@ -123,6 +132,26 @@ mod tests {
         AttemptLimits, FlowLimits,
         testing::{ADDRESS, Harness, OTHER_ADDRESS, RESOURCE, limit},
     };
+
+    /// Whoever has the secret, and can write to the database, would else keep
+    /// a program going that no admin finds, or can stop.
+    #[tokio::test]
+    async fn an_account_that_somebody_changed_in_the_database_gets_no_token() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+        let changed = harness.with_changed_service_accounts();
+
+        let refused = changed
+            .issue_service_token
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value, None)
+            .await;
+
+        assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
+        let hash = TokenHash::of(&secret.value);
+        let stored = harness.store.find_by_hash(&hash).await.unwrap().unwrap();
+        assert_eq!(stored.last_used_at(), None, "it was not exchanged");
+    }
 
     #[tokio::test]
     async fn past_its_limit_an_address_gets_no_token_and_no_secret_is_looked_up() {

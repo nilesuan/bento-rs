@@ -44,6 +44,7 @@
 //! account has it or not: it queues a job, and [`SendPasswordReset`], which
 //! runs it, emails the link if one has (ADR 0146).
 
+mod accounts;
 mod app_request;
 mod app_sessions;
 mod app_settings;

@@ -34,7 +34,7 @@ mod role;
 pub use built_in::Synced;
 pub use catalog::Catalog;
 pub use document::{Effect, PolicyDocument, VERSION};
-pub use error::AccessError;
+pub use error::{AccessError, DoesNotCount};
 pub use evaluation::{
     CURRENT_TIME, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID, PRINCIPAL_ROLE, SOURCE_IP,
     Verdict, evaluate,

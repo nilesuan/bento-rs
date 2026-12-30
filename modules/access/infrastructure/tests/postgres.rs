@@ -1,17 +1,20 @@
 //! What only Postgres can show: its table of changes refuses to have a
 //! record edited or removed (ADR 0046), and what a start writes waits for
 //! the transactions of others that write the same built-in (ADR 0122).
-//! Ignored by default, like the contract's Postgres run.
+//! Ignored by default, like the contract's Postgres run. What signatures are
+//! for has tests of its own (`signatures/`).
 
 use std::time::Duration;
 
 use access_domain::{
-    Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName, RoleRepository,
+    Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, Role, RoleId, RoleName,
+    RoleRepository,
 };
-use access_infrastructure::PgAccessStore;
+use access_infrastructure::{PgAccessStore, SIGNED};
 use kernel::{Action, Actor, AppError, Change, Clock, SystemClock};
+use platform::{config::EncryptionMode, testing::module_keys};
 use serde_json::json;
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{AssertSqlSafe, PgPool, PgTransaction};
 use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
@@ -25,12 +28,32 @@ mod postgres {
         platform::testing::changes_refuse_edits(&pool, "access.changes").await;
     }
 
-    const CREATES_A_ROLE: &str = "INSERT INTO access.roles \
-             (id, name, description, built_in, built_in_revision) \
-         VALUES ($1, $2, '', true, 1)";
-    const CREATES_A_POLICY: &str = "INSERT INTO access.policies \
-             (id, name, description, document, built_in, built_in_revision, created_at, updated_at) \
-         VALUES ($1, $2, '', '{}', true, 1, now(), now())";
+    /// The store of a server, with its key.
+    async fn store(pool: &PgPool) -> PgAccessStore {
+        let keys = module_keys(pool, "access", SIGNED, EncryptionMode::On).await;
+        PgAccessStore::new(pool.clone(), keys)
+    }
+
+    /// Another server's transaction, which has created what is called `name`
+    /// in `table`, as this one would, and not ended.
+    async fn created(pool: &PgPool, table: &str, name: &str) -> PgTransaction<'static> {
+        // It is there, signed. So it is put aside, and then put back.
+        for aside in [
+            "DROP TABLE IF EXISTS theirs".to_owned(),
+            format!("CREATE TABLE theirs AS SELECT * FROM {table} WHERE name = '{name}'"),
+            format!("DELETE FROM {table} WHERE name = '{name}'"),
+        ] {
+            sqlx::query(AssertSqlSafe(aside))
+                .execute(pool)
+                .await
+                .expect("put aside");
+        }
+        let mut other = pool.begin().await.expect("begin");
+        let back = format!("INSERT INTO {table} SELECT * FROM theirs");
+        let back = sqlx::query(AssertSqlSafe(back)).execute(&mut *other).await;
+        assert_eq!(back.expect("put back").rows_affected(), 1, "{name}");
+        other
+    }
 
     /// Another server's transaction, which has run `sql` and not ended.
     async fn begun(
@@ -101,7 +124,7 @@ mod postgres {
     async fn an_install_waits_for_another_servers_and_is_refused_only_if_that_is_kept(
         pool: PgPool,
     ) {
-        let store = PgAccessStore::new(pool.clone());
+        let store = store(&pool).await;
 
         for (name, same_id, same_name, commits) in [
             ("auditor", true, true, true),
@@ -118,7 +141,19 @@ mod postgres {
             };
 
             let role = Role::built_in(RoleName::parse(name).expect("a name"), "", 1);
-            let other = begun(&pool, CREATES_A_ROLE, held(role.id().as_uuid())).await;
+            let (id, held_name) = held(role.id().as_uuid());
+            let theirs = Role::restore(
+                RoleId::from_uuid(id),
+                RoleName::parse(held_name).expect("a name"),
+                String::new(),
+                true,
+                Some(1),
+                Vec::new(),
+            );
+            RoleRepository::save(&store, &theirs, &change(name))
+                .await
+                .expect("theirs");
+            let other = created(&pool, "access.roles", held_name).await;
             let recorded = change(name);
             let (installed, ()) = tokio::join!(
                 RoleRepository::install(&store, &role, &[], &recorded),
@@ -128,7 +163,21 @@ mod postgres {
             assert_eq!(refused, refusal, "the role {name}");
 
             let policy = built_in_policy(name);
-            let other = begun(&pool, CREATES_A_POLICY, held(policy.id().as_uuid())).await;
+            let (id, held_name) = held(policy.id().as_uuid());
+            let theirs = Policy::restore(
+                PolicyId::from_uuid(id),
+                PolicyName::parse(held_name).expect("a name"),
+                String::new(),
+                policy.document().clone(),
+                true,
+                Some(1),
+                policy.created_at(),
+                policy.updated_at(),
+            );
+            PolicyRepository::save(&store, &theirs, &change(name))
+                .await
+                .expect("theirs");
+            let other = created(&pool, "access.policies", held_name).await;
             let recorded = change(name);
             let (installed, ()) = tokio::join!(
                 PolicyRepository::install(&store, &policy, &[], &recorded),
@@ -145,7 +194,7 @@ mod postgres {
     #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_sync_waits_for_another_servers_retirement_and_brings_nothing_back(pool: PgPool) {
-        let store = PgAccessStore::new(pool.clone());
+        let store = store(&pool).await;
         for commits in [false, true] {
             let policy = built_in_policy("Reports");
             if !commits {
@@ -177,7 +226,7 @@ mod postgres {
     #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_retirement_takes_an_attachment_that_is_being_made_along(pool: PgPool) {
-        let store = PgAccessStore::new(pool.clone());
+        let store = store(&pool).await;
         let policy = built_in_policy("Reports");
         PolicyRepository::install(&store, &policy, &[], &change("Reports"))
             .await

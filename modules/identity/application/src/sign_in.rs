@@ -104,7 +104,10 @@ impl SignIn {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use identity_domain::{
         Credential, CredentialRepository, Password, PasswordHash, PasswordHasher,
@@ -567,21 +570,42 @@ mod tests {
     }
 
     /// Credentials whose hash cannot be replaced, as while the database
-    /// refuses the statement.
-    struct HashesStay(Arc<dyn CredentialRepository>);
+    /// refuses the statement. It counts how often it is asked for one.
+    struct HashesStay {
+        inner: Arc<dyn CredentialRepository>,
+        asked: AtomicUsize,
+    }
+
+    impl HashesStay {
+        /// Signs in with those of `harness`.
+        fn sign_in(harness: &Harness) -> (Arc<Self>, SignIn) {
+            let ports = harness.ports();
+            let credentials = Arc::new(Self {
+                inner: ports.credentials.clone(),
+                asked: AtomicUsize::new(0),
+            });
+            let ports = IdentityPorts {
+                credentials: credentials.clone(),
+                ..ports
+            };
+            let sign_in = SignIn::new(&ports, SessionSettings::default(), &harness.limits());
+            (credentials, sign_in)
+        }
+    }
 
     #[async_trait::async_trait]
     impl CredentialRepository for HashesStay {
         async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
-            self.0.find(user_id).await
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.inner.find(user_id).await
         }
 
         async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
-            self.0.verify_email(user_id, at).await
+            self.inner.verify_email(user_id, at).await
         }
 
         async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
-            self.0.insert(credential).await
+            self.inner.insert(credential).await
         }
 
         async fn replace_password_hash(
@@ -595,7 +619,7 @@ mod tests {
         }
 
         async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
-            self.0.delete(user_id).await
+            self.inner.delete(user_id).await
         }
     }
 
@@ -606,15 +630,7 @@ mod tests {
         harness
             .put_password_hash(ada, HASH_WITH_OTHER_SETTINGS)
             .await;
-        let ports = harness.ports();
-        let sign_in = SignIn::new(
-            &IdentityPorts {
-                credentials: Arc::new(HashesStay(ports.credentials.clone())),
-                ..ports
-            },
-            SessionSettings::default(),
-            &harness.limits(),
-        );
+        let (_, sign_in) = HashesStay::sign_in(&harness);
         let traced = TracedWarnings::start();
 
         let session = sign_in
@@ -666,6 +682,24 @@ mod tests {
         assert_eq!(wrong.code(), "identity.invalid_credentials");
         assert_eq!(unknown.code(), wrong.code());
         assert_eq!(unknown.message(), wrong.message());
+    }
+
+    /// One question less for an address that nobody has would be a statement
+    /// less, which the time of a refusal tells.
+    #[tokio::test]
+    async fn an_unknown_email_asks_for_a_credential_as_a_known_one_does() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let (credentials, sign_in) = HashesStay::sign_in(&harness);
+
+        let guess = Uuid::now_v7().to_string();
+        for email in ["ada@example.com", "bob@example.com"] {
+            let input = input(email, &guess);
+            let refused = sign_in.execute(&Actor::anonymous(), input).await;
+            assert_eq!(refused.unwrap_err().code(), "identity.invalid_credentials");
+            let asked = credentials.asked.swap(0, Ordering::SeqCst);
+            assert_eq!(asked, 1, "{email}");
+        }
     }
 
     /// Checks `user`'s password only once they have been deleted, by a

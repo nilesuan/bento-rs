@@ -475,6 +475,12 @@ pub trait ServiceAccountRepository: Send + Sync {
     /// first. May lag a moment behind the writes.
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError>;
 
+    /// Whether a service account has this id, also one that
+    /// [`find`](Self::find) does not give, since somebody changed its row in
+    /// the database (ADR 0182): [`delete`](Self::delete) takes that one away
+    /// as well.
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError>;
+
     /// Deletes the service account and its client secrets. Returns whether
     /// it existed: only then is `change` recorded.
     async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError>;
@@ -591,6 +597,8 @@ pub trait UserAccounts: Send + Sync {
         name: &str,
     ) -> Result<Account, AppError>;
 
+    /// `None` when no user has this id. A use case goes through `find_account`,
+    /// which takes no other account than the one that was asked for (ADR 0182).
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
 
     /// `None` when no user has this email, in any letter case.

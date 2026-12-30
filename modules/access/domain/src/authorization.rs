@@ -12,6 +12,9 @@ pub const DELETE_POLICY: Action = Action::new("access:DeletePolicy");
 pub const LIST_ROLES: Action = Action::new("access:ListRoles");
 pub const PUT_ROLE: Action = Action::new("access:PutRole");
 pub const DELETE_ROLE: Action = Action::new("access:DeleteRole");
+/// What makes a role or a policy, or changes what it says. A start records
+/// one of these for each built-in that it makes or brings in step.
+pub const PUTS: [Action; 2] = [PUT_POLICY, PUT_ROLE];
 pub const ATTACH_ROLE_POLICY: Action = Action::new("access:AttachRolePolicy");
 pub const DETACH_ROLE_POLICY: Action = Action::new("access:DetachRolePolicy");
 pub const ASSIGN_ROLE: Action = Action::new("access:AssignRole");

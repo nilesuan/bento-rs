@@ -12,19 +12,65 @@ use identity_domain::{
     StoredConnectedApp, TokenPurpose,
 };
 use identity_infrastructure::{
-    InMemoryConnectedAppRepository, InMemoryCredentialRepository,
+    ENCRYPTED, InMemoryConnectedAppRepository, InMemoryCredentialRepository,
     InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
     InMemoryRefreshTokenRepository, InMemoryServiceAccountStore, PgConnectedAppRepository,
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
-    PgRefreshTokenRepository, PgServiceAccountStore,
+    PgRefreshTokenRepository, PgServiceAccountStore, SIGNED,
 };
 use kernel::{
     Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
     TimeAndId, TimeDelta, Timestamp,
 };
-use platform::testing::with_read_only_reader;
+use platform::{
+    config::EncryptionMode::{self, Both, Off, On},
+    crypto::{ModuleKeys, Protected},
+    database::Database,
+    testing::{module_keys, with_read_only_reader},
+};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
+
+/// What each Postgres store takes: `pool`'s database, and the module's keys
+/// there with `APP_ENCRYPTION` set to `mode`.
+async fn postgres(pool: PgPool, mode: EncryptionMode) -> (Database, ModuleKeys) {
+    let protected = Protected {
+        encrypted: ENCRYPTED,
+        signed: SIGNED,
+    };
+    let keys = module_keys(&pool, "identity", protected, mode).await;
+    (with_read_only_reader(pool), keys)
+}
+
+async fn credentials(pool: PgPool, mode: EncryptionMode) -> PgCredentialRepository {
+    let (db, keys) = postgres(pool, mode).await;
+    PgCredentialRepository::new(db, keys)
+}
+
+async fn refresh_tokens(pool: PgPool, mode: EncryptionMode) -> PgRefreshTokenRepository {
+    let (db, keys) = postgres(pool, mode).await;
+    PgRefreshTokenRepository::new(db, keys)
+}
+
+async fn one_time_tokens(pool: PgPool, mode: EncryptionMode) -> PgOneTimeTokenRepository {
+    let (db, keys) = postgres(pool, mode).await;
+    PgOneTimeTokenRepository::new(db, keys)
+}
+
+async fn external_identities(pool: PgPool, mode: EncryptionMode) -> PgExternalIdentityRepository {
+    let (db, keys) = postgres(pool, mode).await;
+    PgExternalIdentityRepository::new(db, keys)
+}
+
+async fn service_accounts(pool: PgPool, mode: EncryptionMode) -> PgServiceAccountStore {
+    let (db, keys) = postgres(pool, mode).await;
+    PgServiceAccountStore::new(db, keys)
+}
+
+async fn connected_apps(pool: PgPool, mode: EncryptionMode) -> PgConnectedAppRepository {
+    let (db, keys) = postgres(pool, mode).await;
+    PgConnectedAppRepository::new(db, keys)
+}
 
 async fn credentials_round_trip(store: &dyn CredentialRepository) {
     let now = SystemClock.now();
@@ -264,6 +310,22 @@ async fn signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on(
     }
 }
 
+async fn of_the_calls_that_use_a_refresh_token_at_once_one_does(
+    store: &dyn RefreshTokenRepository,
+) {
+    let now = SystemClock.now();
+    for _ in 0..20 {
+        let token = refresh_token(Uuid::now_v7(), SessionId::new(), now);
+        store.insert(&token).await.expect("insert");
+
+        let mark = || store.mark_used(token.hash(), now);
+        let (first, second, third) = tokio::join!(mark(), mark(), mark());
+
+        let used = [first, second, third].map(|used| used.expect("mark used"));
+        assert_eq!(used.iter().filter(|used| **used).count(), 1);
+    }
+}
+
 async fn of_the_calls_that_end_a_session_at_once_one_says_that_it_did(
     store: &dyn RefreshTokenRepository,
 ) {
@@ -401,6 +463,28 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
         .expect("find")
         .expect("stored");
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+async fn of_the_calls_that_use_a_link_at_once_one_does(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    for _ in 0..20 {
+        let user = Uuid::now_v7();
+        let verify = link(user, TokenPurpose::VerifyEmail, now);
+        let reset = link(user, TokenPurpose::ResetPassword, now);
+        for link in [&verify, &reset] {
+            store.insert(link).await.expect("insert");
+        }
+
+        let mark = || store.mark_used(verify.hash(), now);
+        let marked = tokio::join!(mark(), mark(), mark());
+        let claim = || store.claim_for_reset(reset.hash(), now);
+        let claimed = tokio::join!(claim(), claim(), claim());
+
+        let marked = <[_; 3]>::from(marked).map(|used| used.expect("mark used"));
+        assert_eq!(marked.iter().filter(|used| **used).count(), 1);
+        let claimed = <[_; 3]>::from(claimed).map(|user| user.expect("claim"));
+        assert_eq!(claimed.into_iter().flatten().collect::<Vec<_>>(), [user]);
+    }
 }
 
 async fn claiming_a_reset_link_spends_it(store: &dyn OneTimeTokenRepository) {
@@ -605,12 +689,11 @@ impl PasswordStores {
         }
     }
 
-    fn postgres(pool: PgPool) -> Self {
-        let db = with_read_only_reader(pool);
+    async fn postgres(pool: PgPool, mode: EncryptionMode) -> Self {
         Self {
-            links: Box::new(PgOneTimeTokenRepository::new(db.clone())),
-            credentials: Box::new(PgCredentialRepository::new(db.clone())),
-            sessions: Box::new(PgRefreshTokenRepository::new(db)),
+            links: Box::new(one_time_tokens(pool.clone(), mode).await),
+            credentials: Box::new(credentials(pool.clone(), mode).await),
+            sessions: Box::new(refresh_tokens(pool, mode).await),
         }
     }
 
@@ -1157,12 +1240,11 @@ impl AppStores {
         }
     }
 
-    fn postgres(pool: PgPool) -> Self {
-        let db = with_read_only_reader(pool);
+    async fn postgres(pool: PgPool, mode: EncryptionMode) -> Self {
         Self {
-            apps: Box::new(PgConnectedAppRepository::new(db.clone())),
-            tokens: Box::new(PgRefreshTokenRepository::new(db.clone())),
-            changes: Box::new(PgServiceAccountStore::new(db)),
+            apps: Box::new(connected_apps(pool.clone(), mode).await),
+            tokens: Box::new(refresh_tokens(pool.clone(), mode).await),
+            changes: Box::new(service_accounts(pool, mode).await),
         }
     }
 
@@ -1193,12 +1275,10 @@ impl AppStores {
         listed.items().iter().map(ConnectedApp::id).collect()
     }
 
-    /// The ids of every change recorded, the newest first.
+    /// The ids of every change [`recorded`], the newest first.
     async fn recorded(&self) -> Vec<Uuid> {
-        let page = PageRequest::first(100).expect("a page");
-        let changes = self.changes.list(&ChangeFilter::default(), page).await;
-        let changes = changes.expect("the changes");
-        changes.items().iter().map(|change| change.id).collect()
+        let changes = recorded(&*self.changes, &ChangeFilter::default()).await;
+        changes.iter().map(|change| change.id).collect()
     }
 }
 
@@ -1287,7 +1367,13 @@ async fn an_apps_token_is_exchanged_once(stores: &AppStores) {
     let (mut app, code) = stores.connected(ada, now).await;
     let first = refresh_token(ada, app.id(), now + TimeDelta::seconds(5));
     let second = refresh_token(ada, app.id(), now + TimeDelta::minutes(14));
+    let someone_elses = refresh_token(Uuid::now_v7(), app.id(), now);
 
+    assert_eq!(
+        stores.exchange(&code, &someone_elses).await,
+        Exchange::Ended,
+        "the app was let into one account"
+    );
     assert_eq!(stores.exchange(&code, &first).await, Exchange::Done);
     assert_eq!(stores.state(&code, now).await, RefreshTokenState::Used);
     assert_eq!(stores.state(&first, now).await, RefreshTokenState::Active);
@@ -1671,12 +1757,15 @@ fn change() -> Change {
     change_at(SystemClock.now())
 }
 
-/// Every change that `filter` lists, the newest first.
-async fn recorded(store: &dyn ServiceAccountStore, filter: &ChangeFilter) -> Vec<Change> {
-    ChangeLog::list(store, filter, PageRequest::first(100).expect("a page"))
-        .await
-        .expect("the changes")
-        .into_items()
+/// Every change that `filter` lists, the newest first, but for that of the
+/// module's key, which a store that signs its rows has made as it started
+/// (ADR 0181).
+async fn recorded(store: &(impl ChangeLog + ?Sized), filter: &ChangeFilter) -> Vec<Change> {
+    let page = PageRequest::first(100).expect("a page");
+    let changes = store.list(filter, page).await.expect("the changes");
+    let mut changes = changes.into_items();
+    changes.retain(|change| change.action != "identity:MakeKey");
+    changes
 }
 
 async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccountStore) {
@@ -1726,6 +1815,9 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
     assert_eq!(rest.items(), [oldest]);
     assert!(!rest.has_next());
 
+    let is_there = async |id| store.is_there(id).await.expect("whether it is there");
+    assert!(is_there(middle.id()).await);
+    assert!(!is_there(Uuid::now_v7()).await);
     assert!(store.delete(middle.id(), &change()).await.expect("delete"));
     assert!(
         !store
@@ -1734,6 +1826,7 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
             .expect("delete again")
     );
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
+    assert!(!is_there(middle.id()).await);
 }
 
 /// A client can make up a cursor, with a time that Postgres refuses: one
@@ -1977,23 +2070,27 @@ async fn a_write_and_its_record_are_saved_together(store: &dyn ServiceAccountSto
         resource: None,
     };
     assert!(recorded(store, &by_someone_else).await.is_empty());
+    let about_the_account = ChangeFilter {
+        principal: Some(id),
+        ..ChangeFilter::default()
+    };
     let first = ChangeLog::list(
         store,
-        &ChangeFilter::default(),
+        &about_the_account,
         PageRequest::first(3).expect("a page"),
     )
     .await
     .expect("a page");
     let rest = ChangeLog::list(
         store,
-        &ChangeFilter::default(),
+        &about_the_account,
         PageRequest::after(first.next_cursor().expect("more").clone(), 3).expect("a page"),
     )
     .await
     .expect("a page");
     let back = ChangeLog::list(
         store,
-        &ChangeFilter::default(),
+        &about_the_account,
         PageRequest::before(rest.previous_cursor().expect("before").clone(), 3).expect("a page"),
     )
     .await
@@ -2091,7 +2188,7 @@ mod credentials {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgCredentialRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => credentials(pool, On).await;
     }
 }
 
@@ -2101,6 +2198,7 @@ mod refresh_tokens {
     kernel::contract_tests! {
         checks: [
             refresh_tokens_rotate_and_revoke,
+            of_the_calls_that_use_a_refresh_token_at_once_one_does,
             signing_out_elsewhere_ends_every_session_but_one,
             signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on,
             of_the_calls_that_end_a_session_at_once_one_says_that_it_did,
@@ -2114,7 +2212,7 @@ mod refresh_tokens {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgRefreshTokenRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => refresh_tokens(pool, On).await;
     }
 }
 
@@ -2124,6 +2222,7 @@ mod one_time_tokens {
     kernel::contract_tests! {
         checks: [
             one_time_tokens_work_once,
+            of_the_calls_that_use_a_link_at_once_one_does,
             claiming_a_reset_link_spends_it,
             completing_a_reset_spends_the_users_reset_links,
             deleting_a_users_one_time_tokens_leaves_the_others,
@@ -2135,7 +2234,7 @@ mod one_time_tokens {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgOneTimeTokenRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => one_time_tokens(pool, On).await;
     }
 }
 
@@ -2155,7 +2254,7 @@ mod resets {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PasswordStores::postgres(pool);
+        postgres(pool: PgPool) => PasswordStores::postgres(pool, On).await;
     }
 }
 
@@ -2176,7 +2275,7 @@ mod password_changes {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PasswordStores::postgres(pool);
+        postgres(pool: PgPool) => PasswordStores::postgres(pool, On).await;
     }
 }
 
@@ -2200,7 +2299,7 @@ mod connected_apps {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => AppStores::postgres(pool);
+        postgres(pool: PgPool) => AppStores::postgres(pool, On).await;
     }
 }
 
@@ -2215,7 +2314,7 @@ mod external_identities {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgExternalIdentityRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => external_identities(pool, On).await;
     }
 }
 
@@ -2236,7 +2335,289 @@ mod service_accounts {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgServiceAccountStore::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => service_accounts(pool, On).await;
+    }
+}
+
+/// The checks that write what is signed or encrypted, with `APP_ENCRYPTION`
+/// set to `both`: whatever is there counts.
+mod both {
+    use super::*;
+
+    mod credentials {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                credentials_round_trip,
+                a_password_hash_is_replaced_only_while_it_is_the_one_named,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => credentials(pool, Both).await;
+        }
+    }
+
+    mod refresh_tokens {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                refresh_tokens_rotate_and_revoke,
+            of_the_calls_that_use_a_refresh_token_at_once_one_does,
+                signing_out_elsewhere_ends_every_session_but_one,
+                signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on,
+                of_the_calls_that_end_a_session_at_once_one_says_that_it_did,
+                of_two_sessions_that_sign_out_elsewhere_at_once_one_goes_on,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => refresh_tokens(pool, Both).await;
+        }
+    }
+
+    mod one_time_tokens {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                one_time_tokens_work_once,
+            of_the_calls_that_use_a_link_at_once_one_does,
+                claiming_a_reset_link_spends_it,
+                completing_a_reset_spends_the_users_reset_links,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => one_time_tokens(pool, Both).await;
+        }
+    }
+
+    mod resets {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_reset_writes_nothing_once_its_link_is_deleted,
+                a_reset_completes_only_with_a_reset_link_of_its_users,
+                a_completed_reset_returns_the_sessions_whose_access_tokens_may_still_work,
+                of_two_resets_in_flight_the_first_to_complete_writes_alone,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Both).await;
+        }
+    }
+
+    mod password_changes {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
+                a_change_writes_nothing_over_a_hash_that_it_did_not_check,
+                a_change_whose_session_cannot_begin_writes_nothing,
+                of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
+                of_the_changes_made_at_once_one_writes,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Both).await;
+        }
+    }
+
+    mod connected_apps {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                an_app_its_code_and_the_record_are_saved_together,
+                an_apps_token_is_exchanged_once,
+                of_the_calls_that_bring_one_token_at_once_one_gets_the_next,
+                a_connection_that_ended_gets_no_token_and_is_not_listed,
+                whatever_ends_a_session_ends_the_connection,
+                a_users_apps_are_listed_a_page_at_a_time_the_latest_first,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => AppStores::postgres(pool, Both).await;
+        }
+    }
+
+    mod external_identities {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                identities_are_linked_once,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => external_identities(pool, Both).await;
+        }
+    }
+
+    mod service_accounts {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                service_accounts_are_kept_listed_and_deleted,
+                a_write_and_its_record_are_saved_together,
+                client_secrets_work_until_revoked_two_at_a_time,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => service_accounts(pool, Both).await;
+        }
+    }
+}
+
+/// As [`both`], with `APP_ENCRYPTION` set to `off`: nothing is signed or
+/// encrypted.
+mod off {
+    use super::*;
+
+    mod credentials {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                credentials_round_trip,
+                a_password_hash_is_replaced_only_while_it_is_the_one_named,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => credentials(pool, Off).await;
+        }
+    }
+
+    mod refresh_tokens {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                refresh_tokens_rotate_and_revoke,
+            of_the_calls_that_use_a_refresh_token_at_once_one_does,
+                signing_out_elsewhere_ends_every_session_but_one,
+                signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on,
+                of_the_calls_that_end_a_session_at_once_one_says_that_it_did,
+                of_two_sessions_that_sign_out_elsewhere_at_once_one_goes_on,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => refresh_tokens(pool, Off).await;
+        }
+    }
+
+    mod one_time_tokens {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                one_time_tokens_work_once,
+            of_the_calls_that_use_a_link_at_once_one_does,
+                claiming_a_reset_link_spends_it,
+                completing_a_reset_spends_the_users_reset_links,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => one_time_tokens(pool, Off).await;
+        }
+    }
+
+    mod resets {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_reset_writes_nothing_once_its_link_is_deleted,
+                a_reset_completes_only_with_a_reset_link_of_its_users,
+                a_completed_reset_returns_the_sessions_whose_access_tokens_may_still_work,
+                of_two_resets_in_flight_the_first_to_complete_writes_alone,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Off).await;
+        }
+    }
+
+    mod password_changes {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_change_sets_the_password_and_leaves_no_session_but_the_new_one,
+                a_change_writes_nothing_over_a_hash_that_it_did_not_check,
+                a_change_whose_session_cannot_begin_writes_nothing,
+                of_a_change_and_a_reset_in_flight_the_first_to_complete_writes_alone,
+                of_the_changes_made_at_once_one_writes,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PasswordStores::postgres(pool, Off).await;
+        }
+    }
+
+    mod connected_apps {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                an_app_its_code_and_the_record_are_saved_together,
+                an_apps_token_is_exchanged_once,
+                of_the_calls_that_bring_one_token_at_once_one_gets_the_next,
+                a_connection_that_ended_gets_no_token_and_is_not_listed,
+                whatever_ends_a_session_ends_the_connection,
+                a_users_apps_are_listed_a_page_at_a_time_the_latest_first,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => AppStores::postgres(pool, Off).await;
+        }
+    }
+
+    mod external_identities {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                identities_are_linked_once,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => external_identities(pool, Off).await;
+        }
+    }
+
+    mod service_accounts {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                service_accounts_are_kept_listed_and_deleted,
+                a_write_and_its_record_are_saved_together,
+                client_secrets_work_until_revoked_two_at_a_time,
+            ];
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => service_accounts(pool, Off).await;
+        }
     }
 }
 
@@ -2690,6 +3071,10 @@ mod attempts {
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
+//
+// Many change rows with SQL, as another request would, or an instance of the
+// release before. So `APP_ENCRYPTION` is `both` here, with which such changes
+// count.
 mod postgres {
     use std::time::Duration;
 
@@ -2740,8 +3125,9 @@ mod postgres {
         pool: &PgPool,
         first: RefreshToken,
     ) -> tokio::task::JoinHandle<Result<Option<Vec<SessionId>>, AppError>> {
-        let links = PgOneTimeTokenRepository::new(with_read_only_reader(pool.clone()));
+        let links = one_time_tokens(pool.clone(), Both);
         tokio::spawn(async move {
+            let links = links.await;
             let (current, new) = (PasswordHash::from_phc(OLD), PasswordHash::from_phc(NEW));
             let since = first.issued_at();
             links.change_password(&current, new, &first, since).await
@@ -2774,7 +3160,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_reset_reads_its_link_once_it_holds_the_users_lock(pool: PgPool) {
-        let stores = PasswordStores::postgres(pool.clone());
+        let stores = PasswordStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         let user = Uuid::now_v7();
         let session = refresh_token(user, SessionId::new(), now);
@@ -2784,7 +3170,7 @@ mod postgres {
         lock_user(&mut holder, user).await;
 
         let reset = {
-            let links = PgOneTimeTokenRepository::new(with_read_only_reader(pool.clone()));
+            let links = one_time_tokens(pool.clone(), Both).await;
             let hash = *link.hash();
             tokio::spawn(async move {
                 links
@@ -2825,6 +3211,45 @@ mod postgres {
         );
     }
 
+    /// `revoke_session` reads the session's tokens only once it holds its
+    /// user's lock, which whatever stores one takes: a token that is stored
+    /// while it waits, as by a refresh under way, is revoked too.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn ending_a_session_reads_its_tokens_once_it_holds_the_users_lock(pool: PgPool) {
+        let store = refresh_tokens(pool.clone(), Both).await;
+        let now = SystemClock.now();
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let token = refresh_token(user, session, now);
+        store.insert(&token).await.expect("insert");
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let ending = {
+            let store = store.clone();
+            tokio::spawn(async move { store.revoke_session(session, now).await })
+        };
+        a_session_waits_for_the_users_lock(&pool).await;
+        let next = refresh_token(user, session, now);
+        sqlx::query(
+            "INSERT INTO identity.refresh_tokens \
+                 (id, token_hash, session_id, user_id, issued_at, expires_at) \
+             SELECT gen_random_uuid(), $2, session_id, user_id, issued_at, expires_at \
+             FROM identity.refresh_tokens WHERE token_hash = $1",
+        )
+        .bind(token.hash().as_bytes().as_slice())
+        .bind(next.hash().as_bytes().as_slice())
+        .execute(&mut *holder)
+        .await
+        .expect("store the next token");
+        holder.commit().await.expect("release the lock");
+
+        assert!(ending.await.expect("it ran").expect("end the session"));
+        for token in [&token, &next] {
+            assert_eq!(state(&store, token, now).await, RefreshTokenState::Revoked);
+        }
+    }
+
     /// `revoke_others` reads the user's sessions only once it holds their
     /// lock, which whatever ends one, or stores a token of one, takes: a
     /// sign-in's that is stored while it waits ends too, and it ends none if
@@ -2832,7 +3257,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn signing_out_elsewhere_reads_the_sessions_once_it_holds_the_users_lock(pool: PgPool) {
-        let store = PgRefreshTokenRepository::new(with_read_only_reader(pool.clone()));
+        let store = refresh_tokens(pool.clone(), Both).await;
         let now = SystemClock.now();
         for ended_meanwhile in [false, true] {
             let user = Uuid::now_v7();
@@ -2883,7 +3308,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_change_reads_the_sessions_once_it_holds_the_users_lock(pool: PgPool) {
-        let stores = PasswordStores::postgres(pool.clone());
+        let stores = PasswordStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         let user = stores.user(now).await;
         let id = user.credential.user_id();
@@ -2917,7 +3342,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_change_compares_the_hash_that_a_sign_in_leaves(pool: PgPool) {
-        let stores = PasswordStores::postgres(pool.clone());
+        let stores = PasswordStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         for commits in [true, false] {
             let id = stores.user(now).await.credential.user_id();
@@ -2958,7 +3383,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn deleting_a_password_waits_for_the_users_lock(pool: PgPool) {
-        let credentials = PgCredentialRepository::new(with_read_only_reader(pool.clone()));
+        let credentials = credentials(pool.clone(), Both).await;
         let now = SystemClock.now();
         let user = Uuid::now_v7();
         let mut holder = pool.begin().await.expect("begin");
@@ -2990,7 +3415,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn an_app_gets_a_token_only_once_it_holds_the_users_lock(pool: PgPool) {
-        let stores = AppStores::postgres(pool.clone());
+        let stores = AppStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         for meanwhile in [
             "DELETE FROM identity.connected_apps WHERE user_id = $1",
@@ -3004,7 +3429,7 @@ mod postgres {
             lock_user(&mut holder, user).await;
 
             let exchange = {
-                let apps = PgConnectedAppRepository::new(with_read_only_reader(pool.clone()));
+                let apps = connected_apps(pool.clone(), Both).await;
                 let (code, next) = (*code.hash(), next.clone());
                 tokio::spawn(async move { apps.exchange(&code, &next).await })
             };
@@ -3034,7 +3459,7 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn deleting_a_users_apps_waits_for_the_users_lock(pool: PgPool) {
-        let stores = AppStores::postgres(pool.clone());
+        let stores = AppStores::postgres(pool.clone(), Both).await;
         let now = SystemClock.now();
         let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
         let (app, _) = stores.connected(other, now).await;
@@ -3042,7 +3467,7 @@ mod postgres {
         lock_user(&mut holder, user).await;
 
         let delete = {
-            let apps = PgConnectedAppRepository::new(with_read_only_reader(pool.clone()));
+            let apps = connected_apps(pool.clone(), Both).await;
             tokio::spawn(async move { apps.delete_all(user).await })
         };
         // While it waits for the lock, an app is saved, as `insert` saves one
@@ -3073,7 +3498,7 @@ mod postgres {
             "UPDATE identity.credentials SET email_verified_at = created_at WHERE user_id = $1";
         const ERASURE: &str = "DELETE FROM identity.credentials WHERE user_id = $1";
         let (old, new) = ("$argon2id$old", "$argon2id$new");
-        let credentials = PgCredentialRepository::new(with_read_only_reader(pool.clone()));
+        let credentials = credentials(pool.clone(), Both).await;
         let now = SystemClock.now();
 
         for (change, commits, left) in [
@@ -3143,7 +3568,7 @@ mod postgres {
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .expect("connect");
-        let credentials = PgCredentialRepository::new(one_connection.clone());
+        let credentials = credentials(one_connection.clone(), On).await;
         let now = SystemClock.now();
         let user = Uuid::now_v7();
         let credential = Credential::new(user, PasswordHash::from_phc(old), now);
@@ -3184,8 +3609,9 @@ mod postgres {
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_claimed_reset_link_is_spent_even_if_the_write_fails(pool: PgPool) {
-        let links = PgOneTimeTokenRepository::new(pool.clone());
-        let credentials = PgCredentialRepository::new(pool.clone());
+        // The readable hash is written too, which the fixture below refuses.
+        let links = one_time_tokens(pool.clone(), Both).await;
+        let credentials = credentials(pool.clone(), Both).await;
         let now = SystemClock.now();
         let user = Uuid::now_v7();
         let link = OneTimeToken::issue(
