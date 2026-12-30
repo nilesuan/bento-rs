@@ -266,7 +266,6 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 **Not recorded with the request.** Each stays as it is recorded, and is pending, the Maintainer's:
 - a review of the decisions due at each release decision: those of KI-09, KI-18, KI-20 and KI-30 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - a decision on KI-72, found on 2026-12-29, which every release before has in a worse form, and which Claude proposes to accept ([known issues](known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once));
-- a decision on KI-74, found that day too, which no release before has, and which Claude proposes to accept for 0.5.0 ([known issues](known-issues.md#ki-74-what-a-corrected-address-leaves));
 - a security review of the code merged since 0.1.0's against the [threat model](threat-model.md#verification-and-security-review);
 - the reviews still NOT RUN for 0.5.0, accepted for 0.1.0 only: NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.5.0. T-08's ran on 2026-12-30, and passed, with #557 open ([test report](test-report.md)).
 
