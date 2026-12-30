@@ -320,7 +320,8 @@ mod tests {
         for name in [".a.0190.tmp", "A", "a b"] {
             std::fs::write(dir.path().join(name), b"not a key").expect("written");
         }
-        std::fs::create_dir(dir.path().join("a")).expect("a directory");
+        // Not `a`, which is the file `A` where names ignore case, as on macOS.
+        std::fs::create_dir(dir.path().join("c")).expect("a directory");
 
         let listed = store.list(None, 10).await.expect("list");
 

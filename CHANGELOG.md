@@ -123,6 +123,14 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Fixed
 
+- **The server starts on Windows too** (#242): a build for development, which is what `cargo run -p server` makes, ended there with a stack overflow as it started, and so did every other command that uses the database. Windows gives a program's first thread 1 MiB of stack, an eighth of what Linux and macOS do. Now each command runs on a thread of its own, with 8 MiB on every system, whatever `ulimit -s` says. CI still builds and tests Bento on Linux alone.
+
+  A project made from an earlier commit takes `Program::run`, `on_its_own_thread` and `STACK` from `framework/src/program.rs`.
+
+- **A test of the local file store no longer fails on a Mac, nor on Windows** (#242): `a_list_leaves_out_temporary_files_and_what_is_not_a_key`, in `modules/files/infrastructure/src/local.rs`, wrote a file `A`, then made a directory `a`, which is the same name where a file system ignores case. The directory is called `c` now.
+
+  Nothing in the server changes. A project that has a copy of the test takes the new one.
+
 - **One account with a time such as `infinity` no longer takes the list of users from every admin** (#461). Postgres holds times that Bento does not, and an import or somebody with SQL can give an account one. The next page of a list starts after the last row of the one before, and that failed for such a time, so the whole list did. Bento gives no account such a time, and now the list does not read these rows.
 
   A project made from an earlier commit takes the condition on `created_at` in `list`, in `modules/users/infrastructure/src/postgres.rs`, and gives the lists of its own modules the same.
