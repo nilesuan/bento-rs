@@ -271,7 +271,7 @@ async fn do_what_is_recorded() {
     let keys = unread_module_keys(&pool, "tests", &[NOTE] as &'static [_]);
     let opener = keys.to_read([None::<i32>]).await.expect("no key");
     let row = opener.row(Uuid::now_v7(), None);
-    assert!(row.open_in_place(&NOTE, None, "typed in").is_err());
+    assert!(row.open_in_place(&NOTE, None, Some("typed in")).is_err());
     // How many jobs and emails wait, and how many jobs are dead.
     report_backlogs(app.modules());
     // How full the pool of a database is, to which nothing connects.

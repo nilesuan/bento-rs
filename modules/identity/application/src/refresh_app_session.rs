@@ -353,6 +353,10 @@ mod tests {
             Err(AppError::internal("the users module cannot answer"))
         }
 
+        async fn is_there(&self, _: Uuid) -> Result<bool, AppError> {
+            Err(AppError::internal("the users module cannot answer"))
+        }
+
         async fn find_by_email(&self, _: &str) -> Result<Option<Account>, AppError> {
             unreachable!("nobody signs in")
         }

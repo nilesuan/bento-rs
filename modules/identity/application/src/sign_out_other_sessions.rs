@@ -197,6 +197,10 @@ mod tests {
             self.accounts.find(id).await
         }
 
+        async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+            self.accounts.is_there(id).await
+        }
+
         async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
             self.accounts.find_by_email(email).await
         }
