@@ -39,6 +39,10 @@
 //! - `admins` lists everyone who may do everything, or change who may do
 //!   what, and through which policies, whether `ACCESS_ADMINS` lists them, and
 //!   what of it does not count (ADR 0183). It never migrates.
+//! - `users find` finds a person's account by their address, or shows whose
+//!   an id is, and `users correct <id>` gives a person another address or
+//!   name ([`UsersCommand`]), which it reads from standard input. It never
+//!   migrates.
 //! - `seed` fills an empty development database with an admin, some
 //!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
@@ -98,8 +102,8 @@ use uuid::Uuid;
 use crate::{
     App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Keys,
     Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings,
-    Sweeper, Worker, admins, check_attempt_script, check_eviction_policy, check_request_script,
-    check_revocation_reads, check_revocation_script,
+    Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_eviction_policy,
+    check_request_script, check_revocation_reads, check_revocation_script,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
@@ -121,6 +125,7 @@ commands:
   dead-jobs       list the jobs that died, or show, retry or delete one
   set-rollout     set who a feature is on for
   keys            show or change the keys that encrypt and sign, or check rows
+  users           find a person's account, or correct their address or name
   clear-grants    empty what a user, role or group has whose row does not count
   admins          list who may do everything, or change who may do what
   seed            fill an empty development database with an admin and customers
@@ -152,6 +157,7 @@ fn usage(program: &str, command: &str) -> String {
         "dead-jobs" => return DeadJobs::usage(program),
         "set-rollout" => return SetRollout::usage(program),
         "keys" => return Keys::usage(program),
+        "users" => return UsersCommand::usage(program),
         "clear-grants" => return ClearGrants::usage(program),
         "seed" => " (SEED_PASSWORD is the password of the accounts it makes)",
         _ => "",
@@ -193,6 +199,7 @@ enum Command {
     DeadJobs(DeadJobs),
     SetRollout(SetRollout),
     Keys(Keys),
+    Users(UsersCommand),
     ClearGrants(ClearGrants),
     Admins,
     Seed,
@@ -211,9 +218,9 @@ impl Command {
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
     /// `migrations`, which only reads, and `dead-jobs`, `set-rollout`,
-    /// `keys`, `clear-grants` and `admins`, which may run while a deployment
-    /// migrates. Those need the tables of the modules' keys all the same:
-    /// until `migrate` has made them, the release before runs them.
+    /// `keys`, `clear-grants`, `admins` and `users`, which may run while a
+    /// deployment migrates. Those need the tables of the modules' keys all
+    /// the same: until `migrate` has made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
@@ -222,7 +229,8 @@ impl Command {
             | Self::SetRollout(_)
             | Self::Keys(_)
             | Self::ClearGrants(_)
-            | Self::Admins => false,
+            | Self::Admins
+            | Self::Users(_) => false,
             _ => config.database.run_migrations,
         }
     }
@@ -333,6 +341,7 @@ impl Command {
             ("dead-jobs", _) => Self::DeadJobs(DeadJobs::from_args(args).with_context(usage)?),
             ("set-rollout", _) => Self::SetRollout(SetRollout::from_args(program, args)?),
             ("keys", _) => Self::Keys(Keys::from_args(args).with_context(usage)?),
+            ("users", _) => Self::Users(UsersCommand::from_args(args).with_context(usage)?),
             ("clear-grants", _) => Self::ClearGrants(ClearGrants::from_args(program, args)?),
             ("admins", []) => Self::Admins,
             ("seed", []) => Self::Seed,
@@ -621,6 +630,16 @@ async fn run_with(
             };
             let done = call.run(&keys, limit, &mut say).await;
             Ok(done.map_err(Failure)?)
+        }
+        Command::Users(call) => {
+            // First: whoever types it may take a while.
+            let typed = call.read()?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            let directory = &*modules.user_directory;
+            let limit = config.http.request_timeout;
+            let answer = call.run(typed, &modules.users, directory, limit).await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
         }
         Command::ClearGrants(call) => {
             let encryption = Encryption::new(&config.encryption)?;
@@ -1608,6 +1627,7 @@ mod tests {
             ("dead-jobs", "show|retry|delete <id>"),
             ("set-rollout", "<feature> '<rollout>'"),
             ("keys", "my-api keys rotate <module>"),
+            ("users", "my-api users correct <id> --email"),
             ("clear-grants", "<table> <id>"),
             ("seed", "SEED_PASSWORD"),
         ] {

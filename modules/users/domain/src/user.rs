@@ -84,3 +84,31 @@ impl User {
         self.created_at
     }
 }
+
+/// What is put right about a user: one of the two that someone may have
+/// mistyped as they signed up. Their id stays, and everything that goes by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Correction {
+    Email(Email),
+    Name(UserName),
+}
+
+/// What a [`Correction`] left of the stored user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Corrected {
+    /// Their address and their name can both be read.
+    Whole,
+    /// They have the new address, but nobody can read their name, so they are
+    /// not found by the address, as at sign-in, until their name is corrected
+    /// too.
+    NameUnreadable,
+}
+
+/// The address of a stored user, for whoever deletes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredAddress {
+    Known(Email),
+    /// Nobody can read it any more, such as where somebody changed what is
+    /// stored without Bento.
+    Unreadable,
+}

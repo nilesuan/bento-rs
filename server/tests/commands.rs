@@ -64,7 +64,9 @@
 //! request would while another session keeps the rollout locked, and refuses
 //! a rollout that is not one, with its usage, before it reaches anything.
 //! `keys` never migrates either, and runs while both are down; a call that is
-//! not whole gets its usage before it reaches anything. `admins` never
+//! not whole gets its usage before it reaches anything. So it is with `users`,
+//! which reads an address or a name from standard input alone, and prints and
+//! logs neither, but for whom it is asked to show. `admins` never
 //! migrates either, and runs while both are down. `seed` fills a new
 //! database once, even where a replica has yet to hear of it, prints the
 //! addresses that it made, and nowhere the password, and ends once each of its
@@ -107,7 +109,7 @@ use platform::{
     database::MIGRATION_LOCK,
     testing::pooler::{Lend, Names, pooler},
 };
-use sqlx::{Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
@@ -536,6 +538,7 @@ mod binary {
             &["dead-jobs", "list"],
             &["set-rollout", "orders:Reorder", "{}"],
             &["keys", "list"],
+            &["users", "find", NOBODY],
             &["seed"],
             &["serve"],
             &["work"],
@@ -1291,6 +1294,397 @@ mod binary {
         assert_eq!(cleared.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains("Error: access.no_such_row: "), "{stderr}");
         assert!(stdout_lines(&cleared).is_empty(), "{cleared:?}");
+    }
+
+    #[test]
+    fn users_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for args in [
+            &["users"][..],
+            &["users", "find", "ada@example.com"],
+            &["users", "correct", NOBODY],
+            &["users", "correct", NOBODY, "--email", "ada@example.com"],
+            &["users", "correct", NOBODY, "--is-a-person"],
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento users find, or bento users find <id>"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!stderr.contains("ada@example.com"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn users_finds_and_corrects_someone_while_the_provider_and_rabbitmq_are_down() {
+        const MISTYPED: &str = "alice@example.com";
+        const RIGHT: &str = "alice.martin@example.org";
+        let database = Database::create(
+            "users",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let outage: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true"), ("RUST_LOG", "debug")])
+            .collect();
+        let run = |args: &[&str], typed: &str| {
+            let command = command(args, &database.url, dir.path(), &files, &outage);
+            run_with_input(command, typed)
+        };
+        let fails = |args: &[&str], typed: &str, code: &str| {
+            let output = run(args, typed);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains(code), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+        };
+
+        // On a new database it has nobody to find, and makes nothing.
+        fails(&["users", "find"], MISTYPED, "users");
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+        let seeded = run_binary_with(
+            &["seed"],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, SEED_PASSWORD],
+        );
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+
+        let succeeds = |args: &[&str], typed: &str| {
+            let output = run(args, typed);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            assert!(!stderr.contains("migrations applied"), "{stderr}");
+            // A script reads the answer alone, and the log is beside it.
+            assert!(stderr.contains("starting"), "{stderr}");
+            for value in [MISTYPED, RIGHT, "Alice"] {
+                assert!(!stderr.contains(value), "{args:?} logs {value}");
+            }
+            String::from_utf8(output.stdout).expect("text")
+        };
+        let found = succeeds(&["users", "find"], "Alice@Example.com\n");
+        let (id, made) = found.trim_end().split_once('\t').expect("two fields");
+        assert!(made.parse::<Timestamp>().is_ok(), "{made}");
+        assert_eq!(
+            succeeds(&["users", "find", id], ""),
+            format!("email\t{MISTYPED}\nname\tAlice Martin\n")
+        );
+
+        for (field, typed) in [("--email", RIGHT), ("--name", "Alice Costa")] {
+            let said = succeeds(&["users", "correct", id, field], typed);
+            assert!(said.starts_with(id), "{said}");
+            assert!(
+                !said.contains(RIGHT) && !said.contains("Costa"),
+                "it prints neither: {said}"
+            );
+        }
+        assert_eq!(
+            succeeds(&["users", "find", id], ""),
+            format!("email\t{RIGHT}\nname\tAlice Costa\n")
+        );
+        fails(&["users", "find"], MISTYPED, "Error: users.not_found: ");
+        let corrected = "SELECT count(*) FROM users.changes \
+                         WHERE action = 'users:CorrectUser' AND actor_kind = 'system'";
+        assert_eq!(count(&database, corrected), 2);
+
+        let correct = ["users", "correct", id, "--email"];
+        fails(&correct, "bruno@example.com", "Error: users.email_taken: ");
+        fails(&correct, "bruno", "Error: users.invalid_email: ");
+        fails(&correct, "", "it is empty");
+        fails(&correct, "a@example.com\nb@example.com\n", "more than one");
+        let nobody = ["users", "correct", NOBODY, "--name"];
+        fails(&nobody, "Alice", "Error: users.not_found: ");
+        assert_eq!(count(&database, corrected), 2, "none of these");
+    }
+
+    /// RB-12, steps 4 to 6: whoever can write to the database has done
+    /// something to the row of each account, or added one, and the runbook's
+    /// own statements and commands put it right.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn accounts_whose_rows_somebody_changed_are_put_right_as_the_runbook_says() {
+        const PEOPLE: [(&str, &str); 6] = [
+            ("alice@example.com", "Alice Martin"),
+            ("bruno@example.com", "Bruno Costa"),
+            ("chen@example.com", "Chen Wei"),
+            ("dana@example.com", "Dana Cohen"),
+            ("emeka@example.com", "Emeka Okafor"),
+            ("admin@example.com", "Admin"),
+        ];
+        /// What becomes of the row of each, and whether it opens once it is
+        /// mended: then only the server can have written what it holds. `<id>`
+        /// is theirs, and `<next>` the next one's, in the same order.
+        const ROUNDS: [[(&[&str], bool); 6]; 2] = [
+            [
+                (&["SET email_fingerprint = NULL WHERE id = '<id>'"], true),
+                (&["SET key_version = 7 WHERE id = '<id>'"], true),
+                (&["SET email = 'eve@example.com' WHERE id = '<id>'"], false),
+                (
+                    &["SET email = 'eve2@example.com', encrypted_email = '\\x01' \
+                       WHERE id = '<id>'"],
+                    false,
+                ),
+                (&["SET created_at = 'infinity' WHERE id = '<id>'"], true),
+                (&["SET encrypted_name = '\\x01' WHERE id = '<id>'"], false),
+            ],
+            [
+                // Readable, beside the encrypted one, which no trigger takes.
+                (
+                    &[
+                        "SET email = 'eve@example.com', encrypted_email = '\\x01' \
+                         WHERE id = '<id>'",
+                        "SET encrypted_email = kept.encrypted_email FROM public.kept \
+                         WHERE users.id = '<id>' AND kept.id = users.id",
+                    ],
+                    true,
+                ),
+                // The next one's row, and theirs under the next one's id.
+                (
+                    &[
+                        "SET id = '00000000-0000-7000-8000-000000000000' WHERE id = '<id>'",
+                        "SET id = '<id>' WHERE id = '<next>'",
+                        "SET id = '<next>' WHERE id = '00000000-0000-7000-8000-000000000000'",
+                    ],
+                    false,
+                ),
+                (&[], false),
+                (&["SET key_version = NULL WHERE id = '<id>'"], true),
+                (&["SET name = 'Eve' WHERE id = '<id>'"], false),
+                (&["SET email_fingerprint = '\\x02' WHERE id = '<id>'"], true),
+            ],
+        ];
+        let runbook = runbook();
+        let mend = |id: &str| {
+            let begins = "UPDATE users.users SET\n";
+            let (_, statement) = runbook.split_once(begins).expect("the statement of step 4");
+            let (statement, _) = statement.split_once(";\n").expect("its end");
+            format!("{begins}{statement}").replace(":'id'", &format!("'{id}'"))
+        };
+        let from_the_runbook = |begins: &str, id: &str| {
+            let mut code = runbook.split('`');
+            let statement = code.find(|code| code.starts_with(begins));
+            statement.expect(begins).replace("<id>", id)
+        };
+        let database = Database::create(
+            "broken_rows",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str], typed: &str| {
+            let env = [JWT_SECRET, SEED_PASSWORD, ("APP_ENCRYPTION", "on")];
+            let command = command(args, &database.url, dir.path(), &files, &env);
+            let output = run_with_input(command, typed);
+            let said = String::from_utf8(output.stdout).expect("text");
+            let logged = String::from_utf8(output.stderr).expect("text");
+            (output.status.success(), said, logged)
+        };
+        let done = |args: &[&str], typed: &str| {
+            let (done, said, logged) = run(args, typed);
+            assert!(done, "{args:?}: {logged}");
+            said
+        };
+        let refused = |args: &[&str], typed: &str, why: &str| {
+            let (done, _, logged) = run(args, typed);
+            assert!(!done && logged.contains(why), "{args:?}: {logged}");
+        };
+        let give_back = |id: &str, (email, name): (&str, &str), more: &[&str]| {
+            let field = |field| [&["users", "correct", id, field], more].concat();
+            let said = done(&field("--email"), email);
+            if said.contains(&format!("users correct {id} --name")) {
+                done(&field("--name"), name);
+            }
+        };
+        done(&["seed"], "");
+        let ids = PEOPLE.map(|(email, _)| {
+            let found = done(&["users", "find"], email);
+            found.split_once('\t').expect("two fields").0.to_owned()
+        });
+        execute(
+            &database,
+            "CREATE TABLE public.kept AS SELECT * FROM users.users",
+        );
+
+        for changes in ROUNDS {
+            for (at, (statements, _)) in changes.iter().enumerate() {
+                for statement in *statements {
+                    let next = &ids[(at + 1) % ids.len()];
+                    let statement = statement.replace("<id>", &ids[at]).replace("<next>", next);
+                    execute(&database, &format!("UPDATE users.users {statement}"));
+                }
+            }
+            let (whole, named, _) = run(&["keys", "check", "users"], "");
+            assert!(!whole, "{named}");
+            for (id, (statements, _)) in ids.iter().zip(&changes) {
+                // It goes by what is encrypted, and a time is not.
+                let is_named = !statements
+                    .iter()
+                    .any(|change| change.contains("created_at"));
+                assert_eq!(named.contains(id), is_named, "{statements:?}: {named}");
+            }
+
+            for id in &ids {
+                execute(&database, &mend(id));
+            }
+            // Whatever stopped every start is gone.
+            done(&["admins"], "");
+            for ((id, (email, name)), (statements, opens)) in ids.iter().zip(PEOPLE).zip(&changes) {
+                let (found, shown, logged) = run(&["users", "find", id], "");
+                assert_eq!(found, *opens, "{statements:?}: {logged}");
+                if *opens {
+                    assert_eq!(shown, format!("email\t{email}\nname\t{name}\n"));
+                }
+                give_back(id, (email, name), &[]);
+            }
+
+            for (id, (email, name)) in ids.iter().zip(PEOPLE) {
+                let found = done(&["users", "find"], email);
+                assert!(found.starts_with(id), "{found}");
+                let shown = done(&["users", "find", id], "");
+                assert_eq!(shown, format!("email\t{email}\nname\t{name}\n"));
+            }
+            done(&["keys", "check", "users"], "");
+            execute(&database, "DROP TABLE public.kept");
+            execute(
+                &database,
+                "CREATE TABLE public.kept AS SELECT * FROM users.users",
+            );
+        }
+
+        // Mallory breaks Alice's row, and adds a record that says that she is
+        // a program, for an operator to delete her.
+        let recorded = |id: &str| {
+            let id = Uuid::parse_str(id).expect("an id");
+            let made = identity_domain::authorization::service_account(id);
+            let record = format!(
+                "INSERT INTO identity.changes \
+                     (id, changed_at, actor_kind, action, resource, principal_id) \
+                 VALUES (gen_random_uuid(), now(), 'system', 'identity:CreateServiceAccount', \
+                         '{made}', '{id}')"
+            );
+            execute(&database, &record);
+        };
+        let [alice, ..] = &ids;
+        recorded(alice);
+        let broken = "UPDATE users.users SET encrypted_email = '\\x01' WHERE id = ";
+        execute(&database, &format!("{broken}'{alice}'"));
+        let why = "Error: users.said_to_be_service_account: ";
+        refused(&["users", "correct", alice, "--email"], PEOPLE[0].0, why);
+        execute(
+            &database,
+            &from_the_runbook("SELECT changed_at FROM users.changes", alice),
+        );
+        give_back(alice, PEOPLE[0], &["--is-a-person"]);
+        assert!(done(&["users", "find"], PEOPLE[0].0).starts_with(alice));
+
+        // And they add an account under the id of a program, whose own they
+        // deleted there. What was recorded of it stays. Nothing tells whose
+        // the id is, so the account stays too, with an address that nobody can
+        // have.
+        let program = Uuid::now_v7().to_string();
+        recorded(&program);
+        execute(
+            &database,
+            &format!(
+                "INSERT INTO users.users (id, encrypted_email, encrypted_name, \
+                                          email_fingerprint, key_version, created_at) \
+                 VALUES ('{program}', '\\x01', '\\x01', '\\x01', 1, now())"
+            ),
+        );
+        let correct = ["users", "correct", &program, "--email"];
+        refused(&correct, "mallory@example.com", why);
+        let begins = "DELETE FROM identity.service_accounts WHERE id = ";
+        execute(&database, &from_the_runbook(begins, &program));
+        assert!(runbook.contains("`<id>@lost.invalid`") && runbook.contains("such as `Lost`"));
+        let nobodys = format!("{program}@lost.invalid");
+        give_back(&program, (&nobodys, "Lost"), &["--is-a-person"]);
+        done(&["keys", "check", "users"], "");
+    }
+
+    /// RB-12, step 4, where a readable value counts: whoever can write to the
+    /// database gives a row a version of the key that is not there, which stops
+    /// every command, and another row a time that Bento does not hold. The
+    /// runbook's second statement puts both right, and leaves what they hold.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_row_that_stops_every_command_with_both_or_off_keeps_what_it_holds() {
+        const BROKEN: [(&str, &str); 2] = [
+            ("alice@example.com", "key_version = 99"),
+            ("bruno@example.com", "created_at = 'infinity'"),
+        ];
+        let runbook = runbook();
+        let begins = "UPDATE users.users SET\n";
+        let statement = runbook.split(begins).nth(2);
+        let (statement, _) = statement
+            .and_then(|rest| rest.split_once(";\n"))
+            .expect("the second statement of step 4");
+
+        for mode in ["both", "off"] {
+            let database = Database::create(
+                &format!("broken_rows_{mode}"),
+                &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+            );
+            let dir = tempfile::tempdir().expect("a directory");
+            let files = dir.path().join("files");
+            let run = |args: &[&str], typed: &str| {
+                let env = [JWT_SECRET, SEED_PASSWORD, ("APP_ENCRYPTION", mode)];
+                let command = command(args, &database.url, dir.path(), &files, &env);
+                let output = run_with_input(command, typed);
+                let said = String::from_utf8(output.stdout).expect("text");
+                (output.status.success(), said)
+            };
+            let done = |args: &[&str], typed: &str| {
+                let (done, said) = run(args, typed);
+                assert!(done, "{args:?} with {mode}");
+                said
+            };
+            done(&["seed"], "");
+            for (email, change) in BROKEN {
+                let broken = format!("UPDATE users.users SET {change} WHERE email = '{email}'");
+                execute(&database, &broken);
+            }
+            assert!(!run(&["admins"], "").0, "no command starts, with {mode}");
+            let (whole, named) = run(&["keys", "check", "users"], "");
+            assert!(!whole && named.contains("needs version 99"), "with {mode}");
+
+            for (email, _) in BROKEN {
+                let id = format!("(SELECT id FROM users.users WHERE email = '{email}')");
+                let mend = format!("{begins}{statement}").replace(":'id'", &id);
+                execute(&database, &mend);
+            }
+            done(&["admins"], "");
+            done(&["keys", "check", "users"], "");
+            for (email, _) in BROKEN {
+                let found = done(&["users", "find"], email);
+                let (id, _) = found.split_once('\t').expect("two fields");
+                let shown = done(&["users", "find", id], "");
+                assert!(
+                    shown.starts_with(&format!("email\t{email}\n")),
+                    "with {mode}"
+                );
+            }
+        }
+    }
+
+    fn runbook() -> String {
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read")
     }
 
     #[test]
@@ -2765,6 +3159,10 @@ mod binary {
             assert!(output.status.success(), "{args:?}: {stderr}");
             logs.push(stderr_lines(&output));
         }
+        let find = run(&["users", "find", NOBODY]);
+        let stderr = String::from_utf8_lossy(&find.stderr);
+        assert!(stderr.contains("Error: users.not_found"), "{stderr}");
+        logs.push(stderr_lines(&find));
 
         for lines in &logs {
             let found = (warnings(lines, UNREAD), warnings(lines, EVICTS));
@@ -2796,6 +3194,20 @@ mod binary {
         assert!(cache.count("INFO") > 0, "{:?}", cache.names());
     }
 
+    /// What came of `command`, with `typed` on its standard input.
+    fn run_with_input(mut command: Command, typed: &str) -> Output {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        let mut stdin = child.stdin.take().expect("its stdin");
+        stdin.write_all(typed.as_bytes()).expect("it reads");
+        drop(stdin);
+        output_once_ended(child)
+    }
+
     /// The number that `sql` reads in `database`.
     fn count(database: &Database, sql: &'static str) -> i64 {
         tokio::runtime::Builder::new_current_thread()
@@ -2812,17 +3224,18 @@ mod binary {
     }
 
     /// Runs `sql` in `database`.
-    fn execute(database: &Database, sql: &'static str) {
+    fn execute(database: &Database, sql: &str) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime")
             .block_on(async {
                 let mut connection = PgConnection::connect(&database.url).await?;
-                sqlx::query(sql).execute(&mut connection).await?;
+                let statement = sqlx::query(AssertSqlSafe(sql.to_owned()));
+                statement.execute(&mut connection).await?;
                 connection.close().await
             })
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            .unwrap_or_else(|err| panic!("a statement failed: {err}"));
     }
 
     #[test]
@@ -2837,7 +3250,9 @@ mod binary {
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        let run = |args: &[&str]| run_binary(args, &database.url, dir.path(), &files);
+        // As an earlier release stored them.
+        let env = [JWT_SECRET, ("APP_ENCRYPTION", "both")];
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);

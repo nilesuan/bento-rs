@@ -269,11 +269,11 @@ rabbitmqctl set_policy -p bento --apply-to quorum_queues bento-jobs '^bento-jobs
 
 A job in that queue never reached the dead jobs, so admins do not see it. Move it back to `bento-jobs` (a shovel, or the management UI's "Move messages") once what dropped it is fixed, and it runs again.
 
-Locally, `docker compose up -d` runs RabbitMQ 4.4, with its management UI at <http://localhost:15672> (user `bento`, password `bento`):
+Locally, `docker compose up -d` runs RabbitMQ 4.4, with its management UI at <http://localhost:15672> (user `guest`, password `guest`, as which a URL that names no user signs in):
 
 ```sh
 JOBS_QUEUE=rabbitmq
-JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672
+JOBS_RABBITMQ_URL=amqp://localhost:5672
 ```
 
 What differs from Postgres:

@@ -3,8 +3,8 @@
 //! No I/O and no frameworks. Anything the domain needs from the outside
 //! world is a trait here ([`UserRepository`], [`Erasures`]), implemented in
 //! `users-infrastructure`, or, for what another module has
-//! ([`UserSessions`]), answered by that module through a bridge in the
-//! server.
+//! ([`UserSessions`], [`ServiceAccounts`]), answered by that module through
+//! a bridge in the server.
 
 pub mod authorization;
 mod email;
@@ -17,5 +17,8 @@ mod user;
 pub use email::Email;
 pub use error::UserError;
 pub use name::UserName;
-pub use ports::{ChangeLog, Erasure, Erasures, LastPass, UserRepository, UserSessions};
-pub use user::{User, UserId};
+pub use ports::{
+    ChangeLog, Erasure, Erasures, LastPass, OfServiceAccount, ServiceAccounts, UserRepository,
+    UserSessions,
+};
+pub use user::{Corrected, Correction, StoredAddress, User, UserId};

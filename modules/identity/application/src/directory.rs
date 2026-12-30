@@ -24,6 +24,10 @@ impl ServiceAccountDirectory for ServiceAccountDirectoryService {
         Ok(self.accounts.find(id).await?.is_some())
     }
 
+    async fn service_account_is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        self.accounts.is_there(id).await
+    }
+
     async fn service_accounts_among(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
         self.accounts.among(ids).await
     }
@@ -47,13 +51,11 @@ mod tests {
         let id = harness.service_account("etl").await;
         let directory = ServiceAccountDirectoryService::new(Arc::new(harness.store.clone()));
 
-        assert!(directory.service_account_exists(id).await.unwrap());
-        assert!(
-            !directory
-                .service_account_exists(Uuid::now_v7())
-                .await
-                .unwrap()
-        );
+        for (id, is_one) in [(id, true), (Uuid::now_v7(), false)] {
+            assert_eq!(directory.service_account_exists(id).await.unwrap(), is_one);
+            let is_there = directory.service_account_is_there(id).await.unwrap();
+            assert_eq!(is_there, is_one);
+        }
         assert_eq!(
             directory
                 .service_accounts_among(&[Uuid::now_v7(), id])

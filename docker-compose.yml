@@ -25,12 +25,14 @@ services:
       - "127.0.0.1:8025:8025"
 
   # An S3 API on http://localhost:9090, for FILES_STORAGE=s3 (bucket
-  # `bento`) and for tests (bucket `bento-test`). Contents are kept in
-  # memory: restarting it empties both buckets.
+  # `bento`) and for tests (bucket `testing`, by that name in every project,
+  # as a package that a project takes over asks for it there too; no project
+  # can be called that). Contents are kept in memory: restarting it empties
+  # both buckets.
   s3mock:
     image: adobe/s3mock:5
     environment:
-      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,bento-test
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,testing
     ports:
       - "127.0.0.1:9090:9090"
     # Ready once its API answers; `docker compose up --wait` waits for it.
@@ -59,15 +61,14 @@ services:
       retries: 10
 
   # An AMQP broker on localhost:5672, for JOBS_QUEUE=rabbitmq
-  # (JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672) and for tests,
-  # which make queues of their own. Its management UI is on
-  # http://localhost:15672. Jobs that wait need RabbitMQ 4.4 or later, which
-  # holds a message in a quorum queue until its time.
+  # (JOBS_RABBITMQ_URL=amqp://localhost:5672) and for tests, which make
+  # queues of their own. Its user is RabbitMQ's own, `guest`, which a URL
+  # that names none signs in as: so tests need not know what the project is
+  # called. Its management UI is on http://localhost:15672, password `guest`.
+  # Jobs that wait need RabbitMQ 4.4 or later, which holds a message in a
+  # quorum queue until its time.
   rabbitmq:
     image: rabbitmq:4.4.1-management-alpine
-    environment:
-      RABBITMQ_DEFAULT_USER: bento
-      RABBITMQ_DEFAULT_PASS: bento
     ports:
       - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"

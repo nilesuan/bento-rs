@@ -6,7 +6,8 @@
 //! user through `UsersReadOnlyAccess`. Deleting a user, which erases their
 //! data in every module, is allowed by no built-in policy but
 //! `AdministratorAccess`: not even to users themselves, since whoever held
-//! a stolen access token could then erase the account.
+//! a stolen access token could then erase the account. Nor is correcting
+//! one, which no API offers: an operator does it, with a command.
 
 use kernel::{Action, BuiltInPolicy, ModuleAccess};
 use uuid::Uuid;
@@ -15,6 +16,8 @@ pub const GET_USER: Action = Action::new("users:GetUser");
 pub const LIST_USERS: Action = Action::new("users:ListUsers");
 /// Deleting a user, and so erasing what every module holds about them.
 pub const DELETE_USER: Action = Action::new("users:DeleteUser");
+/// Giving a user another address or another name.
+pub const CORRECT_USER: Action = Action::new("users:CorrectUser");
 
 /// Every user: what listing acts on.
 pub const ALL_USERS: &str = kernel::urn!("users", "user", "*");
@@ -26,7 +29,7 @@ pub fn user(id: Uuid) -> String {
 
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "users",
-    actions: &[GET_USER, LIST_USERS, DELETE_USER],
+    actions: &[GET_USER, LIST_USERS, DELETE_USER, CORRECT_USER],
     resource_types: &["user"],
     condition_keys: &[],
     policies: &[

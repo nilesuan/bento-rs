@@ -5,6 +5,7 @@
 | [../AGENTS.md](../AGENTS.md) | work in the repository: commands, rules, definition of done, and the folders that have instructions of their own |
 | [AGENTS.md](AGENTS.md) | change these docs: decision records, guides, the product's documents |
 | [whats-included.md](whats-included.md) | see everything that a project starts with, and what each part does |
+| [glossary.md](glossary.md) | look up what a word means here, such as system admin, rollout or root key, and which words are only planned |
 | [architecture.md](architecture.md) | understand the design: modules, layers, the dependency rule, security, feature flags, notifications, background jobs, data, errors, HTTP surface, configuration |
 | [conventions.md](conventions.md) | write code that fits: naming, modelling, authorization, feature flags, errors, lists, jobs, logging, dependencies, git |
 | [commands.md](commands.md) | find the command for it: run, operate, test, check, and write code |
@@ -26,6 +27,7 @@
 | [guides/send-email.md](guides/send-email.md) | send email over SMTP or through a provider's API |
 | [guides/encrypt-sensitive-data.md](guides/encrypt-sensitive-data.md) | keep the root key that opens what the database holds encrypted, bring an older database to encryption, encrypt a column of your own module, and change the keys while the server runs |
 | [guides/decide-who-is-an-admin.md](guides/decide-who-is-an-admin.md) | decide who may write to the database, see who is an admin, and list in the settings who may be one |
+| [guides/run-the-image.md](guides/run-the-image.md) | check a release's image and run it with as few rights as it needs, in Docker or in Kubernetes; count its database connections, put a pooler in front of Postgres, or build the image yourself |
 | [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
 | [product/status.md](product/status.md) | see where the release stands, what blocks it and what comes next |

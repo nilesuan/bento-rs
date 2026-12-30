@@ -32,7 +32,7 @@ The code is `RequestPasswordReset` and `SendPasswordReset`, in [password_reset.r
 ## Consequences
 
 - **A request takes as long for one address as for any other:** 2.27 ms with an account and 2.23 ms without, on the same machine. The time of a single request told which in 52 of 100 cases, where a guess gets 50. The time of the request that came next told nothing either. And while the notifications module's database is down, both get 202.
-- **What is left** is the lookup, which reads one row for an address that has an account, and none for any other. The limits hold how often one caller may try: 10 requests in 15 minutes from one address, and 3 for one email, by default ([ADR 0038](0038-limit-attempts.md)).
+- **What is left** is the lookup, which reads one row for an address that has an account, and none for any other. It runs the same statements for both, also since addresses are encrypted ([ADR 0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)). The limits hold how often one caller may try: 10 requests in 15 minutes from one address, and 3 for one email, by default ([ADR 0038](0038-limit-attempts.md)).
 - **Sign-up still tells,** with `users.email_taken`, as ADR 0008 accepts. So this helps most where a project has closed sign-up, or made it answer alike.
 - **A request for a reset needs the queue.** While the queue does not answer, the request gets 500, where the email used to wait in the outbox. If the queue took the job after all, the email comes all the same.
 - **Whoever runs the workers writes the email.** A `bento work` that runs apart needs `APP_WEB_URL`, and a project's own `IdentityMailer`, as `serve` does. Without the setting, its links lead to `http://localhost:3000`, and nothing warns of it.

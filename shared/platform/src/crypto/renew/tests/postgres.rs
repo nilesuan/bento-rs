@@ -24,13 +24,16 @@ use crate::{
         Encryption, SignedRow,
         keys::tests::{CHANGES, DATA_KEYS},
     },
-    testing::{is_readable_in, with_read_only_reader},
+    testing::{is_readable_in, the_trigger_for, with_read_only_reader},
 };
 
 /// Took the place of a readable column, and is tied to another.
 const TEXT: EncryptedColumn = EncryptedColumn::new("things.notes", "encrypted_text")
     .in_place_of("text")
     .tied_to(&["reader"]);
+/// As that one, of a readable column that may be null.
+const TITLE: EncryptedColumn =
+    EncryptedColumn::new("things.notes", "encrypted_title").in_place_of_nullable("title");
 /// Was there encrypted from the first.
 const CODE: EncryptedColumn = EncryptedColumn::new("things.notes", "code");
 /// In a table with an id of another name.
@@ -42,7 +45,7 @@ const MEMBERS: SignedList = SignedList::new("things.members", "team_id", "user_i
 const PEOPLE: SignedTable = SignedTable::new("things.people", &[]).with_lists(&[ROLES]);
 const ROLES: SignedList = SignedList::new("things.roles", "person_id", "role_id");
 const ALL: Protected = Protected {
-    encrypted: &[TEXT, CODE, PHONE],
+    encrypted: &[TEXT, TITLE, CODE, PHONE],
     signed: &[TEAMS, PEOPLE],
 };
 const EVERY_TABLE: [&str; 4] = [
@@ -62,9 +65,11 @@ async fn migrate(pool: &PgPool) {
         DATA_KEYS,
         CHANGES,
         "CREATE TABLE things.notes (id UUID PRIMARY KEY, text TEXT NOT NULL DEFAULT '', \
-             encrypted_text BYTEA, code BYTEA, reader TEXT, key_version INTEGER)",
+             encrypted_text BYTEA, title TEXT, encrypted_title BYTEA, code BYTEA, \
+             reader TEXT, key_version INTEGER)",
         "CREATE INDEX notes_key_version_idx ON things.notes (key_version)",
         "CREATE INDEX notes_text_idx ON things.notes (id) WHERE text <> ''",
+        "CREATE INDEX notes_title_idx ON things.notes (id) WHERE title IS NOT NULL",
         "CREATE TABLE things.phones (user_id UUID PRIMARY KEY, phone BYTEA NOT NULL, \
              key_version INTEGER NOT NULL)",
         "CREATE INDEX phones_key_version_idx ON things.phones (key_version)",
@@ -80,6 +85,17 @@ async fn migrate(pool: &PgPool) {
     ] {
         run(pool, statement).await;
     }
+    for statement in the_trigger_for("things.notes", ALL.encrypted) {
+        run(pool, statement).await;
+    }
+}
+
+/// Runs `statement`, which changes `things.notes`, as somebody does who is in
+/// the way of its triggers.
+async fn forge(pool: &PgPool, statement: String) {
+    run(pool, "ALTER TABLE things.notes DISABLE TRIGGER USER").await;
+    run(pool, statement).await;
+    run(pool, "ALTER TABLE things.notes ENABLE TRIGGER USER").await;
 }
 
 async fn run(pool: &PgPool, statement: impl Into<String>) -> u64 {
@@ -178,7 +194,7 @@ async fn note(pool: &PgPool, keys: &ModuleKeys, id: Uuid) -> Result<Note, Unopen
     let opener = keys.to_read([held.key_version]).await.expect("the keys");
     let ties = [("reader", Some(held.reader.as_bytes()))];
     let row = opener.row(id, held.key_version).tied_to(&ties);
-    let text = row.open_in_place(&TEXT, held.encrypted_text.as_deref(), &held.text)?;
+    let text = row.open_in_place(&TEXT, held.encrypted_text.as_deref(), Some(&held.text))?;
     let code = held.code.map(|code| row.open(&CODE, &code)).transpose()?;
     Ok((text, code))
 }
@@ -575,7 +591,13 @@ async fn while_both_an_operator_takes_every_row_as_it_counts_and_a_worker_does_n
     let rows = OfEach::save(&pool, &keys).await;
     let changed = save_note(&pool, &keys, "as it was", None).await;
     let lost = save_note(&pool, &keys, "", None).await;
+    let planted = save_note(&pool, &keys, "hers", None).await;
     let typed = Uuid::now_v7();
+    forge(
+        &pool,
+        format!("UPDATE things.notes SET text = 'mine' WHERE id = '{planted}'"),
+    )
+    .await;
     for by_an_old_release in [
         format!("UPDATE things.notes SET text = 'as it is' WHERE id = '{changed}'"),
         format!("UPDATE things.notes SET encrypted_text = '\\x00' WHERE id = '{lost}'"),
@@ -599,7 +621,7 @@ async fn while_both_an_operator_takes_every_row_as_it_counts_and_a_worker_does_n
     // The one's note, phone and roles. Not the team, which was renamed.
     assert_eq!(tended.rows, OfEach::ROWS - 1);
     let left: BTreeSet<Uuid> = tended.left.iter().map(|left| left.row).collect();
-    assert_eq!(left, [changed, lost, typed, rows.team].into());
+    assert_eq!(left, [planted, lost, typed, rows.team].into());
     assert!(
         reasons(&tended)
             .iter()
@@ -609,14 +631,15 @@ async fn while_both_an_operator_takes_every_row_as_it_counts_and_a_worker_does_n
 
     let renewed = renew(&keys).await;
 
-    // What the worker left but for the one that nothing opens, and what
-    // no version was on: the note, the team, and a row for the person.
-    assert_eq!(renewed.rows, 3 + 3);
+    // What the worker left but for one that nothing opens, and one that holds
+    // two texts; and what no version was on: the two notes, the team, and a
+    // row for the person.
+    assert_eq!(renewed.rows, 2 + 4);
     let left: Vec<Uuid> = renewed.left.iter().map(|left| left.row).collect();
-    assert_eq!(left, [lost]);
+    assert_eq!(left, [lost, planted]);
     run(
         &pool,
-        format!("DELETE FROM things.notes WHERE id = '{lost}'"),
+        format!("DELETE FROM things.notes WHERE id IN ('{lost}', '{planted}')"),
     )
     .await;
 
@@ -734,6 +757,158 @@ async fn while_both_what_was_encrypted_alone_becomes_readable_as_well(pool: PgPo
         .expect("the note");
     assert_eq!(text, "a secret");
     rows.is_as_written(&pool, &instance(&pool, ON).await).await;
+}
+
+/// A title, as an adapter saves it: `None` for a note without one.
+async fn save_title(pool: &PgPool, keys: &ModuleKeys, title: Option<&str>) -> Uuid {
+    let id = Uuid::now_v7();
+    let sealer = keys.to_write().await.expect("a key to write with");
+    let row = sealer.row(id);
+    let title = title.map(|title| row.seal_in_place(&TITLE, title).expect("sealed"));
+    let (readable, sealed) = title.map_or((None, None), |title| (title.readable, title.sealed));
+    sqlx::query(
+        "INSERT INTO things.notes (id, title, encrypted_title, reader, key_version) \
+         VALUES ($1, $2, $3, 'ada', $4)",
+    )
+    .bind(id)
+    .bind(readable)
+    .bind(sealed)
+    .bind(row.version())
+    .execute(pool)
+    .await
+    .expect("a note");
+    id
+}
+
+/// What the row holds for a title: readable, and whether encrypted too.
+async fn held_title(pool: &PgPool, id: Uuid) -> (Option<String>, bool) {
+    sqlx::query_as("SELECT title, encrypted_title IS NOT NULL FROM things.notes WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("the note")
+}
+
+/// A title, as an adapter reads it with `keys`.
+async fn title(pool: &PgPool, keys: &ModuleKeys, id: Uuid) -> Result<Option<String>, String> {
+    let (readable, sealed, version): (Option<String>, Option<Vec<u8>>, Option<i32>) =
+        sqlx::query_as(
+            "SELECT title, encrypted_title, key_version FROM things.notes WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("the note");
+    let opener = keys.to_read([version]).await.expect("the keys");
+    let row = opener.row(id, version);
+    row.open_in_place(&TITLE, sealed.as_deref(), readable.as_deref())
+        .map_err(|unopened| unopened.to_string())
+}
+
+const TITLES: [Option<&str>; 3] = [None, Some(""), Some("a secret")];
+
+/// Where the readable column may be null, a null is no value, and an empty
+/// text is one: whatever it was written with, and whatever goes over it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_column_that_may_be_null_goes_from_each_form_to_each(pool: PgPool) {
+    migrate(&pool).await;
+    for (from, to) in [(BOTH, ON), (ON, BOTH), (BOTH, OFF), (ON, OFF), (OFF, BOTH)] {
+        let (writes, goes_over) = (instance(&pool, from).await, instance(&pool, to).await);
+        let mut notes = Vec::new();
+        for text in TITLES {
+            let id = save_title(&pool, &writes, text).await;
+            let readable = text.filter(|_| from != ON).map(str::to_owned);
+            let held = held_title(&pool, id).await;
+            assert_eq!(held, (readable, text.is_some() && from != OFF), "{from:?}");
+            notes.push((id, text.map(str::to_owned)));
+        }
+
+        // As an operator does, and then nothing is left to do.
+        assert_eq!(rotate(&goes_over).await.left, []);
+        assert_eq!(renew(&goes_over).await, Renewed::default());
+
+        for (id, text) in &notes {
+            let readable = text.clone().filter(|_| to != ON);
+            let held = held_title(&pool, *id).await;
+            assert_eq!(held, (readable, text.is_some() && to != OFF), "{to:?}");
+            for reads in [ON, BOTH, OFF] {
+                if (to, reads, text.is_some()) == (OFF, ON, true) {
+                    continue;
+                }
+                let found = title(&pool, &instance_unchecked(&pool, reads).await, *id).await;
+                assert_eq!(found.as_ref(), Ok(text), "{from:?} {to:?} {reads:?}");
+            }
+        }
+        run(&pool, "DELETE FROM things.notes").await;
+    }
+}
+
+/// As [`instance`], which reads although `on` would not start.
+async fn instance_unchecked(pool: &PgPool, mode: EncryptionMode) -> ModuleKeys {
+    let database = with_read_only_reader(pool.clone());
+    let encryption = Encryption::for_tests().with_mode(mode);
+    ModuleKeys::unread("things", database, ALL, &encryption)
+}
+
+/// The rows that a release before left, and the copies that `both` keeps.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_text_from_before_is_encrypted_where_the_column_may_be_null(pool: PgPool) {
+    migrate(&pool).await;
+    let [empty, told, none] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    for (id, text) in [(empty, "''"), (told, "'a secret'"), (none, "NULL")] {
+        let row =
+            format!("INSERT INTO things.notes (id, title, reader) VALUES ('{id}', {text}, 'ada')");
+        run(&pool, row).await;
+    }
+    let both = instance(&pool, BOTH).await;
+    // No worker takes what nothing shows that Bento wrote.
+    assert_eq!(tend(&both).await, Renewed::default());
+    assert_eq!(both.status().await.expect("the status").without, 2);
+    let renewed = renew(&both).await;
+    assert_eq!(
+        (renewed.rows, renewed.left_out()),
+        (2, 0),
+        "none has no value"
+    );
+    assert_eq!(both.status().await.expect("the status").without, 0);
+
+    let on = instance(&pool, ON).await;
+    let emptied = tend(&on).await;
+    assert_eq!((emptied.rows, emptied.left_out()), (2, 0));
+    for (id, text) in [(empty, Some("")), (told, Some("a secret")), (none, None)] {
+        assert_eq!(held_title(&pool, id).await, (None, text.is_some()));
+        let found = title(&pool, &on, id).await;
+        assert_eq!(found, Ok(text.map(str::to_owned)));
+    }
+    assert_eq!(tend(&on).await, Renewed::default());
+
+    // An earlier release beside `both` changes one, and empties another.
+    renew(&both).await;
+    run(
+        &pool,
+        format!("UPDATE things.notes SET title = '' WHERE id = '{told}'"),
+    )
+    .await;
+    run(
+        &pool,
+        format!("UPDATE things.notes SET title = 'told' WHERE id = '{empty}'"),
+    )
+    .await;
+    both.new_version().await.expect("made");
+    let tended = tend(&both).await;
+    let left: BTreeSet<Uuid> = tended.left.iter().map(|left| left.row).collect();
+    assert_eq!(left, [empty, told].into());
+    assert!(
+        reasons(&tended)
+            .iter()
+            .all(|why| why.contains("is stored readable"))
+    );
+    assert_eq!(renew(&both).await.left_out(), 0);
+    let on = instance(&pool, ON).await;
+    assert_eq!(title(&pool, &on, told).await, Ok(Some(String::new())));
+    assert_eq!(title(&pool, &on, empty).await, Ok(Some("told".to_owned())));
 }
 
 #[sqlx::test]
@@ -1659,8 +1834,39 @@ async fn a_login_that_may_not_read_the_history_is_told_what_to_grant(pool: PgPoo
     assert_eq!((made, granted.expect("it may")), (1, Some(2)));
 }
 
-/// `on` came too early: a process of the release before still runs, and
-/// changes a value, of which it knows only the readable column.
+/// `keys rotate` goes over rows where no start has looked at the list. With a
+/// value tied to what is written anew, each row would lose it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_list_that_cannot_work_ends_it_before_anything_is_written(pool: PgPool) {
+    const TIED: &[EncryptedColumn] = &[TITLE, CODE.tied_to(&["title"])];
+    migrate(&pool).await;
+    let from_before = "INSERT INTO things.notes (id, title) VALUES (gen_random_uuid(), 'old')";
+    run(&pool, from_before).await;
+    let before = everything(&pool).await;
+    for mode in [ON, BOTH, OFF] {
+        let encryption = Encryption::for_tests().with_mode(mode);
+        let keys = ModuleKeys::unread("things", pool.clone().into(), TIED, &encryption);
+
+        let refused = [
+            keys.renew(&mut Renewed::default()).await.err(),
+            keys.check_rows(&mut Checked::default()).await.err(),
+            // Which makes none with `off`.
+            keys.new_version().await.err().filter(|_| mode != OFF),
+        ];
+
+        for (index, refused) in refused.iter().enumerate() {
+            let why = refused.as_ref().and_then(|error| error.source());
+            let why = why.map(ToString::to_string).unwrap_or_default();
+            let is_refused = why.contains("code is tied to title");
+            assert!(is_refused || (mode, index) == (OFF, 2), "{mode:?}: {why}");
+        }
+    }
+    assert_eq!(everything(&pool).await, before);
+    assert!(versions(&pool).await.is_empty());
+}
+
+/// Which of the two is right, only a person can say.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_readable_value_that_is_not_the_encrypted_one_is_kept(pool: PgPool) {
@@ -1668,40 +1874,40 @@ async fn a_readable_value_that_is_not_the_encrypted_one_is_kept(pool: PgPool) {
     let both = instance(&pool, BOTH).await;
     let id = save_note(&pool, &both, "the old name", None).await;
     save_note(&pool, &both, "the same", None).await;
-    run(
-        &pool,
-        format!("UPDATE things.notes SET text = 'the new name' WHERE id = '{id}'"),
-    )
-    .await;
+    let planted = format!("UPDATE things.notes SET text = 'the new name' WHERE id = '{id}'");
+    forge(&pool, planted).await;
     let on = instance(&pool, ON).await;
     let readable = "SELECT string_agg(text, ',') FROM things.notes WHERE text <> ''";
 
     let tended = tend(&on).await;
     let commanded = rotate(&on).await;
+    let while_both = rotate(&both).await;
 
-    for renewed in [&tended, &commanded] {
+    for renewed in [&tended, &commanded, &while_both] {
         assert_eq!(renewed.left_out(), 1);
         let why = reasons(renewed).concat();
         assert!(why.contains(&id.to_string()), "{why}");
         assert!(!why.contains("name"), "{why}");
     }
-    assert_eq!((tended.rows, commanded.rows), (1, 1));
+    assert_eq!((tended.rows, commanded.rows, while_both.rows), (1, 1, 1));
     let left: String = sqlx::query_scalar(readable)
         .fetch_one(&pool)
         .await
         .expect("what is left readable");
-    assert_eq!(left, "the new name");
-    // Whoever has looked at it sets `both` again, and has it count.
-    let both = instance(&pool, BOTH).await;
-    rotate(&both).await;
+    assert_eq!(left.split(',').max(), Some("the same"));
+    assert!(left.contains("the new name"), "{left}");
+    // Whoever has looked at it takes the wrong one away.
+    let decided = format!("UPDATE things.notes SET encrypted_text = NULL WHERE id = '{id}'");
+    run(&pool, decided).await;
+    assert_eq!(rotate(&both).await.left_out(), 0);
     let on = instance(&pool, ON).await;
     rotate(&on).await;
     let counts = note(&pool, &on, id).await.expect("it counts");
     assert_eq!(counts.0.as_deref(), Some("the new name"));
 }
 
-/// A text that an encrypted column holds and a readable one does not: NUL.
-/// Another that a check of the table refuses.
+/// What an encrypted column holds, and a check of the table refuses in the
+/// readable one.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_row_that_postgres_refuses_holds_up_no_other(pool: PgPool) {
@@ -1711,7 +1917,7 @@ async fn a_row_that_postgres_refuses_holds_up_no_other(pool: PgPool) {
     let mut refused = Vec::new();
     for number in 0..6 {
         let text = match number {
-            1 => "a\0b",
+            1 => "not this",
             4 => secret,
             _ => "short",
         };
@@ -1722,7 +1928,8 @@ async fn a_row_that_postgres_refuses_holds_up_no_other(pool: PgPool) {
     }
     run(
         &pool,
-        "ALTER TABLE things.notes ADD CONSTRAINT notes_text_fits CHECK (length(text) < 20)",
+        "ALTER TABLE things.notes ADD CONSTRAINT notes_text_fits CHECK (length(text) < 20), \
+             ADD CONSTRAINT notes_text_may_be CHECK (text <> 'not this')",
     )
     .await;
     let both = instance(&pool, BOTH).await;
@@ -1732,23 +1939,19 @@ async fn a_row_that_postgres_refuses_holds_up_no_other(pool: PgPool) {
     let tended = tend(&both).await;
 
     assert_eq!((renewed.rows, renewed.left_out()), (4, 2));
-    let expected = [("22021", ""), ("23514", ", for notes_text_fits")];
     let expected: Vec<String> = refused
         .iter()
-        .zip(expected)
-        .map(|(id, (code, constraint))| {
+        .zip(["notes_text_may_be", "notes_text_fits"])
+        .map(|(id, constraint)| {
             format!(
                 "the row {id} of things.notes cannot be written: Postgres refuses it \
-                 ({code}{constraint})"
+                 (23514, for {constraint})"
             )
         })
         .collect();
     assert_eq!(reasons(&renewed), expected);
     let logged = format!("{:?}", logged.events());
-    assert!(
-        logged.contains("notes_text_fits") || logged.contains("22021"),
-        "{logged}"
-    );
+    assert!(logged.contains("notes_text_"), "{logged}");
     assert!(!logged.contains(secret), "{logged}");
     // A worker takes no more from it, and says so.
     assert_eq!((tended.rows, reasons(&tended)), (0, expected));

@@ -22,6 +22,8 @@ enum Then {
     MadeUpSession,
     /// A link that they made up, which resets the admin's password.
     MadeUpLink,
+    /// The link that whoever asks for one by their own address is sent.
+    SentLink,
     /// A secret that they made up, of a service account.
     MadeUpSecret,
 }
@@ -181,6 +183,22 @@ const WAYS: &[Way] = &[
         undo: None,
     },
     Way {
+        number: 11,
+        mallory: "mallery",
+        victim: "vic",
+        // Their own account goes first, since one alone may have an address.
+        sql: "CREATE TABLE public.mine AS SELECT * FROM users.users WHERE id = '$mallory';
+              DELETE FROM users.users WHERE id = '$mallory';
+              UPDATE users.users AS theirs
+              SET email = mine.email, encrypted_email = mine.encrypted_email,
+                  email_fingerprint = mine.email_fingerprint, key_version = mine.key_version
+              FROM public.mine WHERE theirs.id = '$victim';
+              DROP TABLE public.mine",
+        then: Then::SentLink,
+        rows: &[("users.users", "$victim")],
+        undo: None,
+    },
+    Way {
         number: 12,
         mallory: "mallery",
         victim: "vic",
@@ -214,30 +232,33 @@ fn hash(token: &str) -> String {
 }
 
 impl Then {
-    /// The access token that they get, or what they are answered.
+    /// The access token that they get with `link_or_secret`, where they need
+    /// one, or what they are answered.
     fn token(
         self,
         api: Api,
         (mallory, victim, robot): (&Person, &Person, &str),
-        made_up: &str,
+        link_or_secret: &str,
     ) -> Result<String, u16> {
         let chosen = chosen_for(victim);
         let (answer, name) = match self {
             Self::TheirToken => return Ok(mallory.token.clone()),
             Self::TheirPassword => (api.sign_in(&victim.email, &mallory.password), "accessToken"),
             Self::TheirSession => (api.refresh(&mallory.refresh_token), "accessToken"),
-            Self::MadeUpSession => (api.refresh(made_up), "accessToken"),
-            Self::MadeUpLink => {
-                let body = json!({ "token": made_up, "password": chosen });
+            Self::MadeUpSession => (api.refresh(link_or_secret), "accessToken"),
+            Self::MadeUpLink | Self::SentLink => {
+                let body = json!({ "token": link_or_secret, "password": chosen });
                 let reset = api.post("/auth/reset-password", None, &body);
                 if reset.status != 204 {
                     return Err(reset.status);
                 }
-                (api.sign_in(&victim.email, &chosen), "accessToken")
+                let sent = matches!(self, Self::SentLink);
+                let email = if sent { &mallory.email } else { &victim.email };
+                (api.sign_in(email, &chosen), "accessToken")
             }
             Self::MadeUpSecret => {
                 let body = format!(
-                    "grant_type=client_credentials&client_id={robot}&client_secret={made_up}"
+                    "grant_type=client_credentials&client_id={robot}&client_secret={link_or_secret}"
                 );
                 let form = "application/x-www-form-urlencoded";
                 let request = "POST /api/v1/auth/token";
@@ -336,7 +357,12 @@ impl Ways {
         let logged = self.world.errors(0).len();
 
         self.world.sql(&filled(way.sql));
-        let got = match way.then.token(api, (mallory, victim, &self.robot), &token) {
+        let token = match way.then {
+            Then::SentLink => self.link_sent_to(mallory, victim),
+            _ => Ok(token),
+        };
+        let people = (mallory, victim, self.robot.as_str());
+        let got = match token.and_then(|token| way.then.token(api, people, &token)) {
             Ok(token) => api.as_admin(&token),
             Err(status) => status,
         };
@@ -354,29 +380,56 @@ impl Ways {
         }
     }
 
+    /// The link that resets the password of the account of `victim`, which
+    /// whoever asks for one by the address of `mallory` finds in their
+    /// mailbox: what waits for it. Without one, what they are answered, which
+    /// is the same.
+    fn link_sent_to(&self, mallory: &Person, victim: &Person) -> Result<String, u16> {
+        let before = self.world.read(&emails(victim, "count(*)::text"));
+        let email = json!({ "email": mallory.email });
+        let api = self.world.api();
+        let asked = api.post("/auth/request-password-reset", None, &email);
+        let answered = asked.ok(202).status;
+        self.world.wait_until(
+            "SELECT NOT EXISTS (SELECT 1 FROM jobs.jobs
+             WHERE kind = 'identity:SendPasswordReset')",
+        );
+        if self.world.read(&emails(victim, "count(*)::text")) == before {
+            return Err(answered);
+        }
+        let to_theirs = format!("bool_or(recipient = '{}')::text", mallory.email);
+        assert_eq!(self.world.read(&emails(victim, &to_theirs)), "true");
+        Ok(self.world.read(&emails(victim, LINK)))
+    }
+
     /// Waits for the email that resets the password of `person`, and looks
     /// for its link in the database.
     fn link_in_the_database(&self, person: &Person) -> Option<String> {
         let api = self.world.api();
+        let before = self.world.read(&emails(person, "count(*)::text"));
         let email = json!({ "email": person.email });
         api.post("/auth/request-password-reset", None, &email)
             .ok(202);
-        let waits = format!(
-            "FROM notifications.notifications WHERE recipient = '{}' AND subject ILIKE '%reset%'",
-            person.email
-        );
-        self.world
-            .wait_until(&format!("SELECT count(*) = 1 {waits}"));
+        let more = format!("count(*) > {before}");
+        self.world.wait_until(&emails(person, &more));
         let holding = self.world.tables_with("token=");
         if holding.is_empty() {
             return None;
         }
         assert_eq!(holding, ["notifications.notifications"]);
-        let link = self.world.read(&format!(
-            "SELECT substring(body FROM 'token=([\\w-]+)') {waits}"
-        ));
-        Some(link)
+        Some(self.world.read(&emails(person, LINK)))
     }
+}
+
+/// The token of the last link that an email has where whoever reads the
+/// database finds it.
+const LINK: &str =
+    "(array_agg(substring(body FROM 'token=([\\w-]+)') ORDER BY created_at DESC))[1]";
+
+/// Reads `what` of the emails to the account of `person`.
+fn emails(person: &Person, what: &str) -> String {
+    let id = &person.id;
+    format!("SELECT {what} FROM notifications.notifications WHERE account_id = '{id}'")
 }
 
 struct Tried {
@@ -478,6 +531,8 @@ mod binary {
             let expected = match way.then {
                 Then::TheirToken => 500,
                 Then::MadeUpLink => 422,
+                // As everybody is answered, and no link comes.
+                Then::SentLink => 202,
                 _ => 401,
             };
             assert_eq!(tried.got, expected, "way {number}: {:?}", tried.errors);

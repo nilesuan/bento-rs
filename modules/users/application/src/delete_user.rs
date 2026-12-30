@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use kernel::{Actor, AppError, Author, Authorizer, Change, Clock, Jobs, NewJob};
 use users_domain::{
-    Erasures, UserError, UserId, UserRepository, UserSessions,
+    Erasures, OfServiceAccount, ServiceAccounts, StoredAddress, UserError, UserId, UserRepository,
+    UserSessions,
     authorization::{self, DELETE_USER, GET_USER},
     jobs::ERASE_USER_DATA,
 };
@@ -44,11 +45,26 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 /// Should the account outlive a request that queued its erasure, or the job
 /// get there first, the job deletes it, and records that as this caller's
 /// deletion all the same: it carries who asked for it (ADR 0052).
+///
+/// Nothing stored of the user has to be readable, so that an admin can be rid
+/// of an account that somebody changed in the database (ADR 0184). Where the
+/// address is not, nobody can tell which emails went to it, and those that
+/// name no account stay until the outbox's own sweep deletes them.
+///
+/// Where a service account has the id, the user is refused with
+/// `users.id_of_service_account` ([`ServiceAccounts`]): somebody wrote them
+/// to the database, and the erasure, which goes by the id, would take away
+/// what the program may do. That is so also where the account's row does not
+/// count, since somebody changed it; and where only the record is left that
+/// one was made, if nothing shows either that the user is one: whoever added
+/// them may have deleted the row. A user whose address is readable is deleted
+/// then, since somebody can add such a record about anyone.
 #[derive(Clone)]
 pub struct DeleteUser {
     authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
     erasures: Arc<dyn Erasures>,
+    service_accounts: Arc<dyn ServiceAccounts>,
     sessions: Arc<dyn UserSessions>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
@@ -59,6 +75,7 @@ impl DeleteUser {
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
         erasures: Arc<dyn Erasures>,
+        service_accounts: Arc<dyn ServiceAccounts>,
         sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
@@ -67,6 +84,7 @@ impl DeleteUser {
             authorizer,
             users,
             erasures,
+            service_accounts,
             sessions,
             jobs,
             clock,
@@ -88,11 +106,17 @@ impl DeleteUser {
         // deletes the account first and its address is taken again: what
         // the outbox holds for that address alone after this is not theirs.
         let deleted_at = self.clock.now();
-        let user = self
-            .users
-            .find_by_id(UserId::from_uuid(id))
-            .await?
-            .ok_or(UserError::NotFound)?;
+        let user = UserId::from_uuid(id);
+        let address = self.users.address_of(user).await?;
+        let address = address.ok_or(UserError::NotFound)?;
+        let is_a_programs = match self.service_accounts.with_id(user).await? {
+            OfServiceAccount::Account | OfServiceAccount::BrokenRow => true,
+            OfServiceAccount::Record => matches!(address, StoredAddress::Unreadable),
+            OfServiceAccount::Nothing => false,
+        };
+        if is_a_programs {
+            return Err(UserError::IdOfServiceAccount.into());
+        }
 
         // The erasure is noted first, and the job carries its id: from the
         // moment the account is gone until the erasure has finished, no
@@ -104,7 +128,7 @@ impl DeleteUser {
         // account has is refused.
         let erasure = self
             .erasures
-            .begin_erasure(user.id(), Uuid::now_v7(), self.clock.now(), None)
+            .begin_erasure(user, Uuid::now_v7(), self.clock.now(), None)
             .await?;
         // Then the job: if queuing it fails, the account stays, and the
         // admin can try again. The queue may have taken the job all the
@@ -113,7 +137,10 @@ impl DeleteUser {
         // deleting the account here fails.
         let erase = UserToErase {
             user_id: id,
-            email: user.email().as_str().to_owned(),
+            email: match address {
+                StoredAddress::Known(email) => email.as_str().to_owned(),
+                StoredAddress::Unreadable => nobodys_address(id),
+            },
             deleted_at,
             deleted_by: Some(DeletedBy::of(Author::of(actor))),
             last_pass_at: None,
@@ -127,9 +154,9 @@ impl DeleteUser {
         // account still there meanwhile issues a token that is refused too.
         // If they cannot be ended, the request fails here, and the job
         // deletes the account and ends them (ADR 0074).
-        self.sessions.end_all(user.id()).await?;
+        self.sessions.end_all(user).await?;
         let change = Change::new(actor, DELETE_USER, resource, deleted_at).principal(id);
-        if self.users.delete(user.id(), &change).await? {
+        if self.users.delete(user, &change).await? {
             change.trace();
         }
         // By id only: who was deleted, and by whom.
@@ -142,6 +169,17 @@ impl DeleteUser {
     }
 }
 
+/// An address that nobody can have, for the erasure of a user whose own
+/// nobody can read: its job names one, also to a worker of the release before.
+fn nobodys_address(id: Uuid) -> String {
+    tracing::warn!(
+        user.id = %id,
+        "nobody can read the address of a user who is deleted: what a module keeps under it \
+         alone, such as an email that names no account, is not erased with the rest"
+    );
+    format!("{id}@lost.invalid")
+}
+
 #[cfg(test)]
 mod tests {
     use std::{sync::Mutex, time::Duration};
@@ -151,13 +189,13 @@ mod tests {
         TimeDelta, Timestamp,
         testing::{FakeAuthorizer, FakeJobs, TracedChanges},
     };
-    use users_domain::{ChangeLog, Email, Erasure, User, UserName};
+    use users_domain::{ChangeLog, Corrected, Correction, Email, Erasure, User, UserName};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
     use crate::{
         EndSessions, EraseAccount, EraseUserData, OwnSteps, RegisterUser, RegisterUserInput,
-        testing::Sessions,
+        testing::{Programs, Sessions},
     };
 
     /// A clock that the test moves on.
@@ -169,96 +207,59 @@ mod tests {
         }
     }
 
-    /// The users, found a minute after they were asked for: as when another
-    /// request deletes the account meanwhile, and the address is taken
-    /// again.
-    struct SlowLookup {
-        users: Arc<InMemoryUserRepository>,
-        clock: Arc<MovingClock>,
+    /// What goes otherwise in the store than in memory.
+    enum Fault {
+        /// The users are found a minute after they were asked for: as when
+        /// another request deletes the account meanwhile, and the address is
+        /// taken again.
+        SlowLookup(Arc<MovingClock>),
+        /// Whoever is found is deleted by another request before this one can.
+        DeletedMeanwhile,
+        /// Nobody can read the address of a user any more.
+        Unreadable,
+        /// No user can be deleted: as when the database stops answering once
+        /// the erasure is queued.
+        CannotDelete,
     }
 
-    #[async_trait::async_trait]
-    impl UserRepository for SlowLookup {
-        async fn insert(&self, user: &User) -> Result<(), AppError> {
-            self.users.insert(user).await
-        }
-
-        async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
-            *self.clock.0.lock().unwrap() += TimeDelta::minutes(1);
-            self.users.find_by_id(id).await
-        }
-
-        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
-            self.users.among(ids).await
-        }
-
-        async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
-            self.users.find_by_email(email).await
-        }
-
-        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
-            UserRepository::list(&*self.users, page).await
-        }
-
-        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
-            self.users.delete(id, change).await
-        }
-    }
-
-    /// The users, of whom the one found is deleted by another request
-    /// before this one can.
-    struct DeletedMeanwhile(Arc<InMemoryUserRepository>);
+    /// The users, but for a [`Fault`].
+    struct Faulty(Arc<InMemoryUserRepository>, Fault);
 
     #[async_trait::async_trait]
-    impl UserRepository for DeletedMeanwhile {
+    impl UserRepository for Faulty {
         async fn insert(&self, user: &User) -> Result<(), AppError> {
             self.0.insert(user).await
         }
 
         async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
-            let found = self.0.find_by_id(id).await?;
-            let other = Change::new(
-                &Actor::user(Uuid::now_v7()),
-                DELETE_USER,
-                authorization::user(id.as_uuid()),
-                "2026-01-01T00:00:00Z".parse().unwrap(),
-            )
-            .principal(id.as_uuid());
-            assert!(self.0.delete(id, &other).await?);
-            Ok(found)
-        }
-
-        async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
-            self.0.among(ids).await
-        }
-
-        async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
-            self.0.find_by_email(email).await
-        }
-
-        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
-            UserRepository::list(&*self.0, page).await
-        }
-
-        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
-            self.0.delete(id, change).await
-        }
-    }
-
-    /// The users, whose store fails to delete one: as when the database
-    /// stops answering once the erasure is queued.
-    struct CannotDelete(Arc<InMemoryUserRepository>);
-
-    #[async_trait::async_trait]
-    impl UserRepository for CannotDelete {
-        async fn insert(&self, user: &User) -> Result<(), AppError> {
-            self.0.insert(user).await
-        }
-
-        async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
+            if matches!(self.1, Fault::Unreadable) {
+                return Err(AppError::internal("the row does not open"));
+            }
             self.0.find_by_id(id).await
         }
 
+        async fn address_of(&self, id: UserId) -> Result<Option<StoredAddress>, AppError> {
+            if let Fault::SlowLookup(clock) = &self.1 {
+                *clock.0.lock().unwrap() += TimeDelta::minutes(1);
+            }
+            let found = self.0.address_of(id).await?;
+            match &self.1 {
+                Fault::DeletedMeanwhile => {
+                    let other = Change::new(
+                        &Actor::user(Uuid::now_v7()),
+                        DELETE_USER,
+                        authorization::user(id.as_uuid()),
+                        "2026-01-01T00:00:00Z".parse().unwrap(),
+                    )
+                    .principal(id.as_uuid());
+                    assert!(self.0.delete(id, &other).await?);
+                    Ok(found)
+                }
+                Fault::Unreadable => Ok(found.map(|_| StoredAddress::Unreadable)),
+                Fault::SlowLookup(_) | Fault::CannotDelete => Ok(found),
+            }
+        }
+
         async fn among(&self, ids: &[UserId]) -> Result<Vec<UserId>, AppError> {
             self.0.among(ids).await
         }
@@ -271,13 +272,26 @@ mod tests {
             UserRepository::list(&*self.0, page).await
         }
 
-        async fn delete(&self, _: UserId, _: &Change) -> Result<bool, AppError> {
-            Err(AppError::internal("the users database does not answer"))
+        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+            if matches!(self.1, Fault::CannotDelete) {
+                return Err(AppError::internal("the users database does not answer"));
+            }
+            self.0.delete(id, change).await
+        }
+
+        async fn correct(
+            &self,
+            id: UserId,
+            correction: &Correction,
+            change: &Change,
+        ) -> Result<Option<Corrected>, AppError> {
+            self.0.correct(id, correction, change).await
         }
     }
 
     struct Setup {
         users: Arc<InMemoryUserRepository>,
+        programs: Arc<Programs>,
         sessions: Arc<Sessions>,
         jobs: Arc<FakeJobs>,
         authorizer: Arc<FakeAuthorizer>,
@@ -303,7 +317,8 @@ mod tests {
             .id;
             Self {
                 users,
-                sessions: Arc::new(Sessions::default()),
+                programs: Arc::default(),
+                sessions: Arc::default(),
                 jobs: Arc::new(jobs),
                 authorizer: Arc::new(authorizer),
                 ada,
@@ -311,10 +326,19 @@ mod tests {
         }
 
         fn delete_user(&self) -> DeleteUser {
+            self.delete_user_of(self.users.clone())
+        }
+
+        fn delete_user_with(&self, fault: Fault) -> DeleteUser {
+            self.delete_user_of(Arc::new(Faulty(self.users.clone(), fault)))
+        }
+
+        fn delete_user_of(&self, users: Arc<dyn UserRepository>) -> DeleteUser {
             DeleteUser::new(
                 self.authorizer.clone(),
+                users,
                 self.users.clone(),
-                self.users.clone(),
+                self.programs.clone(),
                 self.sessions.clone(),
                 self.jobs.clone(),
                 Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
@@ -435,22 +459,89 @@ mod tests {
         );
     }
 
+    /// Whoever can write to the database can have it that nobody can read a
+    /// user's row, and one that they added would stay for good.
+    #[tokio::test]
+    async fn a_user_of_whom_nothing_can_be_read_is_deleted_all_the_same() {
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+
+        setup
+            .delete_user_with(Fault::Unreadable)
+            .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+            .await
+            .unwrap();
+
+        assert!(!setup.exists(setup.ada).await);
+        assert_eq!(setup.sessions.ended(), [setup.ada]);
+        assert_eq!(setup.records().await.len(), 1);
+        let [queued] = setup.jobs.enqueued().try_into().expect("the erasure");
+        let erase: UserToErase = Job::new(
+            Uuid::now_v7(),
+            ERASE_USER_DATA,
+            queued.payload(),
+            1,
+            Timestamp::UNIX_EPOCH,
+        )
+        .payload()
+        .unwrap();
+        assert_eq!(erase.user_id, setup.ada);
+        assert_eq!(
+            erase.email,
+            format!("{}@lost.invalid", setup.ada),
+            "nobody's: an empty one, or none, would be read as somebody's or not at all"
+        );
+    }
+
+    /// The erasure goes by the id in every module, and would take away what
+    /// the program may do. Whoever added the user can change the row of the
+    /// program's account, or delete it, and what it may do stays. But they can
+    /// as well add a record of its making about a person.
+    #[tokio::test]
+    async fn a_user_with_the_id_of_a_program_is_not_deleted() {
+        let readable = || None;
+        let broken = || Some(Fault::Unreadable);
+        for (there_is, fault, is_deleted) in [
+            (OfServiceAccount::Account, readable(), false),
+            (OfServiceAccount::Account, broken(), false),
+            (OfServiceAccount::BrokenRow, readable(), false),
+            (OfServiceAccount::BrokenRow, broken(), false),
+            (OfServiceAccount::Record, broken(), false),
+            (OfServiceAccount::Record, readable(), true),
+        ] {
+            let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+            setup.programs.set(setup.ada, there_is);
+            let delete_user = match fault {
+                Some(fault) => setup.delete_user_with(fault),
+                None => setup.delete_user(),
+            };
+
+            let admin = Actor::user(Uuid::now_v7());
+            let answer = delete_user.execute(&admin, setup.ada).await;
+
+            assert_eq!(setup.exists(setup.ada).await, !is_deleted, "{there_is:?}");
+            if is_deleted {
+                answer.unwrap();
+                continue;
+            }
+            let refused = answer.unwrap_err();
+            assert_eq!(refused.code(), "users.id_of_service_account");
+            assert_eq!(refused.kind(), ErrorKind::Conflict);
+            assert_eq!(setup.erasure().await, None);
+            assert!(setup.sessions.ended().is_empty());
+            assert!(setup.jobs.enqueued().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn an_account_the_job_deletes_is_recorded_as_the_callers_deletion() {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
         let admin = Uuid::now_v7();
 
-        let err = DeleteUser::new(
-            setup.authorizer.clone(),
-            Arc::new(CannotDelete(setup.users.clone())),
-            setup.users.clone(),
-            setup.sessions.clone(),
-            setup.jobs.clone(),
-            Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
-        )
-        .execute(&Actor::user(admin), setup.ada)
-        .await
-        .unwrap_err();
+        let err = setup
+            .delete_user_with(Fault::CannotDelete)
+            .execute(&Actor::user(admin), setup.ada)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert!(setup.exists(setup.ada).await, "the request failed");
         assert_eq!(
@@ -498,16 +589,14 @@ mod tests {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
         let before: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let clock = Arc::new(MovingClock(Mutex::new(before)));
-        let users = Arc::new(SlowLookup {
-            users: setup.users.clone(),
-            clock: clock.clone(),
-        });
+        let slow = Fault::SlowLookup(clock.clone());
 
         let admin = Uuid::now_v7();
         DeleteUser::new(
             setup.authorizer.clone(),
-            users,
+            Arc::new(Faulty(setup.users.clone(), slow)),
             setup.users.clone(),
+            setup.programs.clone(),
             setup.sessions.clone(),
             setup.jobs.clone(),
             clock,
@@ -654,6 +743,7 @@ mod tests {
             setup.authorizer.clone(),
             setup.users.clone(),
             setup.users.clone(),
+            setup.programs.clone(),
             setup.sessions.clone(),
             jobs.clone(),
             Arc::new(SystemClock),
@@ -689,6 +779,7 @@ mod tests {
             setup.authorizer.clone(),
             setup.users.clone(),
             setup.users.clone(),
+            setup.programs.clone(),
             Arc::new(Sessions::down()),
             setup.jobs.clone(),
             Arc::new(SystemClock),
@@ -713,17 +804,11 @@ mod tests {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
         let traced = TracedChanges::start();
 
-        DeleteUser::new(
-            setup.authorizer.clone(),
-            Arc::new(DeletedMeanwhile(setup.users.clone())),
-            setup.users.clone(),
-            setup.sessions.clone(),
-            setup.jobs.clone(),
-            Arc::new(SystemClock),
-        )
-        .execute(&Actor::user(Uuid::now_v7()), setup.ada)
-        .await
-        .unwrap();
+        setup
+            .delete_user_with(Fault::DeletedMeanwhile)
+            .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+            .await
+            .unwrap();
 
         let records = setup.records().await;
         assert_eq!(records.len(), 1, "the other request's: {records:?}");

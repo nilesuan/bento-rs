@@ -611,7 +611,10 @@ const ASKS: &[Ask] = &[
 
 /// The actions that no request asks for, such as those that only the system
 /// or a bridge asks for, each with the reason (ADR 0033).
-const NO_REQUEST_ASKS: &[(&str, &str)] = &[];
+const NO_REQUEST_ASKS: &[(&str, &str)] = &[(
+    "users:CorrectUser",
+    "an operator corrects a user, with the `users correct` command",
+)];
 
 /// The routes that ask for no action, and their GraphQL fields, each with
 /// the reason: identity's flows that prove who the caller is (ADR 0033).

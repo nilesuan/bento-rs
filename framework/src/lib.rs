@@ -57,6 +57,7 @@ mod testing;
 mod time_limit;
 mod timed_writes;
 mod unread;
+mod users_command;
 
 pub use app::App;
 pub use attempts::check_attempt_script;
@@ -91,6 +92,7 @@ pub use seed::seed;
 pub use serve::{ConnectionLimits, listen, serve};
 pub use set_rollout::SetRollout;
 pub use switches::{Off, OffModules};
+pub use users_command::UsersCommand;
 
 /// What a project may use of the users module: its contract, which
 /// [`Host::users`] answers.

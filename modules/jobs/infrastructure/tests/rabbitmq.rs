@@ -318,7 +318,7 @@ mod rabbitmq {
                 });
             }
         });
-        let url = format!("amqp://bento:bento@127.0.0.1:{port}?heartbeat=1");
+        let url = format!("amqp://127.0.0.1:{port}?heartbeat=1");
         (url, silence)
     }
 

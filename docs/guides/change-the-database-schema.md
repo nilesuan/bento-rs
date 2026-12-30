@@ -63,6 +63,8 @@ CREATE INDEX CONCURRENTLY users_phone_idx ON users.users (phone);
 
 `-- no-transaction` works only as the file's very first line: a comment above it would turn it off.
 
+The example keeps a phone number readable, to be short. What you keep about people is better encrypted, as their addresses are: then the column is a `BYTEA`, and a phone number is looked for by [a fingerprint](encrypt-sensitive-data.md#find-a-row-by-an-encrypted-value) in a column beside it.
+
 **Add a required column with a constant default.** One release: `ADD COLUMN locale TEXT NOT NULL DEFAULT 'en'`. The old rows read the default, and the old release's inserts get it.
 
 **Add a required column whose value comes from each row:**
@@ -86,7 +88,7 @@ A foreign key joins tables of the same module only.
 
 **Rename a column, or change its type.** Never in place:
 1. Add the new column, with code that writes both columns and reads the old one.
-2. Fill the new column from a job, in batches. Each batch is one `UPDATE` that computes the new value from the old one in the same row, and only where the new column is still empty: `UPDATE users.users SET full_name = name WHERE id = ANY($1) AND full_name IS NULL`. A value that the job read earlier and wrote later could overwrite a request's newer one.
+2. Fill the new column from a job, in batches. Each batch is one `UPDATE` that computes the new value from the old one in the same row, and only where the new column is still empty: `UPDATE orders.orders SET state = status WHERE id = ANY($1) AND state IS NULL`. A value that is [encrypted](encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module), such as a user's name, is computed in code, with the row locked. A value that the job read earlier and wrote later could overwrite a request's newer one.
 3. Once a query finds no row left to fill, ship code that reads the new column and still writes both. Not before: a row that the job has not reached would read as empty.
 4. Ship code that stops using the old column, as for a drop below.
 5. Drop the old column.

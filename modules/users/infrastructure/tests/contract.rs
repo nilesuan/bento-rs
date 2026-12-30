@@ -1,7 +1,7 @@
 //! The contract of [`UserRepository`], of [`ChangeLog`], the records it
 //! saves, and of [`Erasures`], run against both adapters: the in-memory one, and
-//! `PgUserRepository` against a real database. Passing both is what lets
-//! one replace the other.
+//! `PgUserRepository` against a real database, with each value of
+//! `APP_ENCRYPTION`. Passing all is what lets one replace the other.
 //!
 //! The Postgres tests are ignored by default because they need Postgres:
 //! `DATABASE_URL` must point at a server where the user may create
@@ -14,22 +14,26 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, Page, PageRequest, SystemClock,
     TimeAndId, TimeDelta, Timestamp,
 };
-use platform::testing::with_read_only_reader;
+use platform::{
+    config::EncryptionMode,
+    testing::{module_keys, with_read_only_reader},
+};
 use sqlx::PgPool;
 use users_domain::{
-    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserName,
-    UserRepository,
-    authorization::{self, DELETE_USER},
+    ChangeLog, Corrected, Correction, Email, Erasure, Erasures, LastPass, StoredAddress, User,
+    UserError, UserId, UserName, UserRepository,
+    authorization::{self, CORRECT_USER, DELETE_USER},
 };
-use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
+use users_infrastructure::{ENCRYPTED, InMemoryUserRepository, PgUserRepository};
 use uuid::Uuid;
 
 kernel::contract_tests! {
     checks: [
         stores_and_finds_users,
+        tells_the_address_of_whoever_is_there,
         tells_which_of_many_ids_users_have,
         reports_a_duplicate_email_as_email_taken,
         refuses_a_second_user_with_the_same_id,
@@ -41,6 +45,9 @@ kernel::contract_tests! {
         deleting_a_user_forgets_them_and_frees_their_email,
         duplicate_change_leaves_the_user_and_log_intact,
         records_who_deleted_each_user,
+        a_correction_changes_one_of_the_two_and_is_recorded,
+        an_address_is_free_once_its_user_has_another,
+        a_correction_that_fails_changes_and_records_nothing,
         an_erasure_lasts_until_its_latest_last_pass_ends_it,
         deletions_at_once_share_one_erasure,
         no_pass_makes_an_erasure_that_has_ended_or_another_go_on,
@@ -56,7 +63,60 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgUserRepository::new(with_read_only_reader(pool));
+    postgres(pool: PgPool) => postgres_users(pool, EncryptionMode::On).await;
+}
+
+/// The users in `pool`'s database, with `APP_ENCRYPTION` set to `mode`.
+async fn postgres_users(pool: PgPool, mode: EncryptionMode) -> PgUserRepository {
+    let keys = module_keys(&pool, "users", ENCRYPTED, mode).await;
+    PgUserRepository::new(with_read_only_reader(pool), keys)
+}
+
+/// What is kept of the users themselves, with `APP_ENCRYPTION` set to `both`:
+/// it is stored encrypted and readable.
+mod both {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            stores_and_finds_users,
+            tells_the_address_of_whoever_is_there,
+            reports_a_duplicate_email_as_email_taken,
+            refuses_a_second_user_with_the_same_id,
+            pages_through_users_both_ways,
+            deleting_a_user_forgets_them_and_frees_their_email,
+            a_correction_changes_one_of_the_two_and_is_recorded,
+            an_address_is_free_once_its_user_has_another,
+            a_correction_that_fails_changes_and_records_nothing,
+        ];
+
+        #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_users(pool, EncryptionMode::Both).await;
+    }
+}
+
+/// As [`both`], with `APP_ENCRYPTION` set to `off`: it is stored readable.
+mod off {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            stores_and_finds_users,
+            tells_the_address_of_whoever_is_there,
+            reports_a_duplicate_email_as_email_taken,
+            refuses_a_second_user_with_the_same_id,
+            pages_through_users_both_ways,
+            deleting_a_user_forgets_them_and_frees_their_email,
+            a_correction_changes_one_of_the_two_and_is_recorded,
+            an_address_is_free_once_its_user_has_another,
+            a_correction_that_fails_changes_and_records_nothing,
+        ];
+
+        #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_users(pool, EncryptionMode::Off).await;
+    }
 }
 
 /// An adapter of the three ports, as each of ours is: the records are read
@@ -71,10 +131,16 @@ fn deleted_by(by: &Actor, user: &User, at: Timestamp) -> Change {
 }
 
 async fn recorded(users: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
-    ChangeLog::list(users, filter, PageRequest::first(100).expect("a page"))
-        .await
-        .expect("the changes")
-        .into_items()
+    let changes = ChangeLog::list(users, filter, PageRequest::first(100).expect("a page"));
+    without_the_key(changes.await.expect("the changes"))
+}
+
+/// The records in `page`, but for the one that the module got its key, which
+/// is recorded there too in Postgres.
+fn without_the_key(page: Page<Change>) -> Vec<Change> {
+    let mut changes = page.into_items();
+    changes.retain(|change| change.action != "users:MakeKey");
+    changes
 }
 
 fn user_at(email: &str, at: Timestamp) -> User {
@@ -117,6 +183,24 @@ async fn stores_and_finds_users(users: &dyn UserRepository) {
             .into_items(),
         vec![ada]
     );
+}
+
+async fn tells_the_address_of_whoever_is_there(users: &dyn Store) {
+    let ada = user("ada@example.com");
+    users.insert(&ada).await.expect("insert");
+    let address = users.address_of(ada.id()).await.expect("an answer");
+    assert_eq!(address, Some(StoredAddress::Known(ada.email().clone())));
+
+    let done = correct(users, ada.id(), email("king@example.com")).await;
+    assert_eq!(done.expect("another address"), WHOLE);
+    let king = Email::parse("king@example.com").expect("valid email");
+    let address = users.address_of(ada.id()).await.expect("an answer");
+    assert_eq!(address, Some(StoredAddress::Known(king)));
+
+    let gone = deleted_by(&Actor::system(), &ada, SystemClock.now());
+    assert!(users.delete(ada.id(), &gone).await.expect("delete"));
+    let address = users.address_of(ada.id()).await.expect("an answer");
+    assert_eq!(address, None);
 }
 
 async fn tells_which_of_many_ids_users_have(users: &dyn UserRepository) {
@@ -368,40 +452,6 @@ async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
     );
 }
 
-/// The row read past a page only says that more follow: a corrupt one
-/// there fails nothing, until a page holds it.
-// In a module named after the integration whose service it needs, which CI
-// selects it by (xtask/src/integrations.rs), inside one of its own: the
-// contract's macro makes `postgres`.
-mod pages {
-    mod postgres {
-        use crate::*;
-
-        #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
-        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn a_corrupt_row_past_the_page_fails_only_the_page_that_holds_it(pool: PgPool) {
-            let users = PgUserRepository::new(with_read_only_reader(pool.clone()));
-            let all = five_users(&users).await;
-            sqlx::query("UPDATE users.users SET email = 'not an email' WHERE id = $1")
-                .bind(all[2].id().as_uuid())
-                .execute(&pool)
-                .await
-                .expect("corrupt a row");
-
-            let first = UserRepository::list(&users, PageRequest::first(2).expect("valid"))
-                .await
-                .expect("the corrupt row is past the page");
-            assert_eq!(first.items(), &all[..2]);
-            assert!(first.has_next());
-
-            let err = UserRepository::list(&users, PageRequest::first(3).expect("valid"))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code(), "internal");
-        }
-    }
-}
-
 async fn duplicate_change_leaves_the_user_and_log_intact(users: &dyn Store) {
     let ada = user("ada@example.com");
     let bob = user("bob@example.com");
@@ -422,6 +472,134 @@ async fn duplicate_change_leaves_the_user_and_log_intact(users: &dyn Store) {
     assert_eq!(err.code(), "internal");
     assert_eq!(users.find_by_id(bob.id()).await.expect("by id"), Some(bob));
     assert_eq!(recorded(users, &ChangeFilter::default()).await, [first]);
+}
+
+fn email(email: &str) -> Correction {
+    Correction::Email(Email::parse(email).expect("valid email"))
+}
+
+fn name(name: &str) -> Correction {
+    Correction::Name(UserName::parse(name).expect("valid name"))
+}
+
+/// The record of the system correcting the user `id`.
+fn corrected(id: UserId) -> Change {
+    let id = id.as_uuid();
+    let at = SystemClock.now().trunc_subsecs(6);
+    Change::new(&Actor::system(), CORRECT_USER, authorization::user(id), at).principal(id)
+}
+
+/// What a correction leaves of a user whose address and name can be read.
+const WHOLE: Option<Corrected> = Some(Corrected::Whole);
+
+/// What `users` answer to `correction` of the user `id`, by the system.
+async fn correct(
+    users: &dyn UserRepository,
+    id: UserId,
+    correction: Correction,
+) -> Result<Option<Corrected>, AppError> {
+    users.correct(id, &correction, &corrected(id)).await
+}
+
+async fn a_correction_changes_one_of_the_two_and_is_recorded(users: &dyn Store) {
+    let (ada, bob) = (user("ada@exmaple.com"), user("bob@example.com"));
+    users.insert(&ada).await.expect("insert Ada");
+    users.insert(&bob).await.expect("insert Bob");
+    let changes = [corrected(ada.id()), corrected(ada.id())];
+
+    let address = Email::parse("ada@example.com").expect("valid email");
+    let done = users
+        .correct(ada.id(), &email("ada@example.com"), &changes[0])
+        .await;
+    assert_eq!(done.expect("another address"), WHOLE);
+    let with_address = User::restore(
+        ada.id(),
+        address.clone(),
+        ada.name().clone(),
+        ada.created_at(),
+    );
+    let found = users.find_by_id(ada.id()).await.expect("by id");
+    assert_eq!(found, Some(with_address));
+
+    let done = users
+        .correct(ada.id(), &name("Ada King"), &changes[1])
+        .await;
+    assert_eq!(done.expect("another name"), WHOLE);
+    let with_both = User::restore(
+        ada.id(),
+        address,
+        UserName::parse("Ada King").expect("valid name"),
+        ada.created_at(),
+    );
+    assert_eq!(
+        users
+            .find_by_email(with_both.email())
+            .await
+            .expect("by email"),
+        Some(with_both)
+    );
+
+    let found = users.find_by_id(bob.id()).await.expect("by id");
+    assert_eq!(found, Some(bob), "nobody else's");
+    let mut recorded = recorded(users, &ChangeFilter::default()).await;
+    recorded.sort_by_key(|change| change.id);
+    assert_eq!(recorded, changes);
+}
+
+async fn an_address_is_free_once_its_user_has_another(users: &dyn UserRepository) {
+    let ada = user("ada@example.com");
+    users.insert(&ada).await.expect("insert");
+    let done = correct(users, ada.id(), email("king@example.com")).await;
+    assert_eq!(done.expect("another address"), WHOLE);
+
+    let old = users.find_by_email(ada.email()).await;
+    assert_eq!(old.expect("by the old address"), None);
+    let next = user("ada@example.com");
+    users.insert(&next).await.expect("the old address is free");
+    let taken = users.insert(&user("king@example.com")).await;
+    let taken = taken.expect_err("the new one is not");
+    assert_eq!(taken.code(), AppError::from(UserError::EmailTaken).code());
+    // Nor may the next one take it, but have again what she has.
+    let taken = correct(users, next.id(), email("king@example.com")).await;
+    let taken = taken.expect_err("another user's address");
+    assert_eq!(taken.code(), AppError::from(UserError::EmailTaken).code());
+    let done = correct(users, next.id(), email("ada@example.com")).await;
+    assert_eq!(done.expect("her own address"), WHOLE);
+    let found = users.find_by_email(next.email()).await.expect("by email");
+    assert_eq!(found, Some(next));
+}
+
+async fn a_correction_that_fails_changes_and_records_nothing(users: &dyn Store) {
+    let (ada, bob) = (user("ada@example.com"), user("bob@example.com"));
+    users.insert(&ada).await.expect("insert Ada");
+    users.insert(&bob).await.expect("insert Bob");
+
+    let taken = correct(users, ada.id(), email("bob@example.com")).await;
+    assert_eq!(
+        taken.expect_err("Bob's").code(),
+        AppError::from(UserError::EmailTaken).code()
+    );
+    for correction in [email("cyd@example.com"), name("Cyd")] {
+        let done = correct(users, UserId::generate(), correction).await;
+        assert_eq!(done.expect("an answer"), None, "nobody is there");
+    }
+    assert_eq!(recorded(users, &ChangeFilter::default()).await, []);
+
+    // Nor does one that is not recorded.
+    let change = corrected(ada.id());
+    let done = users.correct(ada.id(), &name("Ada King"), &change).await;
+    assert_eq!(done.expect("another name"), WHOLE);
+    for correction in [email("king@example.com"), name("Ada")] {
+        let failed = users.correct(ada.id(), &correction, &change).await;
+        assert_eq!(failed.expect_err("recorded once").code(), "internal");
+    }
+    let found = users.find_by_id(ada.id()).await.expect("by id");
+    let found = found.expect("Ada");
+    assert_eq!(found.email(), ada.email());
+    assert_eq!(found.name().as_str(), "Ada King");
+    assert_eq!(recorded(users, &ChangeFilter::default()).await, [change]);
+    let bobs = users.find_by_email(bob.email()).await.expect("by email");
+    assert_eq!(bobs, Some(bob));
 }
 
 async fn records_who_deleted_each_user(users: &dyn Store) {
@@ -484,7 +662,7 @@ async fn records_who_deleted_each_user(users: &dyn Store) {
     .await
     .expect("a page");
     assert_eq!(first.items(), &records[..3]);
-    assert_eq!(rest.items(), &records[3..]);
+    assert_eq!(without_the_key(rest), &records[3..]);
 }
 
 async fn erasure_of(erasures: &dyn Erasures, id: UserId) -> Option<Erasure> {

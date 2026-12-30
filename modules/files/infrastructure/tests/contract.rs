@@ -541,8 +541,8 @@ mod contents {
         s3() => s3();
     }
 
-    /// The `bento-test` bucket of the S3Mock in `docker-compose.yml`, under
-    /// a prefix of its own.
+    /// The `testing` bucket of the S3Mock in `docker-compose.yml`, under a
+    /// prefix of its own.
     fn s3() -> S3BlobStore {
         S3BlobStore::with_builder(
             AmazonS3Builder::new()
@@ -550,7 +550,7 @@ mod contents {
                 .with_secret_access_key("test")
                 .with_region("us-east-1"),
             &S3Settings {
-                bucket: "bento-test".to_owned(),
+                bucket: "testing".to_owned(),
                 prefix: format!("contract/~{}", Uuid::now_v7()),
                 endpoint: Some("http://localhost:9090".to_owned()),
             },
