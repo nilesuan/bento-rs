@@ -588,8 +588,8 @@ mod binary {
     /// called after them.
     fn sign_up_and_upload(server: &Server, name: &str) -> Value {
         let person = sign_up(server, name);
-        let token = person["accessToken"].as_str().expect("a token");
-        upload(server, token, &format!("{name}.txt"));
+        let token = person.get("accessToken").and_then(Value::as_str);
+        upload(server, token.expect("a token"), &format!("{name}.txt"));
         person
     }
 
