@@ -3,8 +3,10 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md): a module's key also signs rows
+- Amends [0015](0015-identity-providers.md): a link that is added with SQL counts only once `bento keys rotate identity` has signed it
 - Amends [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) and [0122](0122-read-a-built-in-again-when-another-server-wrote-it-first.md): a start that writes a policy again which a later release had retired attaches it to nothing
 - Amended by [0181](0181-change-the-keys-while-the-server-runs.md): `bento keys rotate --all` is the command that signs the rows that were there before, and `bento keys check` names those that do not count
+- Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
 
 ## Context
 
