@@ -54,7 +54,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Built-in** | A role or a policy that comes with the code, such as `admin` or `AdministratorAccess`. Over the API, nobody can edit or delete one, but a system admin can attach policies to a built-in role, and detach them. A newer release brings each up to date as it starts. |
 | **`authenticated`**, **`service`**, **`anonymous`** | Three built-in roles that nobody has to be given, also called **implicit**. Every signed-in user has the first, every service account the second, and every caller without a token the third. |
 | **Default policy** | A built-in policy that comes attached to one of those three, such as the one that lets people change their own password. A system admin can [change what applies](guides/change-the-default-policies.md), for everybody or for some. |
-| **Record of a change** | Who did what to which resource, and when. Bento's own modules leave one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. In a module of yours, [that is yours to write](guides/add-a-module.md#7-record-who-changes-what). Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**. |
+| **Record of a change** | Who did what to which resource, and when. The modules that come with Bento leave one for each change of who may do what, for the other things that only admins do, and for each time that somebody cancels or deletes what is another user's. In a module of yours, [that is yours to write](guides/add-a-module.md#7-record-who-changes-what). Reading leaves none. Nothing in Bento changes or deletes a record. System admins read them all in one **list of changes**, the **audit log**. |
 
 ## What is on, and for whom
 
@@ -80,16 +80,16 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Queue** | Where jobs wait: in Postgres, SQS or RabbitMQ. |
 | **Worker** | What takes jobs from the queue and runs them. It runs beside the API in each server, or alone, as `bento work`. |
 | **Try** | One run of a job. After each that fails, the wait for the next is longer. By default, a job has 10 tries. |
-| **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job runs again, once the lease is over at the latest. |
+| **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job is due again once the lease is over, or sooner. |
 | **Put off**, **passed over** | The job goes back to wait, and loses no try. It is put off when what it needs asks it to wait, and passed over by a worker that does not know its kind, such as one that only a newer release has. |
 | **Dead job** | A job that was given up on: after its last try, after an error that no other try would change, or after a day of being passed over. It is kept for a system admin or an operator to retry or delete, for 90 days by default. One that erases a user is kept until they do. |
 | **Outbox** | The table where each email waits until it is sent or given up on. An email is tried 8 times, over 16 to 32 minutes, so a short outage of the mail server loses none, and a longer one may. |
 | **Sweeper** | What deletes, every hour, the rows that were kept long enough. How long that is, is their **retention period**: 30 days for a sent email, by default. |
-| **Erasing a user** | Deleting an account, and with it, in a job, what every module holds about the user. Each module that keeps such data has an **eraser** for it. [Some things stay](architecture.md#erasing-a-user), such as the records of changes. |
+| **Erasing a user** | Deleting an account, and with it, in a job, what every module holds about the user. A module that keeps such data, yours too, needs an **eraser** for it, since nothing else erases it. [Some things stay](architecture.md#erasing-a-user), such as the records of changes. |
 
 ## Data, files and keys
 
-[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details. The last three of these words are as described while `APP_ENCRYPTION` is `on`, as by default. With `off`, everything is stored readable, and nothing is signed. With `both`, which is for the time of a change between the two, everything is stored readable too, and every row counts, whoever wrote it.
+[Data](architecture.md#data) and [encrypt sensitive data](guides/encrypt-sensitive-data.md) have the details. The last three of these words are as described while `APP_ENCRYPTION` is `on`, as by default. With `off`, everything is stored readable, and nothing is signed. `both` is for the time of a change between the two, and keeps most of it readable too. With either, every row counts, whoever wrote it.
 
 | Word | What it means |
 | --- | --- |
@@ -196,7 +196,7 @@ The documents number what they hold, so that others can point to it.
 | T-01, DEF-01, GAP-01 | A test and its result, a defect that was found, and what was not tested | [Test report](product/test-report.md) |
 | E-1, S-1, T-1 | What one review found: a letter, and a number without a zero. Another review may use the same ones | Where the review is, such as the [threat model](product/threat-model.md#verification-and-security-review) |
 | SLI-01 | Something to measure how well the service does (service level indicator) | [Observability plan](product/observability-plan.md#candidate-service-level-indicators) |
-| C-WORK, S-PG, REL-01 | A part of the system in the architecture's drawings, whose code begins with P, S, C, K or M; and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
+| C-WORK, M-ORDERS, S-PG, REL-01 | Parts of the system in the architecture's drawings, and a connection between two | [Architecture views](product/c4.md#element-and-relationship-catalogue) |
 | ADR 0001 | A decision, and why it was made (architecture decision record) | [Decision records](adr/README.md) |
 | Rule 1 | A rule that all code follows | [AGENTS.md](../AGENTS.md#rules) |
 | #88 | An issue or a pull request on GitHub | [Issues](https://github.com/nilesuan/bento-rs/issues) |
