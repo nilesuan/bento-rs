@@ -113,7 +113,7 @@ impl ConnectApp {
             .count(AttemptFlow::SignIn, actor, Target::Email(&input.email))
             .await?;
         let checked = self.requests.check(&input.request).await?;
-        let credential = self.passwords.check(&input.email, &input.password).await?;
+        let (account, credential) = self.passwords.check(&input.email, &input.password).await?;
         let user_id = credential.user_id();
         // Of the person whom the password shows, whoever is calling.
         let person = Actor::user(user_id);
@@ -132,10 +132,11 @@ impl ConnectApp {
         change.trace();
         // A reset or a change of the password that commits while the one
         // above is being checked ends the sessions that it finds, which may
-        // not include this one: it was bought with the password that went.
+        // not include this one: it was bought with the password that went. So
+        // does an operator's correction of the address.
         let still = self
             .passwords
-            .if_still_opens(&input.password, &credential)
+            .if_still_opens(&input.password, &account, &credential)
             .await?;
         let Some(credential) = still else {
             self.refresh_tokens.revoke_session(app.id(), now).await?;
@@ -528,8 +529,32 @@ mod tests {
         assert_eq!(event.fields["flow"], "connect_app");
         assert_eq!(
             event.fields["reason"],
-            "the password was replaced, or its account erased, meanwhile"
+            "the address or the password was replaced, or the account deleted, meanwhile"
         );
+    }
+
+    /// An operator corrects the address while somebody lets an app in at the
+    /// old one: the correction ends the sessions that are there by then, and
+    /// the app's is not.
+    #[tokio::test]
+    async fn a_corrected_address_meanwhile_ends_the_connection_it_did_not_find() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@exmaple.com").await.user_id;
+        let correction = harness.correction_of(ada, "ada@example.com");
+        let ports = harness.ports();
+        let ports = IdentityPorts {
+            passwords: InterruptedPasswords::at(1, ports.passwords.clone(), correction),
+            ..ports
+        };
+
+        let refused = connect_on(&harness, &ports)
+            .execute(&Actor::anonymous(), &input("ada@exmaple.com", PASSWORD))
+            .await;
+
+        assert_eq!(refused.unwrap_err().code(), "identity.invalid_credentials");
+        assert_eq!(harness.apps_of(ada).await, []);
+        harness.connect("ada@example.com").await;
+        assert_eq!(harness.apps_of(ada).await.len(), 1);
     }
 
     #[tokio::test]

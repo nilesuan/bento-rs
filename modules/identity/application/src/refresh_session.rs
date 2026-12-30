@@ -157,7 +157,11 @@ mod tests {
         let ports = harness.ports();
         let refresh = RefreshSession::new(
             &IdentityPorts {
-                accounts: Arc::new(FoundThenDeleted(ports.accounts.clone(), deletion.clone())),
+                accounts: Arc::new(FoundThenDeleted::at(
+                    1,
+                    ports.accounts.clone(),
+                    deletion.clone(),
+                )),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },

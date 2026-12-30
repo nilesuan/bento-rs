@@ -3,21 +3,30 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use identity_contracts::{ServiceAccountDirectory, TokenRevocation};
+use identity_contracts::{ServiceAccountDirectory, SessionsAndLinks, TokenRevocation};
 use kernel::AppError;
 use users_domain::{OfServiceAccount, ServiceAccounts, UserId, UserSessions};
 
-/// Users' [`UserSessions`], answered by the identity module: a user's
-/// sessions end when every access token it signed for them is refused. An
-/// identity provider's tokens are the provider's: behind one, delete the
-/// user there first.
+/// Users' [`UserSessions`], answered by the identity module: a deleted
+/// user's sessions end when every access token it signed for them is refused,
+/// and those of one with another address as those of one with another
+/// password do, with every link in an email that it sent them. An identity
+/// provider's tokens are the provider's: behind one, delete the user there
+/// first, and correct their address there too.
 pub struct IdentityUserSessions {
     tokens: Arc<dyn TokenRevocation>,
+    sessions_and_links: Arc<dyn SessionsAndLinks>,
 }
 
 impl IdentityUserSessions {
-    pub fn new(tokens: Arc<dyn TokenRevocation>) -> Self {
-        Self { tokens }
+    pub fn new(
+        tokens: Arc<dyn TokenRevocation>,
+        sessions_and_links: Arc<dyn SessionsAndLinks>,
+    ) -> Self {
+        Self {
+            tokens,
+            sessions_and_links,
+        }
     }
 }
 
@@ -25,6 +34,10 @@ impl IdentityUserSessions {
 impl UserSessions for IdentityUserSessions {
     async fn end_all(&self, id: UserId) -> Result<(), AppError> {
         self.tokens.revoke_user(id.as_uuid()).await
+    }
+
+    async fn end_with_links(&self, id: UserId) -> Result<(), AppError> {
+        self.sessions_and_links.end_all(id.as_uuid()).await
     }
 }
 
@@ -62,13 +75,19 @@ impl ServiceAccounts for IdentityServiceAccounts {
 mod tests {
     use std::time::Duration;
 
-    use identity_application::{ServiceAccountDirectoryService, TokenRevocationService};
+    use identity_application::{
+        ServiceAccountDirectoryService, SessionsAndLinksService, TokenRevocationService,
+    };
     use identity_domain::{
-        RevokedTokens, ServiceAccount, ServiceAccountRepository, SessionId,
+        OneTimeToken, OneTimeTokenRepository, RefreshToken, RefreshTokenRepository, RevokedTokens,
+        SecretToken, ServiceAccount, ServiceAccountRepository, SessionId, TokenPurpose,
         authorization::{self, CREATE_SERVICE_ACCOUNT, DELETE_SERVICE_ACCOUNT},
     };
-    use identity_infrastructure::{InMemoryRevokedTokens, InMemoryServiceAccountStore};
-    use kernel::{Actor, Change, Clock, SystemClock};
+    use identity_infrastructure::{
+        InMemoryCredentialRepository, InMemoryOneTimeTokenRepository,
+        InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
+    };
+    use kernel::{Actor, Change, Clock, SystemClock, TimeDelta, testing::FakeJobs};
     use uuid::Uuid;
 
     use super::*;
@@ -133,19 +152,74 @@ mod tests {
         assert_eq!(nothing, OfServiceAccount::Nothing);
     }
 
+    /// Users' sessions, as identity ends them, and what it keeps of them.
+    struct Identity {
+        sessions: IdentityUserSessions,
+        list: Arc<InMemoryRevokedTokens>,
+        links: InMemoryOneTimeTokenRepository,
+        refresh: InMemoryRefreshTokenRepository,
+    }
+
+    impl Identity {
+        fn new() -> Self {
+            let list = Arc::new(InMemoryRevokedTokens::default());
+            let refresh = InMemoryRefreshTokenRepository::default();
+            let credentials = InMemoryCredentialRepository::default();
+            let links = InMemoryOneTimeTokenRepository::new(credentials, refresh.clone());
+            let tokens = TokenRevocationService::new(list.clone(), Duration::from_secs(30));
+            let sessions_and_links = SessionsAndLinksService::new(
+                Arc::new(links.clone()),
+                list.clone(),
+                Arc::new(FakeJobs::new()),
+                Arc::new(SystemClock),
+            );
+            Self {
+                sessions: IdentityUserSessions::new(Arc::new(tokens), Arc::new(sessions_and_links)),
+                list,
+                links,
+                refresh,
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn a_users_sessions_end_on_identitys_list_of_revoked_tokens() {
-        let list = Arc::new(InMemoryRevokedTokens::default());
-        let tokens = TokenRevocationService::new(list.clone(), Duration::from_secs(30));
-        let sessions = IdentityUserSessions::new(Arc::new(tokens));
+    async fn a_deleted_users_sessions_end_on_identitys_list_of_revoked_tokens() {
+        let identity = Identity::new();
         let ada = Uuid::now_v7();
         let bob = Uuid::now_v7();
 
-        sessions.end_all(UserId::from_uuid(ada)).await.unwrap();
+        let ended = identity.sessions.end_all(UserId::from_uuid(ada)).await;
+        ended.unwrap();
 
-        let now = SystemClock.now();
+        let (list, now) = (&identity.list, SystemClock.now());
         let session = Some(SessionId::new());
         assert!(list.is_revoked(ada, session, now).await.unwrap());
         assert!(!list.is_revoked(bob, session, now).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_sessions_of_a_user_with_another_address_end_with_the_links_they_were_sent() {
+        let identity = Identity::new();
+        let ada = Uuid::now_v7();
+        let (session, now) = (SessionId::new(), SystemClock.now());
+        let hash = || SecretToken::generate().hash();
+        let token = RefreshToken::issue(hash(), session, ada, now, TimeDelta::days(30));
+        identity.refresh.insert(&token).await.unwrap();
+        let link = OneTimeToken::issue(hash(), ada, TokenPurpose::ResetPassword, now);
+        identity.links.insert(&link).await.unwrap();
+
+        let ended = identity.sessions.end_with_links(UserId::from_uuid(ada));
+        ended.await.unwrap();
+
+        let token = identity.refresh.find(token.hash()).await.unwrap();
+        assert!(token.unwrap().revoked_at().is_some());
+        assert_eq!(identity.links.find(link.hash()).await.unwrap(), None);
+        let (list, now) = (&identity.list, SystemClock.now());
+        assert!(list.is_revoked(ada, Some(session), now).await.unwrap());
+        let later = Some(SessionId::new());
+        assert!(
+            !list.is_revoked(ada, later, now).await.unwrap(),
+            "whoever signs in afterwards has a session"
+        );
     }
 }

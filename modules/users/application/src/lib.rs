@@ -67,7 +67,8 @@ impl UsersUseCases {
     /// `service_accounts` tells the ids of programs, which are no person's:
     /// the identity module's, in the server, through a bridge.
     /// `sessions` ends a deleted user's sessions, in the request and in the
-    /// erasure's job: the identity module's, in the server, through a
+    /// erasure's job, and those of one who gets another address, with the
+    /// links in their emails: the identity module's, in the server, through a
     /// bridge. `jobs` queues the module's jobs: the jobs module's, in the
     /// server. `longest_run` is the longest a request or a job may run: the
     /// erasure runs again once what was running when the account went has
@@ -99,6 +100,7 @@ impl UsersUseCases {
                 authorizer.clone(),
                 users.clone(),
                 service_accounts.clone(),
+                sessions.clone(),
                 clock.clone(),
             ),
             delete_user: DeleteUser::new(
@@ -199,6 +201,7 @@ mod testing {
     #[derive(Default)]
     pub struct Sessions {
         ended: Mutex<Vec<Uuid>>,
+        ended_with_links: Mutex<Vec<Uuid>>,
         down: bool,
     }
 
@@ -210,20 +213,34 @@ mod testing {
             }
         }
 
-        /// Whose sessions it ended, in order.
+        /// Whose sessions it ended, in order, as those of a deleted user.
         pub fn ended(&self) -> Vec<Uuid> {
             self.ended.lock().unwrap().clone()
+        }
+
+        /// Whose sessions and links in emails it ended, in order, as those of
+        /// a user with another address.
+        pub fn ended_with_links(&self) -> Vec<Uuid> {
+            self.ended_with_links.lock().unwrap().clone()
+        }
+
+        fn note(&self, whose: &Mutex<Vec<Uuid>>, id: UserId) -> Result<(), AppError> {
+            if self.down {
+                return Err(AppError::internal("the sessions cannot be ended"));
+            }
+            whose.lock().unwrap().push(id.as_uuid());
+            Ok(())
         }
     }
 
     #[async_trait]
     impl UserSessions for Sessions {
         async fn end_all(&self, id: UserId) -> Result<(), AppError> {
-            if self.down {
-                return Err(AppError::internal("the sessions cannot be ended"));
-            }
-            self.ended.lock().unwrap().push(id.as_uuid());
-            Ok(())
+            self.note(&self.ended, id)
+        }
+
+        async fn end_with_links(&self, id: UserId) -> Result<(), AppError> {
+            self.note(&self.ended_with_links, id)
         }
     }
 

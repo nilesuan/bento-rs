@@ -28,6 +28,17 @@ pub enum UserError {
     SaidToBeServiceAccount,
 }
 
+/// Why a correction failed though the user has their new address: their
+/// sessions, and the links in emails, could not be ended
+/// ([`UserSessions::end_with_links`](crate::UserSessions::end_with_links)).
+/// It is the cause of an internal error, which the operator reads.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the address is corrected, but the sessions and the links in emails from before may still \
+     work. Correct it once more, to the same address, when what failed answers again"
+)]
+pub struct SessionsNotEnded(#[source] pub AppError);
+
 /// Where the module's error codes are defined. Codes are part of the API:
 /// never change one that has shipped.
 impl From<UserError> for AppError {

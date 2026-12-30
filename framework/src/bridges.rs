@@ -5,8 +5,9 @@
 //! module that has it publishes what it offers in its `contracts` crate.
 //! Only this crate sees both, so the adapter between them lives here, one
 //! file per module whose ports are answered: `users::IdentityUserSessions`
-//! answers users' `UserSessions` with identity's `TokenRevocation`. The
-//! bridges of a project's own module are in the file that plugs it in.
+//! answers users' `UserSessions` with identity's `TokenRevocation` and
+//! `SessionsAndLinks`. The bridges of a project's own module are in the file
+//! that plugs it in.
 //!
 //! A bridge only translates and delegates: the rules, and the words of an
 //! email, stay in the modules. Each one is tested here, against the real

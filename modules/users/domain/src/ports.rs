@@ -170,17 +170,26 @@ pub trait ChangeLog: Send + Sync {
     ) -> Result<Page<Change>, AppError>;
 }
 
-/// Ends the sessions of a user whom the users module deletes.
+/// Ends the sessions of a user whom the users module deletes, or gives
+/// another address.
 ///
 /// Users states what it needs in its own terms; it does not depend on the
 /// module that signs users in. In the server, the identity module answers,
 /// through a bridge (`framework/src/bridges/users.rs`).
 #[async_trait]
 pub trait UserSessions: Send + Sync {
-    /// Ends every session of the user: each access token they hold is
-    /// refused from now on, until it would have expired. Fails when they
-    /// cannot be ended. Ending them again does no harm.
+    /// Ends every session of a user who is being deleted: each access token
+    /// they hold is refused from now on, until it would have expired, and so
+    /// is any that they still get. Fails when they cannot be ended. Ending
+    /// them again does no harm.
     async fn end_all(&self, id: UserId) -> Result<(), AppError>;
+
+    /// Ends every session of a user who has another address now, and every
+    /// link in an email that they were sent, since whoever reads the old
+    /// address may hold either (ADR 0186). Their password stays, and whoever
+    /// signs in with it afterwards has a session as before. Fails when they
+    /// cannot be ended. Ending them again does no harm.
+    async fn end_with_links(&self, id: UserId) -> Result<(), AppError>;
 }
 
 /// Which ids are those of service accounts, the programs that sign in.

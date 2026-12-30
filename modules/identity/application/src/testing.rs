@@ -15,7 +15,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use identity_contracts::TokenRevocation;
+use identity_contracts::{SessionsAndLinks, TokenRevocation};
 use identity_domain::{
     AccessClaims, Account, AllowedApps, AppDocumentFields, Attempt, AttemptFlow, AttemptKeys,
     AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity, ExternalTokens,
@@ -43,8 +43,8 @@ use crate::{
     AccountUseCases, AppCodeInput, AppRefreshInput, AppRequest, AppSettings, AppSignInSettings,
     AppSignInUseCases, AppTokens, AttemptLimits, ConnectAppInput, ConnectedAppView, IdentityPorts,
     IdentityUseCases, ListRevokedTokens, NewClientSecret, ProviderPorts, ProviderSettings,
-    SendPasswordReset, ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
-    TokenRevocationService,
+    SendPasswordReset, ServiceAccountUseCases, Session, SessionSettings, SessionsAndLinksService,
+    SignInInput, SignUpInput, TokenRevocationService,
 };
 
 /// The password every test user signs up with.
@@ -381,6 +381,13 @@ impl Accounts {
     /// Deletes a user, as an admin would in the users module.
     pub fn remove(&self, id: Uuid) {
         self.0.lock().unwrap().retain(|account| account.id != id);
+    }
+
+    /// Gives a user another address, as an operator would there.
+    fn correct(&self, id: Uuid, email: &str) {
+        let mut accounts = self.0.lock().unwrap();
+        let account = accounts.iter_mut().find(|account| account.id == id);
+        account.expect("a user has the id").email = email.to_owned();
     }
 
     pub fn add_with_id(&self, id: Uuid, email: &str) {
@@ -951,27 +958,49 @@ impl DeletedWhileUnderWay {
 }
 
 /// Accounts whose user is deleted as soon as a flow has found them by their
-/// id, and that then takes long.
-pub struct FoundThenDeleted(pub Arc<dyn UserAccounts>, pub Arc<DeletedWhileUnderWay>);
+/// id for the `nth` time, and that then takes long.
+pub struct FoundThenDeleted {
+    accounts: Arc<dyn UserAccounts>,
+    deletion: Arc<DeletedWhileUnderWay>,
+    nth: usize,
+    found: AtomicUsize,
+}
+
+impl FoundThenDeleted {
+    pub fn at(
+        nth: usize,
+        accounts: Arc<dyn UserAccounts>,
+        deletion: Arc<DeletedWhileUnderWay>,
+    ) -> Self {
+        Self {
+            accounts,
+            deletion,
+            nth,
+            found: AtomicUsize::new(0),
+        }
+    }
+}
 
 #[async_trait]
 impl UserAccounts for FoundThenDeleted {
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
-        let found = self.0.find(id).await?;
-        self.1.delete(id).await?;
+        let found = self.accounts.find(id).await?;
+        if self.found.fetch_add(1, Ordering::SeqCst) + 1 == self.nth {
+            self.deletion.delete(id).await?;
+        }
         Ok(found)
     }
 
     async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
-        self.0.is_there(id).await
+        self.accounts.is_there(id).await
     }
 
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
-        self.0.find_by_email(email).await
+        self.accounts.find_by_email(email).await
     }
 
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
-        self.0.register(email, name).await
+        self.accounts.register(email, name).await
     }
 
     async fn register_with_id(
@@ -980,8 +1009,68 @@ impl UserAccounts for FoundThenDeleted {
         email: &str,
         name: &str,
     ) -> Result<Account, AppError> {
-        self.0.register_with_id(id, email, name).await
+        self.accounts.register_with_id(id, email, name).await
     }
+}
+
+/// Accounts whose user gets the address `to` as soon as a flow has first
+/// found them by their id, while the flow goes on
+/// ([`Harness::correction_of`]).
+pub struct FoundThenCorrected {
+    users: Arc<Accounts>,
+    sessions_and_links: SessionsAndLinksService,
+    to: Mutex<Option<&'static str>>,
+}
+
+impl FoundThenCorrected {
+    pub fn new(harness: &Harness, to: &'static str) -> Self {
+        Self {
+            users: harness.users.clone(),
+            sessions_and_links: harness.sessions_and_links(),
+            to: Mutex::new(Some(to)),
+        }
+    }
+}
+
+#[async_trait]
+impl UserAccounts for FoundThenCorrected {
+    async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+        let found = self.users.find(id).await?;
+        let corrected = self.to.lock().unwrap().take();
+        if let Some(to) = corrected {
+            correct(&self.users, &self.sessions_and_links, id, to).await;
+        }
+        Ok(found)
+    }
+
+    async fn is_there(&self, id: Uuid) -> Result<bool, AppError> {
+        self.users.is_there(id).await
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+        self.users.find_by_email(email).await
+    }
+
+    async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+        self.users.register(email, name).await
+    }
+
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError> {
+        self.users.register_with_id(id, email, name).await
+    }
+}
+
+/// What an operator's correction of an address does, from start to end: it
+/// saves the new one, and then ends the sessions and the links that are there
+/// (ADR 0186).
+async fn correct(users: &Accounts, ending: &SessionsAndLinksService, id: Uuid, to: &str) {
+    users.correct(id, to);
+    ending.end_all(id).await.unwrap();
 }
 
 /// Accounts that answer with this one, whichever is asked for, as a database
@@ -1413,6 +1502,35 @@ impl Harness {
         self.with_revoked_tokens(self.refusing_writes())
     }
 
+    /// What ends the sessions and the links of a user who has another
+    /// address, on the same stores.
+    pub fn sessions_and_links(&self) -> SessionsAndLinksService {
+        self.sessions_and_links_on(self.ports.revoked_tokens.clone())
+    }
+
+    /// An operator's correction of the user's address to `to`, still to run.
+    pub fn correction_of(
+        &self,
+        id: Uuid,
+        to: &'static str,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let (users, ending) = (self.users.clone(), self.sessions_and_links());
+        async move { correct(&users, &ending, id, to).await }
+    }
+
+    /// The same, with `revoked` as its list of revoked tokens.
+    pub fn sessions_and_links_on(
+        &self,
+        revoked: Arc<dyn RevokedTokens>,
+    ) -> SessionsAndLinksService {
+        SessionsAndLinksService::new(
+            self.ports.one_time_tokens.clone(),
+            revoked,
+            self.ports.jobs.clone(),
+            self.ports.clock.clone(),
+        )
+    }
+
     /// A list of revoked tokens that refuses to write, as
     /// [`with_revocations_refused`](Self::with_revocations_refused)'s does,
     /// and notes each write it is asked for, so that a test can count the
@@ -1485,6 +1603,12 @@ impl Harness {
             .session
             .expect("a session's token")
             .as_uuid()
+    }
+
+    /// The session, as the one whose access token comes with a request.
+    pub fn in_session(&self, session: &Session) -> Option<SessionId> {
+        let id = self.session_of(&session.access_token);
+        Some(SessionId::from_uuid(id))
     }
 
     /// The same use cases and stores, with a list of revoked tokens whose
@@ -1659,6 +1783,8 @@ impl ProviderHarness {
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Actor, AppError> {
-        self.use_cases.authenticate.execute(token).await
+        let caller = self.use_cases.authenticate.execute(token).await?;
+        assert_eq!(caller.session, None, "its sessions are the provider's");
+        Ok(caller.actor)
     }
 }

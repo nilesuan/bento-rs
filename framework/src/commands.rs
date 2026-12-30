@@ -41,8 +41,8 @@
 //!   what of it does not count (ADR 0183). It never migrates.
 //! - `users find` finds a person's account by their address, or shows whose
 //!   an id is, and `users correct <id>` gives a person another address or
-//!   name ([`UsersCommand`]), which it reads from standard input. It never
-//!   migrates.
+//!   name ([`UsersCommand`]), which it reads from standard input. With another
+//!   address, the sessions that they had end. It never migrates.
 //! - `emails list` shows what became of the emails to an address, which it
 //!   reads from standard input, of the one with an id, or with `--failing` of
 //!   those whose last try failed ([`EmailsCommand`]). It never migrates.
@@ -275,9 +275,11 @@ impl Command {
 
     /// Whether it claims jobs, or queues them for as long as it runs:
     /// `work` and `serve`. The others start while the job queue cannot be
-    /// reached. `dead-jobs retry` and `seed` reach it only once they have a
-    /// job to queue, and `seed` goes on without it: its emails wait in the
-    /// outbox.
+    /// reached. `dead-jobs retry`, `seed` and `users correct` reach it only
+    /// once they have a job to queue, and `seed` goes on without it: its
+    /// emails wait in the outbox. `users correct` has one only where the list
+    /// of revoked access tokens refuses, and then fails whether or not the job
+    /// is queued.
     fn uses_job_queue(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -312,7 +314,8 @@ impl Command {
     /// script that counts attempts once, to stop where the server refuses
     /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO` as they
     /// start. `seed`'s sign-ups ask it whether the list has begun, and go on
-    /// where it refuses to say.
+    /// where it refuses to say. `users correct` puts the sessions that it ends
+    /// on the list, and fails where it refuses them.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -653,9 +656,11 @@ async fn run_with(
             // First: whoever types it may take a while.
             let typed = call.read()?;
             let modules = modules(program, configured, off, &resources, &command).await?;
-            let directory = &*modules.user_directory;
             let limit = config.http.request_timeout;
-            let answer = call.run(typed, &modules.users, directory, limit).await;
+            let answer = call.run(typed, &modules, limit).await;
+            // The job that ends sessions where the list of revoked access
+            // tokens refused to.
+            modules.queue.settled().await;
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }

@@ -38,6 +38,10 @@ impl fmt::Debug for SignInInput {
 /// known or not, and those past the limits get `identity.too_many_attempts`
 /// before any password is checked.
 ///
+/// It looks again once the session is stored. Where the password has been
+/// replaced by then, an operator has corrected the address (ADR 0186), or the
+/// user was deleted, the session ends, and the sign-in fails in the same way.
+///
 /// A password whose hash was made with other settings than the hasher's of
 /// now is hashed again once it has signed the user in, which is the only
 /// time it is at hand. So a change of the settings reaches each user as they
@@ -72,7 +76,7 @@ impl SignIn {
         // Before the account is found: the session is issued as of then,
         // however long checking the password takes (ADR 0074).
         let now = self.sessions.issue_time().await;
-        let credential = self.passwords.check(&input.email, &input.password).await?;
+        let (account, credential) = self.passwords.check(&input.email, &input.password).await?;
 
         let session_id = SessionId::new();
         let session = self
@@ -86,10 +90,11 @@ impl SignIn {
             .await?;
         // A reset or a change of the password that commits while the one
         // above is being checked revokes the sessions it finds, which may not
-        // include this one: it is signed in with the password that went.
+        // include this one: it is signed in with the password that went. So
+        // does an operator's correction of the address.
         let stored = self
             .passwords
-            .if_still_opens(&input.password, &credential)
+            .if_still_opens(&input.password, &account, &credential)
             .await?;
         let Some(stored) = stored else {
             self.sessions.revoke(session_id).await?;
@@ -120,9 +125,9 @@ mod tests {
         SessionSettings, SignIn, SignInInput,
         quiet::LOG_EVERY,
         testing::{
-            ADDRESS, DeletedWhileUnderWay, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords,
-            IssuedRefreshTokens, Logged, MovingClock, OTHER_ADDRESS, PASSWORD, TracedWarnings,
-            limit,
+            ADDRESS, DeletedWhileUnderWay, FoundThenDeleted, HASH_WITH_OTHER_SETTINGS, Harness,
+            InterruptedPasswords, IssuedRefreshTokens, Logged, MovingClock, OTHER_ADDRESS,
+            PASSWORD, TracedWarnings, limit,
         },
     };
 
@@ -351,44 +356,81 @@ mod tests {
         assert_eq!(harness.password_work(), checked);
     }
 
-    /// A password reset that commits while sign-in checks the old password:
-    /// the second read finds the new one.
-    #[tokio::test]
-    async fn a_password_reset_during_sign_in_ends_the_session_it_began() {
-        let harness = Harness::new();
-        harness.sign_up("ada@example.com").await;
+    /// Signs in at `email`, and once that has found the account, `meanwhile`
+    /// happens before it checks the password. The session that it begins must
+    /// have ended when it answers, and the answer be a refusal.
+    async fn refused_since(
+        harness: &Harness,
+        email: &str,
+        meanwhile: impl Future<Output = ()> + Send + 'static,
+    ) {
         let ports = harness.ports();
         let issued = Arc::new(IssuedRefreshTokens::new(ports.refresh_tokens.clone()));
-        let (reset, new_password) = reset(&harness).await;
         let sign_in = SignIn::new(
             &IdentityPorts {
-                passwords: InterruptedPasswords::at(1, ports.passwords.clone(), reset),
+                passwords: InterruptedPasswords::at(1, ports.passwords.clone(), meanwhile),
                 refresh_tokens: issued.clone(),
                 ..ports
             },
             SessionSettings::default(),
             &harness.limits(),
         );
-
         let traced = TracedWarnings::start();
 
-        let err = sign_in
-            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
+        let refused = sign_in
+            .execute(&Actor::anonymous(), input(email, PASSWORD))
             .await
             .unwrap_err();
 
-        assert_eq!(err.code(), "identity.invalid_credentials");
+        assert_eq!(refused.code(), "identity.invalid_credentials");
         assert_eq!(
             reasons(&traced),
-            ["the password was replaced, or its account erased, meanwhile"]
+            ["the address or the password was replaced, or the account deleted, meanwhile"]
         );
         assert!(issued.all_revoked().await, "the session was revoked");
-        assert!(
-            harness
-                .sign_in("ada@example.com", &new_password)
-                .await
-                .is_ok()
-        );
+    }
+
+    /// A password reset that commits while sign-in checks the old password:
+    /// the second read finds the new one.
+    #[tokio::test]
+    async fn a_password_reset_during_sign_in_ends_the_session_it_began() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let (reset, new_password) = reset(&harness).await;
+
+        refused_since(&harness, "ada@example.com", reset).await;
+
+        let session = harness.sign_in("ada@example.com", &new_password).await;
+        assert!(session.is_ok());
+    }
+
+    /// An operator corrects the address while somebody signs in at the old
+    /// one: the correction ends the sessions that are there by then, and this
+    /// one is not.
+    #[tokio::test]
+    async fn a_corrected_address_during_sign_in_ends_the_session_it_began() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@exmaple.com").await.user_id;
+        let correction = harness.correction_of(ada, "ada@example.com");
+
+        refused_since(&harness, "ada@exmaple.com", correction).await;
+
+        let session = harness.sign_in("ada@example.com", PASSWORD).await;
+        assert!(session.is_ok(), "the password stays");
+    }
+
+    #[tokio::test]
+    async fn a_deletion_during_sign_in_ends_the_session_it_began() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let users = harness.users.clone();
+
+        refused_since(
+            &harness,
+            "ada@example.com",
+            async move { users.remove(ada) },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -702,47 +744,14 @@ mod tests {
         }
     }
 
-    /// Checks `user`'s password only once they have been deleted, by a
-    /// sign-in that was past its check of the account, which then takes
-    /// long.
-    struct CheckedAfterDeletion {
-        inner: Arc<dyn PasswordHasher>,
-        user: uuid::Uuid,
-        deletion: Arc<DeletedWhileUnderWay>,
-    }
-
-    #[async_trait::async_trait]
-    impl PasswordHasher for CheckedAfterDeletion {
-        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
-            self.inner.hash(password).await
-        }
-
-        async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
-            self.deletion.delete(self.user).await?;
-            self.inner.verify(password, hash).await
-        }
-
-        fn needs_rehash(&self, hash: &PasswordHash) -> bool {
-            self.inner.needs_rehash(hash)
-        }
-
-        async fn try_hash(&self, password: &Password) -> Result<Option<PasswordHash>, AppError> {
-            self.inner.try_hash(password).await
-        }
-
-        async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
-            self.inner.verify_decoy(password).await
-        }
-    }
-
     #[tokio::test]
     async fn a_token_signed_in_as_its_user_is_deleted_expires_before_their_entry_however_long_the_sign_in_runs()
      {
         let harness = Harness::new();
-        let ada = harness.sign_up("ada@example.com").await;
+        harness.sign_up("ada@example.com").await;
         // The instance that deletes her lets a request run 30 seconds, the
         // default. The one she signs in on lets it run ten minutes, and the
-        // sign-in takes them, once it has found her account.
+        // sign-in takes them, once it has found her account the last time.
         let deletion = Arc::new(DeletedWhileUnderWay::new(
             &harness,
             std::time::Duration::from_secs(30),
@@ -751,11 +760,11 @@ mod tests {
         let ports = harness.ports();
         let sign_in = SignIn::new(
             &IdentityPorts {
-                passwords: Arc::new(CheckedAfterDeletion {
-                    inner: ports.passwords.clone(),
-                    user: ada.user_id,
-                    deletion: deletion.clone(),
-                }),
+                accounts: Arc::new(FoundThenDeleted::at(
+                    1,
+                    ports.accounts.clone(),
+                    deletion.clone(),
+                )),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },

@@ -51,7 +51,7 @@ impl From<&ConnectedApp> for ConnectedAppView {
 /// Lists the apps that are connected to a user's account, a page at a time,
 /// the latest first: the signed-in user's own when no user is given. Not
 /// those that were disconnected, or that ended with a sign-out everywhere
-/// else, a new password or too long without use.
+/// else, a new password, a corrected address or too long without use.
 ///
 /// Needs `identity:ListConnectedApps` on
 /// `urn:bento::identity:connected-app/*`, with the user as

@@ -3,8 +3,9 @@
 //! Other modules may depend on this crate and on nothing else from
 //! `identity`. Keep it small and stable: plain data and traits, no domain
 //! types. The identity application layer implements it
-//! (`ServiceAccountDirectoryService`, `TokenRevocationService`), and
-//! `framework` hands the implementation to the modules that need it.
+//! (`ServiceAccountDirectoryService`, `TokenRevocationService`,
+//! `SessionsAndLinksService`), and `framework` hands the implementation to
+//! the modules that need it.
 //!
 //! These are calls between modules inside one process, so they carry no
 //! actor: the calling module has already decided that its caller may do
@@ -46,4 +47,24 @@ pub trait TokenRevocation: Send + Sync {
     /// the list cannot answer. An identity provider's tokens are the
     /// provider's: this does not stop them.
     async fn revoke_user(&self, id: Uuid) -> Result<(), AppError>;
+}
+
+/// Lets other modules end what a user got into their account with, but for
+/// their password: the users module, as an operator gives one another address
+/// (ADR 0186).
+#[async_trait]
+pub trait SessionsAndLinks: Send + Sync {
+    /// Ends every session that the user has here, those of the apps that they
+    /// let in included, and every link in an email that they were sent, to
+    /// confirm their address or to set a new password. Their password stays,
+    /// and whoever signs in afterwards has a session as before.
+    ///
+    /// The access tokens that those sessions issued stop on every instance
+    /// that shares the list of revoked tokens. An instance that keeps a list
+    /// of its own, and is not the caller, takes each until it expires.
+    ///
+    /// Fails when a store or the list cannot answer. What was done by then
+    /// stays, and ending them again does the rest. An identity provider's
+    /// sessions are the provider's: this does not end them.
+    async fn end_all(&self, user_id: Uuid) -> Result<(), AppError>;
 }

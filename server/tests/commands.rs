@@ -66,7 +66,9 @@
 //! `keys` never migrates either, and runs while both are down; a call that is
 //! not whole gets its usage before it reaches anything. So it is with `users`,
 //! which reads an address or a name from standard input alone, and prints and
-//! logs neither, but for whom it is asked to show. `admins` never
+//! logs neither, but for whom it is asked to show. Once it has corrected an
+//! address, the sessions and the links of before have ended, and where they
+//! cannot all be ended at once, it fails and says so. `admins` never
 //! migrates either, and runs while both are down. `seed` fills a new
 //! database once, even where a replica has yet to hear of it, prints the
 //! addresses that it made, and nowhere the password, and ends once each of its
@@ -1377,6 +1379,10 @@ mod binary {
     fn users_finds_and_corrects_someone_while_the_provider_and_rabbitmq_are_down() {
         const MISTYPED: &str = "alice@example.com";
         const RIGHT: &str = "alice.martin@example.org";
+        // Each has both since they signed up.
+        const WITH_A_SESSION: &str = "SELECT count(DISTINCT user_id) \
+                                      FROM identity.refresh_tokens WHERE revoked_at IS NULL";
+        const WITH_A_LINK: &str = "SELECT count(DISTINCT user_id) FROM identity.one_time_tokens";
         let database = Database::create(
             "users",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
@@ -1435,13 +1441,22 @@ mod binary {
             format!("email\t{MISTYPED}\nname\tAlice Martin\n")
         );
 
-        for (field, typed) in [("--email", RIGHT), ("--name", "Alice Costa")] {
+        // Another address ends the sessions that she has here, from before the
+        // provider kept the accounts, and the links in her emails.
+        for (field, typed, others) in [("--name", "Alice Costa", 6), ("--email", RIGHT, 5)] {
             let said = succeeds(&["users", "correct", id, field], typed);
+            assert_eq!(
+                said.contains("Their sessions go on, since they are the identity provider's"),
+                field == "--email",
+                "{said}"
+            );
             assert!(said.starts_with(id), "{said}");
             assert!(
                 !said.contains(RIGHT) && !said.contains("Costa"),
                 "it prints neither: {said}"
             );
+            let left = [WITH_A_SESSION, WITH_A_LINK].map(|sql| count(&database, sql));
+            assert_eq!(left, [others; 2], "{field}");
         }
         assert_eq!(
             succeeds(&["users", "find", id], ""),
@@ -1460,6 +1475,94 @@ mod binary {
         let nobody = ["users", "correct", NOBODY, "--name"];
         fails(&nobody, "Alice", "Error: users.not_found: ");
         assert_eq!(count(&database, corrected), 2, "none of these");
+    }
+
+    /// The access tokens of the sessions that it ends stop at once where a
+    /// cache server keeps the list of revoked ones (ADR 0186). Where that
+    /// server refuses, or the database keeps it waiting, they work on, and
+    /// whoever runs it hears so, though the address is there: it is done again
+    /// once both answer.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn users_correct_lists_the_sessions_that_it_ends_and_says_when_it_cannot() {
+        const TO_LIST: &str =
+            "SELECT count(*) FROM jobs.jobs WHERE kind = 'identity:ListRevokedTokens'";
+        const RIGHT: &str = "alice.martin@example.org";
+        let database = Database::create(
+            "users_revoked",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run_within = |secs: &str, cache: &FakeCache, args: &[&str], typed: &str| {
+            let cache = ("IDENTITY_CACHE_URL", cache.url.as_str());
+            let limit = ("APP_REQUEST_TIMEOUT_SECS", secs);
+            let env = [JWT_SECRET, SEED_PASSWORD, cache, limit];
+            let command = command(args, &database.url, dir.path(), &files, &env);
+            output_once_typed(command, typed)
+        };
+        let run =
+            |cache: &FakeCache, args: &[&str], typed: &str| run_within("30", cache, args, typed);
+        let refuses = FakeCache::answering(None, Some(NOPERM));
+        let seeded = run(&refuses, &["seed"], "");
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        let found = run(&refuses, &["users", "find"], "alice@example.com");
+        let found = String::from_utf8(found.stdout).expect("text");
+        let (id, _) = found.split_once('\t').expect("two fields");
+        let correct = ["users", "correct", id, "--email"];
+
+        let corrected = run(&refuses, &correct, RIGHT);
+        let stderr = String::from_utf8_lossy(&corrected.stderr);
+        assert_eq!(corrected.status.code(), Some(1), "{stderr}");
+        assert!(corrected.stdout.is_empty(), "{corrected:?}");
+        assert!(
+            stderr.contains("the address is corrected, but the sessions and the links"),
+            "{stderr}"
+        );
+        assert_eq!(count(&database, TO_LIST), 1, "once the server answers");
+        let shown = run(&refuses, &["users", "find", id], "");
+        let shown = String::from_utf8(shown.stdout).expect("text");
+        assert!(shown.starts_with(&format!("email\t{RIGHT}\n")), "{shown}");
+
+        // A transaction that someone left open.
+        let answers = FakeCache::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in [
+            "BEGIN",
+            "LOCK TABLE identity.one_time_tokens IN EXCLUSIVE MODE",
+        ] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+        let stopped = run_within("2", &answers, &correct, "alice.costa@example.org");
+        runtime.block_on(other.close()).expect("the lock is free");
+        let stderr = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "Error: request.timeout: it took longer than 2 seconds, and was stopped; the \
+                 address may be corrected, but the sessions and the links"
+            ),
+            "{stderr}"
+        );
+        let shown = run(&answers, &["users", "find", id], "");
+        let shown = String::from_utf8(shown.stdout).expect("text");
+        assert!(shown.starts_with("email\talice.costa@"), "{shown}");
+
+        let corrected = run(&answers, &correct, RIGHT);
+        let stderr = String::from_utf8_lossy(&corrected.stderr);
+        assert!(corrected.status.success(), "{stderr}");
+        assert_eq!(answers.count("EVAL"), 1, "{:?}", answers.names());
+        assert_eq!(answers.connections_of("identity:revoked:").len(), 1);
+        assert_eq!(count(&database, TO_LIST), 1, "no other job");
     }
 
     /// RB-12, steps 4 to 6: whoever can write to the database has done

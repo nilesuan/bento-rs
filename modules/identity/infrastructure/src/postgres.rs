@@ -11,8 +11,8 @@ use std::{collections::BTreeSet, time::Duration};
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
-    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordChange, PasswordHash,
+    RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, CursorKey, Direction, PageRequest, TimeAndId, Timestamp};
 use platform::{
@@ -349,18 +349,14 @@ pub(crate) async fn end_session_in(
 }
 
 /// Revokes every token of every session of the user, in `tx`, which holds
-/// their lock, and returns the sessions that issued a token at or after
-/// `issued_since`, revoked before or not: what
-/// [`OneTimeTokenRepository::complete_reset`] and
-/// [`OneTimeTokenRepository::change_password`] return.
-async fn revoke_every_session(
+/// their lock. Returns the sessions that it ended: those that went on.
+async fn end_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     keys: &ModuleKeys,
     key: &Sealer,
     user_id: Uuid,
     at: Timestamp,
-    issued_since: Timestamp,
-) -> Result<Vec<SessionId>, AppError> {
+) -> Result<BTreeSet<Uuid>, AppError> {
     let tokens = QueryBuilder::new(REFRESH_TOKEN)
         .push(" WHERE user_id = $1 AND revoked_at IS NULL ORDER BY id FOR NO KEY UPDATE")
         .build_query_as()
@@ -369,13 +365,14 @@ async fn revoke_every_session(
         .await
         .map_err(AppError::internal)?;
     let theirs = |token: &RefreshTokenRow| token.user_id == user_id;
-    revoke(tx, keys, key, tokens, theirs, at).await?;
-    let sessions = sessions_since(tx, user_id, issued_since).await?;
-    Ok(sessions.map(SessionId::from_uuid).collect())
+    revoke(tx, keys, key, tokens, theirs, at).await
 }
 
 /// The user's sessions that issued a token at or after `issued_since`,
-/// revoked before or not: issued_at does not change.
+/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`],
+/// [`OneTimeTokenRepository::change_password`] and
+/// [`OneTimeTokenRepository::delete_all_and_end_sessions`] return, once they
+/// have ended every one. issued_at does not change.
 ///
 /// Whether their rows count does not matter. The access tokens of each
 /// session that is named here stop, and those of one that is left out go on
@@ -384,7 +381,7 @@ async fn sessions_since(
     tx: &mut sqlx::PgTransaction<'_>,
     user_id: Uuid,
     issued_since: Timestamp,
-) -> Result<impl Iterator<Item = Uuid> + use<>, AppError> {
+) -> Result<Vec<SessionId>, AppError> {
     let sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT DISTINCT session_id, user_id FROM identity.refresh_tokens \
          WHERE user_id = $1 AND issued_at >= $2",
@@ -394,8 +391,10 @@ async fn sessions_since(
     .fetch_all(&mut **tx)
     .await
     .map_err(AppError::internal)?;
-    let theirs = sessions.into_iter().filter(move |(_, of)| *of == user_id);
-    Ok(theirs.map(|(session, _)| session))
+    let theirs = sessions.into_iter().filter(|(_, of)| *of == user_id);
+    Ok(theirs
+        .map(|(session, _)| SessionId::from_uuid(session))
+        .collect())
 }
 
 /// Stores a refresh token, in `tx`, which holds its user's lock. Refuses the
@@ -839,11 +838,11 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         let lately = sessions_since(&mut tx, user_id, issued_since).await?;
         tx.commit().await.map_err(AppError::internal)?;
         let mut sessions = OtherSessions::default();
-        for session in lately.filter(|session| *session != keep.as_uuid()) {
-            if ended.contains(&session) {
-                sessions.ended.push(SessionId::from_uuid(session));
+        for session in lately.into_iter().filter(|session| *session != keep) {
+            if ended.contains(&session.as_uuid()) {
+                sessions.ended.push(session);
             } else {
-                sessions.ended_before.push(SessionId::from_uuid(session));
+                sessions.ended_before.push(session);
             }
         }
         Ok(Some(sessions))
@@ -1123,19 +1122,20 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        let sessions =
-            revoke_every_session(&mut tx, &self.keys, &key, user_id, at, issued_since).await?;
+        end_every_session(&mut tx, &self.keys, &key, user_id, at).await?;
+        let sessions = sessions_since(&mut tx, user_id, issued_since).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(Some(sessions))
     }
 
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
         issued_since: Timestamp,
-    ) -> Result<Option<Vec<SessionId>>, AppError> {
+    ) -> Result<PasswordChange, AppError> {
         let (user_id, at) = (first.user_id(), first.issued_at());
         let key = self.keys.to_write().await?;
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
@@ -1153,11 +1153,18 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = row else {
+            return Ok(PasswordChange::OtherHash);
+        };
         let keys = self.keys.to_read_on(&mut tx, [row.key_version]).await?;
         if row.open(&keys, user_id).as_ref() != Some(current) {
-            return Ok(None);
+            return Ok(PasswordChange::OtherHash);
         }
+        let went_on = end_every_session(&mut tx, &self.keys, &key, user_id, at).await?;
+        if !went_on.contains(&asking.as_uuid()) {
+            return Ok(PasswordChange::SignedOut);
+        }
+        let ended = sessions_since(&mut tx, user_id, issued_since).await?;
         set_hash(&mut tx, &key, user_id, &new, at).await?;
         // Claimed by a reset still in flight or not: that reset then finds
         // no link, and writes nothing.
@@ -1169,12 +1176,33 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        let sessions =
-            revoke_every_session(&mut tx, &self.keys, &key, user_id, at, issued_since).await?;
         // After the others end, so that it is neither revoked nor returned.
         insert_refresh_token(&mut tx, &key, first).await?;
         tx.commit().await.map_err(AppError::internal)?;
-        Ok(Some(sessions))
+        Ok(PasswordChange::Done { ended })
+    }
+
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError> {
+        let key = self.keys.to_write().await?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        // A reset, a change of the password and a sign-in of the user take
+        // this lock too: what one of them has stored by then goes, and a
+        // reset that has yet to complete finds its link gone.
+        lock_user(&mut tx, user_id).await?;
+        sqlx::query("DELETE FROM identity.one_time_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        end_every_session(&mut tx, &self.keys, &key, user_id, at).await?;
+        let sessions = sessions_since(&mut tx, user_id, issued_since).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(sessions)
     }
 
     async fn invalidate_all(

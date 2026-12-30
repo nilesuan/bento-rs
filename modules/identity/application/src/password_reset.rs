@@ -11,9 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     AttemptLimits, IdentityPorts,
-    accounts::find_account,
     attempts::{Attempts, Target},
-    links::issue_link_token,
+    links::issue_link,
     revocations::SessionRevocations,
     sessions::REVOCATION_TTL,
 };
@@ -67,8 +66,9 @@ impl RequestPasswordReset {
 
 /// Runs `identity:SendPasswordReset` jobs, which [`RequestPasswordReset`]
 /// queues: emails a link to reset the password to the user with the
-/// payload's id, at the address they have as it runs. It ends where no user
-/// has that id: nobody had the address, or its account has gone since.
+/// payload's id, at the address they have once the link is made. It ends
+/// where no user has that id: nobody had the address, or its account has gone
+/// since.
 ///
 /// If a store fails, the try fails and the job is tried again, with a new
 /// link. Where the failed try had got its email into the outbox all the
@@ -100,16 +100,16 @@ impl SendPasswordReset {
 impl JobHandler for SendPasswordReset {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
         let PasswordResetToSend { user_id } = job.payload()?;
-        let Some(account) = find_account(&*self.accounts, user_id).await? else {
-            return Ok(());
-        };
-        let token = issue_link_token(
+        let link = issue_link(
+            &*self.accounts,
             &*self.one_time_tokens,
             &*self.clock,
-            account.id,
+            user_id,
             TokenPurpose::ResetPassword,
-        )
-        .await?;
+        );
+        let Some((account, token)) = link.await? else {
+            return Ok(());
+        };
         self.mailer.send_password_reset(&account, &token).await
     }
 }

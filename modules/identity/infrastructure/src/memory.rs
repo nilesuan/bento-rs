@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
-    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordChange, PasswordHash,
+    RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, Timestamp};
 use uuid::Uuid;
@@ -201,8 +201,9 @@ pub(crate) fn insert_refresh_token(
 
 /// Revokes every token of every session of the user in `tokens`, and
 /// returns the sessions that issued a token at or after `issued_since`,
-/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`]
-/// and [`OneTimeTokenRepository::change_password`] return.
+/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`],
+/// [`OneTimeTokenRepository::change_password`] and
+/// [`OneTimeTokenRepository::delete_all_and_end_sessions`] return.
 fn revoke_every_session(
     tokens: &mut HashMap<TokenHash, RefreshToken>,
     user_id: Uuid,
@@ -350,11 +351,12 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
 
     async fn change_password(
         &self,
+        asking: SessionId,
         current: &PasswordHash,
         new: PasswordHash,
         first: &RefreshToken,
         issued_since: Timestamp,
-    ) -> Result<Option<Vec<SessionId>>, AppError> {
+    ) -> Result<PasswordChange, AppError> {
         let (user_id, at) = (first.user_id(), first.issued_at());
         // Every map stays locked to the end, in the order that a reset
         // locks them, as the user's lock is held in Postgres.
@@ -365,12 +367,22 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             .get_mut(&user_id)
             .filter(|credential| credential.password_hash() == current)
         else {
-            return Ok(None);
+            return Ok(PasswordChange::OtherHash);
         };
+        let mut of_it = refresh
+            .values()
+            .filter(|token| token.user_id() == user_id && token.session_id() == asking);
+        // A session's tokens are revoked together, so any one tells.
+        if of_it
+            .next()
+            .is_none_or(|token| token.revoked_at().is_some())
+        {
+            return Ok(PasswordChange::SignedOut);
+        }
         // On a copy, so that a first token that cannot be stored leaves
         // everything as it was, as a transaction does.
         let mut after = refresh.clone();
-        let sessions = revoke_every_session(&mut after, user_id, at, issued_since);
+        let ended = revoke_every_session(&mut after, user_id, at, issued_since);
         // After the others end, so that it is neither revoked nor returned.
         insert_refresh_token(&mut after, first)?;
         credential.change_password(new, at);
@@ -380,7 +392,26 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             link.user_id() != user_id || link.purpose() != TokenPurpose::ResetPassword
         });
         *refresh = after;
-        Ok(Some(sessions))
+        Ok(PasswordChange::Done { ended })
+    }
+
+    async fn delete_all_and_end_sessions(
+        &self,
+        user_id: Uuid,
+        at: Timestamp,
+        issued_since: Timestamp,
+    ) -> Result<Vec<SessionId>, AppError> {
+        // Both maps stay locked to the end, in the order that a reset locks
+        // them, as the user's lock is held in Postgres.
+        let mut links = lock(&self.tokens);
+        let mut refresh = lock(&self.refresh.tokens);
+        links.retain(|_, link| link.user_id() != user_id);
+        Ok(revoke_every_session(
+            &mut refresh,
+            user_id,
+            at,
+            issued_since,
+        ))
     }
 
     async fn invalidate_all(

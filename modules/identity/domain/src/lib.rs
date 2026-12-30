@@ -65,8 +65,8 @@ pub use ports::{
     AccessClaims, AccessTokens, Account, AppDocuments, ChangeLog, ClientSecretRepository,
     ConnectedAppRepository, CredentialRepository, EmailOutbox, Exchange,
     ExternalIdentityRepository, ExternalTokens, IdentityMailer, OneTimeTokenRepository,
-    OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository, Revocation,
-    RevokedTokens, ServiceAccountRepository, Subject, UserAccounts,
+    OutgoingEmail, PasswordChange, PasswordHasher, PrincipalGrants, RefreshTokenRepository,
+    Revocation, RevokedTokens, ServiceAccountRepository, Subject, UserAccounts,
 };
 pub use public_address::is_public;
 pub use resource::Resources;

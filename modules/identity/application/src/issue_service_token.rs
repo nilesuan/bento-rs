@@ -129,7 +129,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        AttemptLimits, FlowLimits,
+        AttemptLimits, Caller, FlowLimits,
         testing::{ADDRESS, Harness, OTHER_ADDRESS, RESOURCE, limit},
     };
 
@@ -229,7 +229,7 @@ mod tests {
 
         assert_eq!(token.expires_in_secs, 15 * 60);
         assert!(!format!("{token:?}").contains(&token.access_token));
-        let actor = harness
+        let Caller { actor, session } = harness
             .use_cases
             .authenticate
             .execute(&token.access_token)
@@ -237,6 +237,7 @@ mod tests {
             .unwrap();
         assert_eq!(actor.service_account_id(), Some(id));
         assert_eq!(actor.user_id(), None);
+        assert_eq!(session, None, "only a user has sessions");
         let stored = harness
             .store
             .find_by_hash(&TokenHash::of(&secret.value))
