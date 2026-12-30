@@ -108,11 +108,11 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
 
      - **The address of each account that these list**, which `bento users find <id>` prints, with the same two settings. It must be the person's, or nobody's, since the link for a new password goes there. Where it is neither, make it nobody's, such as `<id>@lost.invalid`, with `bento users correct <id> --email`.
      - **Which service accounts there are**, in `identity.service_accounts`.
-     - **Who signs in as whom** through an identity provider. Bento links an identity to the account whose id it makes of it, and to no other. This lists the links that it did not make: take out each that is not on your own list of [those that you added](use-an-identity-provider.md#bring-existing-users-along), with the same user, since it lets somebody in as that user: `DELETE FROM identity.external_identities WHERE issuer = '<issuer>' AND subject = '<subject>'`.
+     - **Who signs in as whom** through an identity provider. Bento links an identity to the account whose id it makes of it, and to no other. This lists the links that it did not make. Each lets somebody in as its user. Take out those that are not on your own list of [the ones that you added](use-an-identity-provider.md#bring-existing-users-along), with the same user, by their `id`: `DELETE FROM identity.external_identities WHERE id = '<id>'`. Never copy the other values into SQL, since somebody else may have chosen them.
 
        ```sh
        psql "$DATABASE_URL" \
-         -c "SELECT issuer, subject, user_id FROM identity.external_identities WHERE regexp_replace(replace(user_id::text, '-', ''), '^(.{12}).(...).', '\1\2') <> regexp_replace(left(encode(sha256('external-identity/v1'::bytea || '\x00'::bytea || int8send(octet_length(issuer)) || convert_to(issuer, 'UTF8') || convert_to(subject, 'UTF8')), 'hex'), 32), '^(.{12}).(...).', '\1\2')"
+         -c "SELECT id, issuer, subject, user_id FROM identity.external_identities WHERE regexp_replace(replace(user_id::text, '-', ''), '^(.{12}).(...).', '\1\2') <> regexp_replace(left(encode(sha256('external-identity/v1'::bytea || '\x00'::bytea || int8send(octet_length(issuer)) || convert_to(issuer, 'UTF8') || convert_to(subject, 'UTF8')), 'hex'), 32), '^(.{12}).(...).', '\1\2')"
        ```
 
   7. Run `bento keys rotate --all` with the same two settings, which encrypts these addresses and names, and signs what is there. Then start every instance with the new root key, and without `APP_ENCRYPTION=both`.

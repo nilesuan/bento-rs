@@ -406,6 +406,66 @@ mod postgres {
         }
     }
 
+    /// Whoever wrote in the row of somebody's account may have added a way
+    /// into it too, which lets them in whatever its address is. So RB-12
+    /// takes each out, before it gives the account an address.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn every_way_into_a_broken_account_is_taken_out_and_into_no_other(pool: PgPool) {
+        migrated(&pool).await;
+        let [broken, ada] = [(); 2].map(|()| Uuid::now_v7());
+        for user in [broken, ada] {
+            let some = format!("sha256('{user}'::text::bytea)");
+            let added = format!(
+                "INSERT INTO identity.credentials (user_id, password_hash, created_at, updated_at)
+                   VALUES ('{user}', 'a hash', now(), now());
+                 INSERT INTO identity.refresh_tokens
+                     (id, token_hash, session_id, user_id, issued_at, expires_at)
+                   VALUES (gen_random_uuid(), {some}, gen_random_uuid(), '{user}', now(), now());
+                 INSERT INTO identity.one_time_tokens
+                     (id, token_hash, user_id, purpose, issued_at, expires_at)
+                   VALUES (gen_random_uuid(), {some}, '{user}', 'reset_password', now(), now());
+                 INSERT INTO identity.connected_apps
+                     (id, user_id, address, resource, return_address, code_challenge,
+                      connected_at, expires_at)
+                   VALUES (gen_random_uuid(), '{user}', 'https://app.example.com/', '', '',
+                           {some}, now(), now());
+                 INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+                   VALUES (gen_random_uuid(), 'https://id.example.com/', '{user}', '{user}', now());"
+            );
+            sqlx::raw_sql(AssertSqlSafe(added))
+                .execute(&pool)
+                .await
+                .expect("a way in of each kind");
+        }
+
+        let taken = statements_with("DELETE FROM identity.credentials");
+        let taken = taken.replace(":'id'", &format!("'{broken}'"));
+        sqlx::raw_sql(AssertSqlSafe(taken))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statements run");
+
+        // Of every table that names a user, one that a later migration adds
+        // too: the runbook then has to name it as well.
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.columns \
+                 WHERE table_schema = 'identity' AND column_name = 'user_id'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the module's tables");
+        assert!(tables.len() >= 5, "{tables:?}");
+        for table in tables {
+            let left = format!("SELECT user_id FROM identity.{table}");
+            let left: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(left))
+                .fetch_all(&pool)
+                .await
+                .expect("whose the rows are");
+            assert_eq!(left, [ada], "{table}");
+        }
+    }
+
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn the_records_of_a_role_are_found_by_its_older_names_too(pool: PgPool) {

@@ -276,6 +276,14 @@ mod binary {
         String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
+    fn runbook() -> String {
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read")
+    }
+
     /// The lines that it printed, once it did what it was told.
     fn printed(output: &Output) -> Vec<String> {
         assert!(output.status.success(), "{}", stderr(output));
@@ -470,11 +478,7 @@ mod binary {
 
         // It is the program's account that counts, so the runbook has the
         // user taken out.
-        let runbook = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../docs/product/runbook.md"
-        ))
-        .expect("the runbook can be read");
+        let runbook = runbook();
         let mut code = runbook.split('`');
         let removed = code.find(|code| code.starts_with("DELETE FROM users.users WHERE id = "));
         let removed = removed
@@ -499,6 +503,42 @@ mod binary {
                 "{hidden}"
             );
         }
+    }
+
+    /// Somebody adds a service account with the id of a person, and no
+    /// signature, which stops every command but the check. So the runbook has
+    /// an operator go by that one, and take out what it names.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_check_names_what_somebody_added_while_every_other_command_stops() {
+        let database = new_database("admins_added");
+        let dir = tempfile::tempdir().expect("a directory");
+        let ada = block_on(async {
+            let server = Server::start(&database, &[]).await;
+            server.sign_up("ada@example.com").await.id.to_string()
+        });
+        let added = format!(
+            "INSERT INTO identity.service_accounts (id, name, description, created_at) \
+             VALUES ('{ada}', 'mine', '', now())"
+        );
+        block_on(change(&database, &added));
+        let find = || run(&["users", "find", &ada], &database.url, dir.path(), &[]);
+        let stopped = find();
+        assert_eq!(stopped.status.code(), Some(1), "{}", stderr(&stopped));
+
+        let check = run(&["keys", "check"], &database.url, dir.path(), &[]);
+        let said = String::from_utf8_lossy(&check.stdout);
+        let row = format!("does not count: the row {ada} of identity.service_accounts ");
+        assert!(said.contains(&row), "the check says which");
+        assert_eq!(said.matches("does not count: ").count(), 1, "and no other");
+
+        let runbook = runbook();
+        let begins = "DELETE FROM identity.service_accounts WHERE id = ";
+        let removed = runbook.split('`').find(|code| code.starts_with(begins));
+        let removed = removed.expect("the statement").replace("<id>", &ada);
+        block_on(change(&database, &removed));
+        let shown = printed(&find());
+        assert!(shown.contains(&"email\tada@example.com".to_owned()));
     }
 
     /// Somebody gives the policy that everybody has the name of the one that

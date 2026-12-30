@@ -188,7 +188,7 @@ mod binary {
     }
 
     /// Runs `statement`, or fails, and says how many rows it changed or
-    /// found.
+    /// found. It does not print the statement, which may hold somebody's id.
     fn execute(database: &Database, statement: &str) -> u64 {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -201,7 +201,7 @@ mod binary {
                 connection.close().await?;
                 Ok::<_, sqlx::Error>(done.rows_affected())
             })
-            .unwrap_or_else(|err| panic!("{statement}: {err}"))
+            .unwrap_or_else(|err| panic!("the statement runs: {err}"))
     }
 
     #[test]
@@ -471,14 +471,18 @@ mod binary {
         assert_eq!(execute(&database, rows), 1, "it is the same version");
     }
 
-    /// What the guide has an operator run once the root key is lost, a
-    /// statement each, in its order, where `APP_ENCRYPTION` was `mode`.
-    fn statements_for_a_lost_root_key(mode: &str) -> Vec<String> {
-        let guide = fs::read_to_string(concat!(
+    fn guide() -> String {
+        fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docs/guides/encrypt-sensitive-data.md"
         ))
-        .expect("the guide can be read");
+        .expect("the guide can be read")
+    }
+
+    /// What the guide has an operator run once the root key is lost, a
+    /// statement each, in its order, where `APP_ENCRYPTION` was `mode`.
+    fn statements_for_a_lost_root_key(mode: &str) -> Vec<String> {
+        let guide = guide();
         let (_, steps) = guide
             .split_once("- **When the root key is lost**")
             .expect("the guide has the steps");
@@ -539,13 +543,28 @@ mod binary {
         let statements = statements_for_a_lost_root_key("on");
         let list = statements
             .iter()
-            .find(|statement| statement.starts_with("SELECT issuer, subject, user_id FROM"));
+            .find(|statement| statement.starts_with("SELECT id, issuer, subject, user_id FROM"));
         let list = list.expect("the guide lists them");
         assert_eq!(execute(&database, list), 2);
         for subject in ["mallory", "from-before"] {
             let one = format!("SELECT 1 FROM ({list}) AS listed WHERE subject = '{subject}'");
             assert_eq!(execute(&database, &one), 1, "{subject}");
         }
+
+        // It is taken out by its id: whoever added it chose the rest.
+        let guide = guide();
+        let begins = "DELETE FROM identity.external_identities WHERE id = '<id>'";
+        let removed = guide.split('`').find(|code| code.starts_with(begins));
+        let hers = format!("(SELECT id FROM ({list}) AS listed WHERE subject = 'mallory')");
+        let removed = removed.expect("the statement").replace("'<id>'", &hers);
+        assert_eq!(execute(&database, &removed), 1);
+        assert_eq!(
+            execute(&database, list),
+            1,
+            "the one that the operator added"
+        );
+        let kept = "SELECT 1 FROM identity.external_identities WHERE subject = 'user-7'";
+        assert_eq!(execute(&database, kept), 1);
     }
 
     /// The headers of a request as whoever this answer signed in.
