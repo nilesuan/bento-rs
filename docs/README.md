@@ -5,6 +5,7 @@
 | [../AGENTS.md](../AGENTS.md) | work in the repository: commands, rules, definition of done, and the folders that have instructions of their own |
 | [AGENTS.md](AGENTS.md) | change these docs: decision records, guides, the product's documents |
 | [whats-included.md](whats-included.md) | see everything that a project starts with, and what each part does |
+| [glossary.md](glossary.md) | look up what a word means here, such as system admin, rollout or root key, and which words are only planned |
 | [architecture.md](architecture.md) | understand the design: modules, layers, the dependency rule, security, feature flags, notifications, background jobs, data, errors, HTTP surface, configuration |
 | [conventions.md](conventions.md) | write code that fits: naming, modelling, authorization, feature flags, errors, lists, jobs, logging, dependencies, git |
 | [commands.md](commands.md) | find the command for it: run, operate, test, check, and write code |

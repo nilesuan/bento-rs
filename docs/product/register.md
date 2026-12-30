@@ -17,7 +17,7 @@
 - **Product and lifecycle stage:** Bento, a framework for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been built on it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open in it ([known issues](known-issues.md#known-issues)), was released on 2026-12-25 ([status](status.md)). 0.4.0, with every change since, #380's and #381's fixes of those two among them, and the change by which a project's modules plug in, with a file for each, and no edit to Bento's own code ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)), was released on 2026-12-27, as the maintainer proposed on 2026-12-26 ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
-  - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
+  - Terms are defined in the [glossary](../glossary.md), and explained in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
   - Product documents live in `docs/product/`, with IDs DOC-01 onwards.
   - Requirements are FR-nn and NFR-nn, assumptions ASM-nn, risks RISK-nn, dependencies DEP-nn, known issues KI-nn and debt DEBT-nn.
 - **Access policy for sensitive documents:** none of these documents is sensitive, since the repository is public. Vulnerability reports stay in GitHub's private advisories ([SECURITY.md](../../SECURITY.md)).
@@ -64,8 +64,9 @@ Every document here is owned by the Maintainer, and was last reviewed on 2026-12
 | DOC-32 | Repository README, with what is included, the commands and the environment guide | [README.md](../../README.md), [whats-included.md](../whats-included.md), [commands.md](../commands.md), [.env.example](../../.env.example), [docker-compose.yml](../../docker-compose.yml) | Current | Everyone | With each command or setting |
 | DOC-33 | Licence | [LICENSE](../../LICENSE), MIT | Current | Everyone | If the licence changes |
 | DOC-34 | Security assurance case: what is promised about security, and why each promise should hold | [assurance-case.md](assurance-case.md) | Draft | Adopters, reviewers | Each release, and each change to authentication, authorization or a trust boundary |
+| DOC-35 | Glossary: what the words mean, and which are only planned | [glossary.md](../glossary.md) | Current | Everyone | With each new word |
 
-"Current" marks a document that existed before this register and is kept up to date by the definition of done. It was not re-assessed line by line for this release.
+"Current" marks a document that is kept up to date by the definition of done. All but the glossary existed before this register, and were not re-assessed line by line for this release.
 
 ## Applicability and combinations
 
