@@ -5,6 +5,7 @@
 - Amends [0030](0030-pin-scan-and-sign-the-image.md)
 - Amended by [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md): a weekly run checks `main`'s crates against RustSec's advisories, so that one published after `main`'s last push fails within a week
 - Amended by [0159](0159-fail-on-an-advisory-that-calls-any-crate-unsound.md): an advisory that calls a crate unsound fails for every crate in the graph, as a vulnerability does, where it failed only for a crate that a workspace crate depends on itself
+- Amended by [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md): one crate fails by its name, ring, since it has no post-quantum key exchange
 
 ## Context
 

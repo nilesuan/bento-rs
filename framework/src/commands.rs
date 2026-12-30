@@ -447,11 +447,11 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
 }
 
 /// Makes aws-lc-rs the process's crypto provider for rustls, unless one is
-/// set already. Two are compiled in: ring, which sqlx and lettre use, and
-/// aws-lc-rs, which the S3 client uses. Each of those names its own, but the
-/// Redis client asks rustls for the process's default, as a client that a
-/// project's module makes may, and rustls panics rather than choose between
-/// two. So this runs before anything of a project's is made, in tests too.
+/// set already. The Redis client asks rustls for the process's own, as a
+/// client that a project's module makes may. Where none is set, rustls takes
+/// the one that is compiled in, and panics if there are two, as where a crate
+/// of the project's brings ring beside Bento's aws-lc-rs. So this runs before
+/// anything of a project's is made, in tests too.
 pub(crate) fn choose_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

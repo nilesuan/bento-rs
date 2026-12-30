@@ -8,6 +8,7 @@
 - Amended by [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md): a download goes out as the store gives it, so it no longer takes its whole size in memory either, and a process carries a limited number at once
 - Amended by [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md): an upload of a type whose files begin in a way of their own, such as `image/png`, is refused unless it begins so, so `files:ContentType` is no longer the uploader's word alone for those types
 - Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): the port also lists what a store holds, and which keys records name, and a daily sweep removes, once an admin turns it on, the contents that no record names a day after they were stored, so a content kept when an insert's outcome is unknown no longer stays for good
+- Amended by [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md): sqlx and lettre use aws-lc-rs too, so ring is no longer in the binary
 
 ## Context
 

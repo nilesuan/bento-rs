@@ -278,8 +278,7 @@ async fn a_module_uses_what_one_listed_before_it_offers() {
 }
 
 /// The module that sends books by courier, whom it reaches over TLS with
-/// what rustls takes for the process's own cryptography, and offers that to
-/// the others.
+/// the process's own cryptography, and offers that to the others.
 struct Couriers;
 
 trait Deliveries: Send + Sync {}
@@ -295,8 +294,10 @@ impl Module for Couriers {
     }
 
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
-        // It panics where the process has set none, since two are compiled in.
-        let _client = rustls::ClientConfig::builder();
+        // Where none is set, a client of rustls's works here, and panics in a
+        // project whose crates bring a second one.
+        let set = rustls::crypto::CryptoProvider::get_default();
+        anyhow::ensure!(set.is_some(), "the process has no crypto provider");
         let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
         Ok(parts.contract::<dyn Deliveries>(Arc::new(Self)))
     }

@@ -1492,6 +1492,7 @@ dependencies = [
  "bento-platform",
  "bento-web",
  "http-body-util",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
