@@ -6,7 +6,7 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-30
+## [0.5.0] - 2026-12-31
 
 The first release that a project can take as packages: `cargo bento new` makes one, and `cargo bento update` takes it to a later release and shows what each asks of it, from the [upgrade guide](framework/UPGRADE.md#050) (#242). What the database holds that must not be read from a copy of it is encrypted there, with a key for each module locked by a root key in the settings, and what gives access is signed, so that whoever can write to the database neither reads it nor gives themselves more (#211, #461, #462): the emails that wait, with whom they are to and what about, everyone's address and name, the names of files, what jobs carry, and the sessions, links, password hashes, policies and roles. GraphQL and uploads are off until a project turns them on (#439). A daily sweep removes the contents that no file names, once an admin turns it on (#58, [KI-07](docs/product/known-issues.md#known-issues)). An upload of nine types must begin as files of its type do (#464), the connection to Postgres asks first for a key exchange that no quantum computer is known to undo (#531), a pull request from a fork gets every check that `main` requires, though no fork's has run them yet (#408, KI-85), and `bento serve --help` says how to use it, where it started the server (#525). With every change merged since 0.4.0. The maintainer asked on 2026-12-29 for all of it to be built for 0.5.0.
 
