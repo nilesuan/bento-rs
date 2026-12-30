@@ -273,8 +273,24 @@ impl<Modules: List> Bento<Modules> {
 
 /// The stack of the thread that runs a command, in bytes: what Linux and
 /// macOS give a program's first thread. Windows gives that one 1 MiB, which
-/// a debug build overflows before it reaches the database.
+/// a debug build overflows before it reaches the database. To box the futures
+/// that take the room would not last: each module that a project adds makes
+/// them larger.
 const STACK: usize = 8 * 1024 * 1024;
+
+/// Does `work` on a thread of its own, which has [`STACK`], and returns its
+/// answer. A panic there goes on here, once it has printed its message.
+fn on_its_own_thread(
+    work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let thread = thread::Builder::new()
+        // What the message of a panic there calls it.
+        .name("main".to_owned())
+        .stack_size(STACK)
+        .spawn(work)
+        .context("starting the thread that runs the command")?;
+    thread.join().unwrap_or_else(|panic| resume_unwind(panic))
+}
 
 /// A project's program: the framework's modules and its own. `main` [runs]
 /// its commands, and tests build it [in memory].
@@ -294,15 +310,7 @@ impl Program {
     /// It does so on a thread of its own, with the same stack on every
     /// system.
     pub fn run(self) -> anyhow::Result<()> {
-        let command = thread::Builder::new()
-            // What the message of a panic there calls it.
-            .name("main".to_owned())
-            .stack_size(STACK)
-            .spawn(move || crate::commands::run(&self).map_err(printable))
-            .context("starting the thread that runs the command")?;
-        // A panic there ends the process as one here would: it has printed
-        // its message.
-        command.join().unwrap_or_else(|panic| resume_unwind(panic))
+        on_its_own_thread(move || crate::commands::run(&self).map_err(printable))
     }
 
     /// What the program is called, and which build of it this is.
@@ -557,6 +565,8 @@ pub const fn commit(value: Option<&'static str>) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::catch_unwind;
+
     use files_domain::{authorization::GET_FILE, jobs::ERASE_OWNER_FILES_UNTIL};
 
     use super::*;
@@ -580,6 +590,16 @@ mod tests {
             assert!(jobs.never_swept().any(|kind| kind == erases), "{is:?}");
             assert!(access.actions().any(|action| action == GET_FILE), "{is:?}");
         }
+    }
+
+    /// Or a migration that panicked would end as one that had run, and a
+    /// deployment would go on after it.
+    #[test]
+    fn a_panic_of_a_command_goes_on_in_the_program() {
+        let ended = catch_unwind(|| on_its_own_thread(|| panic!("it stops here")));
+
+        let message = ended.expect_err("the program panics too");
+        assert_eq!(message.downcast_ref(), Some(&"it stops here"));
     }
 
     #[test]

@@ -123,6 +123,14 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Fixed
 
+- **The server starts on Windows too** (#242): a build for development, which is what `cargo run -p server` makes, ended there with a stack overflow as it started, and so did every other command that uses the database. Windows gives a program's first thread 1 MiB of stack, an eighth of what Linux and macOS do. Now each command runs on a thread of its own, with 8 MiB on every system, whatever `ulimit -s` says. CI still builds and tests Bento on Linux alone.
+
+  A project made from an earlier commit takes `Program::run`, `on_its_own_thread` and `STACK` from `framework/src/program.rs`.
+
+- **A test of the local file store no longer fails on a Mac, nor on Windows** (#242): `a_list_leaves_out_temporary_files_and_what_is_not_a_key`, in `modules/files/infrastructure/src/local.rs`, wrote a file `A`, then made a directory `a`, which is the same name where a file system ignores case. The directory is called `c` now.
+
+  Nothing in the server changes. A project that has a copy of the test takes the new one.
+
 - **One account with a time such as `infinity` no longer takes the list of users from every admin** (#461). Postgres holds times that Bento does not, and an import or somebody with SQL can give an account one. The next page of a list starts after the last row of the one before, and that failed for such a time, so the whole list did. Bento gives no account such a time, and now the list does not read these rows.
 
   A project made from an earlier commit takes the condition on `created_at` in `list`, in `modules/users/infrastructure/src/postgres.rs`, and gives the lists of its own modules the same.
@@ -130,10 +138,6 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 - **A burst of new connections waits for the server, not a second** (#480, [ADR 0163](docs/adr/0163-let-a-burst-of-connections-wait-to-be-accepted.md)): `bento serve` listened through tokio's `TcpListener::bind`, which has the kernel keep 128 connections that the server has not accepted yet. Past those, Linux dropped each new one, and its client tried again a second later, so hundreds of 1,000 connections made at once waited a second for their answers. Now as many may wait as are served at once, `APP_MAX_CONNECTIONS`, 128 at least and 512 at most: 512 with the default, or fewer where `net.core.somaxconn` is lower. Each of those that wait may hold 0.25 MiB of what its client sent, which nothing counts: 128 MiB with the default. So the [guide](docs/guides/run-the-image.md#3-run-it-in-kubernetes) has a replica with no proxy in front take 1.75 GiB, where it said 1.5. A server that stops while every slot is taken resets those that wait, up to 512, where it reset 128.
 
   A project made from an earlier commit takes `listen` and `waiting`, with `FEWEST_WAITING` and `MOST_WAITING`, from `framework/src/serve.rs`, the export of `listen` in `framework/src/lib.rs`, and the call in `framework/src/commands.rs`. One that calls `framework::serve` itself makes its listener with `framework::listen`.
-
-- **The server starts on Windows too**: a build for development, which is what `cargo run -p server` makes, ended there with a stack overflow as it started, and so did every other command that uses the database. Windows gives a program's first thread 1 MiB of stack, an eighth of what Linux and macOS do. Now each command runs on a thread of its own, with 8 MiB on every system. Bento is still built and tested on Linux alone in CI.
-
-  A project made from an earlier commit takes `Program::run` and `STACK` from `framework/src/program.rs`.
 
 ### Security
 

@@ -74,8 +74,8 @@
 //! behind an identity provider, down or not, it makes no user. Where the
 //! database, or the role in it, runs transactions at another isolation level
 //! than `read committed`, every command that connects to it stops, and says
-//! so. A command gets as far where a program's first thread has as little
-//! stack as Windows gives it.
+//! so. `serve` reaches its database too where the program's first thread has
+//! little stack, as on Windows.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -297,10 +297,11 @@ mod binary {
         }
     }
 
-    /// Windows gives a program's first thread 1 MiB, an eighth of what Linux
-    /// and macOS do.
+    /// Windows gives that thread 1 MiB, an eighth of what Linux and macOS do.
+    /// Half of it here: `serve` took little more than 1 MiB to get this far
+    /// while it ran there.
     #[test]
-    fn a_command_reaches_the_database_with_the_stack_that_windows_gives() {
+    fn serve_reaches_its_database_where_the_first_thread_has_little_stack() {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let one_for_all: Lend = |_, _| 0;
         let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
@@ -309,7 +310,7 @@ mod binary {
         let env = serve.get_envs();
 
         let output = Command::new("/bin/sh")
-            .args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#])
+            .args(["-c", r#"ulimit -s 512 && exec "$0" "$@""#])
             .arg(serve.get_program())
             .args(serve.get_args())
             .current_dir(dir.path())
