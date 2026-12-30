@@ -179,7 +179,8 @@ pub struct KeyStatus {
 pub struct VersionStatus {
     pub version: i32,
     pub standing: VersionStanding,
-    /// `None` for one that `data_keys` does not hold.
+    /// `None` for one that `data_keys` does not hold, or where it holds a time
+    /// that nobody could have meant.
     pub made_at: Option<Timestamp>,
     /// How many rows name it.
     pub rows: u64,
@@ -198,6 +199,9 @@ pub enum VersionStanding {
     Retired { at: Option<Timestamp> },
     /// No root key in the settings opens it, so how it stands is not known.
     Locked,
+    /// It does not open under the number that it has, but as this version:
+    /// somebody has changed the number, and no version that opens has it now.
+    Renumbered { own: i32 },
     /// Rows name it, and `data_keys` does not hold it.
     Missing,
 }
@@ -246,8 +250,9 @@ pub(super) struct Tending {
 struct Kept {
     version: i32,
     locked_key: Vec<u8>,
-    #[sqlx(try_from = "PgTimestamp")]
-    created_at: Timestamp,
+    /// These are for reading alone. `None` too for a time that nobody could
+    /// have meant, such as `infinity`.
+    created_at: Option<PgTimestamp>,
     unused_since: Option<PgTimestamp>,
     retired_at: Option<PgTimestamp>,
 }
@@ -1937,7 +1942,8 @@ impl ModuleKeys {
         let since = *unused.entry(version).or_insert_with(Instant::now);
         self.note(
             version,
-            "unused_since = now() WHERE version = $1 AND unused_since IS NULL",
+            "unused_since = now() WHERE version = $1 \
+             AND (unused_since IS NULL OR unused_since > now())",
         )
         .await?;
         if since.elapsed() < UNUSED_FOR {
@@ -2014,10 +2020,18 @@ impl ModuleKeys {
     /// Every version, as `data_keys` holds it now, the newest first.
     async fn kept(&self) -> Result<Vec<Kept>, KeysError> {
         let module = self.0.module;
-        // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
+        // Somebody may have written a time there that no `Timestamp` holds,
+        // which is no reason to say nothing of the versions.
+        let told = |time: &str| {
+            format!("CASE WHEN {time} > '-infinity' AND {time} < '10000-01-01' THEN {time} END")
+        };
+        // ast-grep-ignore: no-formatted-sql (the names are from code)
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "SELECT version, locked_key, created_at, unused_since, retired_at \
-             FROM {module}.data_keys ORDER BY version DESC"
+            "SELECT version, locked_key, {} AS created_at, {} AS unused_since, \
+             {} AS retired_at FROM {module}.data_keys ORDER BY version DESC",
+            told("created_at"),
+            told("unused_since"),
+            told("retired_at")
         ));
         let mut tx = self.begin(BEGIN_LOOK).await?;
         let kept = query.build_query_as().fetch_all(&mut *tx).await;
@@ -2111,6 +2125,13 @@ impl ModuleKeys {
         Some((RootKey::numbered(unlocked.previous), unlocked.standing))
     }
 
+    /// The number that the server gave a version which does not open under the
+    /// one that it has.
+    fn own_number(&self, kept: &Kept) -> Option<i32> {
+        let root = self.0.encryption.root.as_deref()?;
+        root.own_number(self.0.module, &kept.locked_key)
+    }
+
     /// Each version of the module's key, and how many rows are on it. It only
     /// reads, and does so where [`start`](Self::start) would not start.
     pub async fn status(&self) -> Result<KeyStatus, KeysError> {
@@ -2125,11 +2146,22 @@ impl ModuleKeys {
         }
         let mut versions = Vec::new();
         let mut has_newer = false;
-        for kept in self.kept().await? {
+        let kept = self.kept().await?;
+        let open: BTreeSet<i32> = kept
+            .iter()
+            .filter(|kept| self.root_key(kept).is_some())
+            .map(|kept| kept.version)
+            .collect();
+        for kept in kept {
             let root_key = self.root_key(&kept);
             let retired_at = kept.retired_at.map(Timestamp::from);
             let standing = match root_key {
-                None => VersionStanding::Locked,
+                None => self
+                    .own_number(&kept)
+                    .filter(|own| !open.contains(own))
+                    .map_or(VersionStanding::Locked, |own| VersionStanding::Renumbered {
+                        own,
+                    }),
                 Some((_, Standing::Retired)) => VersionStanding::Retired { at: retired_at },
                 Some((_, Standing::Live)) if has_newer => VersionStanding::Older {
                     unused_since: kept.unused_since.map(Timestamp::from),
@@ -2142,7 +2174,7 @@ impl ModuleKeys {
             versions.push(VersionStatus {
                 version: kept.version,
                 standing,
-                made_at: Some(kept.created_at),
+                made_at: kept.created_at.map(Timestamp::from),
                 rows: rows.remove(&kept.version).unwrap_or_default(),
                 root_key: root_key.map(|(root_key, _)| root_key),
             });

@@ -134,6 +134,7 @@ async fn list(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Resu
                 VersionStanding::Retired { at: None } => "retired".to_owned(),
                 VersionStanding::Retired { at: Some(at) } => format!("retired {}", spelled(at)),
                 VersionStanding::Locked => "locked".to_owned(),
+                VersionStanding::Renumbered { own } => format!("opens as {own}"),
                 VersionStanding::Missing => "missing".to_owned(),
             };
             let made_at = version.made_at.map_or_else(|| "-".to_owned(), spelled);

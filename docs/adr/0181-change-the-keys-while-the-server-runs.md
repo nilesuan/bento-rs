@@ -46,7 +46,7 @@ So a row that somebody forged is never signed by a new key. A table that has row
 
 **`bento keys relock` locks every version with `APP_ENCRYPTION_KEY`**, those that are retired too, where a key of `APP_ENCRYPTION_PREVIOUS_KEYS` locked it before. It writes no row of data. A new root key takes four steps: tell every instance of it, make it the current one, lock the versions anew, and take the old one away. A start logs which of the previous keys are still needed.
 
-**`bento keys list` shows each version**: how it stands, how many rows are on it, when it was made, and which root key locks it. It works where a start stops because of a row, or of a version that no key opens. None of the commands migrates, and none needs the job queue or the identity provider.
+**`bento keys list` shows each version**: how it stands, how many rows are on it, when it was made, and which root key locks it. It works where a start stops because of a row, or of a version that no key opens. A version opens only under the number that it was made with: where somebody has written another into the table, the command says as which it opens. None of the commands migrates, and none needs the job queue or the identity provider.
 
 **`bento keys check`, for all modules or for one, names every row that does not count**, before a request finds it: by its table, its id and the reason, up to 1,000 a module, and the number of the others. It also names whoever has something on a list, but no row that signs it (ADR 0182). It ends with exit code 1 if there is one, so a scheduler can run it, and tell somebody when it fails.
 
