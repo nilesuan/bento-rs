@@ -54,7 +54,7 @@ CI runs the same commands, on a branch only for what your change can affect ([wh
 | `modules/users/`, `orders/` | The examples | modules/AGENTS.md |
 | `xtask/` | The checks, and what CI runs for a change | [AGENTS.md](xtask/AGENTS.md) |
 | `cargo-bento/` | What `cargo bento new` makes a project of | [AGENTS.md](cargo-bento/AGENTS.md) |
-| `docs/` | Architecture, conventions, testing, guides, decision records, and the product's documents | [AGENTS.md](docs/AGENTS.md) |
+| `docs/` | Architecture, conventions, glossary, testing, guides, decision records, product documents | [AGENTS.md](docs/AGENTS.md) |
 | `.github/` | Workflows, Dependabot, issue and pull request templates | [AGENTS.md](.github/AGENTS.md) |
 
 ## Rules

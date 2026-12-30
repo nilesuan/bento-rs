@@ -74,6 +74,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   **Breaking** for a project with a `FeatureFlags` of its own, as over a flag service, a test double included: it implements `check`, which answers as `is_on` does, and fails where it cannot tell; and for one that uses `features_domain::Rollout` itself: `includes` takes the `Feature`, where it took its name, and `includes_anyone` takes the place of `is_off`. A project made from an earlier commit takes `features.rs` and `testing.rs` of `shared/kernel/src/`; the changes to `domain/`, `application/` and `api/` of `modules/features/`, to `domain/` and `application/` of `modules/jobs/`, and to `src/features.rs`, `src/jobs.rs`, `src/modules.rs` and `src/switches.rs` of `framework/`; those to `features.rs` in `modules/identity/domain/src/` and `modules/files/domain/src/`, and to `sweep_unused_content.rs` in `modules/files/application/src/`; and writes its API snapshots again (`UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi`). There is no migration.
 
+- **A glossary says what Bento's words mean** ([docs/glossary.md](docs/glossary.md)), each in a few plain sentences, such as system admin, rollout and root key. It marks what is only planned, such as tenants and their admins, and lists the words that mean more than one thing, and the codes in the docs, such as KI-12.
+
+  Nothing in the binary changes, and a project has nothing to port. The AGENTS.md of a project that `cargo bento new` makes links to it, and `cargo bento update` adds the link to one that was made before.
+
 ### Changed
 
 - **GraphQL and uploads are off until a project turns them on** (#439, [ADR 0170](docs/adr/0170-turn-apis-and-modules-on-with-switches.md), which amends ADRs 0019, 0042, 0076, 0078, 0134 and 0164): every program served both, whether its project used them or not, and leaving uploads out took edits to seven files of `framework`. Now each has a switch, in `app.toml`, a new file at the root of the repository, which the image carries:

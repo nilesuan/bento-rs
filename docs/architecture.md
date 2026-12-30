@@ -2,7 +2,7 @@
 
 Bento is a framework for Rust APIs. What is built on it is a **modular monolith**: one deployable binary, made of modules that are kept as separate in the code as microservices would be, but share one process and one database server. Some come with Bento, and a project plugs in its own. Each module follows **clean architecture**: its business rules sit at the centre and depend on nothing, and the outside world (HTTP, GraphQL, Postgres) plugs in through interfaces that the module defines. The compiler and an architecture test keep it that way.
 
-The [decision records](adr/) explain why each of these choices was made.
+The [decision records](adr/) explain why each of these choices was made, and the [glossary](glossary.md) says what the words mean.
 
 ## Why a modular monolith
 

@@ -257,6 +257,7 @@ Come and cook with us, whether you write the code yourself or with an agent. Ben
 
 | Read | To |
 | --- | --- |
+| [Glossary](docs/glossary.md) | look up what a word means here, such as system admin or rollout |
 | [Architecture](docs/architecture.md) | understand the modules, the layers, security, data and [every setting](docs/architecture.md#configuration) |
 | [Guides](docs/README.md) | add a module, change the schema, send email, connect an identity provider, run the image |
 | [Conventions](docs/conventions.md) and [testing](docs/testing.md) | write code that fits, and test it at the right level |
