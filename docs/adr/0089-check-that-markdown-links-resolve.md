@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amended by [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md): where git cannot list the files, the check passes over the root's `data` too, where a server that runs from the checkout keeps what people upload
+- Amended by [0191](0191-test-the-package-that-makes-projects-with-every-change-that-affects-a-package.md): a change to a Markdown file outside every package runs `cargo-bento`'s tests too, which read the repository's files
 
 ## Context
 

@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
+- Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): `EXCEPTIONS` holds Bento's own migrations alone, for now, so a project that takes the checks as a package cannot add one of its own
 
 ## Context
 

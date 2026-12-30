@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0027](0027-merged-means-on-the-default-branch.md), and [0032](0032-retire-built-ins-by-name.md): a later release lists a removed module's built-in policies
+- Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): `files` is turned off in `app.toml`, not removed, since `framework` depends on it; a project removes `orders` alone
 
 ## Context
 

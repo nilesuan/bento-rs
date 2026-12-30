@@ -5,6 +5,7 @@
 - Amends [0010](0010-notifications-module.md)
 - Amended by [0048](0048-amazon-ses-api.md): Amazon SES's API sends email too, signed with the AWS SDK's credentials, and SES's `ThrottlingException`, which comes with a 400, is tried again
 - Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): an HTTP 401 or 403, or a refused SMTP login, refuses the sender and not the email, which waits for up to a day and goes once the cause is fixed
+- Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): with `APP_ENCRYPTION=on`, the default, what the provider answered is encrypted, in `encrypted_last_error`, and `bento emails` shows it
 
 ## Context
 

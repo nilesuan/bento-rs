@@ -5,6 +5,7 @@
 - Amends [0008](0008-identity-module.md)
 - Amended by [0043](0043-only-confirmed-provider-addresses.md): a token that says nothing about whether its address is confirmed is refused, as one that says no is. `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`, for a provider that confirms every address it sends, lets the first through, never the second
 - Amended by [0053](0053-reach-only-the-services-a-command-uses.md): only `serve` needs the provider to answer as it starts; `work` and the commands that repair access start without it
+- Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a link added with SQL counts only once `bento keys rotate identity` has signed it, as the [guide](../guides/use-an-identity-provider.md) says
 
 ## Context
 

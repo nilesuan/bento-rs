@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0012](0012-module-resources.md): the server installs aws-lc-rs as rustls's provider for the whole process at startup, since the Redis client asks rustls for its default, which it cannot choose while two providers are compiled in
 - Amended by [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md): an upload with no user behind it is refused before its body is read, so the consequence that "a caller without a token can send up to `FILES_MAX_BYTES` before getting its 401" no longer holds
 - Amended by [0148](0148-take-and-give-a-files-content-in-pieces.md): the port takes and gives a content in pieces, where it took and returned a `Vec<u8>`
 - Amended by [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md): an upload goes to the store as it arrives, so it no longer takes its whole size in memory, and a process carries a limited number at once
