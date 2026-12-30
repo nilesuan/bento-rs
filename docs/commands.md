@@ -27,6 +27,7 @@ The commands below are there in such a project too, for its own code.
 
 | Command | What it does |
 | --- | --- |
+| `cargo run -p server -- --help` | List the server's commands. After one, as in `grant-role --help`, say how to use it, and start nothing. `--version` shows the version, and the commit that the program was built from |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- migrations` | List each module's migrations, and which have run. It runs none, and exits 1 where `migrate` would refuse what it finds |
 | `cargo run -p server -- routes` | List the REST routes, and the GraphQL fields, of what is [turned on](architecture.md#switches). It needs no database and no `.env` |

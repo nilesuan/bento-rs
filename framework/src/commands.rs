@@ -46,6 +46,10 @@
 //! Each goes by the switches (`switches.rs`): `migrate` makes no table for a
 //! module that is off and never ran.
 //!
+//! `--help` lists them ([`HELP`]), and after a command says how to use that
+//! one. `--version` names the build. Neither reads a setting, or reaches
+//! anything.
+//!
 //! The wiring lives in `modules.rs`, so that tests build the same app. This
 //! file reads configuration, builds the adapters that it chooses
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
@@ -86,7 +90,7 @@ use platform::{
     environment::Environment,
     resources::{Opening, Resources},
     switches::Switches,
-    telemetry::{self, LogOutput},
+    telemetry::{self, LogOutput, Service},
 };
 use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -101,6 +105,81 @@ use crate::{
     report_backlogs, report_pools, routes, seed,
     time_limit::within,
 };
+
+/// What `--help` prints, below a line on how to call the program: a line for
+/// each command, by its name, and the options.
+const HELP: &str = "\
+commands:
+  serve           serve the API, and run the background workers (the default)
+  work            run only the background workers, to scale them apart
+  migrate         apply the pending migrations
+  migrations      list each module's migrations, and which have run
+  routes          list the REST routes and the GraphQL fields of what is on
+  grant-role      give a user a role: how the first admin is made
+  attach-policy   attach a policy to a role: the way back after a lockout
+  detach-policy   take a policy off a role
+  dead-jobs       list the jobs that died, or show, retry or delete one
+  set-rollout     set who a feature is on for
+  keys            show or change the keys that encrypt and sign, or check rows
+  clear-grants    empty what a user, role or group has whose row does not count
+  admins          list who may do everything, or change who may do what
+  seed            fill an empty development database with an admin and customers
+
+options:
+  --help          show this, or how to use the command that it follows
+  --version       show the version, and the commit that it was built from";
+
+/// The name of each command, and its line of [`HELP`]. No other can be run
+/// ([`Command::from_args`]), so the help lists every one that can.
+fn commands() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let lines = HELP.lines().skip(1).take_while(|line| !line.is_empty());
+    lines.filter_map(|line| Some((line.split_whitespace().next()?, line)))
+}
+
+/// How to call `command`, one of [`commands`], where the program was started as
+/// `program`.
+fn usage(program: &str, command: &str) -> String {
+    let takes = match command {
+        "serve" => " (its settings are environment variables, such as APP_PORT)",
+        "work" => " (its settings are environment variables, such as JOBS_CONCURRENCY)",
+        "migrate" => &format!(" (to list the migrations instead: {program} migrations)"),
+        "grant-role" => {
+            " <user-id> <role>, where the id is what the person reads, with their own token, at \
+             GET /api/v1/users/me"
+        }
+        "attach-policy" => " <role> <policy>, such as admin AdministratorAccess",
+        "detach-policy" => " <role> <policy>",
+        "dead-jobs" => return DeadJobs::usage(program),
+        "set-rollout" => return SetRollout::usage(program),
+        "keys" => return Keys::usage(program),
+        "clear-grants" => return ClearGrants::usage(program),
+        "seed" => " (SEED_PASSWORD is the password of the accounts it makes)",
+        _ => "",
+    };
+    format!("usage: {program} {command}{takes}")
+}
+
+/// What to print, and nothing else to do, where `words`, what follows the
+/// program's name on its command line, ask how to use it, or which build it
+/// is. It was started as `program`.
+fn about(program: &str, service: Service, words: &[String]) -> Option<String> {
+    let (first, rest) = words.split_first()?;
+    match first.as_str() {
+        "--help" | "-h" | "help" => Some(format!("usage: {program} [<command>]\n\n{HELP}")),
+        "--version" | "-V" | "version" => Some(format!(
+            "{} {} (commit {})",
+            service.name,
+            service.version,
+            // As the log says it at each start.
+            service.commit.unwrap_or("unknown")
+        )),
+        command if rest.iter().any(|word| word == "--help" || word == "-h") => {
+            let (_, line) = commands().find(|(name, _)| *name == command)?;
+            Some(format!("{}\n\n{line}", usage(program, command)))
+        }
+        _ => None,
+    }
+}
 
 enum Command {
     Serve,
@@ -214,70 +293,50 @@ impl Command {
         matches!(self, Self::Serve | Self::Work)
     }
 
-    fn from_args() -> anyhow::Result<Self> {
-        let program = invoked_as();
-        let mut args = std::env::args().skip(1);
-        Ok(match args.next().as_deref() {
-            None | Some("serve") => Self::Serve,
-            Some("work") => Self::Work,
-            Some("migrate") => match args.next() {
-                None => Self::Migrate,
-                Some(_) => bail!(
-                    "usage: {program} migrate (to list the migrations instead: {program} \
-                     migrations)"
-                ),
+    /// Reads `words`, what follows the program's name on its command line,
+    /// where it was started as `program`. Anything but a whole call gets the
+    /// command's usage: a word that is passed over would look as if it had
+    /// been heeded.
+    fn from_args(program: &str, words: &[String]) -> anyhow::Result<Self> {
+        let Some((command, rest)) = words.split_first() else {
+            return Ok(Self::Serve);
+        };
+        if !commands().any(|(name, _)| name == command) {
+            let names: Vec<&str> = commands().map(|(name, _)| name).collect();
+            bail!(
+                "unknown command {command:?}; expected one of {}. What each does: `{program} \
+                 --help`",
+                names.join(", ")
+            );
+        }
+        let usage = || usage(program, command);
+        let args = rest.iter().cloned();
+        Ok(match (command.as_str(), rest) {
+            ("serve", []) => Self::Serve,
+            ("work", []) => Self::Work,
+            ("migrate", []) => Self::Migrate,
+            ("migrations", []) => Self::Migrations,
+            ("routes", []) => Self::Routes,
+            ("grant-role", [user, role]) => Self::GrantRole {
+                user: user_id(user)?,
+                role: RoleName::parse(role)
+                    .context("the second argument is not the name of a role")?,
             },
-            Some("migrations") => match args.next() {
-                None => Self::Migrations,
-                Some(_) => bail!("usage: {program} migrations"),
+            ("attach-policy", [role, policy]) => Self::AttachPolicy {
+                role: role.clone(),
+                policy: policy.clone(),
             },
-            Some("routes") => match args.next() {
-                None => Self::Routes,
-                Some(_) => bail!("usage: {program} routes"),
+            ("detach-policy", [role, policy]) => Self::DetachPolicy {
+                role: role.clone(),
+                policy: policy.clone(),
             },
-            Some("grant-role") => match (args.next(), args.next()) {
-                (Some(user), Some(role)) => Self::GrantRole {
-                    user: user_id(&user)?,
-                    role: RoleName::parse(&role)
-                        .context("the second argument is not the name of a role")?,
-                },
-                _ => bail!("usage: {program} grant-role <user-id> <role>"),
-            },
-            Some("attach-policy") => match (args.next(), args.next()) {
-                (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
-                _ => bail!("usage: {program} attach-policy <role> <policy>"),
-            },
-            Some("detach-policy") => match (args.next(), args.next()) {
-                (Some(role), Some(policy)) => Self::DetachPolicy { role, policy },
-                _ => bail!("usage: {program} detach-policy <role> <policy>"),
-            },
-            Some("dead-jobs") => Self::DeadJobs(
-                DeadJobs::from_args(args).with_context(|| DeadJobs::usage(&program))?,
-            ),
-            Some("set-rollout") => Self::SetRollout(SetRollout::from_args(&program, args)?),
-            Some("keys") => {
-                Self::Keys(Keys::from_args(args).with_context(|| Keys::usage(&program))?)
-            }
-            Some("clear-grants") => Self::ClearGrants(ClearGrants::from_args(&program, args)?),
-            Some("admins") => match args.next() {
-                None => Self::Admins,
-                Some(_) => bail!("usage: {program} admins"),
-            },
-            Some("seed") => match args.next() {
-                None => Self::Seed,
-                Some(_) => bail!(
-                    "usage: {program} seed (SEED_PASSWORD is the password of the accounts it \
-                     makes)"
-                ),
-            },
-            Some(other) => bail!(
-                "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
-                 `migrations`, `routes`, `grant-role <user-id> <role>`, \
-                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
-                 `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>`, \
-                 `keys list|rotate|relock|check`, `clear-grants <table> <id>`, \
-                 `admins` or `seed`"
-            ),
+            ("dead-jobs", _) => Self::DeadJobs(DeadJobs::from_args(args).with_context(usage)?),
+            ("set-rollout", _) => Self::SetRollout(SetRollout::from_args(program, args)?),
+            ("keys", _) => Self::Keys(Keys::from_args(args).with_context(usage)?),
+            ("clear-grants", _) => Self::ClearGrants(ClearGrants::from_args(program, args)?),
+            ("admins", []) => Self::Admins,
+            ("seed", []) => Self::Seed,
+            _ => bail!(usage()),
         })
     }
 }
@@ -325,7 +384,15 @@ impl Configured {
 
 /// Does what the command line asks of `program`.
 pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
-    let command = Command::from_args()?;
+    let started_as = invoked_as();
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    // First, so that asking takes no setting, and starts nothing.
+    if let Some(answer) = about(&started_as, program.service(), &words) {
+        // Whoever reads it may stop, as `head` does.
+        let _ = writeln!(io::stdout(), "{answer}");
+        return Ok(());
+    }
+    let command = Command::from_args(&started_as, &words)?;
     program.check()?;
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
@@ -1474,6 +1541,57 @@ mod tests {
         Host, Manifest, Module, NoFields, Parts,
         testing::{config, program},
     };
+
+    /// What stops `my-api` where `words` follow its name, if anything does.
+    fn refused(words: &[&str]) -> Option<String> {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let read = Command::from_args("my-api", &words);
+        read.err().map(|err| format!("{err:#}"))
+    }
+
+    #[test]
+    fn a_command_refuses_a_word_too_many() {
+        let user = "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+        for (command, words) in [
+            ("grant-role", [user, "admin"]),
+            ("attach-policy", ["member", "OrdersSelfService"]),
+            ("detach-policy", ["member", "OrdersSelfService"]),
+        ] {
+            let [first, second] = words;
+            assert_eq!(refused(&[command, first, second]), None);
+
+            let said = refused(&[command, first, second, "now"]).expect("it takes two");
+
+            let usage = format!("usage: my-api {command} <");
+            assert!(said.starts_with(&usage), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_is_told_which_there_are_and_where_to_read_of_them() {
+        let said = refused(&["migrat", "--help"]).expect("there is none");
+
+        let names = "unknown command \"migrat\"; expected one of serve, work, migrate, ";
+        assert!(said.starts_with(names), "{said}");
+        assert!(said.ends_with(": `my-api --help`"), "{said}");
+    }
+
+    #[test]
+    fn the_version_names_the_commit_where_the_build_did() {
+        let version = |commit| {
+            let service = Service {
+                name: "shop",
+                version: "1.2.3",
+                commit,
+            };
+            about("my-api", service, &["--version".to_owned()])
+        };
+
+        let known = version(Some("3043f4e"));
+        assert_eq!(known.as_deref(), Some("shop 1.2.3 (commit 3043f4e)"));
+        let unknown = version(None);
+        assert_eq!(unknown.as_deref(), Some("shop 1.2.3 (commit unknown)"));
+    }
 
     fn email() -> Email {
         Email::new(
