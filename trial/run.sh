@@ -4,6 +4,7 @@
 # It needs git, Rust and a network, and a Postgres on port 5432 where it cannot start one itself. It writes in a
 # temporary folder, but for the command, which `cargo install` puts where it puts every other.
 set -u
+here=$(cd "$(dirname "$0")" && pwd)
 export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
 repository=https://github.com/nilesuan/bento-rs
 earlier=f38b42e710cf78ecc8dafe970df7762fe58fa4b5
@@ -56,7 +57,7 @@ postgres() {
 }
 # ask <path> [<JSON to send>]
 ask() {
-  curl --fail-with-body --silent --show-error ${token:+--header "Authorization: Bearer $token"} \
+  curl --fail-with-body --silent --show-error --max-time 20 ${token:+--header "Authorization: Bearer $token"} \
     ${2:+--header "Content-Type: application/json" --data "$2"} "http://localhost:8080$1"
 }
 serve() {
@@ -79,8 +80,11 @@ serve() {
   ask /graphql '{"query": "{ me { email } }"}' || code=1
   ask /api/openapi.json > /dev/null || code=1
   echo
-  # What Ctrl+C sends.
-  kill -INT $server
+  # What Ctrl+C sends. Git Bash has no way to send it to a Windows program: ctrl_c.py does.
+  case $(uname -s) in
+    MINGW* | MSYS*) taskkill //F //T //IM my-api.exe ;;
+    *) kill -INT $server ;;
+  esac
   wait $server
   echo "the server ended with $?"
   tail -n 5 "$T/server.log"
@@ -99,6 +103,9 @@ postgres > "$T/postgres-setup.log" 2>&1; echo "### Postgres: exit $?"; tail -n 5
 export SEED_PASSWORD='correct horse battery staple' "$(grep '^DATABASE_URL=' .env.example)"
 step "seed" cargo run -p server -- seed; said 3
 step "the server, and a few requests" serve; said 12
+case $(uname -s) in
+  MINGW* | MSYS*) step "Ctrl+C, on Windows" python "$(cygpath --windows "$here/ctrl_c.py")" target/debug/my-api.exe serve; said 12 ;;
+esac
 step "the tests, with Postgres" cargo test --workspace --no-fail-fast -- --include-ignored
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "the format" cargo fmt --all --check

@@ -18,7 +18,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   # What is tried: a commit of this repository.
-  BENTO_COMMIT: "39412c2c0eff59f1e08a2f27fa7523312ea3b8c6"
+  BENTO_COMMIT: "1eb0202944bc424ec2d4ce7d7067a6c0f1a517e4"
 
 jobs:
   # Nothing here gates anything: a step that fails is what the trial is for,
