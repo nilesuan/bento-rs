@@ -11,7 +11,8 @@
 //!   the rules that every route does;
 //! - [`schema`]: the GraphQL schema is the committed one;
 //! - [`built_ins`]: so are the built-in roles and policies, and a module
-//!   whose own change raises its revision.
+//!   whose own change raises its revision;
+//! - [`tls`]: the program asks Postgres for a post-quantum key exchange.
 //!
 //! Only a program's tests use this crate, as a dev-dependency of `server`
 //! ([ADR 0201](../../docs/adr/0201-share-the-tests-helpers-as-a-package.md)).
@@ -27,6 +28,7 @@ pub mod refusals;
 mod requests;
 pub mod schema;
 mod snapshots;
+pub mod tls;
 mod users;
 
 pub use app::{CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, Options, TestApp};

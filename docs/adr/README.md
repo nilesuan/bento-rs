@@ -33,8 +33,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140 and 0183 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102, 0103 and 0180 |
-| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151, 0162 and 0164 |
-| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
+| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151, 0162, 0164 and 0213 |
+| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132, 0135 and 0213 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165 and 0171 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0134 |
 | [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 and 0053 |
@@ -78,7 +78,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0053](0053-reach-only-the-services-a-command-uses.md) | Reach, as each command starts, only the services it uses | accepted; amended by 0101 |
 | [0054](0054-record-what-someone-does-to-another-users-data.md) | Record what someone does to another user's data | accepted |
 | [0055](0055-a-build-script-watches-the-migrations.md) | Give each module with migrations a build script that watches them | accepted |
-| [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted; amended by 0066 and 0159 |
+| [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted; amended by 0066, 0159 and 0213 |
 | [0057](0057-keep-the-signing-key-to-version-tags.md) | Keep the signing key to version tags, in an environment only they may use | accepted |
 | [0058](0058-hold-times-in-the-kernels-own-types.md) | Hold times in the kernel's own types, on the time crate | accepted |
 | [0059](0059-check-the-workflows-security-with-zizmor.md) | Check the workflows' security with zizmor, and keep no token on disk | accepted; amended by 0073, 0075, 0141 and 0210 |
@@ -199,3 +199,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md) | Run the checks of a push on a pull request from a fork, with a token that can only read and no secret, and report them under the names that `main` requires (amends 0045, 0059, 0061 and 0068) | accepted; amended by 0211 |
 | [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted; amended by 0212 |
 | [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md) | Keep the dismissed alerts when another scan takes over: leave what default setup uploaded, and keep the names of the workflow's scans (amends 0211) | accepted |
+| [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md) | Ask Postgres first for a post-quantum key exchange, and let no crate of a program take that back: a test and `deny.toml` refuse the library ring (amends 0011, 0012 and 0056) | accepted |

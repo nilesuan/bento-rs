@@ -30,6 +30,10 @@ ignore = [
 
 One deploy takes a project here from 0.4.0 or later.
 
-Nothing to do.
-
 This is the first release that a project can take as packages. A project that is a copy of Bento's repository moves to them once: make a new project with `cargo bento new`, and move the modules of your own there.
+
+### Have sqlx encrypt with aws-lc-rs, not with ring
+
+- **Likely to matter:** to a project that was made from a commit of `main` before 0.5.0 was out, and to one whose own crates name a TLS feature of sqlx's. The program now asks Postgres first for a key exchange that no quantum computer is known to undo, which the library ring does not have. sqlx takes ring for every connection as soon as one crate asks for it. Then the test `postgres_is_asked_first_for_a_post_quantum_key_exchange` fails, and so does `cargo deny`.
+- **Search for:** `tls-rustls` in every `Cargo.toml`, but where it is `tls-rustls-aws-lc-rs` already.
+- **Do:** write `tls-rustls-aws-lc-rs` in its place. `cargo bento update` has done so in the root `Cargo.toml`, unless you had changed that entry. `cargo tree --invert ring` then finds nothing to print. A crate that cannot do without ring may keep it: the comment in `deny.toml` says what to name there. [Bento's guide](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#2-run-it-with-docker) says what the database needs.

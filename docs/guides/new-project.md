@@ -58,7 +58,7 @@ Its `README.md` goes on from there: an admin and a few users to sign in as, Grap
 | `.agents/skills/` | How a coding agent takes the project to a newer release of Bento |
 | The root | The manifests and the lockfile, the lints, the `Dockerfile`, the services of `docker-compose.yml`, `.env.example`, `app.toml`, which says what runs, and `AGENTS.md`, the commands and the rules for people and coding agents |
 
-That is 77 files, or 36 without the example. Accounts, access, feature flags, email, files, jobs and the audit log are Bento's, and so are these documents: what a file of the project says of them links to GitHub, to the release that it is on.
+That is 78 files, or 37 without the example. Accounts, access, feature flags, email, files, jobs and the audit log are Bento's, and so are these documents: what a file of the project says of them links to GitHub, to the release that it is on.
 
 So **a module of Bento's, `users` included, is not yours to edit**, unless you [take it over](#change-what-the-framework-does). Keep what else you know about a person in a module of your own, by the user's id.
 

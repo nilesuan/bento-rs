@@ -74,6 +74,20 @@ The database's login in it can write what the server writes. Give people, report
 
 On a network that you trust with the password and the data, and on no other, end the URL with `?sslmode=require` where the server has TLS but no such certificate, or with `?sslmode=disable` where it has no TLS, as a Postgres container has none by default. Neither proves who the server is.
 
+**To keep what goes to that database unreadable to a future quantum computer too,** give it a post-quantum key exchange, which Bento asks for first ([ADR 0213](../adr/0213-ask-postgres-for-a-post-quantum-key-exchange.md)): Postgres 18 or later, with OpenSSL 3.5 or later, and this in `postgresql.conf`, since it is not the default:
+
+```ini
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
+Without it, everything works, with an older key exchange: whoever records such a connection can read it once a quantum computer can undo that. With OpenSSL 3.5 or later on your side, this prints `Negotiated TLS1.3 group: X25519MLKEM768` where the database has it, and `<NULL>` where it has not:
+
+```sh
+openssl s_client -starttls postgres -connect db.example.com:5432 -groups X25519MLKEM768 </dev/null | grep 'Negotiated TLS1.3 group'
+```
+
+With a [pooler](#5-put-a-connection-pooler-in-front-of-postgres) in front, Bento connects to that, so run it against the pooler's address too.
+
 Without a volume, `/data/files` is part of the read-only root, so `serve` and `work` stop when they start, where the files module is on: each writes a file there first, and names `FILES_LOCAL_DIR` when it cannot ([KI-21](../product/known-issues.md)).
 
 One-off commands run with the same settings, and need no volume but the file of Postgres's certificates, where a database URL names one: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it, and `migrations`, which reads what it wrote, an env file of its own instead, with that role's database URLs, which are all the two need; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
@@ -234,6 +248,7 @@ A pooler takes the connections of every process, and lends them fewer connection
 
 - **`migrate` connects to Postgres itself,** never through the pooler. Its Job takes its database URLs from a Secret of its own, as with [two database roles](../product/build-and-deployment.md#two-database-roles). It holds locks in its session, which a pooler that lends its connections for one transaction at a time gives to others. So it stops at once behind one, with an error that names the variable. An earlier release may instead wait for good for a lock that it left on another connection, and so does the next `migrate`, even straight to Postgres ([RB-01](../product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations) says how to free it).
 - **Everything else connects to the pooler:** `serve`, `work` and the other one-off commands, with `DATABASE_RUN_MIGRATIONS=false`. Without it, `serve`, `work` and most of the others migrate as they start, and so stop as `migrate` does.
+- **What goes through it takes two connections,** Bento's to the pooler and the pooler's to Postgres, each with a key exchange of its own. To keep it unreadable to a future quantum computer, [both need a post-quantum one](#2-run-it-with-docker).
 - **It must keep the prepared statements of its clients apart, by names of its own.** Behind one that does not, a request can run another request's statement, and has deleted another user's orders so. Each command checks this as it starts, and stops if it is not so, with an error that names the variable ([ADR 0125](../adr/0125-refuse-to-start-where-requests-could-run-each-others-statements.md)). The check can miss it, where other clients keep the pooler busy or several share an address, and is not made again: after you change the pooler's version or its settings, restart `serve` and `work`. One refusal is enough to know that a pooler is wrong: stop every `serve` and `work` until it is set right, those of an earlier release too ([RB-07](../product/runbook.md#rb-07-a-dependency-is-down)). Those do not check, and a platform that starts a refused one again each time, as Kubernetes does, may get it past the check by luck.
 
 ### PgBouncer
@@ -278,6 +293,7 @@ server_tls_ca_file = /etc/pgbouncer/postgres-ca.pem
 - **What a session needs goes on the role,** not in the URL: PgBouncer refuses a URL with `options=-c%20statement_timeout%3D5s`, while `ALTER ROLE <role> SET statement_timeout = '5s'` works through it, once its connections are replaced, as by `RECONNECT;` on the console of each of its processes. It then holds for every session of the role. So where `migrate` connects as the same one, give `migrate`'s own URL, which goes to Postgres itself, `options=-c%20statement_timeout%3D0`: else a long index build, or a wait for another `migrate`, stops there.
 - **A replica** takes a line of its own in `[databases]`, which `DATABASE_READ_URL` names, or its URL names it directly.
 - **After a migration that changes the columns that a statement returns,** run `RECONNECT;` on PgBouncer's console, as its [configuration page](https://www.pgbouncer.org/config.html) says. Bento's own migrations only add, and its statements name their columns, so they need none.
+- **A post-quantum key exchange** takes no setting here, but a PgBouncer that is built with OpenSSL 3.5 or later, as `pgbouncer --version` says. It then has one for Bento, and asks Postgres first for one, as a 1.26.2 with OpenSSL 3.5.9 did on 2026-12-30.
 - **Session mode,** PgBouncer's default, works too, but saves nothing: it lends a connection to Postgres for as long as a pool keeps its own open, and a pool keeps all of them open by default. Statement mode does not work, since the server uses transactions.
 
 `/health/ready` still says whether Postgres answers, since it asks through PgBouncer. A PgBouncer whose own connections are all busy looks to the server like a full pool ([RB-07](../product/runbook.md#rb-07-a-dependency-is-down)).
