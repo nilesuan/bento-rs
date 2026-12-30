@@ -11,9 +11,7 @@ name: Pull request
 # with; and whether it breaks a REST client, always. A push to main runs all
 # of them, on everything (ci.yml). ADRs 0045, 0062, 0090 and 0202.
 #
-# The main ruleset requires each of these checks but New project, which it
-# does not name yet: until it does, a pull request can merge while that one
-# fails.
+# The main ruleset requires each of these checks.
 #
 # None of it runs on a pull request into another branch, which would be
 # checked as merged into that one: when it is pointed at main later, GitHub
@@ -380,8 +378,7 @@ jobs:
   #   very commit, as every project does until Bento is on crates.io.
   #
   # A pull request runs it when it changes what a project starts with or is
-  # built with; the run on main, for every change. It is no required check
-  # yet: the main ruleset does not name it.
+  # built with; the run on main, for every change.
   project:
     name: New project
     needs: changes
