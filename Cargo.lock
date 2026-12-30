@@ -919,7 +919,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bento-access-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "bento-access-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-access-contracts",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "bento-access-contracts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "bento-access-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "bento-access-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-access-domain",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "bento-audit-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "bento-audit-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bento-audit-domain",
  "bento-kernel",
@@ -1012,14 +1012,14 @@ dependencies = [
 
 [[package]]
 name = "bento-audit-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bento-kernel",
 ]
 
 [[package]]
 name = "bento-checks"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "proc-macro2",
  "pulldown-cmark",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "bento-features-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "bento-features-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-features-domain",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "bento-features-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "bento-features-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-features-domain",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "bento-files-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "async-trait",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "bento-files-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-files-domain",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "bento-files-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "bento-files-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-files-domain",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "bento-framework"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-identity-contracts",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-contracts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-jobs-domain",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "bento-kernel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "bento-notifications-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "bento-notifications-contracts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "bento-notifications-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "bento-notifications-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "bento-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "bento-testing"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "bento-users-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "bento-users-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "bento-users-contracts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "bento-users-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "bento-users-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "bento-web"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bento"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bento-checks",
  "pulldown-cmark",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "orders-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -3867,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "orders-application"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -3879,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "orders-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -3889,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "orders-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -5115,7 +5115,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-graphql",

@@ -18,12 +18,7 @@ cargo install --locked --git https://github.com/nilesuan/bento-rs --tag v0.5.0 c
 cargo bento new my-api
 ```
 
-Put the newest release's tag in place of `v0.5.0`: a project is on the release that its command is from. **Until 0.5.0 is out**, install the command from `main`, and name a commit, here the newest:
-
-```sh
-cargo install --locked --git https://github.com/nilesuan/bento-rs cargo-bento
-cargo bento new my-api --rev "$(git ls-remote https://github.com/nilesuan/bento-rs refs/heads/main | cut -f 1)"
-```
+Put the newest release's tag in place of `v0.5.0`: a project is on the release that its command is from.
 
 `my-api` becomes the name of the folder, the program, the database and the image. It takes small letters, digits and hyphens, 64 at most.
 
