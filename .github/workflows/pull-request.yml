@@ -11,7 +11,9 @@ name: Pull request
 # with; and whether it breaks a REST client, always. A push to main runs all
 # of them, on everything (ci.yml). ADRs 0045, 0062, 0090 and 0202.
 #
-# The main ruleset requires each of these checks.
+# The main ruleset requires each of these checks. That of a project that was
+# made from a copy of this repository leaves out New project, which is always
+# skipped there: release.yml takes no skipped check for one that passed.
 #
 # None of it runs on a pull request into another branch, which would be
 # checked as merged into that one: when it is pointed at main later, GitHub
