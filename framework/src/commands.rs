@@ -1576,21 +1576,48 @@ mod tests {
         assert!(said.ends_with(": `my-api --help`"), "{said}");
     }
 
+    const SHOP: Service = Service {
+        name: "shop",
+        version: "1.2.3",
+        commit: None,
+    };
+
     #[test]
     fn the_version_names_the_commit_where_the_build_did() {
-        let version = |commit| {
-            let service = Service {
-                name: "shop",
-                version: "1.2.3",
-                commit,
-            };
-            about("my-api", service, &["--version".to_owned()])
+        let version = |service| about("my-api", service, &["--version".to_owned()]);
+        let built = Service {
+            commit: Some("3043f4e"),
+            ..SHOP
         };
 
-        let known = version(Some("3043f4e"));
+        let known = version(built);
         assert_eq!(known.as_deref(), Some("shop 1.2.3 (commit 3043f4e)"));
-        let unknown = version(None);
+        let unknown = version(SHOP);
         assert_eq!(unknown.as_deref(), Some("shop 1.2.3 (commit unknown)"));
+    }
+
+    #[test]
+    fn help_after_a_command_says_what_it_takes() {
+        for (command, takes) in [
+            ("serve", "environment variables, such as APP_PORT"),
+            ("work", "environment variables, such as JOBS_CONCURRENCY"),
+            ("migrate", "my-api migrations"),
+            ("grant-role", "<user-id> <role>"),
+            ("attach-policy", "<role> <policy>"),
+            ("detach-policy", "<role> <policy>"),
+            ("dead-jobs", "show|retry|delete <id>"),
+            ("set-rollout", "<feature> '<rollout>'"),
+            ("keys", "my-api keys rotate <module>"),
+            ("clear-grants", "<table> <id>"),
+            ("seed", "SEED_PASSWORD"),
+        ] {
+            let asked = [command.to_owned(), "--help".to_owned()];
+            let help = about("my-api", SHOP, &asked).expect("it is a command");
+
+            let usage = format!("usage: my-api {command} ");
+            assert!(help.starts_with(&usage), "{help}");
+            assert!(help.contains(takes), "{help}");
+        }
     }
 
     fn email() -> Email {
