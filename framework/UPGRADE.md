@@ -26,7 +26,7 @@ ignore = [
 
 **While Bento is not on crates.io,** Cargo takes it from its repository, by the tag of a release. It never moves a tag, so `cargo update` brings no release of Bento, not even a fix. And no advisory reaches a project: `cargo deny` and Dependabot match one only to packages from crates.io. Watch the [releases](https://github.com/nilesuan/bento-rs/releases) and the [security advisories](https://github.com/nilesuan/bento-rs/security/advisories) of the repository instead.
 
-## Unreleased
+## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.
 

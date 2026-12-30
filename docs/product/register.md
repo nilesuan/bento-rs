@@ -8,13 +8,13 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-27 |
+| Last reviewed | 2026-12-30 |
 | Review trigger | When a document, owner, scope or authoritative location changes |
 | Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
 
 ## Product and scope
 
-- **Product and lifecycle stage:** Bento, a framework for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been built on it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open in it ([known issues](known-issues.md#known-issues)), was released on 2026-12-25 ([status](status.md)). 0.4.0, with every change since, #380's and #381's fixes of those two among them, and the change by which a project's modules plug in, with a file for each, and no edit to Bento's own code ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)), was released on 2026-12-27, as the maintainer proposed on 2026-12-26 ([status](status.md)).
+- **Product and lifecycle stage:** Bento, a framework for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been built on it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open in it ([known issues](known-issues.md#known-issues)), was released on 2026-12-25 ([status](status.md)). 0.4.0, with every change since, #380's and #381's fixes of those two among them, and the change by which a project's modules plug in, with a file for each, and no edit to Bento's own code ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)), was released on 2026-12-27, as the maintainer proposed on 2026-12-26 ([status](status.md)). 0.5.0, with every change since, the first release that a project can take as packages, is the maintainer's request of 2026-12-29, and its tag is pending ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in the [glossary](../glossary.md), and explained in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -129,7 +129,7 @@ The current stage, the next boundary and its readiness are in the [lifecycle sta
 
 - **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
 - **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
-- **Launch readiness:** for 0.1.0, ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)). For 0.2.0, ready, as the maintainer decided on 2026-12-15, once #150, #175 and #182 had merged, and on 2026-12-16, once the fixes of KI-08, KI-17, KI-26 and KI-28 had merged, and released on 2026-12-23 ([status](status.md#boundary-decision-and-updates)). For 0.3.0, ready, as the maintainer decided on 2026-12-24, with every change merged since 0.2.0, and released on 2026-12-25 ([status](status.md#boundary-decision-and-updates)). For 0.4.0, ready, as the maintainer proposed on 2026-12-26, with every change merged since 0.3.0, and released on 2026-12-27 ([status](status.md#boundary-decision-and-updates)).
+- **Launch readiness:** for 0.1.0, ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)). For 0.2.0, ready, as the maintainer decided on 2026-12-15, once #150, #175 and #182 had merged, and on 2026-12-16, once the fixes of KI-08, KI-17, KI-26 and KI-28 had merged, and released on 2026-12-23 ([status](status.md#boundary-decision-and-updates)). For 0.3.0, ready, as the maintainer decided on 2026-12-24, with every change merged since 0.2.0, and released on 2026-12-25 ([status](status.md#boundary-decision-and-updates)). For 0.4.0, ready, as the maintainer proposed on 2026-12-26, with every change merged since 0.3.0, and released on 2026-12-27 ([status](status.md#boundary-decision-and-updates)). For 0.5.0, ready, as the maintainer asked on 2026-12-29, with every change merged since 0.4.0; the tag is pending ([status](status.md#boundary-decision-and-updates)).
 - **Operational review:** N/A until a project deploys.
 - **Retirement decision:** N/A.
 

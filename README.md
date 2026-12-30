@@ -180,7 +180,7 @@ curl localhost:8080/api/v1/orders -H "authorization: Bearer <accessToken>"
 
 ## Start a new project
 
-`cargo bento` makes your project, under a name of your own, with the example, the tests, CI and an image to deploy. Bento is not on crates.io yet ([the plan](docs/adr/0117-ship-bento-as-packages.md)), so Cargo takes it from this repository, by a release's tag. 0.5.0 is the first release that it can take: until [that is out](https://github.com/nilesuan/bento-rs/releases), [take a commit](docs/guides/new-project.md#make-the-project).
+`cargo bento` makes your project, under a name of your own, with the example, the tests, CI and an image to deploy. Bento is not on crates.io yet ([the plan](docs/adr/0117-ship-bento-as-packages.md)), so Cargo takes it from this repository, by a release's tag. 0.5.0 is the first release that it can take.
 
 ```sh
 cargo install --locked --git https://github.com/nilesuan/bento-rs --tag v0.5.0 cargo-bento
