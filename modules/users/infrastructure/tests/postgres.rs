@@ -776,6 +776,47 @@ mod postgres {
         }
     }
 
+    /// The runbook has an operator say of a version that nothing opens any
+    /// more that it is retired, such as one that somebody put back after the
+    /// root key had changed. What needs it is lost then, and is replaced.
+    #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_row_on_a_version_that_was_given_up_is_put_right(pool: PgPool) {
+        let start = async |key: &str| {
+            let encryption = Encryption::new(&EncryptionConfig {
+                mode: ON,
+                key: Some(key.repeat(Encryption::MIN_KEY_BYTES)),
+                previous_keys: Vec::new(),
+            });
+            let encryption = encryption.expect("a root key");
+            ModuleKeys::start("users", pool.clone().into(), ENCRYPTED, &encryption).await
+        };
+        let ada = user("ada@example.com");
+        let keys = start("a").await.expect("the module's key");
+        let users = PgUserRepository::new(pool.clone(), keys);
+        users.insert(&ada).await.expect("insert");
+        assert!(start("b").await.is_err(), "nothing opens its version");
+        let retired = "UPDATE users.data_keys SET retired_at = now()";
+        sqlx::raw_sql(retired)
+            .execute(&pool)
+            .await
+            .expect("retired");
+        let keys = start("b").await.expect("a version of its own");
+        let users = PgUserRepository::new(pool.clone(), keys);
+
+        assert!(users.find_by_id(ada.id()).await.is_err());
+        assert_eq!(by_email(&users, "ada@example.com").await, None);
+        let address = users.address_of(ada.id()).await.expect("an answer");
+        assert_eq!(address, Some(StoredAddress::Unreadable));
+        let email = Correction::Email(ada.email().clone());
+        let corrected = correct(&users, ada.id(), email).await;
+        assert_eq!(corrected.expect("corrected"), NAMELESS);
+        let name = Correction::Name(ada.name().clone());
+        let corrected = correct(&users, ada.id(), name).await;
+        assert_eq!(corrected.expect("corrected"), WHOLE);
+        assert_eq!(all(&users).await, [ada]);
+    }
+
     /// Whoever can write to the table can have a row name a version of the
     /// key that did not encrypt it, or none, such as an admin's. The name is
     /// lost then where the key has changed since, and no reason to leave the

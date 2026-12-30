@@ -492,6 +492,7 @@ impl Unopened {
             | Why::NoVersion
             | Why::NoSuchVersion(_)
             | Why::LockedVersion(_)
+            | Why::GivenUpVersion(_)
             | Why::NotTied(_)
             | Why::Differs
             | Why::NoFingerprint
@@ -502,6 +503,12 @@ impl Unopened {
 
     /// Whether it only takes a root key that this process was not given. That
     /// says nothing against the value: with it, the value may count as it is.
+    ///
+    /// Not where `data_keys` calls the version retired, while
+    /// `APP_ENCRYPTION` is `on`: a retired one counts for nothing then,
+    /// whatever opens it. An operator marks one like that which nothing opens
+    /// any more (docs/product/runbook.md), so that what needs it can be
+    /// replaced.
     pub fn lacks_a_root_key(&self) -> bool {
         matches!(self.why, Why::LockedVersion(_))
     }
@@ -527,6 +534,11 @@ enum Why {
     NoSuchVersion(i32),
     #[error("needs version {0} of the module's key, which no root key in the settings opens")]
     LockedVersion(i32),
+    #[error(
+        "needs version {0} of the module's key, which no root key in the settings opens, and \
+         which its data_keys calls retired"
+    )]
+    GivenUpVersion(i32),
     #[error("needs version {0} of the module's key, which was retired")]
     RetiredVersion(i32),
     #[error(
@@ -559,7 +571,7 @@ impl Why {
         match self {
             Self::Readable => Some("readable"),
             Self::NoVersion | Self::NoSuchVersion(_) => Some("unknown_key"),
-            Self::LockedVersion(_) => Some("locked_key"),
+            Self::LockedVersion(_) | Self::GivenUpVersion(_) => Some("locked_key"),
             Self::RetiredVersion(_) => Some("retired_key"),
             Self::Changed(_) | Self::Differs => Some("changed"),
             Self::NotTied(_) | Self::NoText | Self::NoFingerprint | Self::OtherFingerprint => None,

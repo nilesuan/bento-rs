@@ -1512,8 +1512,13 @@ impl<'o> RowOpener<'o> {
                 return Err(self.unopened(column, Why::RetiredVersion(version)));
             }
             Some(Version::Open(_, key)) => key,
-            Some(Version::Locked { .. }) => {
-                return Err(self.unopened(column, Why::LockedVersion(version)));
+            Some(Version::Locked { retired }) => {
+                let why = if *retired && self.only_encrypted_values_count() {
+                    Why::GivenUpVersion(version)
+                } else {
+                    Why::LockedVersion(version)
+                };
+                return Err(self.unopened(column, why));
             }
             None => return Err(self.unopened(column, Why::NoSuchVersion(version))),
         };
@@ -1728,7 +1733,14 @@ pub(super) mod tests {
             sealed(&live, &NOTE, row, "new"),
             sealed(&retired, &NOTE, row, "old"),
         );
-        let keys = opener(EncryptionMode::On, [(1, retired), (2, live)]);
+        let locked = |retired| Version::Locked { retired };
+        let versions = [
+            (1, retired),
+            (2, live),
+            (4, locked(false)),
+            (5, locked(true)),
+        ];
+        let keys = opener(EncryptionMode::On, versions);
         let open = |version: Option<i32>, sealed: Option<&[u8]>, readable| {
             let row = keys.row(row, version);
             let found = row.open_in_place(&NOTE, sealed, Some(readable));
@@ -1759,6 +1771,8 @@ pub(super) mod tests {
             (Some(2), Some(&old), Why::Changed(2)),
             (Some(2), Some(b"mine"), Why::Changed(2)),
             (Some(3), Some(&new), Why::NoSuchVersion(3)),
+            (Some(4), Some(&new), Why::LockedVersion(4)),
+            (Some(5), Some(&new), Why::GivenUpVersion(5)),
         ] {
             assert_eq!(why(open(version, sealed, "mine")), Some(found));
         }
@@ -1777,6 +1791,10 @@ pub(super) mod tests {
                 Some(Why::Changed(1)),
                 "a changed value never counts"
             );
+            // It may count, once the settings have the root key.
+            let locked = opener(mode, [(1, Version::Locked { retired: true })]);
+            let found = why(locked.row(row, 1).open_text(&NOTE, &old));
+            assert_eq!(found, Some(Why::LockedVersion(1)), "{mode:?}");
 
             let keys = opener(mode, [(1, retired)]);
             let open = |version: Option<i32>, sealed: Option<&[u8]>, readable| {
@@ -1965,6 +1983,7 @@ pub(super) mod tests {
             Why::NoVersion,
             Why::NoSuchVersion(1),
             Why::LockedVersion(1),
+            Why::GivenUpVersion(1),
             Why::NotTied("owner_id"),
             Why::Differs,
         ] {

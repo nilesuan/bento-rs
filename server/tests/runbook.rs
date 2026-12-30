@@ -8,7 +8,7 @@
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
-    use std::time::Duration;
+    use std::{collections::BTreeSet, time::Duration};
 
     use platform::database::MIGRATION_LOCK;
     use sqlx::{AssertSqlSafe, Column as _, PgConnection, PgPool, Row as _};
@@ -169,6 +169,80 @@ mod postgres {
         .await
         .expect("one index of that name");
         assert_eq!(went, "identity.moved");
+    }
+
+    /// Whoever could write to the database can have given another login what
+    /// it takes to go on, in ways that a list of rights to whole tables does
+    /// not show. The logins go with the transaction, which nobody else sees.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_list_of_who_may_write_names_every_login_that_may_or_can_come_to(pool: PgPool) {
+        migrated(&pool).await;
+        let mut tx = pool.begin().await.expect("begin");
+        let mark = Uuid::new_v4().simple().to_string();
+        let role = |name: &str| format!("runbook_{name}_{mark}");
+        let may_write = [
+            ("rows", "GRANT INSERT ON access.role_assignments TO"),
+            (
+                "columns",
+                "GRANT INSERT (id, kind, payload) ON jobs.jobs TO",
+            ),
+            (
+                "one_column",
+                "GRANT UPDATE (encrypted_email) ON users.users TO",
+            ),
+            ("deletes", "GRANT DELETE ON users.changes TO"),
+            ("empties", "GRANT TRUNCATE ON users.changes TO"),
+            ("listens", "GRANT TRIGGER ON identity.credentials TO"),
+            ("makes", "GRANT CREATE ON SCHEMA identity TO"),
+            ("beside", "GRANT UPDATE ON access.alike TO"),
+            ("gives", "ALTER ROLE"),
+        ];
+        let made = "CREATE VIEW access.alike AS SELECT * FROM access.role_assignments";
+        sqlx::query(made).execute(&mut *tx).await.expect("a view");
+        let mut statements = Vec::new();
+        for (name, grant) in may_write {
+            let role = role(name);
+            statements.push(format!("CREATE ROLE {role} LOGIN"));
+            let all = if name == "gives" { " CREATEROLE" } else { "" };
+            statements.push(format!("{grant} {role}{all}"));
+        }
+        let (group, member, reads, sleeps) =
+            (role("group"), role("member"), role("reads"), role("sleeps"));
+        statements.extend([
+            format!("CREATE ROLE {group}"),
+            format!("GRANT UPDATE ON access.policies TO {group}"),
+            // It has to say `SET ROLE` first.
+            format!("CREATE ROLE {member} LOGIN NOINHERIT IN ROLE {group}"),
+            format!("CREATE ROLE {reads} LOGIN"),
+            format!("GRANT USAGE ON SCHEMA access, identity, jobs, users TO {reads}"),
+            format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA access, identity, jobs, users TO {reads}"
+            ),
+            format!("CREATE ROLE {sleeps}"),
+            format!("GRANT ALL ON ALL TABLES IN SCHEMA access TO {sleeps}"),
+        ]);
+        for statement in statements {
+            sqlx::query(AssertSqlSafe(statement.clone()))
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+
+        let listed: Vec<String> = sqlx::query_scalar(AssertSqlSafe(statements_with("pg_has_role")))
+            .fetch_all(&mut *tx)
+            .await
+            .expect("the list");
+
+        let ours = listed.iter().filter(|name| name.ends_with(&mark));
+        let ours: BTreeSet<&str> = ours.map(String::as_str).collect();
+        let expected: Vec<String> = may_write
+            .iter()
+            .map(|(name, _)| role(name))
+            .chain([member])
+            .collect();
+        assert_eq!(ours, expected.iter().map(String::as_str).collect());
+        tx.rollback().await.expect("the logins are gone");
     }
 
     /// A record of `action` on `resource`, made in the order of the calls,
