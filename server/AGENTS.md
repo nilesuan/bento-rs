@@ -83,7 +83,7 @@ tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensit
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
-- **A new project gets its end-to-end tests from here**: the files of `cargo-bento/template/server/tests/api/`, and `tests/api/orders.rs` as it is. So `orders.rs` holds the tests that are about the example alone, and uses nothing of `support.rs` that the template's lacks. Nothing here compiles the template's files: change them with those that they stand for.
+- **A new project gets its end-to-end tests from here**: the files of `cargo-bento/template/server/tests/api/`, and `tests/api/orders.rs` and `tls.rs` as they are. So `orders.rs` holds the tests that are about the example alone, and uses nothing of `support.rs` that the template's lacks. Nothing here compiles the template's files: change them with those that they stand for.
 - **`TestApp` has more here**: `TestApp::without_graphql()` has no GraphQL, `TestApp::with_graphql(graphiql, introspection)` turns GraphiQL and introspection on, and `TestApp::with_request_limits(limits, routes)` limits requests, and counts them in memory.
 - **What a module of this repository's has goes in them too**: the data that its `UserEraser` erases, in `tests/api/erasure.rs`, and its records of changes, in `tests/api/changes.rs`.
 - **`tests/api/openapi.rs`** sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.

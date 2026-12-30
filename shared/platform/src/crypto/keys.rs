@@ -230,10 +230,9 @@ pub enum KeysError {
     },
     #[error(
         "{table} has rows that name a version of the {module} module's key which \
-         {module}.data_keys does not hold. `keys check` names them. If a backup of that table \
-         has the version, put its row back beside those that are there. If none has, somebody \
-         may have changed the rows' key_version: put them right. RB-12 of \
-         docs/product/runbook.md says how to do both for a person's"
+         {module}.data_keys does not hold. `keys check` names them. Somebody may have taken the \
+         version out, or changed the rows' key_version: docs/product/runbook.md says what to do, \
+         and when to put the version back from a backup"
     )]
     LostKey {
         module: &'static str,

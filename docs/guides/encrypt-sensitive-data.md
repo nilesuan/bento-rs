@@ -444,7 +444,7 @@ It ends with exit code 1 if a row does not count, or if it could not look at the
 
 **While `APP_ENCRYPTION` is `both` or `off`, a signed row counts, whatever was done to it.** So the check says of one that is not as it was signed that it counts now, and will not once that is `on`. The release before 0.5.0 leaves such rows while a rollout goes on: it gives somebody a role, and signs nothing. `bento clear-grants` takes nothing away then. Look at what each gives, take away over the API what should not be there, and have [`bento keys rotate --all`](#2-bring-a-database-that-was-used-without-encryption) sign the rest as it is, before you set `on`.
 
-**What to do about such a row** is in the runbook: for one of [`access`, or of `identity`](../product/runbook.md#cybersecurity-procedure-selection), and for [an email](../product/runbook.md#rb-06-email-that-is-not-delivered) and [a job](../product/runbook.md#rb-05-handle-dead-jobs). For one of `users`, make sure whose the account is, and give it [its address and its name again](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name). One of `files` is a file that nobody can download or delete any more, since something else changed its name, its owner or where its content is. Put back what was changed, if you know it. Otherwise delete the row, and have the owner upload the file again. If it is of a module of yours, look at the row, then delete it, or have the person enter the value again.
+**What to do about such a row** is in the runbook: for one of [`access`, or of `identity`](../product/runbook.md#cybersecurity-procedure-selection), and for [an email](../product/runbook.md#rb-06-email-that-is-not-delivered) and [a job](../product/runbook.md#rb-05-handle-dead-jobs). For one of `users`, make sure whose the account is, and give it [its address and its name again](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name). One of `files` is a file that nobody can download or delete any more, since something else changed its name, its owner or where its content is. Put back its `owner_id` or its `blob_key`, if you know what it was. Otherwise delete the row, and have the owner upload the file again. If it is of a module of yours, look at the row, then delete it, or have the person enter the value again.
 
 **Run it on a schedule**, such as each night, once `APP_ENCRYPTION` is `on`, with the settings that the instances have. An exit code other than 0 is the alert: have somebody told of it, and also of a check that did not run.
 
@@ -556,13 +556,15 @@ So nobody goes through the rows to find out. The modules that let people in, tha
      -c "DELETE FROM users.data_keys"
    ```
 
-   Note the ids that this prints: of these people, a deletion was not finished, as step 7 says. Of a module of yours, take out each row that it signs. Where the root key is lost, take out what it encrypts too, with the readable copy, and its `data_keys`. So do with the names of files, if that module is on, or was:
+   Note the ids that this prints: of these people, a deletion was not finished, as step 7 says. Of a module of yours, take out each row that it signs. Where the root key is lost, take out what it encrypts too, with the readable copy, and its `data_keys`, and so the names of files, if that module is on, or was:
 
    ```sh
    psql "${FILES_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
      -c "UPDATE files.files SET name = 'lost', encrypted_name = NULL, key_version = NULL" \
      -c "DELETE FROM files.data_keys"
    ```
+
+   Whatever a file's row says then counts, such as whose the file is, whoever wrote it. So compare those rows with a backup, if you have one.
 
    Where jobs wait in SQS or RabbitMQ, purge that queue. Nothing opens what is there any more.
 

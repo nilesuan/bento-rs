@@ -39,6 +39,7 @@ taken = [
     "server/src/main.rs",
     "server/src/orders.rs",
     "server/tests/api/orders.rs",
+    "server/tests/api/tls.rs",
 ]
 
 # What comes with the example alone. The snapshots of the API are those of a

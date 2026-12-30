@@ -485,7 +485,7 @@ mod rabbitmq {
             .await
             .expect("RabbitMQ's management API");
         let length = body.len();
-        let login = STANDARD.encode("bento:bento");
+        let login = STANDARD.encode("guest:guest");
         let request = format!(
             "{what} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {login}\r\n\
              Content-Type: application/json\r\nContent-Length: {length}\r\n\
@@ -571,7 +571,7 @@ mod rabbitmq {
                 });
             }
         });
-        (format!("amqp://bento:bento@127.0.0.1:{port}"), shut)
+        (format!("amqp://127.0.0.1:{port}"), shut)
     }
 
     /// Else those that do not open would hold up those that do, for as long

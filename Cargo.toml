@@ -181,12 +181,16 @@ lapin = { version = "4.13.0", default-features = false, features = [
 ] }
 # No `pool`: a send that the worker gives up on at its deadline leaves its
 # connection mid-transaction, and a pool would hand that connection, and the
-# reply still on its way, to the next email. Each send opens its own.
+# reply still on its way, to the next email. Each send opens its own. Its
+# `tokio1-rustls-tls` is rustls with these roots too, but with ring as the
+# crypto provider (ADR 0213).
 lettre = { version = "0.11.26", default-features = false, features = [
+    "aws-lc-rs",
     "builder",
     "hostname",
     "smtp-transport",
-    "tokio1-rustls-tls",
+    "tokio1-rustls",
+    "webpki-roots",
 ] }
 # S3, and any service with the same API. `aws` brings reqwest with rustls
 # and the aws-lc-rs crypto provider.
@@ -237,8 +241,9 @@ redis = { version = "1.8.3", default-features = false, features = [
 # Asks the kernel whether it has room for more of an answer (`poll`), which
 # neither tokio nor socket2 does.
 rustix = { version = "1.1.7", features = ["event"] }
-# Only to choose rustls's crypto provider at startup, in
-# framework/src/commands.rs.
+# To choose rustls's crypto provider at startup, in
+# framework/src/commands.rs, and to read what a program asks for as it
+# connects, in testing/src/tls.rs.
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 # Error reporting, when SENTRY_DSN is set, over rustls like the rest.
 sentry = { version = "0.49.6", default-features = false, features = [
@@ -267,7 +272,10 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     # platform's PgTimestamp names its column type through time's
     # OffsetDateTime (ADR 0058).
     "time",
-    "tls-rustls-ring-webpki",
+    # No crate may ask for sqlx's `tls-rustls`, nor for a feature with `ring`
+    # in its name: every connection to Postgres would then be made with ring,
+    # which has no post-quantum key exchange (ADR 0213).
+    "tls-rustls-aws-lc-rs",
     "uuid",
 ] }
 # Rust's syntax, for xtask: the tests a file ignores and why, read so that a
