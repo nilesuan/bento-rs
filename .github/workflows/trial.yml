@@ -1,0 +1,66 @@
+# A trial, never to be merged: does what the guide and a new project's README
+# say work on a Mac, and on Windows, neither of which CI tries? This commit
+# lacks the two workflows that run on a push to a branch, so that a push of it
+# runs this one alone.
+name: 'Trial: a new project on a Mac and on Windows'
+
+on:
+  push:
+    branches: [claude/project-thread-8jg72k]
+
+concurrency:
+  group: trial
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Nothing here gates anything: a step that fails is what the trial is for,
+  # and the log says which did.
+  guide:
+    name: The guide, on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Follow the guide
+        shell: bash
+        run: bash trial/run.sh
+
+  tests:
+    name: The command's own tests, on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # `main` on 2026-12-30.
+          ref: d31c34177efb4acb8c40be410e1989b12f69ae13
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Test the command and the checks
+        shell: bash
+        run: cargo test --locked --no-fail-fast -p cargo-bento -p bento-checks
