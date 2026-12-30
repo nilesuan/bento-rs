@@ -1735,6 +1735,26 @@ async fn the_status_says_as_which_version_one_opens_whose_number_was_changed(poo
     )
     .await;
     assert_eq!(standings(&keys).await, whole);
+
+    // The next after one far above the others that somebody added.
+    let garbled = "INSERT INTO things.data_keys (id, version, locked_key, created_at, retired_at) \
+                   VALUES (gen_random_uuid(), 5000, '\\x00', now(), now())";
+    run(&pool, garbled).await;
+    keys.new_version().await.expect("made");
+    save_note(&pool, &keys, "a later one", None).await;
+    run(
+        &pool,
+        "UPDATE things.data_keys SET version = 7 WHERE version = 5001",
+    )
+    .await;
+    let found = [
+        (5001, Missing, 1),
+        (5000, Locked, 0),
+        (7, Renumbered { own: 5001 }, 0),
+        (2, Newest, 1),
+        (1, older, 0),
+    ];
+    assert_eq!(standings(&keys).await, found);
 }
 
 /// The times in the table are for reading alone, and somebody may have

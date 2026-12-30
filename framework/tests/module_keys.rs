@@ -989,7 +989,7 @@ mod postgres {
             [
                 "customers: versions of its key locked anew with APP_ENCRYPTION_KEY: 0, and \
                  locked with it already: 0",
-                "customers: version 1 is locked with a root key that is not in the settings",
+                "customers: version 1 does not open with any root key in the settings",
             ]
         );
 

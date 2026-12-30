@@ -2126,10 +2126,10 @@ impl ModuleKeys {
     }
 
     /// The number that the server gave a version which does not open under the
-    /// one that it has.
-    fn own_number(&self, kept: &Kept) -> Option<i32> {
+    /// one that it has. `named` are those that rows name.
+    fn own_number(&self, kept: &Kept, named: &[i32]) -> Option<i32> {
         let root = self.0.encryption.root.as_deref()?;
-        root.own_number(self.0.module, &kept.locked_key)
+        root.own_number(self.0.module, &kept.locked_key, named)
     }
 
     /// Each version of the module's key, and how many rows are on it. It only
@@ -2144,6 +2144,7 @@ impl ModuleKeys {
             }
             without += on_none;
         }
+        let named: Vec<i32> = rows.keys().copied().collect();
         let mut versions = Vec::new();
         let mut has_newer = false;
         let kept = self.kept().await?;
@@ -2157,7 +2158,7 @@ impl ModuleKeys {
             let retired_at = kept.retired_at.map(Timestamp::from);
             let standing = match root_key {
                 None => self
-                    .own_number(&kept)
+                    .own_number(&kept, &named)
                     .filter(|own| !open.contains(own))
                     .map_or(VersionStanding::Locked, |own| VersionStanding::Renumbered {
                         own,
