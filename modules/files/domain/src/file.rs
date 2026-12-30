@@ -302,6 +302,24 @@ impl File {
     }
 }
 
+/// What the erasure of an owner needs of each of their files: its record, and
+/// the content that the record names. Not its name, which may not open any
+/// more (ADR 0184): that keeps no file from being erased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileToErase {
+    pub id: FileId,
+    pub blob_key: BlobKey,
+}
+
+impl From<&File> for FileToErase {
+    fn from(file: &File) -> Self {
+        Self {
+            id: file.id,
+            blob_key: file.blob_key.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

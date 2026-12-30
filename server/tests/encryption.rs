@@ -232,7 +232,7 @@ mod binary {
         for args in every {
             let said = started(args, &[("APP_ENCRYPTION_KEY", ANOTHER)]);
             let why = "APP_ENCRYPTION_KEY is not the key that locked version 1 of the \
-                       users module's key";
+                       jobs module's key";
             assert!(said.contains(why), "{said}");
         }
         let replaced = [
@@ -504,8 +504,8 @@ mod binary {
 
     /// Does what that section says, with `both` in `env` for the one command
     /// that needs it. It leaves nothing that lets anybody in, or gives them
-    /// anything, which are the tables that a module signs, and nothing that
-    /// waits.
+    /// anything, which are the tables that a module signs, nothing that
+    /// waits, and nothing that only the lost key opened.
     fn start_anew(kept: &Kept, env: &[(&str, &str)]) {
         let database = &kept.database;
         for statement in statements_of_the_guide(ANEW) {
@@ -514,7 +514,10 @@ mod binary {
         for left in [
             "information_schema.columns WHERE column_name = 'signature'",
             "information_schema.schemata WHERE schema_name IN ('jobs', 'notifications')",
-            "information_schema.tables WHERE table_name = 'data_keys' AND table_schema <> 'users'",
+            "information_schema.tables WHERE table_name = 'data_keys' \
+                 AND table_schema NOT IN ('files', 'users')",
+            "files.data_keys",
+            "files.files WHERE name <> 'lost' OR encrypted_name IS NOT NULL",
             "users.data_keys",
             "users.erasures WHERE ended_at IS NULL",
             "users.users WHERE email NOT LIKE '%@lost.invalid' OR name <> 'Lost' \
@@ -523,8 +526,10 @@ mod binary {
             let left = format!("SELECT 1 FROM {left}");
             assert_eq!(execute(database, &left), 0, "{left}");
         }
-        let accounts = execute(database, "SELECT 1 FROM users.users");
-        assert_ne!(accounts, 0, "the accounts stay");
+        for kept in ["users.users", "files.files"] {
+            let rows = execute(database, &format!("SELECT 1 FROM {kept}"));
+            assert_ne!(rows, 0, "{kept} stays");
+        }
         kept.done(&["migrate"], &[]);
         kept.done(&["keys", "rotate", "--all"], env);
     }
@@ -579,6 +584,25 @@ mod binary {
         person
     }
 
+    /// What it answers whoever signs up as `name`, and uploads a file that is
+    /// called after them.
+    fn sign_up_and_upload(server: &Server, name: &str) -> Value {
+        let person = sign_up(server, name);
+        let token = person["accessToken"].as_str().expect("a token");
+        upload(server, token, &format!("{name}.txt"));
+        person
+    }
+
+    /// The id of a file that whoever has the token uploads.
+    fn upload(server: &Server, token: &str, name: &str) -> String {
+        let headers = format!("content-type: text/plain\r\nauthorization: Bearer {token}\r\n");
+        let path = format!("/api/v1/files?name={name}");
+        let (status, file) = server.post(&path, &headers, "its content");
+        assert_eq!(status, 201, "{:?}", file.get("code"));
+        let id = file.get("id").and_then(Value::as_str);
+        id.expect("an id").to_owned()
+    }
+
     /// The status of a sign-in with `email` and the password of `name`.
     fn sign_in(server: &Server, email: &str, name: &str) -> u16 {
         let account = json!({ "email": email, "password": format!("the password of {name}") });
@@ -617,8 +641,24 @@ mod binary {
         }
     }
 
-    const fn with(key: &'static str, mode: &'static str) -> [(&'static str, &'static str); 2] {
-        [("APP_ENCRYPTION_KEY", key), ("APP_ENCRYPTION", mode)]
+    /// The settings of a server that keeps files as well.
+    const fn with(key: &'static str, mode: &'static str) -> [(&'static str, &'static str); 3] {
+        [
+            ("APP_ENCRYPTION_KEY", key),
+            ("APP_ENCRYPTION", mode),
+            ("FILES_ENABLED", "true"),
+        ]
+    }
+
+    /// The same, where each email waits, with its job, since nothing listens
+    /// at `nowhere`.
+    fn with_waiting_emails<'a>(
+        key: &'static str,
+        mode: &'static str,
+        nowhere: &'a str,
+    ) -> Vec<(&'a str, &'a str)> {
+        let waiting = [("MAIL_TRANSPORT", "smtp"), ("MAIL_SMTP_URL", nowhere)];
+        [&with(key, mode)[..], &waiting].concat()
     }
 
     const NOBODY: &str = "nobody has an admin's power\n";
@@ -641,23 +681,26 @@ mod binary {
     /// A database that was on `on`, where Eve, who can write to it, has put
     /// things of her own beside what is encrypted or signed: an address and
     /// the hash of a password that she knows on the account of the admin Ada, a
-    /// secret with the dates of a program's own, a role for herself, and an
-    /// email. Nothing showed of it. Then the root key is lost.
+    /// secret with the dates of a program's own, a role for herself, an
+    /// email, and what a job and the name of a file say. Nothing showed of
+    /// it. Then the root key is lost.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn a_lost_root_key_lets_nobody_in_by_what_they_put_beside_an_admins_values() {
         let kept = Kept::migrated("lost_root_key_on");
         let database = &kept.database;
-        let server = kept.serve(&with(ROOT_KEY, "both"));
+        let nowhere = format!("smtp://127.0.0.1:{}", http::free_port());
+        let waiting = |mode| with_waiting_emails(ROOT_KEY, mode, &nowhere);
+        let server = kept.serve(&waiting("both"));
         let eve = sign_up(&server, "eve");
         drop(server);
         // While `both` leaves it readable: with `on`, the workers empty it.
         let hers = "CREATE TABLE public.eves AS \
                     SELECT password_hash FROM identity.credentials WHERE password_hash <> ''";
         assert_eq!(execute(database, hers), 1);
-        let server = kept.serve(&with(ROOT_KEY, "on"));
-        let session = sign_up(&server, "ada");
-        let ada = kept.make_an_admin(&session, &with(ROOT_KEY, "on"));
+        let server = kept.serve(&waiting("on"));
+        let session = sign_up_and_upload(&server, "ada");
+        let ada = kept.make_an_admin(&session, &waiting("on"));
         let worker = make_a_program(&server, &headers(&session));
         let secret = give_a_secret(&server, &headers(&session), &worker);
         // Whose erasure has a last pass, an hour or more after the first,
@@ -711,6 +754,20 @@ mod binary {
         let answers = |server: &Server| [&secret, MADE_UP].map(|it| ask_as(server, &worker, it).0);
         assert_eq!(answers(&server), [200, 401]);
         drop(server);
+        // With no worker that changes them meanwhile.
+        for (table, hers) in [
+            (
+                "notifications.notifications",
+                "recipient = 'eve2@example.com', encrypted_recipient = '\\x00', \
+                 subject = 'hers', encrypted_subject = '\\x00', \
+                 body = 'hers', encrypted_body = '\\x00'",
+            ),
+            ("jobs.jobs", "payload = '{}', encrypted_payload = '\\x00'"),
+            ("files.files", "name = 'hers.txt', encrypted_name = '\\x00'"),
+        ] {
+            let changed = execute(database, &format!("UPDATE {table} SET {hers}"));
+            assert!(changed > 0, "{table} has no row");
+        }
 
         start_anew(&kept, &with(ANOTHER, "both"));
 
@@ -736,6 +793,11 @@ mod binary {
         let admins = kept.done(&["admins"], &on);
         assert_eq!(admins.lines().count(), 1);
         assert!(admins.contains(&grace), "Grace, and nobody else");
+        // Ada's file is still hers, though nobody can tell its name.
+        let token = session["accessToken"].as_str().expect("a token");
+        let (status, files) = server.get(&format!("/api/v1/files?ownerId={ada}"), token);
+        assert_eq!(status, 200, "{:?}", files.get("code"));
+        assert_eq!(files["items"][0]["name"], "lost");
         let worker = make_a_program(&server, &headers(&session));
         let new = give_a_secret(&server, &headers(&session), &worker);
         assert_eq!(ask_as(&server, &worker, &new).0, 200);
@@ -789,6 +851,7 @@ mod binary {
         let both = env(ROOT_KEY, "both");
         let server = kept.serve(&both);
         each_is_who_they_are(&server);
+        upload(&server, &provider.token("ada"), "ada.txt");
         kept.done(&["grant-role", &ada, "admin"], &both);
         assert_eq!(lists_roles(&server, "mallory"), 403);
 
@@ -835,24 +898,37 @@ mod binary {
     }
 
     /// On a database that was on `both`, what counted is readable, so people
-    /// and programs go on as before once the root key is lost. It was on `on`
-    /// before: Ada's row is from then, and nothing opens it any more.
+    /// and programs go on as before once the root key is lost, and so do the
+    /// jobs that waited. It was on `on` before: Ada's rows are from then, and
+    /// nothing opens them any more.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn what_counted_readable_outlives_a_lost_root_key() {
         let kept = Kept::migrated("lost_root_key");
         let database = &kept.database;
         let count = |rows: &str| execute(database, &format!("SELECT 1 FROM {rows}"));
-        let server = kept.serve(&with(ROOT_KEY, "on"));
-        sign_up(&server, "ada");
+        // With no worker, so that each job waits.
+        let idle = |mode| [&with(ROOT_KEY, mode)[..], &[("APP_RUN_WORKERS", "false")]].concat();
+        let server = kept.serve(&idle("on"));
+        sign_up_and_upload(&server, "ada");
         drop(server);
-        let both = with(ROOT_KEY, "both");
-        let server = kept.serve(&both);
-        let session = sign_up(&server, "bob");
-        let bob = kept.make_an_admin(&session, &both);
+        let server = kept.serve(&idle("both"));
+        let session = sign_up_and_upload(&server, "bob");
+        let bob = kept.make_an_admin(&session, &idle("both"));
         let worker = make_a_program(&server, &headers(&session));
         let secret = give_a_secret(&server, &headers(&session), &worker);
+        let token = session["accessToken"].as_str().expect("a token");
+        let old = format!("/api/v1/files/{}", upload(&server, token, "old.txt"));
+        let (status, _) = server.request("DELETE", &old, &headers(&session), "");
+        assert_eq!(status, 204);
         drop(server);
+        for rows in [
+            "jobs.jobs WHERE payload IS NULL",
+            "jobs.jobs WHERE payload IS NOT NULL AND kind = 'files:DeleteContent'",
+            "jobs.jobs WHERE payload IS NOT NULL AND kind = 'notifications:SendEmail'",
+        ] {
+            assert_eq!(count(rows), 1, "{rows}");
+        }
 
         for statement in statements_of_the_guide(LOST) {
             execute(database, &statement);
@@ -863,9 +939,12 @@ mod binary {
         for rows in [
             "users.users WHERE email = 'bob@example.com' AND name = 'bob'",
             "users.users WHERE email LIKE '%@lost.invalid' AND name = 'Lost'",
+            "files.files WHERE name = 'bob.txt'",
+            "files.files WHERE name = 'lost'",
         ] {
             assert_eq!(count(rows), 1, "{rows}");
         }
+        assert_eq!(count("jobs.jobs"), 2, "Ada's job stayed");
         let server = kept.serve(&both);
         assert_eq!(sign_in(&server, "ada@example.com", "ada"), 401);
         assert_eq!(sign_in(&server, "bob@example.com", "bob"), 200);
@@ -876,6 +955,14 @@ mod binary {
         assert_eq!(server.get("/api/v1/roles", token).0, 200, "still an admin");
         assert_eq!(ask_as(&server, &worker, &secret).0, 200);
         assert!(kept.done(&["admins"], &both).contains(&bob));
+        // But for the next day's sweep, which the workers have queued.
+        let waiting = "jobs.jobs WHERE kind <> 'files:SweepUnusedContent'";
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while count(waiting) > 0 {
+            assert!(Instant::now() < deadline, "{}", server.logged());
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count("jobs.dead_jobs"), 0, "{}", server.logged());
         kept.done(&["keys", "check"], &both);
     }
 

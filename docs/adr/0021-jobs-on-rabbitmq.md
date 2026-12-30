@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amended by [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md): the connection that takes jobs opens at the first claim or the first count, so an instance that runs no worker has it too while it exports metrics, and each count has a channel of its own on it
+- Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): a message holds what its job carries, and why it failed, encrypted
 
 ## Context
 

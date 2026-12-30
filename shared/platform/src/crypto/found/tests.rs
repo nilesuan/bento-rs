@@ -3,10 +3,13 @@ use std::error::Error as _;
 use kernel::testing::TracedErrors;
 
 use super::*;
-use crate::crypto::{
-    Protected,
-    cipher::RootKeys,
-    keys::tests::{counted, counted_opener, version},
+use crate::{
+    crypto::{
+        Protected,
+        cipher::RootKeys,
+        keys::tests::{counted, counted_opener, version},
+    },
+    testing::{changed, in_mode, module_keys_without_a_database},
 };
 
 mod postgres;
@@ -195,4 +198,28 @@ fn a_list_says_what_cannot_be_found_by() {
     }
     let mistake = Protected::from(LISTED).mistake();
     assert!(mistake.is_none(), "{mistake:?}");
+}
+
+/// What it stands beside is found by it after the key has changed, since
+/// nothing could make it anew; and nobody makes it without the key.
+#[tokio::test]
+async fn a_lasting_code_is_the_same_after_the_key_has_changed() {
+    let keys = module_keys_without_a_database("things", LISTED);
+    let code = async |keys: &ModuleKeys, parts: &[&[u8]]| {
+        let code = keys.lasting_code(parts).await;
+        code.expect("a code")
+    };
+    let parts: &[&[u8]] = &[b"calls", b"ada@example.com"];
+
+    let first = code(&keys, parts).await.expect("one with `on`");
+    let later = changed(&changed(&keys));
+    assert_eq!(code(&later, parts).await, Some(first));
+    assert_eq!(code(&in_mode(&later, BOTH), parts).await, Some(first));
+    assert_eq!(code(&in_mode(&later, OFF), parts).await, None);
+    assert_ne!(
+        code(&keys, &[b"call", b"sada@example.com"]).await,
+        Some(first)
+    );
+    let others = module_keys_without_a_database("things", LISTED);
+    assert_ne!(code(&others, parts).await, Some(first));
 }

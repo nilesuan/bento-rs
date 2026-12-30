@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use files_domain::{
-    BlobKey, BlobStore, ChangeLog, Content, File, FileError, FileId, FileRepository, OwnerId,
-    StoredBlob,
+    BlobKey, BlobStore, ChangeLog, Content, File, FileError, FileId, FileRepository, FileToErase,
+    OwnerId, StoredBlob,
 };
 use kernel::{AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, Timestamp};
 
@@ -88,7 +88,7 @@ impl FileRepository for InMemoryFileRepository {
         owner_id: OwnerId,
         until: Timestamp,
         limit: u32,
-    ) -> Result<Vec<File>, AppError> {
+    ) -> Result<Vec<FileToErase>, AppError> {
         // To the microsecond, as Postgres keeps both.
         let until = until.trunc_subsecs(6);
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -99,7 +99,7 @@ impl FileRepository for InMemoryFileRepository {
                 file.owner_id() == owner_id && file.created_at().trunc_subsecs(6) <= until
             })
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .cloned()
+            .map(FileToErase::from)
             .collect())
     }
 

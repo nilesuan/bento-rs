@@ -1289,6 +1289,14 @@ mod tests {
             unreachable!("a sweep counts nothing")
         }
 
+        async fn latest(
+            &self,
+            _: &notifications_domain::WhichEmails,
+            _: u32,
+        ) -> Result<Vec<notifications_domain::EmailRecord>, AppError> {
+            unreachable!("a sweep shows nothing")
+        }
+
         async fn delete_settled(&self, _: Timestamp, limit: u32) -> Result<u64, AppError> {
             self.batch(limit).map(u64::from)
         }

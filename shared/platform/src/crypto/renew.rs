@@ -272,7 +272,19 @@ struct StoredValues {
     version: Option<i32>,
     /// For each encrypted column.
     values: Vec<StoredValue>,
-    ties: Vec<(&'static str, Option<Vec<u8>>)>,
+    /// What the readable columns hold that values are tied to, but for those
+    /// whose place an encrypted one takes.
+    ties: Vec<HeldTie>,
+}
+
+/// A [`Tie`] that holds its own bytes.
+type HeldTie = (&'static str, Option<Vec<u8>>);
+
+/// `ties` as [`RowOpener::tied_to`] takes them.
+fn borrowed(ties: &[HeldTie]) -> Vec<Tie<'_>> {
+    let ties = ties.iter();
+    ties.map(|(name, value)| (*name, value.as_deref()))
+        .collect()
 }
 
 /// What an encrypted column holds, and those that belong to it: nothing,
@@ -590,10 +602,34 @@ impl EncryptedTable {
         })
     }
 
-    /// The columns that values are tied to, each once.
+    /// The columns that values are tied to, each once, but for those whose
+    /// place an encrypted one takes: [`ties_of`](Self::ties_of) opens that.
     fn ties(&self) -> BTreeSet<&'static str> {
-        let columns = self.columns.iter();
-        columns.flat_map(|column| column.ties).copied().collect()
+        let ties = self.columns.iter().flat_map(|column| column.ties).copied();
+        ties.filter(|tie| !self.columns.iter().any(|column| column.stands_for(tie)))
+            .collect()
+    }
+
+    /// What the values of `stored` are tied to. Of what an encrypted column
+    /// takes the place of, it is what `value` makes of the two: that one has
+    /// no ties, so that it opens first
+    /// ([`EncryptedColumn::tied_to`]). Where they hold no value, it is what
+    /// the readable one holds then, an empty text or a null.
+    fn ties_of(
+        &self,
+        stored: &StoredValues,
+        value: impl Fn(&EncryptedColumn, &StoredValue) -> Result<Option<Vec<u8>>, Unopened>,
+    ) -> Result<Vec<HeldTie>, Unopened> {
+        let mut ties = stored.ties.clone();
+        for (column, stored) in self.columns.iter().zip(&stored.values) {
+            let tied = self.columns.iter().flat_map(|column| column.ties);
+            if let Some(tie) = tied.copied().find(|tie| column.stands_for(tie)) {
+                let emptied = column.replaces.and_then(Replaced::emptied);
+                let emptied = || emptied.map(|text| text.as_bytes().to_vec());
+                ties.push((tie, value(column, stored)?.or_else(emptied)));
+            }
+        }
+        Ok(ties)
     }
 
     /// Reads the rows with the ids bound as `$1` for which `condition` holds,
@@ -653,20 +689,24 @@ impl EncryptedTable {
         sealer: &Sealer,
         by: By,
     ) -> Result<Result<Option<StoredValues>, Unopened>, AppError> {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
+        let counts = |held: &RowOpener<'_>, column: &EncryptedColumn, stored: &StoredValue| {
+            let (sealed, readable) = (stored.sealed.as_deref(), stored.readable.as_deref());
+            value(held, column, sealed, readable, opener.mode, by)
+        };
+        let ties = match self.ties_of(stored, |column, stored| counts(&held, column, stored)) {
+            Ok(ties) => ties,
+            Err(unopened) => return Ok(Err(unopened)),
+        };
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let anew = sealer.row_anew(stored.id).tied_to(&ties);
         let row = stored.id;
         let mut values = Vec::new();
         let mut is_done = stored.version == Some(anew.version());
         for (column, stored) in self.columns.iter().zip(&stored.values) {
             let sealed = stored.sealed.as_deref();
-            let readable = stored.readable.as_deref();
-            let value = match value(&held, column, sealed, readable, opener.mode, by) {
+            let value = match counts(&held, column, stored) {
                 Ok(value) => value,
                 Err(unopened) => return Ok(Err(unopened)),
             };
@@ -2206,12 +2246,20 @@ impl Renewed {
 impl EncryptedTable {
     /// Whether one of the values of `stored` opens.
     fn opens_any(&self, stored: &StoredValues, opener: &Opener) -> bool {
-        let ties: Vec<Tie<'_>> = stored
-            .ties
-            .iter()
-            .map(|(name, value)| (*name, value.as_deref()))
-            .collect();
-        let held = opener.row(stored.id, stored.version).tied_to(&ties);
+        let held = opener.row(stored.id, stored.version);
+        // One that is tied to an encrypted value which does not open may still
+        // open beside the readable one.
+        let ties = self.ties_of(stored, |column, stored| {
+            let sealed = stored.sealed.as_deref();
+            let opened = sealed.and_then(|sealed| held.open(column, sealed).ok());
+            let readable = column
+                .replaces
+                .and_then(|found| found.value(stored.readable.as_deref()));
+            Ok(opened.or_else(|| readable.map(|readable| readable.as_bytes().to_vec())))
+        });
+        let ties = ties.unwrap_or_default();
+        let ties = borrowed(&ties);
+        let held = held.tied_to(&ties);
         let mut values = self.columns.iter().zip(&stored.values);
         values.any(|(column, stored)| {
             let sealed = stored.sealed.as_deref();

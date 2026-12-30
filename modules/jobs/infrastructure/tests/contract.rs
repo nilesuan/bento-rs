@@ -18,15 +18,25 @@ mod support;
 
 use jobs_domain::{
     Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey,
-    UniqueKeys,
+    UniqueKeys, clip_error,
 };
 use jobs_infrastructure::{
-    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
-    PgJobQueue, PgUniqueKeys,
+    ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys,
+    PgDeadJobRepository, PgJobQueue, PgUniqueKeys,
 };
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
-use platform::testing::with_read_only_reader;
+use kernel::{AppError, Clock, Page, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
+use platform::{
+    config::EncryptionMode,
+    crypto::ModuleKeys,
+    testing::{module_keys, with_read_only_reader},
+};
 use sqlx::PgPool;
+
+/// The key of the module in `pool`'s database, with `APP_ENCRYPTION` set to
+/// `mode`.
+async fn keys_of(pool: &PgPool, mode: EncryptionMode) -> ModuleKeys {
+    module_keys(pool, "jobs", ENCRYPTED, mode).await
+}
 
 /// Where jobs wait for a worker.
 mod queue {
@@ -67,15 +77,81 @@ mod queue {
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => Queue::told(PgJobQueue::new(with_read_only_reader(pool)));
+        postgres(pool: PgPool) => postgres_queue(pool, EncryptionMode::On).await;
 
         #[tokio::test]
         #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
-        sqs() => Queue::live(sqs_queue().await);
+        sqs() => Queue::live(sqs_queue(EncryptionMode::On).await);
 
         #[tokio::test]
         #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
-        rabbitmq() => rabbitmq_queue().await;
+        rabbitmq() => rabbitmq_queue(EncryptionMode::On).await;
+    }
+
+    /// What comes back of a job that was queued, given back and passed over,
+    /// with `APP_ENCRYPTION` set to `both`: it is kept, and sent, encrypted
+    /// and readable.
+    mod both {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                claims_due_jobs_and_leases_them,
+                a_job_given_back_is_due_again_at_its_time_with_its_error,
+                a_job_whose_lease_runs_out_is_claimed_again,
+                a_job_passed_over_is_due_again_at_its_time_untried,
+                a_job_passed_over_late_is_not_lost,
+                pushing_a_job_again_does_not_fail,
+                claims_made_at_once_take_every_job,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_queue(pool, EncryptionMode::Both).await;
+
+            #[tokio::test]
+            #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
+            sqs() => Queue::live(sqs_queue(EncryptionMode::Both).await);
+
+            #[tokio::test]
+            #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+            rabbitmq() => rabbitmq_queue(EncryptionMode::Both).await;
+        }
+    }
+
+    /// As [`both`], with `APP_ENCRYPTION` set to `off`: it is kept, and sent,
+    /// readable.
+    mod off {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                claims_due_jobs_and_leases_them,
+                a_job_given_back_is_due_again_at_its_time_with_its_error,
+                a_job_whose_lease_runs_out_is_claimed_again,
+                a_job_passed_over_is_due_again_at_its_time_untried,
+                a_job_passed_over_late_is_not_lost,
+                pushing_a_job_again_does_not_fail,
+                claims_made_at_once_take_every_job,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_queue(pool, EncryptionMode::Off).await;
+
+            #[tokio::test]
+            #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
+            sqs() => Queue::live(sqs_queue(EncryptionMode::Off).await);
+
+            #[tokio::test]
+            #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+            rabbitmq() => rabbitmq_queue(EncryptionMode::Off).await;
+        }
+    }
+
+    async fn postgres_queue(pool: PgPool, mode: EncryptionMode) -> Queue {
+        let keys = keys_of(&pool, mode).await;
+        Queue::told(PgJobQueue::new(with_read_only_reader(pool), keys))
     }
 
     /// How long a claim leases its jobs. It is longer than a check that gives
@@ -239,8 +315,9 @@ mod queue {
         }
     }
 
-    /// A queue of its own on the ElasticMQ of `docker-compose.yml`.
-    pub(crate) async fn sqs_queue() -> SqsJobQueue {
+    /// A queue of its own on the ElasticMQ of `docker-compose.yml`, with
+    /// `APP_ENCRYPTION` set to `mode`.
+    pub(crate) async fn sqs_queue(mode: EncryptionMode) -> SqsJobQueue {
         let config = aws_sdk_sqs::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url("http://localhost:9324")
@@ -255,12 +332,14 @@ mod queue {
             .await
             .expect("a queue on the ElasticMQ at localhost:9324 (docker compose up -d)");
         let url = created.queue_url().expect("the queue's URL").to_owned();
-        SqsJobQueue::new(client, url, Arc::new(SystemClock))
+        SqsJobQueue::new(client, url, Arc::new(SystemClock), support::keys(mode))
     }
 
-    /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
-    async fn rabbitmq_queue() -> Queue {
-        let (queue, scratch) = support::rabbitmq_queue("contract", Arc::new(SystemClock)).await;
+    /// A queue of its own on the RabbitMQ of `docker-compose.yml`, with
+    /// `APP_ENCRYPTION` set to `mode`.
+    async fn rabbitmq_queue(mode: EncryptionMode) -> Queue {
+        let (clock, keys) = (Arc::new(SystemClock), support::keys(mode));
+        let (queue, scratch) = support::rabbitmq_queue("contract", clock, keys).await;
         Queue {
             _scratch: Some(scratch),
             ..Queue::live(queue)
@@ -283,9 +362,17 @@ mod queue {
     }
 
     /// `job`, unique by a key: every claim must give the key back, after a
-    /// retry and a pass-over too, or its job would never release it.
+    /// retry and a pass-over too, or its job would never release it. In which
+    /// form it does is the adapter's to say: the [`unique`](super::unique)
+    /// jobs show that it frees the key.
     fn keyed(job: QueuedJob) -> QueuedJob {
         job.with_unique_key(Some(UniqueKey::of("files/1")))
+    }
+
+    /// The unique key that `claim` gives back of a job that is
+    /// [`keyed`].
+    fn key_of(claim: &ClaimedJob) -> UniqueKey {
+        claim.job().unique_key().expect("the job's unique key")
     }
 
     fn ids(claimed: &[ClaimedJob]) -> HashSet<JobId> {
@@ -320,14 +407,14 @@ mod queue {
                 first.payload(),
                 first.enqueued_at(),
                 first.trace(),
-                first.unique_key()
+                first.unique_key().is_some()
             ),
             (
                 older.kind(),
                 older.payload(),
                 older.enqueued_at(),
                 older.trace(),
-                older.unique_key()
+                true
             )
         );
         let second = claimed
@@ -373,9 +460,11 @@ mod queue {
         queue.push(&keyed(job_at(queue.now()))).await;
         let first = queue.claim_one().await;
 
+        // As a job's error is kept, whatever it repeats of what a store said.
+        let error = clip_error("the store answered 502: \u{1f}\0");
         queue
             .queue
-            .retry(&first, queue.now() + WAIT, "the store did not answer")
+            .retry(&first, queue.now() + WAIT, &error)
             .await
             .expect("retry");
 
@@ -385,13 +474,13 @@ mod queue {
         assert_eq!(again.job().id(), first.job().id());
         assert_eq!(
             (again.job().attempts(), again.job().last_error()),
-            (2, Some("the store did not answer"))
+            (2, Some(error.as_str()))
         );
         assert_eq!(again.job().trace(), first.job().trace());
         assert_eq!(again.job().enqueued_at(), first.job().enqueued_at());
         assert_eq!(
-            again.job().unique_key(),
-            Some(UniqueKey::of("files/1")),
+            key_of(&again),
+            key_of(&first),
             "its key, which only the job's end releases"
         );
     }
@@ -477,8 +566,8 @@ mod queue {
         assert_eq!(third.job().trace(), first.job().trace());
         assert_eq!(third.job().enqueued_at(), first.job().enqueued_at());
         assert_eq!(
-            third.job().unique_key(),
-            Some(UniqueKey::of("files/1")),
+            key_of(&third),
+            key_of(&first),
             "its key, after a retry and a pass-over"
         );
     }
@@ -726,7 +815,55 @@ mod keys {
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgUniqueKeys::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => postgres_keys(pool, EncryptionMode::On).await;
+    }
+
+    /// Who holds which key, with `APP_ENCRYPTION` set to `both`: each is kept
+    /// by its hash and by a code of it.
+    mod both {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_key_is_held_by_one_job_of_its_kind,
+                an_expired_key_is_free_and_refreshing_it_keeps_it,
+                keys_kept_together_are_each_kept_for_the_job_that_holds_it,
+                only_the_job_that_holds_a_key_releases_it,
+                keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                takes_made_at_once_give_the_key_to_one_job,
+                a_take_that_waits_takes_the_key_once_it_is_released,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_keys(pool, EncryptionMode::Both).await;
+        }
+    }
+
+    /// As [`both`], with `APP_ENCRYPTION` set to `off`: by its hash alone.
+    mod off {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_key_is_held_by_one_job_of_its_kind,
+                an_expired_key_is_free_and_refreshing_it_keeps_it,
+                keys_kept_together_are_each_kept_for_the_job_that_holds_it,
+                only_the_job_that_holds_a_key_releases_it,
+                keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                takes_made_at_once_give_the_key_to_one_job,
+                a_take_that_waits_takes_the_key_once_it_is_released,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_keys(pool, EncryptionMode::Off).await;
+        }
+    }
+
+    async fn postgres_keys(pool: PgPool, mode: EncryptionMode) -> PgUniqueKeys {
+        let keys = keys_of(&pool, mode).await;
+        PgUniqueKeys::new(with_read_only_reader(pool), keys)
     }
 
     const SWEEP: &str = "reports:Sweep";
@@ -1066,7 +1203,10 @@ mod keys {
 /// Jobs unique by a key, over each queue: the use cases that queue, claim
 /// and end them, with the queue under test and a store of keys. The broker
 /// checks keep the keys in memory: Postgres keeps them whatever the queue,
-/// and its own checks, `keys::postgres`, cover it.
+/// and its own checks, `keys::postgres`, cover it. In memory they are known
+/// by their hash alone, so the messages carry that there, as with
+/// `APP_ENCRYPTION=off`; that they carry the code which Postgres knows
+/// otherwise is `message`'s to show.
 mod unique {
     use std::sync::{Arc, Mutex};
 
@@ -1096,18 +1236,64 @@ mod unique {
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => Unique::told(
-            PgJobQueue::new(with_read_only_reader(pool.clone())),
-            PgUniqueKeys::new(with_read_only_reader(pool)),
-        );
+        postgres(pool: PgPool) => postgres_unique(pool, EncryptionMode::On).await;
 
         #[tokio::test]
         #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
-        sqs() => Unique::live(crate::queue::sqs_queue().await, None);
+        sqs() => Unique::live(crate::queue::sqs_queue(EncryptionMode::Off).await, None);
 
         #[tokio::test]
         #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
         rabbitmq() => rabbitmq_unique().await;
+    }
+
+    /// When a key is free again, with `APP_ENCRYPTION` set to `both`: the
+    /// queue and the table know it by its hash and by its code.
+    mod both {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_second_dispatch_while_the_first_runs_queues_nothing,
+                a_key_is_free_again_once_its_job_succeeds,
+                a_key_is_free_again_once_its_job_fails_for_good,
+                a_key_is_free_again_once_its_job_dies_out_of_tries,
+                a_job_given_back_keeps_its_key,
+                dispatches_made_at_once_queue_one_job,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_unique(pool, EncryptionMode::Both).await;
+        }
+    }
+
+    /// As [`both`], with `APP_ENCRYPTION` set to `off`: by its hash alone.
+    mod off {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                a_second_dispatch_while_the_first_runs_queues_nothing,
+                a_key_is_free_again_once_its_job_succeeds,
+                a_key_is_free_again_once_its_job_fails_for_good,
+                a_key_is_free_again_once_its_job_dies_out_of_tries,
+                a_job_given_back_keeps_its_key,
+                dispatches_made_at_once_queue_one_job,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_unique(pool, EncryptionMode::Off).await;
+        }
+    }
+
+    async fn postgres_unique(pool: PgPool, mode: EncryptionMode) -> Unique {
+        let keys = keys_of(&pool, mode).await;
+        Unique::told(
+            PgJobQueue::new(with_read_only_reader(pool.clone()), keys.clone()),
+            PgUniqueKeys::new(with_read_only_reader(pool), keys),
+        )
     }
 
     /// Tried ten times.
@@ -1238,7 +1424,8 @@ mod unique {
 
     /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
     async fn rabbitmq_unique() -> Unique {
-        let (queue, scratch) = support::rabbitmq_queue("unique", Arc::new(SystemClock)).await;
+        let (clock, keys) = (Arc::new(SystemClock), support::keys(EncryptionMode::Off));
+        let (queue, scratch) = support::rabbitmq_queue("unique", clock, keys).await;
         Unique::live(queue, Some(scratch))
     }
 
@@ -1394,7 +1581,54 @@ mod dead_jobs {
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgDeadJobRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => postgres_dead_jobs(pool, EncryptionMode::On).await;
+    }
+
+    /// What is kept of the dead jobs themselves, with `APP_ENCRYPTION` set to
+    /// `both`: what they carry, and why they died, is stored encrypted and
+    /// readable.
+    mod both {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                keeps_finds_and_deletes_dead_jobs,
+                a_job_that_dies_again_takes_the_place_of_its_dead_job,
+                forgets_a_death_only_while_it_is_the_one_kept,
+                a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
+                lists_dead_jobs_newest_first_all_or_of_one_kind,
+                pages_through_dead_jobs_of_a_kind_both_ways,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_dead_jobs(pool, EncryptionMode::Both).await;
+        }
+    }
+
+    /// As [`both`], with `APP_ENCRYPTION` set to `off`: it is stored readable.
+    mod off {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                keeps_finds_and_deletes_dead_jobs,
+                a_job_that_dies_again_takes_the_place_of_its_dead_job,
+                forgets_a_death_only_while_it_is_the_one_kept,
+                a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
+                lists_dead_jobs_newest_first_all_or_of_one_kind,
+                pages_through_dead_jobs_of_a_kind_both_ways,
+            ];
+
+            #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => postgres_dead_jobs(pool, EncryptionMode::Off).await;
+        }
+    }
+
+    async fn postgres_dead_jobs(pool: PgPool, mode: EncryptionMode) -> PgDeadJobRepository {
+        let keys = keys_of(&pool, mode).await;
+        PgDeadJobRepository::new(with_read_only_reader(pool), keys)
     }
 
     const DELETE_CONTENT: &str = "files:DeleteContent";
@@ -1411,10 +1645,17 @@ mod dead_jobs {
     }
 
     async fn recorded(dead_jobs: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
-        ChangeLog::list(dead_jobs, filter, PageRequest::first(100).expect("a page"))
-            .await
-            .expect("the changes")
-            .into_items()
+        let page = PageRequest::first(100).expect("a page");
+        let changes = ChangeLog::list(dead_jobs, filter, page).await;
+        without_the_key(changes.expect("the changes"))
+    }
+
+    /// The records in `page`, but for the one that the module got its key,
+    /// which is recorded there too in Postgres.
+    fn without_the_key(page: Page<Change>) -> Vec<Change> {
+        let mut changes = page.into_items();
+        changes.retain(|change| change.action != "jobs:MakeKey");
+        changes
     }
 
     fn dead_at(kind: &str, died_at: Timestamp) -> DeadJob {
@@ -1669,7 +1910,7 @@ mod dead_jobs {
         .await
         .expect("a page");
         assert_eq!(first.items(), &records[..3]);
-        assert_eq!(rest.items(), &records[3..]);
+        assert_eq!(without_the_key(rest), &records[3..]);
     }
 
     async fn forgets_a_death_only_while_it_is_the_one_kept(dead_jobs: &dyn DeadJobRepository) {

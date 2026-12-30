@@ -1,6 +1,7 @@
 //! On Postgres: what goes over the rows is mostly SQL.
 
 mod check;
+mod tied;
 
 use std::{
     slice,
@@ -1839,7 +1840,7 @@ async fn a_login_that_may_not_read_the_history_is_told_what_to_grant(pool: PgPoo
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_list_that_cannot_work_ends_it_before_anything_is_written(pool: PgPool) {
-    const TIED: &[EncryptedColumn] = &[TITLE, CODE.tied_to(&["title"])];
+    const TIED: &[EncryptedColumn] = &[TITLE, CODE.tied_to(&["encrypted_title"])];
     migrate(&pool).await;
     let from_before = "INSERT INTO things.notes (id, title) VALUES (gen_random_uuid(), 'old')";
     run(&pool, from_before).await;
@@ -1858,7 +1859,7 @@ async fn a_list_that_cannot_work_ends_it_before_anything_is_written(pool: PgPool
         for (index, refused) in refused.iter().enumerate() {
             let why = refused.as_ref().and_then(|error| error.source());
             let why = why.map(ToString::to_string).unwrap_or_default();
-            let is_refused = why.contains("code is tied to title");
+            let is_refused = why.contains("code is tied to encrypted_title");
             assert!(is_refused || (mode, index) == (OFF, 2), "{mode:?}: {why}");
         }
     }

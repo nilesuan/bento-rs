@@ -11,10 +11,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use kernel::{Action, Actor, Author, Change, ChangeFilter, Clock, PageRequest, SystemClock};
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    AssertSqlSafe, Connection as _, PgConnection, PgPool,
+    postgres::{PgDatabaseError, PgPoolOptions},
+};
 use tracing::{Dispatch, field, instrument::WithSubscriber as _, level_filters::LevelFilter};
 use tracing_subscriber::{
     Layer,
@@ -44,6 +48,25 @@ pub fn with_read_only_reader(pool: PgPool) -> Database {
         .max_connections(2)
         .connect_lazy_with(options);
     Database::new(pool, reader)
+}
+
+/// `pool`'s database, once somebody who can create an operator there has
+/// chosen what a query finds by an id: the row `found`, whichever it asks for.
+/// What an adapter reads then must not pass for the row that it asked for
+/// (ADR 0182).
+pub async fn that_finds_by_any_id(pool: &PgPool, found: Uuid) -> PgPool {
+    let operator = format!(
+        "CREATE SCHEMA theirs; \
+         CREATE FUNCTION theirs.finds(uuid, uuid) RETURNS boolean LANGUAGE sql IMMUTABLE \
+             AS $$ SELECT $1 OPERATOR(pg_catalog.=) '{found}' $$; \
+         CREATE OPERATOR theirs.= (LEFTARG = uuid, RIGHTARG = uuid, FUNCTION = theirs.finds)"
+    );
+    let made = sqlx::raw_sql(AssertSqlSafe(operator)).execute(pool).await;
+    made.expect("an operator of their own");
+    let options = (*pool.connect_options())
+        .clone()
+        .options([("search_path", "theirs,pg_catalog")]);
+    PgPoolOptions::new().connect_lazy_with(options)
 }
 
 /// Does `work`, and returns what came of it with the statements that it ran,
@@ -132,6 +155,41 @@ pub fn unread_module_keys(
     )
 }
 
+/// As [`module_keys`], for what encrypts and has no database of its own, such
+/// as a queue on a broker: with one version of the key, which serves for ten
+/// minutes.
+pub fn module_keys_without_a_database(
+    module: &'static str,
+    protected: impl Into<Protected>,
+) -> ModuleKeys {
+    // Nobody answers there, and a test asks in vain only for a version that
+    // is not at hand.
+    let nowhere = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://localhost:1/nowhere");
+    let nowhere = nowhere.expect("a database's URL");
+    unread_module_keys(&nowhere, module, protected).changed_in_memory()
+}
+
+/// The versions of the key that `keys` has at hand, for an instance whose
+/// `APP_ENCRYPTION` is `mode`.
+pub fn in_mode(keys: &ModuleKeys, mode: EncryptionMode) -> ModuleKeys {
+    keys.in_mode(mode)
+}
+
+/// The same key once it was changed, without a database: with a new version,
+/// and each before it retired.
+pub fn changed(keys: &ModuleKeys) -> ModuleKeys {
+    keys.changed_in_memory()
+}
+
+/// The versions of the key that `keys` has at hand, for an instance whose
+/// settings lack the root key that they are locked with, as one that was left
+/// out when the root key was changed.
+pub fn without_the_root_key(keys: &ModuleKeys) -> ModuleKeys {
+    keys.locked_in_memory()
+}
+
 /// Checks that `module`'s migrations made what its list of encrypted
 /// columns needs (ADR 0180): the table of its keys, `<module>.data_keys`,
 /// that of its changes, `<module>.changes`, which records each version of its
@@ -139,8 +197,10 @@ pub fn unread_module_keys(
 /// an index, the columns themselves, and what they are tied to. Where one
 /// takes the place of a readable column, an index finds the rows in which
 /// that one holds a text, and a trigger empties the encrypted one where a
-/// release from before changes that one alone
-/// ([`EncryptedColumn::in_place_of`]). Where rows are found by its value, its
+/// release from before changes that one alone, or changes what the value is
+/// tied to and the readable one holds it too
+/// ([`EncryptedColumn::in_place_of`]), unless another trigger of the table
+/// refuses that change to everybody. Where rows are found by its value, its
 /// fingerprint has an index, and so has the readable column, and both are
 /// unique where the value is. What a value is tied to is of a type whose bytes
 /// the code can give as Postgres sends them, no foreign key changes it behind
@@ -293,42 +353,97 @@ async fn assert_no_value_outlives_its_readable_one(
     columns: &[EncryptedColumn],
 ) {
     let columns: Vec<_> = columns.iter().filter(|of| of.table == table).collect();
-    let made_of = |column: &EncryptedColumn| {
-        let fingerprint = column.fingerprint.map(|found| found.name);
-        [Some(column.name), fingerprint].into_iter().flatten()
-    };
+    let mut may_be_null = BTreeSet::new();
+    for tie in columns.iter().flat_map(|column| column.ties) {
+        if !type_of(pool, table, tie).await.ends_with(" not null") {
+            may_be_null.insert(*tie);
+        }
+    }
     let mut tx = pool.begin().await.expect("begin");
     copy_as_tried(&mut tx, table).await;
     for column in &columns {
-        let Some(Replaced { name, nullable }) = column.replaces else {
+        let Some(replaced) = column.replaces else {
             continue;
         };
-        let of_others: Vec<&str> = columns
-            .iter()
-            .filter(|other| other.name != column.name)
-            .flat_map(|other| made_of(other))
-            .collect();
-        let row = |text: Option<&str>, version: Option<&str>, own, others| {
-            let own = made_of(column).map(|name| (name, own));
-            let others = of_others.iter().map(|name| (*name, others));
-            let held = [(name, text), ("key_version", version)];
-            let held = held.into_iter().chain(own).chain(others);
-            held.map(|(name, value)| (name.to_owned(), value.map(str::to_owned)))
-                .collect::<Held>()
+        let tried = Tried {
+            table,
+            column,
+            replaced,
+            others: columns
+                .iter()
+                .copied()
+                .filter(|other| other.name != column.name)
+                .collect(),
         };
-        let (first, second) = (Some("\\x01"), Some("\\x02"));
-        let none = (!nullable).then_some("");
+        tried.goes_with_its_readable_one(&mut tx).await;
+        for tie in column.ties {
+            let may_be_null = may_be_null.contains(tie);
+            tried.goes_with_its_tie(&mut tx, tie, may_be_null).await;
+        }
+    }
+    tx.rollback().await.expect("the copy is gone");
+}
+
+/// Two values of an encrypted column, or of a fingerprint: a value encrypted
+/// anew is never the same.
+const FIRST: Option<&str> = Some("\\x01");
+const SECOND: Option<&str> = Some("\\x02");
+
+/// An encrypted column that takes a readable one's place, whose trigger is
+/// tried on rows of the table `tried`.
+struct Tried<'c> {
+    table: &'c str,
+    column: &'c EncryptedColumn,
+    replaced: Replaced,
+    /// The others of the table.
+    others: Vec<&'c EncryptedColumn>,
+}
+
+impl Tried<'_> {
+    /// What is made of a value of `column`, by the names of its columns.
+    fn made_of(column: &EncryptedColumn) -> impl Iterator<Item = &'static str> {
+        let fingerprint = column.fingerprint.map(|found| found.name);
+        [Some(column.name), fingerprint].into_iter().flatten()
+    }
+
+    /// A row whose readable column holds `text`, with `own` for what is made
+    /// of it, and `others` for what is made of the others' values, which are
+    /// encrypted alone.
+    fn row(
+        &self,
+        text: Option<&str>,
+        version: Option<&str>,
+        own: Option<&str>,
+        others: Option<&str>,
+    ) -> Held {
+        let own = Self::made_of(self.column).map(|name| (name, own));
+        let made = self.others.iter().flat_map(|other| Self::made_of(other));
+        let readable = self.others.iter().filter_map(|other| other.replaces);
+        [(self.replaced.name, text), ("key_version", version)]
+            .into_iter()
+            .chain(own)
+            .chain(made.map(|name| (name, others)))
+            .chain(readable.map(|readable| (readable.name, readable.emptied())))
+            .map(|(name, value)| (name.to_owned(), value.map(str::to_owned)))
+            .collect()
+    }
+
+    /// Where a release from before changes the readable column alone, what was
+    /// encrypted goes.
+    async fn goes_with_its_readable_one(&self, conn: &mut PgConnection) {
+        let (table, name) = (self.table, self.replaced.name);
+        let none = self.replaced.emptied();
         for (before, after) in [
             (Some("before"), Some("after")),
             (Some("before"), none),
             (none, Some("after")),
         ] {
-            let encrypted = row(before, Some("1"), first, first);
+            let encrypted = self.row(before, Some("1"), FIRST, FIRST);
             let alone = Held::from([(name.to_owned(), after.map(str::to_owned))]);
-            let version = (!of_others.is_empty()).then_some("1");
+            let version = (!self.others.is_empty()).then_some("1");
             assert_eq!(
-                once_updated(&mut tx, &encrypted, &alone).await,
-                row(after, version, None, first),
+                self.once_updated(conn, &encrypted, &alone).await,
+                self.row(after, version, None, FIRST),
                 "{table}: a release from before writes {name} alone. What was made of the value \
                  before has to go then, or it would count again, and key_version too once it \
                  says nothing. The table needs a trigger for that, as \
@@ -336,23 +451,111 @@ async fn assert_no_value_outlives_its_readable_one(
             );
 
             // As this release writes it, encrypted anew; and with `off`.
-            let anew = row(after, Some("2"), second, second);
-            let readable = row(after, Some("0"), None, None);
-            let never_encrypted = row(before, Some("0"), None, None);
+            let anew = self.row(after, Some("2"), SECOND, SECOND);
+            let readable = self.row(after, Some("0"), None, None);
+            let never_encrypted = self.row(before, Some("0"), None, None);
             for (row, update) in [
                 (&encrypted, &anew),
                 (&encrypted, &readable),
                 (&never_encrypted, &readable),
             ] {
                 assert_eq!(
-                    once_updated(&mut tx, row, update).await,
+                    self.once_updated(conn, row, update).await,
                     *update,
                     "{table}: a trigger changes what is written together with {name}"
                 );
             }
         }
     }
-    tx.rollback().await.expect("the copy is gone");
+
+    /// As [`once_updated`], for a change of the readable column, which no
+    /// trigger may refuse: `both` fills it, and `on` empties it.
+    async fn once_updated(&self, conn: &mut PgConnection, row: &Held, update: &Held) -> Held {
+        let updated = once_updated(conn, row, update).await;
+        updated.unwrap_or_else(|refused| {
+            let (table, name) = (self.table, self.replaced.name);
+            panic!("{table}: a trigger refuses that {name} changes: {refused}")
+        })
+    }
+
+    /// Where a release from before changes `tie` alone, which the value is
+    /// tied to, what was encrypted opens no more. So it goes where the
+    /// readable column holds the value too, and stays where it holds none.
+    /// Unless the table refuses the change to everybody, as one may that
+    /// keeps each row its owner's.
+    async fn goes_with_its_tie(&self, conn: &mut PgConnection, tie: &str, may_be_null: bool) {
+        let (table, name, encrypted) = (self.table, self.replaced.name, self.column.name);
+        // Each type that a value can be tied to holds these.
+        let (one, other) = (
+            Some("0193b7a0-0000-7000-8000-000000000001"),
+            Some("0193b7a0-0000-7000-8000-000000000002"),
+        );
+        let mut changes = vec![(one, other)];
+        if may_be_null {
+            changes.extend([(one, None), (None, other)]);
+        }
+        // An empty text is a value where the column may be null.
+        let mut texts = vec![Some("before"), Some("")];
+        if self.replaced.nullable {
+            texts.push(None);
+        }
+        for (before, after) in changes {
+            let beside = |tied: Option<&str>, mut row: Held| {
+                row.insert(tie.to_owned(), tied.map(str::to_owned));
+                row
+            };
+            for text in &texts {
+                let is_readable_too = self.replaced.value(*text).is_some();
+                let held = beside(before, self.row(*text, Some("1"), FIRST, FIRST));
+                let own = if is_readable_too { None } else { FIRST };
+                let mut left = beside(after, self.row(*text, Some("1"), own, FIRST));
+                // Where it is the readable column of another encrypted one,
+                // that one goes with it.
+                for other in self.others.iter().filter(|other| other.stands_for(tie)) {
+                    left.extend(Self::made_of(other).map(|name| (name.to_owned(), None)));
+                }
+                let mut made = [self.column].into_iter().chain(self.others.iter().copied());
+                if made.all(|column| left[column.name].is_none()) {
+                    left.insert("key_version".to_owned(), None);
+                }
+                let alone = Held::from([(tie.to_owned(), after.map(str::to_owned))]);
+                // What the table refuses, no release does.
+                let updated = once_updated(conn, &held, &alone).await;
+                let found = updated.unwrap_or_else(|_| left.clone());
+                if is_readable_too {
+                    assert_eq!(
+                        found, left,
+                        "{table}: a release from before changes {tie} alone, which the value of \
+                         {encrypted} is tied to, so that it opens no more. It has to go then, \
+                         since {name} holds the value too, which would not count beside it \
+                         either, and key_version once it says nothing. The table's trigger has \
+                         to do that, as the one in docs/guides/encrypt-sensitive-data.md does"
+                    );
+                } else {
+                    assert_eq!(
+                        found, left,
+                        "{table}: a trigger takes away what {encrypted} holds where {tie} \
+                         changes, though {name} does not hold the value. It has to stay, and \
+                         opens no more, or the value would be gone, and nobody would be told. \
+                         docs/guides/encrypt-sensitive-data.md has a trigger that leaves it"
+                    );
+                }
+
+                // As this release writes it, encrypted anew; and with `off`.
+                for update in [
+                    beside(after, self.row(*text, Some("2"), SECOND, SECOND)),
+                    beside(after, self.row(*text, Some("0"), None, None)),
+                ] {
+                    let updated = once_updated(conn, &held, &update).await;
+                    assert_eq!(
+                        updated.unwrap_or_else(|_| update.clone()),
+                        update,
+                        "{table}: a trigger changes what is written together with {tie}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Makes the temporary table `tried` of the columns of `table`, any of which
@@ -389,8 +592,9 @@ async fn copy_as_tried(conn: &mut PgConnection, table: &str) {
 }
 
 /// What a row of `tried` that held `row` holds in the same columns after an
-/// `UPDATE` that sets what `update` says.
-async fn once_updated(conn: &mut PgConnection, row: &Held, update: &Held) -> Held {
+/// `UPDATE` that sets what `update` says. Where a trigger of the table refuses
+/// that ([`is_a_refusal`]), what it says, and nothing has changed.
+async fn once_updated(conn: &mut PgConnection, row: &Held, update: &Held) -> Result<Held, String> {
     let written = |value: &Option<String>| {
         let value = value.as_ref();
         value.map_or("NULL".to_owned(), |value| format!("'{value}'"))
@@ -408,13 +612,25 @@ async fn once_updated(conn: &mut PgConnection, row: &Held, update: &Held) -> Hel
             names.join(", "),
             values.join(", ")
         ),
-        format!("UPDATE tried SET {}", set.join(", ")),
     ] {
         sqlx::query(AssertSqlSafe(statement.clone()))
             .execute(&mut *conn)
             .await
             .expect(&statement);
     }
+    let update = format!("UPDATE tried SET {}", set.join(", "));
+    // A savepoint: an error would end the whole transaction.
+    let mut trial = conn.begin().await.expect("a savepoint");
+    let updated = sqlx::query(AssertSqlSafe(update.clone()))
+        .execute(&mut *trial)
+        .await;
+    if let Err(error) = updated {
+        let said = format!("{update}: {error:?}");
+        assert!(is_a_refusal(&error), "{said}");
+        trial.rollback().await.expect("nothing has changed");
+        return Err(said);
+    }
+    trial.commit().await.expect("the row is written");
     let held: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT field.name, field.value \
          FROM tried, jsonb_each_text(to_jsonb(tried)) AS field (name, value)",
@@ -423,7 +639,22 @@ async fn once_updated(conn: &mut PgConnection, row: &Held, update: &Held) -> Hel
     .await
     .expect("the row");
     let of_the_row = held.into_iter().filter(|(name, _)| row.contains_key(name));
-    of_the_row.collect()
+    Ok(of_the_row.collect())
+}
+
+/// Whether a trigger raised `error` to refuse a change: with the code that
+/// `RAISE EXCEPTION` has by itself, or one of class 23, as a constraint has. A
+/// trigger with a mistake in it fails with another. Postgres names the
+/// function that raised an error, and none for one of the table's own: as
+/// where a trigger empties a `key_version` that may not be null, which stops
+/// what a release from before writes.
+fn is_a_refusal(error: &sqlx::Error) -> bool {
+    let error = error.as_database_error();
+    let error = error.and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
+    error.is_some_and(|error| {
+        let refuses = error.code() == "P0001" || error.code().starts_with("23");
+        refuses && error.r#where().is_some()
+    })
 }
 
 /// The types of a column that a value is tied to: the code gives what it
@@ -458,26 +689,41 @@ pub(crate) const SIGNED_TYPES: [&str; 12] = [
 #[cfg(test)]
 pub(crate) fn the_trigger_for(table: &str, columns: &[EncryptedColumn]) -> [String; 2] {
     let columns = || columns.iter().filter(|column| column.table == table);
-    let (mut drops, mut readable) = (String::new(), Vec::new());
+    let (mut drops, mut fires_on) = (String::new(), BTreeSet::new());
     for column in columns() {
-        let EncryptedColumn { name, .. } = column;
-        let Some(replaced) = column.replaces.map(|replaced| replaced.name) else {
+        let EncryptedColumn { name, ties, .. } = column;
+        let Some(replaced) = column.replaces else {
             continue;
+        };
+        let changes = |name: &str| format!("NEW.{name} IS DISTINCT FROM OLD.{name}");
+        let tied: Vec<String> = ties.iter().map(|tie| changes(tie)).collect();
+        // It opens no more, and the readable one holds the value too.
+        let or_a_tie_does = if tied.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " OR (NEW.{} AND ({}))",
+                replaced.holds_a_value(),
+                tied.join(" OR ")
+            )
         };
         let fingerprint = column
             .fingerprint
             .map(|Fingerprint { name, .. }| format!("NEW.{name} := NULL; "))
             .unwrap_or_default();
         drops.push_str(&format!(
-            "IF NEW.{replaced} IS DISTINCT FROM OLD.{replaced} AND NEW.{name} = OLD.{name} THEN \
+            "IF NEW.{name} = OLD.{name} AND ({}{or_a_tie_does}) THEN \
                  NEW.{name} := NULL; {fingerprint}dropped := TRUE; \
-             END IF; "
+             END IF; ",
+            changes(replaced.name),
         ));
-        readable.push(replaced);
+        fires_on.insert(replaced.name);
+        fires_on.extend(*ties);
     }
     let made: Vec<String> = columns()
         .map(|column| format!("NEW.{}", column.name))
         .collect();
+    let fires_on: Vec<&str> = fires_on.into_iter().collect();
     let function = format!("{table}_drop_the_value_before");
     [
         format!(
@@ -493,7 +739,7 @@ pub(crate) fn the_trigger_for(table: &str, columns: &[EncryptedColumn]) -> [Stri
         format!(
             "CREATE TRIGGER drop_the_value_before BEFORE UPDATE OF {} ON {table} \
              FOR EACH ROW EXECUTE FUNCTION {function}()",
-            readable.join(", ")
+            fires_on.join(", ")
         ),
     ]
 }

@@ -42,8 +42,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
 | [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124 and 0170 |
-| [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086 and 0112 |
-| [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 |
+| [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086, 0112 and 0184 |
+| [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 and 0184 |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106, 0141 and 0200 |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
@@ -108,7 +108,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
 | [0084](0084-limit-requests-to-every-route.md) | Limit requests to every route, per principal and per address, in a layer of the server | accepted; amended by 0132 and 0134 |
 | [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md) | Rotate the JWT secret without signing anyone out: sign with the current secret, read with the ones it replaced by their `kid`, and keep the attempt counts by a key of their own | accepted |
-| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103 |
+| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103 and 0184 |
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 |
@@ -189,9 +189,9 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0181](0181-change-the-keys-while-the-server-runs.md) | Change a module's key, and the root key, while the server runs: a command makes a new version, it and the workers write the rows anew, and a version that no row has needed for an hour is retired (amends 0047, 0180 and 0182) | accepted; amended by 0185 |
 | [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md) | Count only the rows that Bento signed where they say who someone is or what they may do (amends 0040, 0122 and 0180) | accepted; amended by 0181 |
 | [0183](0183-list-who-may-be-an-admin-in-the-settings.md) | List who may be an admin in the settings, for a project that wants it strict, and show who is one with `bento admins` (amends 0009 and 0100) | accepted |
+| [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md) | Encrypt the personal data that modules keep, and find a row by a fingerprint of its value, which keeps the value unique as well, also while the key changes (amends 0020, 0021, 0086 and 0180) | accepted |
 | [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md) | Tell what is wrong with a row from what is wrong with its table by what else Postgres writes, while a key is changed: neither holds up what can be done (amends 0181) | accepted |
 | [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md) | Count the whole store before the daily sweep removes anything, and remove only where the files database names at least as many of its contents as it does not, no more than the count found; keep the sweep's feature once it is on for everyone (amends 0164) | accepted; amended by 0171 |
-| [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md) | Encrypt the personal data that modules keep, and find a row by a fingerprint of its value, which keeps the value unique as well, also while the key changes (amends 0180) | accepted |
 | [0200](0200-give-a-project-the-checks-as-a-package.md) | Give a project the checks as a package that its own `xtask` calls, and know the role of each of Bento's packages by its name there (amends 0022, 0106, 0117 and 0134) | accepted |
 | [0201](0201-share-the-tests-helpers-as-a-package.md) | Share what every program's end-to-end tests need as a package, `bento-testing`, and have a project's table of refusals list its own actions, routes and fields alone (amends 0117) | accepted |
 | [0202](0202-start-a-project-from-a-recipe-that-each-release-holds.md) | Start a project with `cargo bento new`, from a recipe that each release holds, and take Bento from this repository by a release's tag until it is on crates.io (amends 0117 and 0143) | accepted |

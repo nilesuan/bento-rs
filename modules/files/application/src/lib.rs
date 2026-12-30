@@ -232,7 +232,7 @@ mod tests {
             until: clock().0 + TimeDelta::days(1),
             deleted_by: Author::System,
         };
-        let removal = delete_content::removal_of(&hers).unwrap();
+        let removal = delete_content::removal_of(hers.blob_key()).unwrap();
         let (kind, payload) = (removal.kind(), removal.payload());
         let removal = Job::new(Uuid::now_v7(), kind, payload, 1, clock().0);
         let module = FilesUseCases::new(

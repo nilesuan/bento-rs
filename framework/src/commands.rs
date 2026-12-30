@@ -43,6 +43,9 @@
 //!   an id is, and `users correct <id>` gives a person another address or
 //!   name ([`UsersCommand`]), which it reads from standard input. It never
 //!   migrates.
+//! - `emails list` shows what became of the emails to an address, which it
+//!   reads from standard input, of the one with an id, or with `--failing` of
+//!   those whose last try failed ([`EmailsCommand`]). It never migrates.
 //! - `seed` fills an empty development database with an admin, some
 //!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
@@ -85,7 +88,7 @@ use platform::{
         AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig, JobQueueConfig,
         MailProvider, MailTransport,
     },
-    crypto::Encryption,
+    crypto::{Encryption, ModuleKeys},
     database,
     environment::Environment,
     resources::{Opening, Resources},
@@ -96,9 +99,9 @@ use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
-    App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Keys,
-    Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings,
-    Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_eviction_policy,
+    App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, EmailsCommand, Health, Heartbeat,
+    InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout,
+    Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_eviction_policy,
     check_request_script, check_revocation_reads, check_revocation_script,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
@@ -119,6 +122,7 @@ enum Command {
     SetRollout(SetRollout),
     Keys(Keys),
     Users(UsersCommand),
+    Emails(EmailsCommand),
     ClearGrants(ClearGrants),
     Admins,
     Seed,
@@ -137,7 +141,7 @@ impl Command {
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
     /// `migrations`, which only reads, and `dead-jobs`, `set-rollout`,
-    /// `keys`, `clear-grants`, `admins` and `users`, which may run while a
+    /// `keys`, `clear-grants`, `admins`, `users` and `emails`, which may run while a
     /// deployment migrates. Those need the tables of the modules' keys all
     /// the same: until `migrate` has made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
@@ -149,7 +153,8 @@ impl Command {
             | Self::Keys(_)
             | Self::ClearGrants(_)
             | Self::Admins
-            | Self::Users(_) => false,
+            | Self::Users(_)
+            | Self::Emails(_) => false,
             _ => config.database.run_migrations,
         }
     }
@@ -267,6 +272,9 @@ impl Command {
             Some("users") => Self::Users(
                 UsersCommand::from_args(args).with_context(|| UsersCommand::usage(&program))?,
             ),
+            Some("emails") => Self::Emails(
+                EmailsCommand::from_args(args).with_context(|| EmailsCommand::usage(&program))?,
+            ),
             Some("clear-grants") => Self::ClearGrants(ClearGrants::from_args(&program, args)?),
             Some("admins") => match args.next() {
                 None => Self::Admins,
@@ -285,7 +293,7 @@ impl Command {
                  `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
                  `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>`, \
                  `keys list|rotate|relock|check`, `clear-grants <table> <id>`, \
-                 `admins`, `users find|correct` or `seed`"
+                 `admins`, `users find|correct`, `emails list` or `seed`"
             ),
         })
     }
@@ -574,6 +582,16 @@ async fn run_with(
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
+        Command::Emails(call) => {
+            // First: whoever types it may take a while.
+            let typed = call.read()?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            let limit = config.http.request_timeout;
+            let answer = call.run(typed, &modules.notifications, limit).await;
+            // Whoever reads it may stop, as `head` does.
+            let _ = write!(io::stdout(), "{}", answer.map_err(Failure)?);
+            Ok(())
+        }
         Command::ClearGrants(call) => {
             let encryption = Encryption::new(&config.encryption)?;
             let keys = program.unread_keys(&off, &resources, &encryption)?;
@@ -697,11 +715,20 @@ async fn modules(
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let uses_queue = command.uses_job_queue();
+    let encryption = &settings.encryption;
+    let queue = job_queue(
+        program,
+        config,
+        resources,
+        clock.clone(),
+        uses_queue,
+        encryption,
+    );
     let modules = program.postgres(
         resources,
         email_sender(program, config, command.sends_email(config)).await?,
         blobs,
-        job_queue(program, config, resources, clock.clone(), uses_queue).await?,
+        queue.await?,
         &settings,
         clock,
     );
@@ -775,27 +802,34 @@ fn check_file_storage(program: &Program, files: &FilesConfig) -> anyhow::Result<
 
 /// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
 /// contract, so choosing another changes nothing else. Dead jobs stay in
-/// the jobs module's database whatever the queue. A process that `uses`
-/// it reaches RabbitMQ as it starts, and does not start while it cannot;
-/// any other reaches it only if it ever queues a job.
+/// the jobs module's database whatever the queue, and so does the key of
+/// that module, which encrypts what a job carries in each of them. A process
+/// that `uses` it reaches RabbitMQ as it starts, and does not start while it
+/// cannot; any other reaches it only if it ever queues a job.
 async fn job_queue(
     program: &Program,
     config: &Config,
     resources: &Resources,
     clock: Arc<dyn Clock>,
     uses: bool,
+    encryption: &Encryption,
 ) -> anyhow::Result<Arc<dyn JobQueue>> {
+    let database = resources.module("jobs")?.database;
+    let encrypted = jobs_infrastructure::ENCRYPTED;
+    let keys = ModuleKeys::start("jobs", database.clone(), encrypted, encryption)
+        .await?
+        .with_migrations(&jobs_infrastructure::MIGRATOR);
+    let name = program.service().name;
     Ok(match &config.jobs.queue {
-        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
+        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(database, keys)),
         JobQueueConfig::Sqs { queue_url } => {
-            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock, keys).await)
         }
         JobQueueConfig::RabbitMq { broker, queue } if !uses => {
-            let program = program.service().name;
-            Arc::new(RabbitJobQueue::new(program, &broker.url, queue, clock))
+            Arc::new(RabbitJobQueue::new(name, &broker.url, queue, clock, keys))
         }
         JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
-            RabbitJobQueue::connect(program.service().name, &broker.url, queue, clock)
+            RabbitJobQueue::connect(name, &broker.url, queue, clock, keys)
                 .await
                 .with_context(|| {
                     format!(

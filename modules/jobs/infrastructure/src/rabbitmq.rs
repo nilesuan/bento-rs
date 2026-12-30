@@ -17,10 +17,16 @@ use lapin::{
     types::{AMQPValue, FieldTable},
     uri::AMQPUri,
 };
+use platform::crypto::ModuleKeys;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use crate::{CLAIM_BUDGET, message::Body};
+use crate::{
+    CLAIM_BUDGET,
+    keys::Closed,
+    message::{Body, Taken, Unread, again, aside},
+    patience::{LeftToOthers, Patience},
+};
 
 /// The header that keeps a message in a quorum queue until its time, in
 /// milliseconds since the Unix epoch. RabbitMQ keeps it from 4.4 on.
@@ -48,12 +54,17 @@ const HEARTBEAT_SECS: u16 = 10;
 /// A job queue on RabbitMQ 4.4 or later: a durable quorum queue, which this
 /// declares when it connects, unless it exists.
 ///
-/// Each job is a message, whose body holds the job as JSON.
+/// Each job is a message, whose body holds the job as JSON, encrypted with the
+/// module's key (ADR 0184). One that does not open is sent again as it is, due
+/// in an hour, or in a minute where the key for it may come, then after twice
+/// as long each time, up to a quarter of an hour; and logged each time. Where
+/// the broker does not take it, this holds the message for a lease.
 ///
 /// - **A job that waits** is sent with its time in the
 ///   `x-opt-delivery-time` header, and the queue keeps it until then.
 /// - **A claim** asks for messages one at a time (`basic.get`), for 45
-///   seconds at most, and holds them, unacknowledged, for its lease.
+///   seconds at most, and holds them, unacknowledged, for its lease. For a
+///   second, it takes others in place of jobs that do not open.
 ///   RabbitMQ has no lease of its own: when one runs out, this rejects the
 ///   message. RabbitMQ counts in the message's `x-acquired-count` each time
 ///   it has it back, whether from a reject, the closed connection of a
@@ -84,9 +95,11 @@ pub struct RabbitJobQueue {
     url: String,
     queue: String,
     clock: Arc<dyn Clock>,
+    keys: ModuleKeys,
     publisher: Link,
     consumer: Link,
     leases: Leases,
+    others: LeftToOthers,
 }
 
 /// One connection to the broker, for one role, opened again when it
@@ -135,29 +148,21 @@ struct Held {
     timer: AbortHandle,
 }
 
-/// What a delivery brings a claim.
-enum Taken {
-    /// Boxed: a job is far larger than the other answers.
-    Job(Box<ClaimedJob>),
-    /// A message that holds no job, which is rejected.
-    Nothing,
-    /// A job that came before its time, sent again. The broker would hand
-    /// it straight back, so the claim ends.
-    Early,
-}
-
 impl RabbitJobQueue {
     /// Connects to the broker at `url` (`amqp://` or `amqps://`), and
     /// declares `queue` as a durable quorum queue unless it exists. A queue
     /// of that name of another type is an error. The broker lists the
-    /// connections as `program`'s. `clock` says whether a job is due.
+    /// connections as `program`'s. `clock` says whether a job is due. `keys`
+    /// encrypt what the jobs carry: the module's own, for the columns of
+    /// [`ENCRYPTED`](crate::ENCRYPTED).
     pub async fn connect(
         program: impl Into<String>,
         url: impl Into<String>,
         queue: impl Into<String>,
         clock: Arc<dyn Clock>,
+        keys: ModuleKeys,
     ) -> Result<Self, AppError> {
-        let jobs = Self::new(program, url, queue, clock);
+        let jobs = Self::new(program, url, queue, clock, keys);
         // Declares the queue, and checks its type, before the server starts.
         jobs.session(&jobs.publisher).await?;
         Ok(jobs)
@@ -172,15 +177,18 @@ impl RabbitJobQueue {
         url: impl Into<String>,
         queue: impl Into<String>,
         clock: Arc<dyn Clock>,
+        keys: ModuleKeys,
     ) -> Self {
         Self {
             program: program.into(),
             url: url.into(),
             queue: queue.into(),
             clock,
+            keys,
             publisher: Link::new(Role::Publish),
             consumer: Link::new(Role::Consume),
             leases: Leases::default(),
+            others: LeftToOthers::default(),
         }
     }
 
@@ -207,28 +215,40 @@ impl RabbitJobQueue {
         Ok(fresh)
     }
 
-    /// [`publish`](Self::publish), given up on at `deadline`: the end of the
+    /// [`publish`](Self::publish), given up on at `deadline`.
+    async fn publish_by(&self, body: &Body, deadline: Timestamp) -> Result<(), AppError> {
+        self.by(deadline, self.publish(body)).await
+    }
+
+    /// What `sending` a job answers, given up on at `deadline`: the end of the
     /// lease of the delivery that the job replaces, which must go back by
     /// then, or of the claim that took it, which its worker waits for. A
     /// broker short of memory or disk holds a publisher until it recovers. A
     /// copy that the broker keeps after all runs too.
-    async fn publish_by(&self, body: &Body, deadline: Timestamp) -> Result<(), AppError> {
+    async fn by(
+        &self,
+        deadline: Timestamp,
+        sending: impl Future<Output = Result<(), AppError>>,
+    ) -> Result<(), AppError> {
         let left = (deadline - self.clock.now()).to_std().unwrap_or_default();
-        tokio::time::timeout(left, self.publish(body))
-            .await
-            .map_err(|_| {
-                AppError::internal(format!(
-                    "RabbitMQ did not confirm a job within {}s",
-                    left.as_secs()
-                ))
-            })?
+        tokio::time::timeout(left, sending).await.map_err(|_| {
+            AppError::internal(format!(
+                "RabbitMQ did not confirm a job within {}s",
+                left.as_secs()
+            ))
+        })?
     }
 
     /// Sends `body`, to be handed out at its time, and waits for the broker
     /// to confirm it.
     async fn publish(&self, body: &Body) -> Result<(), AppError> {
+        let message = body.to_message(&self.keys).await?;
+        self.send(message.as_bytes(), body.id(), body.run_at).await
+    }
+
+    /// Sends `message`, which holds the job `id`, to be handed out at `due`.
+    async fn send(&self, message: &[u8], id: Uuid, due: Timestamp) -> Result<(), AppError> {
         let session = self.session(&self.publisher).await?;
-        let payload = serde_json::to_vec(body).map_err(AppError::internal)?;
         let confirmation = session
             .channel
             .basic_publish(
@@ -239,8 +259,8 @@ impl RabbitJobQueue {
                     mandatory: true,
                     ..BasicPublishOptions::default()
                 },
-                &payload,
-                properties(body, self.clock.now()),
+                message,
+                properties(id, due, self.clock.now()),
             )
             .await
             .map_err(AppError::internal)?
@@ -260,27 +280,38 @@ impl RabbitJobQueue {
     }
 
     /// What `delivery` brings a claim made at `now`, which must end by
-    /// `ends`: a job, held until `lease_until`; nothing, if it holds no job;
-    /// or the end of the claim, if its job came early.
+    /// `ends`: a job, held until `lease_until`; one that does not open, set
+    /// aside; one that came early, sent again; or nothing, if it holds no job.
     async fn take(
         &self,
         delivery: Delivery,
         now: Timestamp,
         lease_until: Timestamp,
         ends: Timestamp,
+        patience: &mut Patience<'_>,
     ) -> Result<Taken, AppError> {
-        let Ok(body) = serde_json::from_slice::<Body>(&delivery.data) else {
-            tracing::error!(
-                message.id = ?delivery.properties.message_id(),
-                "a message on the job queue holds no job; it is rejected, to the queue's \
-                 dead-letter exchange if a policy gives it one"
-            );
-            delivery
-                .acker
-                .reject(BasicRejectOptions { requeue: false })
-                .await
-                .map_err(AppError::internal)?;
-            return Ok(Taken::Nothing);
+        let body = match Body::read(&delivery.data, patience).await {
+            Ok(body) => body,
+            Err(Unread::NoJob) => {
+                tracing::error!(
+                    message.id = ?delivery.properties.message_id(),
+                    "a message on the job queue holds no job; it is rejected, to the queue's \
+                     dead-letter exchange if a policy gives it one"
+                );
+                delivery
+                    .acker
+                    .reject(BasicRejectOptions { requeue: false })
+                    .await
+                    .map_err(AppError::internal)?;
+                return Ok(Taken::Nothing);
+            }
+            Err(Unread::Closed { id, kind, why }) => {
+                why.log(id, &kind);
+                patience.met_others |= why.only_here;
+                self.set_aside(delivery, id, &why, now, lease_until, patience)
+                    .await;
+                return Ok(Taken::aside(id, &why));
+            }
         };
         let returned = times_back(&delivery.properties);
         if body.run_at > now {
@@ -301,15 +332,11 @@ impl RabbitJobQueue {
             // twice rather than never. Given up on when the claim ends, too:
             // its worker waits for it.
             let body = body.tried(returned);
-            if let Err(err) = self.publish_by(&body, lease_until.min(ends)).await {
-                give_back(&delivery.acker).await;
-                return Err(err);
-            }
-            delivery
-                .acker
-                .ack(BasicAckOptions::default())
-                .await
-                .map_err(AppError::internal)?;
+            let as_it_is = again(&delivery.data, returned);
+            let anew = patience.anew(&body, as_it_is).await;
+            let sending = self.send(&anew, body.id(), body.run_at);
+            self.replace(&delivery, sending, lease_until.min(ends))
+                .await?;
             return Ok(Taken::Early);
         }
         let token = Uuid::now_v7().to_string();
@@ -320,8 +347,71 @@ impl RabbitJobQueue {
         ))))
     }
 
+    /// Sends the job `id` again as it is, which `delivery` brought and which
+    /// does not open, to be handed out as long after `now` as `why` says; then
+    /// acknowledges the delivery, as below. Where the broker does not take it,
+    /// as while it is short of memory or its queue is full, the delivery stays
+    /// here until `lease_until`, and the claim goes on: given back at once, it
+    /// would come first again, and a claim that failed would cost each of its
+    /// jobs a try.
+    async fn set_aside(
+        &self,
+        delivery: Delivery,
+        id: Uuid,
+        why: &Closed,
+        now: Timestamp,
+        lease_until: Timestamp,
+        patience: &mut Patience<'_>,
+    ) {
+        let message = aside(&delivery.data, times_back(&delivery.properties), why);
+        let due = now + why.aside_for;
+        let sending = async {
+            // The connection would keep each copy given to it meanwhile, and
+            // send them all once the broker has recovered.
+            let session = self.session(&self.publisher).await?;
+            if session.connection.status().blocked() {
+                return Err(AppError::internal(
+                    "RabbitMQ takes no message now: it is short of memory or disk",
+                ));
+            }
+            self.send(&message, id, due).await
+        };
+        if let Err(err) = patience.sent(sending).await {
+            tracing::warn!(
+                error = ?err,
+                job.id = %id,
+                "a job that does not open could not be sent again; it goes back when its lease \
+                 runs out"
+            );
+            self.hold(Uuid::now_v7().to_string(), delivery.acker, lease_until);
+            return;
+        }
+        let acked = delivery.acker.ack(BasicAckOptions::default()).await;
+        if !matches!(acked, Ok(true)) {
+            tracing::warn!("{}", channel_closed());
+        }
+    }
+
+    /// Acknowledges `delivery` once `sending` has sent what takes its place, by
+    /// `deadline`. Where that fails, the delivery goes back.
+    async fn replace(
+        &self,
+        delivery: &Delivery,
+        sending: impl Future<Output = Result<(), AppError>>,
+        deadline: Timestamp,
+    ) -> Result<(), AppError> {
+        if let Err(err) = self.by(deadline, sending).await {
+            give_back(&delivery.acker).await;
+            return Err(err);
+        }
+        let acked = delivery.acker.ack(BasicAckOptions::default()).await;
+        acked.map(drop).map_err(AppError::internal)
+    }
+
     /// Takes messages one at a time into `claimed`, until it holds `limit`,
-    /// no more are due, one comes before its time, or `ends` has come.
+    /// no more are due, one comes before its time, or `ends` has come. One
+    /// that brings no job, or one that only another instance opens, counts
+    /// towards the `limit` as well, but for those that the claim passes.
     async fn claim_into(
         &self,
         session: &Session,
@@ -331,14 +421,20 @@ impl RabbitJobQueue {
         limit: u32,
         claimed: &mut Vec<ClaimedJob>,
     ) -> Result<(), AppError> {
-        for _ in 0..limit {
+        let mut patience = Patience::new(&self.keys);
+        let started = self.clock.now();
+        let mut left = self.others.places(now, limit);
+        while left > 0 {
             // Checked before each message is asked for, rather than given
             // up on while it comes: one that came after the claim stopped
             // waiting would stay unacknowledged until the channel closes.
-            if self.clock.now() >= ends {
+            let at = self.clock.now();
+            if at >= ends {
                 tracing::warn!("a claim ran out of time; it keeps what it took");
                 break;
             }
+            // A job that has fallen due since the claim began is not early.
+            let now = now + (at - started);
             let Some(message) = session
                 .channel
                 .basic_get(
@@ -350,12 +446,17 @@ impl RabbitJobQueue {
             else {
                 break;
             };
-            match self.take(message.delivery, now, lease_until, ends).await? {
+            let taken = self.take(message.delivery, now, lease_until, ends, &mut patience);
+            match taken.await? {
                 Taken::Job(job) => claimed.push(*job),
-                Taken::Nothing => {}
+                Taken::Closed(id) if patience.passes(id) => continue,
+                Taken::Closed(_) | Taken::Nothing => {}
+                // The broker would hand it straight back.
                 Taken::Early => break,
             }
+            left -= 1;
         }
+        self.others.learn(now, patience.met_others, claimed.len());
         Ok(())
     }
 
@@ -660,21 +761,21 @@ async fn close(connection: &Connection) {
     }
 }
 
-/// The properties to send `body` with at `now`: JSON, persistent, and kept
-/// by the queue until its time if that is later.
-fn properties(body: &Body, now: Timestamp) -> BasicProperties {
+/// The properties to send the job `id` with at `now`: JSON, persistent, and
+/// kept by the queue until it is `due`, if that is later.
+fn properties(id: Uuid, due: Timestamp, now: Timestamp) -> BasicProperties {
     let properties = BasicProperties::default()
         .with_content_type("application/json".into())
         // Persistent, as a quorum queue keeps every message anyway.
         .with_delivery_mode(2)
-        .with_message_id(body.id().to_string().into());
-    if body.run_at <= now {
+        .with_message_id(id.to_string().into());
+    if due <= now {
         return properties;
     }
     let mut headers = FieldTable::default();
     headers.insert(
         DELIVERY_TIME.into(),
-        AMQPValue::LongLongInt(body.run_at.timestamp_millis()),
+        AMQPValue::LongLongInt(due.timestamp_millis()),
     );
     properties.with_headers(headers)
 }
@@ -704,8 +805,10 @@ mod tests {
     use jobs_domain::JobId;
     use kernel::SystemClock;
     use lapin::options::QueueDeleteOptions;
+    use platform::testing::module_keys_without_a_database;
 
     use super::*;
+    use crate::ENCRYPTED;
 
     /// A broker address where nothing listens.
     fn nowhere() -> String {
@@ -717,7 +820,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_queue_made_with_new_reaches_the_broker_only_when_first_used() {
-        let jobs = RabbitJobQueue::new("tests", nowhere(), "jobs", Arc::new(SystemClock));
+        let keys = module_keys_without_a_database("jobs", ENCRYPTED);
+        let clock = Arc::new(SystemClock);
+        let jobs = RabbitJobQueue::new("tests", nowhere(), "jobs", clock.clone(), keys.clone());
 
         let now = Timestamp::now();
         let job = QueuedJob::new(
@@ -730,7 +835,7 @@ mod tests {
         );
         assert!(jobs.push(&job).await.is_err(), "the broker is down");
         assert!(
-            RabbitJobQueue::connect("tests", nowhere(), "jobs", Arc::new(SystemClock))
+            RabbitJobQueue::connect("tests", nowhere(), "jobs", clock, keys)
                 .await
                 .is_err(),
             "connect reaches it at once"
@@ -767,25 +872,13 @@ mod tests {
         }
     }
 
-    fn body(run_at: Timestamp) -> Body {
-        let job = QueuedJob::new(
-            JobId::from_uuid(Uuid::nil()),
-            "files:DeleteContent",
-            "{}",
-            run_at,
-            run_at,
-            None,
-        );
-        Body::of(&job, run_at, None)
-    }
-
     #[test]
     fn a_job_that_waits_is_sent_with_its_time_and_a_due_one_without() {
         let now = Timestamp::UNIX_EPOCH + TimeDelta::days(1);
         let later = now + TimeDelta::milliseconds(1_500);
 
-        let waits = properties(&body(later), now);
-        let due = properties(&body(now), now);
+        let waits = properties(Uuid::nil(), later, now);
+        let due = properties(Uuid::nil(), now, now);
 
         assert_eq!(
             waits

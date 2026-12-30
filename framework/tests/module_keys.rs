@@ -253,7 +253,7 @@ mod postgres {
     }
 
     /// Once each: access, identity and users offer their records themselves,
-    /// and of the other two the framework lists these.
+    /// and of the others the framework lists these.
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn each_new_version_is_in_the_admins_one_list_of_changes(pool: PgPool) {
@@ -262,7 +262,15 @@ mod postgres {
 
         let modules = start(&pool, Customers::Encrypts).await.expect("it starts");
 
-        for module in ["customers", "notifications", "access", "identity", "users"] {
+        for module in [
+            "customers",
+            "files",
+            "jobs",
+            "notifications",
+            "access",
+            "identity",
+            "users",
+        ] {
             let filter = ChangeFilter {
                 resource: Some(format!("urn:bento::{module}:key/1")),
                 ..ChangeFilter::default()
@@ -319,7 +327,9 @@ mod postgres {
             listed,
             [
                 "customers:MakeKey",
+                "files:MakeKey",
                 "identity:MakeKey",
+                "jobs:MakeKey",
                 "notifications:MakeKey",
                 "users:MakeKey"
             ]

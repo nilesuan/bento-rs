@@ -336,13 +336,20 @@ mod binary {
 
         // Whichever version the server wrote with meanwhile, it all counts.
         let said = world.done(&["keys", "check"]);
-        for module in ["notifications", "access", "identity", "users"] {
+        for module in [
+            "users",
+            "files",
+            "notifications",
+            "access",
+            "identity",
+            "jobs",
+        ] {
             assert!(
                 said.contains(&format!("{module}: rows looked at: ")),
                 "{said}"
             );
         }
-        assert_eq!(said.matches("that do not count: 0").count(), 4, "{said}");
+        assert_eq!(said.matches("that do not count: 0").count(), 6, "{said}");
         assert!(world.errors(0).is_empty(), "{:?}", world.errors(0));
     }
 }

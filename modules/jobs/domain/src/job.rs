@@ -29,26 +29,70 @@ impl fmt::Display for JobId {
     }
 }
 
-/// What a job is unique by, among the jobs of its kind: the SHA-256 hash
-/// of the key its module gave it (`kernel::NewJob::unique_by`). Only the
-/// hash is kept and carried with the job, so that a key built from an
-/// email or another personal value leaves none in a table or a message.
+/// What a job is unique by, among the jobs of its kind: the key its module
+/// gave it (`kernel::NewJob::unique_by`), in the forms that it is kept in and
+/// carried with the job, one or both of them. The key itself is in neither,
+/// so that one built from an email or another personal value leaves none in a
+/// table or a message.
+///
+/// - Its hash, SHA-256. Whoever guesses the key can check the guess by it.
+/// - A code of that hash, which only the jobs module's own key makes, so that
+///   nobody else can (ADR 0184). It takes the hash's place where the module
+///   encrypts what it keeps.
+///
+/// Two that hold one key in different forms are not equal, though
+/// [`UniqueKeys`](crate::UniqueKeys) knows them for the same.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UniqueKey([u8; 32]);
+pub struct UniqueKey {
+    hash: Option<[u8; 32]>,
+    code: Option<[u8; 32]>,
+}
 
 impl UniqueKey {
-    /// The hash of `key`.
+    /// `key`, by its hash.
     pub fn of(key: &str) -> Self {
-        Self(Sha256::digest(key.as_bytes()).into())
+        Self {
+            hash: Some(Sha256::digest(key.as_bytes()).into()),
+            code: None,
+        }
     }
 
-    /// Rebuilds a stored hash. `None` unless `bytes` is 32 bytes long.
-    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
-        bytes.try_into().ok().map(Self)
+    /// Rebuilds a key from the forms that it was kept in. One that is not 32
+    /// bytes long, which nothing here writes, is none; and there is no key
+    /// where neither is one.
+    pub fn from_kept(hash: Option<&[u8]>, code: Option<&[u8]>) -> Option<Self> {
+        let whole = |form: Option<&[u8]>| form.and_then(|form| form.try_into().ok());
+        let key = Self {
+            hash: whole(hash),
+            code: whole(code),
+        };
+        (key.hash.is_some() || key.code.is_some()).then_some(key)
     }
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// The same key with its code as well.
+    #[must_use]
+    pub fn with_code(self, code: [u8; 32]) -> Self {
+        Self {
+            code: Some(code),
+            ..self
+        }
+    }
+
+    /// The same key by its code alone, if it has one.
+    #[must_use]
+    pub fn by_its_code(self) -> Self {
+        match self.code {
+            Some(_) => Self { hash: None, ..self },
+            None => self,
+        }
+    }
+
+    pub fn hash(&self) -> Option<&[u8; 32]> {
+        self.hash.as_ref()
+    }
+
+    pub fn code(&self) -> Option<&[u8; 32]> {
+        self.code.as_ref()
     }
 }
 
@@ -387,9 +431,14 @@ pub const MAX_ERROR_CHARS: usize = 2_000;
 /// values, never whole records.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// `error`, cut to [`MAX_ERROR_CHARS`].
+/// `error` as it is kept with a job: cut to [`MAX_ERROR_CHARS`], and with
+/// U+FFFD in place of each NUL, which no text in Postgres can hold. An error
+/// may repeat what another server said, which could be anything.
 pub fn clip_error(error: &str) -> String {
-    let mut chars = error.chars();
+    let mut chars = error.chars().map(|c| match c {
+        '\0' => char::REPLACEMENT_CHARACTER,
+        c => c,
+    });
     let kept: String = chars.by_ref().take(MAX_ERROR_CHARS).collect();
     if chars.next().is_some() {
         format!("{kept}…")
@@ -583,14 +632,23 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_kept_as_its_hash_and_never_shown() {
+    fn a_key_is_kept_as_its_hash_or_a_code_and_never_shown() {
         let key = UniqueKey::of("ada@example.com");
 
         assert_eq!(key, UniqueKey::of("ada@example.com"));
         assert_ne!(key, UniqueKey::of("Ada@example.com"));
-        assert_eq!(UniqueKey::from_slice(key.as_bytes()), Some(key));
-        assert_eq!(UniqueKey::from_slice(&[0; 31]), None);
+        let hash = key.hash().expect("its hash").as_slice();
+        assert_eq!(UniqueKey::from_kept(Some(hash), None), Some(key));
+        assert_eq!(UniqueKey::from_kept(Some(&[0; 31]), None), None);
+        assert_eq!(UniqueKey::from_kept(None, None), None);
+        assert_eq!(key.by_its_code(), key, "it has none yet");
+        let both = key.with_code([7; 32]);
+        assert_eq!(UniqueKey::from_kept(Some(hash), Some(&[7; 32])), Some(both));
+        let code = UniqueKey::from_kept(None, Some(&[7; 32]));
+        assert_eq!(code, Some(both.by_its_code()));
+        assert_eq!(both.by_its_code().hash(), None);
         assert_eq!(format!("{key:?}"), "UniqueKey(<redacted>)");
+        assert_eq!(format!("{both:?}"), "UniqueKey(<redacted>)");
         let job = QueuedJob::new(JobId::generate(), "files:Sweep", "{}", at(0), at(0), None)
             .with_unique_key(Some(key));
         assert_eq!(job.unique_key(), Some(key));
@@ -614,5 +672,13 @@ mod tests {
             format!("{longest}…"),
             "past it, cut after the limit's last character"
         );
+    }
+
+    #[test]
+    fn an_error_holds_nothing_that_the_database_cannot() {
+        let gzip = "502: \u{1f}\u{8b}\u{8}\0\0é";
+        let kept = "502: \u{1f}\u{8b}\u{8}\u{fffd}\u{fffd}é";
+
+        assert_eq!(clip_error(gzip), kept);
     }
 }

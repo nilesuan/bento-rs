@@ -460,6 +460,7 @@ mod binary {
             &["set-rollout", "orders:Reorder", "{}"],
             &["keys", "list"],
             &["users", "find", NOBODY],
+            &["emails", "list", NOBODY],
             &["seed"],
             &["serve"],
             &["work"],
@@ -827,6 +828,21 @@ mod binary {
         }
     }
 
+    /// As [`output_once_ended`], of `command` with `typed` on its standard
+    /// input.
+    fn output_once_typed(mut command: Command, typed: &str) -> Output {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        let mut stdin = child.stdin.take().expect("its stdin");
+        stdin.write_all(typed.as_bytes()).expect("it reads");
+        drop(stdin);
+        output_once_ended(child)
+    }
+
     /// Reads `pipe` on a thread of its own, until whoever writes to it ends.
     fn read_to_the_end(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
@@ -1055,6 +1071,36 @@ mod binary {
                  'job.invalid_payload: the payload of this notifications:SendEmail job \
                   cannot be read: missing field `notification` at line 1 column 2')",
         );
+        // As one of a release that encrypted no job (ADR 0184). With `both`,
+        // such a job counts, whoever wrote it. But whoever can change the
+        // table cannot have it write a line of its own.
+        let both = [outage.as_slice(), &[("APP_ENCRYPTION", "both")]].concat();
+        execute(
+            &database,
+            "UPDATE jobs.dead_jobs SET kind = E'a\\nb',
+                 error = E'x\\x1b[2J\\ny: \\u009b' || error",
+        );
+        let forged = stdout_lines(&run(&["dead-jobs", "list"], &both));
+        assert_eq!(
+            forged,
+            [format!(
+                "{NOBODY}\ta\\nb\t1\t2026-12-09T09:48:11Z\tx\\u{{1b}}[2J\\ny"
+            )]
+        );
+        let shown = run(&["dead-jobs", "show", NOBODY], &both);
+        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+        assert!(shown.contains(r"x\u001b[2J\ny: \u009b"), "{shown}");
+        let obeyed = shown.chars().find(|c| c.is_control() && *c != '\n');
+        assert_eq!(obeyed, None, "{shown:?}");
+        execute(
+            &database,
+            "UPDATE jobs.dead_jobs SET kind = 'notifications:SendEmail',
+                 error = substr(error, strpos(error, ': ') + 3)",
+        );
+
+        let encrypted = run(&["keys", "rotate", "jobs"], &both);
+        let stderr = String::from_utf8_lossy(&encrypted.stderr);
+        assert!(encrypted.status.success(), "{stderr}");
 
         let list = run(&["dead-jobs", "list"], &outage);
         let stderr = String::from_utf8_lossy(&list.stderr);
@@ -1067,29 +1113,6 @@ mod binary {
             [format!(
                 "{NOBODY}\tnotifications:SendEmail\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
             )]
-        );
-        // Whoever can change the table cannot have it write a line of its own.
-        execute(
-            &database,
-            "UPDATE jobs.dead_jobs SET kind = E'a\\nb',
-                 error = E'x\\x1b[2J\\ny: \\u009b' || error",
-        );
-        let forged = stdout_lines(&run(&["dead-jobs", "list"], &outage));
-        assert_eq!(
-            forged,
-            [format!(
-                "{NOBODY}\ta\\nb\t1\t2026-12-09T09:48:11Z\tx\\u{{1b}}[2J\\ny"
-            )]
-        );
-        let shown = run(&["dead-jobs", "show", NOBODY], &outage);
-        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
-        assert!(shown.contains(r"x\u001b[2J\ny: \u009b"), "{shown}");
-        let obeyed = shown.chars().find(|c| c.is_control() && *c != '\n');
-        assert_eq!(obeyed, None, "{shown:?}");
-        execute(
-            &database,
-            "UPDATE jobs.dead_jobs SET kind = 'notifications:SendEmail',
-                 error = substr(error, strpos(error, ': ') + 3)",
         );
 
         let retry = run(&["dead-jobs", "retry", NOBODY], &outage);
@@ -1261,7 +1284,7 @@ mod binary {
             .collect();
         let run = |args: &[&str], typed: &str| {
             let command = command(args, &database.url, dir.path(), &files, &outage);
-            run_with_input(command, typed)
+            output_once_typed(command, typed)
         };
         let fails = |args: &[&str], typed: &str, code: &str| {
             let output = run(args, typed);
@@ -1272,7 +1295,7 @@ mod binary {
         };
 
         // On a new database it has nobody to find, and makes nothing.
-        fails(&["users", "find"], MISTYPED, "users");
+        fails(&["users", "find"], MISTYPED, "module has no table");
         assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
         let seeded = run_binary_with(
             &["seed"],
@@ -1408,7 +1431,7 @@ mod binary {
         let run = |args: &[&str], typed: &str| {
             let env = [JWT_SECRET, SEED_PASSWORD, ("APP_ENCRYPTION", "on")];
             let command = command(args, &database.url, dir.path(), &files, &env);
-            let output = run_with_input(command, typed);
+            let output = output_once_typed(command, typed);
             let said = String::from_utf8(output.stdout).expect("text");
             let logged = String::from_utf8(output.stderr).expect("text");
             (output.status.success(), said, logged)
@@ -1563,7 +1586,7 @@ mod binary {
             let run = |args: &[&str], typed: &str| {
                 let env = [JWT_SECRET, SEED_PASSWORD, ("APP_ENCRYPTION", mode)];
                 let command = command(args, &database.url, dir.path(), &files, &env);
-                let output = run_with_input(command, typed);
+                let output = output_once_typed(command, typed);
                 let said = String::from_utf8(output.stdout).expect("text");
                 (output.status.success(), said)
             };
@@ -1606,6 +1629,83 @@ mod binary {
             "/../docs/product/runbook.md"
         ))
         .expect("the runbook can be read")
+    }
+
+    #[test]
+    fn emails_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for args in [
+            &["emails"][..],
+            &["emails", "list", "ada@example.com"],
+            &["emails", "list", NOBODY, "--failing"],
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento emails list, or bento emails list <id>"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!stderr.contains("ada@example.com"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn emails_shows_what_became_of_one_while_the_provider_and_rabbitmq_are_down() {
+        const ALICE: &str = "alice@example.com";
+        let database = Database::create(
+            "emails",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let outage: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true"), ("RUST_LOG", "debug")])
+            .collect();
+        let run = |args: &[&str], typed: &str| {
+            let command = command(args, &database.url, dir.path(), &files, &outage);
+            output_once_typed(command, typed)
+        };
+
+        // On a new database it has nothing to show, and makes nothing.
+        let new = run(&["emails", "list"], ALICE);
+        let stderr = String::from_utf8_lossy(&new.stderr);
+        assert_eq!(new.status.code(), Some(1), "{stderr}");
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+        let env = [JWT_SECRET, SEED_PASSWORD];
+        let seeded = run_binary_with(&["seed"], &database.url, dir.path(), &files, &env);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+
+        let shows = |args: &[&str], typed: &str| {
+            let output = run(args, typed);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            // A script reads the answer alone, and the log is beside it,
+            // which says of nobody that they got an email.
+            assert!(stderr.contains("starting"), "{stderr}");
+            assert!(!stderr.contains(ALICE), "{args:?} logs it");
+            String::from_utf8(output.stdout).expect("text")
+        };
+        let sent = shows(&["emails", "list"], "Alice@Example.com\n");
+        assert!(sent.contains(&format!("\nto\t{ALICE}\n")), "{sent}");
+        let (first, _) = sent.split_once("\n\n").expect("an email");
+        let id = first.lines().next().and_then(|line| line.split_once('\t'));
+        let (_, id) = id.expect("its id");
+        let this_one = shows(&["emails", "list", id], "");
+        assert_eq!(this_one, format!("{first}\n\n"));
+        assert_eq!(
+            shows(&["emails", "list", "--failing"], ""),
+            "no email in the outbox has failed a try\n"
+        );
     }
 
     #[test]
@@ -3113,20 +3213,6 @@ mod binary {
         let asked = ["CONFIG", "EVAL"].map(|name| cache.count(name));
         assert_eq!(asked, [0, 0], "{:?}", cache.names());
         assert!(cache.count("INFO") > 0, "{:?}", cache.names());
-    }
-
-    /// What came of `command`, with `typed` on its standard input.
-    fn run_with_input(mut command: Command, typed: &str) -> Output {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the binary runs");
-        let mut stdin = child.stdin.take().expect("its stdin");
-        stdin.write_all(typed.as_bytes()).expect("it reads");
-        drop(stdin);
-        output_once_ended(child)
     }
 
     /// The number that `sql` reads in `database`.
