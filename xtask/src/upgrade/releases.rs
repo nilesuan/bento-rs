@@ -82,6 +82,7 @@ fn problems(guide: Result<String, String>, version: &str, codemods: &[String]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Fixture;
 
     const FROM: &str = "One deploy takes a project here from 0.4.0 or later.\n\nNothing to do.\n";
 
@@ -130,6 +131,16 @@ mod tests {
                 "{found:#?}"
             );
         }
+
+        // Of the repository, only the folders are for one.
+        let repository = Fixture::new();
+        repository.write(HERE, &both);
+        repository.write(&format!("{CODEMODS}/README.md"), "");
+        assert_eq!(check(&repository.0, "0.5.0"), [""; 0]);
+        repository.write(&format!("{CODEMODS}/0.6.0/greet.yml"), "");
+        let found = check(&repository.0, "0.5.0");
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("0.6.0 is for no section"), "{found:#?}");
     }
 
     #[test]

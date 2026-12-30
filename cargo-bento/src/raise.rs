@@ -464,6 +464,8 @@ mod tests {
             "<<<<<<< ours\n",
         ] {
             assert_eq!(raised(&raise, manifest), manifest);
+            // Also where it says the same as a line of the release's.
+            assert_eq!(raise.text(ROOT, manifest), manifest);
         }
     }
 

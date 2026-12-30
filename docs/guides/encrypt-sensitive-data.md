@@ -16,110 +16,39 @@ Each module encrypts and signs with a key of its own, which it makes by itself a
 
 `openssl rand -base64 48` makes one. Set it as `APP_ENCRYPTION_KEY`: at least 32 bytes, the same for every instance and every command, and another one in each environment. All but `migrate`, `migrations` and `routes` need it, and stop without it before they change anything. The [quick start](../../README.md#quick-start) puts one in `.env`.
 
-- **Keep it in your secret store, and keep a copy of it, apart from the backups of the database.** Whoever has both reads everything. Whoever has lost it has lost what is encrypted, for good, the passwords too, and has to sign the rest again.
+- **Keep it in your secret store, and keep a copy of it, apart from the backups of the database.** Whoever has both reads everything. Whoever has lost it has lost what is encrypted, for good, the passwords too, and what everybody may do.
 - **A database belongs to its root key.** With another one, no command starts, and the error names `APP_ENCRYPTION_KEY`. So a backup of production, restored for a test, needs the root key that production had when it was made, or has to do without what is encrypted, as in the next point. And it gets [keys of its own](#4-change-the-keys) before anybody uses it.
-- **When the root key is lost**, what it opened is gone for good, everyone's address and name too, and nothing shows any more which rows the server signed. No backup helps without the root key of its time. So look for a copy first: in the secret store's older versions, in the environment of a process that still runs, and with whoever set it. Without one, the accounts stay, with what they own and may do, once you have looked at it, and so do orders, files and what else is not encrypted. But the server starts anew without the addresses, the names, the passwords, your programs' client secrets, the sessions and the emails that waited. Nobody can sign in until their account has its address back, and they have set a new password, nor can a program until an admin gives it a new secret. Where `APP_ENCRYPTION` was `both` or `off` when the key was lost, the addresses and the names are readable without any key, and stay. It takes these steps:
+- **When the root key is lost**, what only it opened is gone for good, and nothing shows any more which rows the server signed. No backup helps without the root key of its time. So look for a copy first: in the secret store's older versions, in the environment of a process that still runs, and with whoever set it. Without one, see what `APP_ENCRYPTION` was for the instances. Where it was not set, that is `on`.
 
-  1. Stop every instance, and see what `APP_ENCRYPTION` was for them. Where it was not set, that is `on`. Steps 2 and 3 have different statements for each:
+  **Where it was `on`**, [start anew with the accounts that are there](#6-start-anew-with-the-accounts-that-are-there). They stay, by their ids, with what they own, such as orders and files. Lost are everyone's address and name, the passwords, the sessions, your programs' service accounts, the emails and the jobs that waited, and what each person may do, with the policies, the roles and the groups that you had made.
 
-     - **Where it was `on`**, no readable value counted, and the server leaves none: its workers take away what `both` left within minutes. So whoever could write to the database put it there, such as an address of theirs on somebody's account, to get into it by these very steps. Keep none, however many there are.
-     - **Where it was `both` or `off`**, the readable values are what counted, whoever wrote them, and nearly every row has them. Keep them.
+  **Where it was `both` or `off`**, what counted is readable, and still there. Stop every instance. Take a backup, which is all that is left to open if the key turns up after all. Then take out what the lost key locked:
 
-  2. Take out the emails that nobody can read any more, and the key that is locked for good.
+  ```sh
+  psql "${NOTIFICATIONS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
+    -c "DELETE FROM notifications.notifications WHERE key_version > 0 OR encrypted_body IS NOT NULL" \
+    -c "DELETE FROM notifications.data_keys"
+  psql "${USERS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
+    -c "UPDATE users.users SET email = COALESCE(email, gen_random_uuid() || '@lost.invalid'), name = COALESCE(name, 'Lost'), encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL" \
+    -c "DELETE FROM users.data_keys"
+  psql "${IDENTITY_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
+    -c "UPDATE identity.credentials SET encrypted_password_hash = NULL, key_version = NULL" \
+    -c "UPDATE identity.refresh_tokens SET key_version = NULL, signature = NULL" \
+    -c "UPDATE identity.one_time_tokens SET key_version = NULL, signature = NULL" \
+    -c "UPDATE identity.connected_apps SET key_version = NULL, signature = NULL" \
+    -c "UPDATE identity.external_identities SET key_version = NULL, signature = NULL" \
+    -c "UPDATE identity.service_accounts SET key_version = NULL, signature = NULL" \
+    -c "UPDATE identity.client_secrets SET key_version = NULL, signature = NULL" \
+    -c "DELETE FROM identity.data_keys"
+  psql "${ACCESS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
+    -c "UPDATE access.policies SET key_version = NULL, signature = NULL" \
+    -c "UPDATE access.roles SET key_version = NULL, signature = NULL" \
+    -c "UPDATE access.groups SET key_version = NULL, signature = NULL" \
+    -c "UPDATE access.principals SET key_version = NULL, signature = NULL" \
+    -c "DELETE FROM access.data_keys"
+  ```
 
-     Where `APP_ENCRYPTION` was `on`, take out every email:
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "DELETE FROM notifications.notifications" \
-       -c "DELETE FROM notifications.data_keys"
-     ```
-
-     Where it was `both` or `off`, one that was never encrypted is sent if it waited, but a link in it, to confirm an address or to set a password, goes with step 4: whoever gets it asks for another.
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "DELETE FROM notifications.notifications WHERE key_version > 0 OR encrypted_body IS NOT NULL" \
-       -c "DELETE FROM notifications.data_keys"
-     ```
-
-  3. Take out the addresses and the names that nobody can read any more. Such an account gets an address that nobody can have, so that it can still be listed, corrected and deleted. First count those that are readable:
-
-     ```sh
-     psql "$DATABASE_URL" \
-       -c "SELECT count(*) AS accounts, count(email) AS readable_addresses, count(name) AS readable_names FROM users.users"
-     ```
-
-     Where `APP_ENCRYPTION` was `on`, keep none, however many there are:
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "UPDATE users.users SET email = gen_random_uuid() || '@lost.invalid', name = 'Lost', encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL" \
-       -c "DELETE FROM users.data_keys"
-     ```
-
-     Where it was `both` or `off`, nearly every account has them. Keep them:
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "UPDATE users.users SET email = COALESCE(email, gen_random_uuid() || '@lost.invalid'), name = COALESCE(name, 'Lost'), encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL" \
-       -c "DELETE FROM users.data_keys"
-     ```
-
-  4. Take out the passwords, a readable one too, the client secrets of your programs, the sessions, the emailed links and the apps that people let into their accounts: nobody can tell by looking at one whether the server made it. Somebody may have put the hash of a password of their own beside an admin's, or a secret of their own beside those of a program, with the same dates. It counted for nothing while only what the server had written did, and would count now. Of the rest, take out the signatures:
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "UPDATE identity.credentials SET password_hash = '', encrypted_password_hash = NULL, key_version = NULL" \
-       -c "DELETE FROM identity.refresh_tokens" \
-       -c "DELETE FROM identity.one_time_tokens" \
-       -c "DELETE FROM identity.connected_apps" \
-       -c "DELETE FROM identity.client_secrets" \
-       -c "UPDATE identity.service_accounts SET key_version = NULL, signature = NULL" \
-       -c "UPDATE identity.external_identities SET key_version = NULL, signature = NULL" \
-       -c "DELETE FROM identity.data_keys"
-     ```
-
-  5. Take the signatures out of what says who may do what:
-
-     ```sh
-     psql "$DATABASE_URL" --single-transaction \
-       -c "UPDATE access.policies SET key_version = NULL, signature = NULL" \
-       -c "UPDATE access.roles SET key_version = NULL, signature = NULL" \
-       -c "UPDATE access.groups SET key_version = NULL, signature = NULL" \
-       -c "UPDATE access.principals SET key_version = NULL, signature = NULL" \
-       -c "DELETE FROM access.data_keys"
-     ```
-
-  6. Look at what is there, since step 7 signs it as it is, whoever wrote it. What does not belong there, take out with SQL, which needs no signature yet:
-
-     - **Who may do what.** `bento admins` lists who is an admin, with a new root key as `APP_ENCRYPTION_KEY`, and with `APP_ENCRYPTION=both` ([what it prints](decide-who-is-an-admin.md#2-see-who-is-an-admin)). These list what every user and every service account has been given, what each role and each group gives, and what the policies say:
-
-       ```sh
-       psql "$DATABASE_URL" \
-         -c "SELECT principal_id, name AS role FROM access.role_assignments JOIN access.roles ON id = role_id ORDER BY 1, 2" \
-         -c "SELECT principal_id, name AS member_of FROM access.group_members JOIN access.groups ON id = group_id ORDER BY 1, 2" \
-         -c "SELECT principal_id, name AS policy FROM access.principal_policies JOIN access.policies ON id = policy_id ORDER BY 1, 2" \
-         -c "SELECT roles.name AS role, policies.name AS policy FROM access.role_policies JOIN access.roles ON roles.id = role_id JOIN access.policies ON policies.id = policy_id ORDER BY 1, 2" \
-         -c "SELECT groups.name AS members_of, roles.name AS role FROM access.group_roles JOIN access.groups ON groups.id = group_id JOIN access.roles ON roles.id = role_id ORDER BY 1, 2" \
-         -c "SELECT groups.name AS members_of, policies.name AS policy FROM access.group_policies JOIN access.groups ON groups.id = group_id JOIN access.policies ON policies.id = policy_id ORDER BY 1, 2" \
-         -c "SELECT name, document FROM access.policies ORDER BY 1"
-       ```
-
-     - **The address of each account that these list**, which `bento users find <id>` prints, with the same two settings. It must be the person's, or nobody's, since the link for a new password goes there. Where it is neither, make it nobody's, such as `<id>@lost.invalid`, with `bento users correct <id> --email`.
-     - **Which service accounts there are**, in `identity.service_accounts`.
-     - **Who signs in as whom** through an identity provider. Bento links an identity to the account whose id it makes of it, and to no other. This lists the links that it did not make. Each lets somebody in as its user. Take out those that are not on your own list of [the ones that you added](use-an-identity-provider.md#bring-existing-users-along), with the same user, by their `id`: `DELETE FROM identity.external_identities WHERE id = '<id>'`. Never copy the other values into SQL, since somebody else may have chosen them.
-
-       ```sh
-       psql "$DATABASE_URL" \
-         -c "SELECT id, issuer, subject, user_id FROM identity.external_identities WHERE regexp_replace(replace(user_id::text, '-', ''), '^(.{12}).(...).', '\1\2') <> regexp_replace(left(encode(sha256('external-identity/v1'::bytea || '\x00'::bytea || int8send(octet_length(issuer)) || convert_to(issuer, 'UTF8') || convert_to(subject, 'UTF8')), 'hex'), 32), '^(.{12}).(...).', '\1\2')"
-       ```
-
-  7. Run `bento keys rotate --all` with the same two settings, which encrypts these addresses and names, and signs what is there. Then start every instance with the new root key, and without `APP_ENCRYPTION=both`.
-  8. Where you know whose an id is, such as an admin's, give the account its address and its name back, with [`bento users correct <id>`](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name). Where somebody says that an id is theirs, make sure first that you know who they are, and that what the account may do fits them: whoever has read the database knows every id, and with an address of their own on an admin's account they would be that admin. Then they ask for a password reset, and set a new password with the link that they are sent. Behind an identity provider, which keeps the passwords, nobody needs one. Everyone else signs up anew, as somebody new. An admin can delete the accounts that nobody comes back for.
-  9. Give each of your programs a new client secret, as an admin who can sign in again: `POST /api/v1/service-accounts/<id>/secrets`, as for [its first one](call-the-api-from-another-service.md#3-create-its-first-client-secret).
-
-  The tables of each module of yours that encrypts something go like those of notifications. Where a module has a database of its own, such as `NOTIFICATIONS_DATABASE_URL`'s, its tables are there.
+  A module of yours that encrypts or signs something takes the same: its encrypted values, its signatures and each `key_version` become `NULL`, and its `data_keys` empty. Then run `bento keys rotate --all` with a new root key as `APP_ENCRYPTION_KEY`, and with `APP_ENCRYPTION=both`. Start the instances with the new root key, and with the `APP_ENCRYPTION` that they had. People and programs go on as before. An email that waited is lost: whoever misses it asks for another. If the setting was ever `on`, what is from then may have no readable copy. Such a password takes a reset. Such an account has an address that nobody can have now: give it its own back as [RB-12](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name) step 3 says.
 
 `APP_ENCRYPTION=off` stores everything readable, and signs nothing. It needs no root key while nothing is encrypted or signed yet, and each start warns of it. Use it only where whoever can read the database, or a backup of it, may read all of this too, and whoever can write to it may do all that an admin may.
 
@@ -471,7 +400,7 @@ Where all instances stop before the first one starts again, begin with step 2. *
 **After a leak**, what was leaked says what to do:
 
 - **The root key**: the four steps, and `bento keys rotate --all` after the third. The new root key alone is not enough: whoever has the old one, and a copy of the database, has the modules' keys too, until those have changed. What they can read in that copy stays readable to them: whatever you do here changes only the database as it is from now on.
-- **The database, to write in**: once nobody has that access any more, look at what counts now, [who is an admin](decide-who-is-an-admin.md#2-see-who-is-an-admin) first, and put it right. A row that was right once, and that somebody put back since, still opens, and gets the new key like any other. Then run `bento keys rotate --all`. When `bento keys list` shows that every older version is retired, change the root key too. From then on, rows and keys that somebody kept from before no longer count, even if they are put back.
+- **The database, to write in**: go by the runbook's entry on [write access to the database](../product/runbook.md#cybersecurity-procedure-selection), which ends with a change of both. From then on, rows and keys that somebody kept from before no longer count, even if they are put back.
 
 ## 5. Find what does not count
 
@@ -553,7 +482,7 @@ Name it in `DATABASE_URL`, and in each `<MODULE>_DATABASE_URL`, of the check's s
 - **While it is `on`**, a line may count the rows that still have a readable copy beside the encrypted value, as `both` left them. The workers take these away within minutes.
 - **Where it cannot tell what counts**, it says why, and names no row of that module: without the right root key, or once a newer release has changed the module's tables. The other modules are checked all the same.
 
-**What it does not find:** a row that was right once and was put back, until [the key has changed](#4-change-the-keys); that somebody's row was deleted with all that they held ([KI-72](../product/known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once)); and what is neither encrypted nor signed, such as when an account was made.
+**What it does not find:** a row that was right once and was put back before [the key changed](#4-change-the-keys), since that counts; that somebody's row was deleted with all that they held ([KI-72](../product/known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once)); and what is neither encrypted nor signed, such as when an account was made.
 
 **A copy of production**, such as a backup that is restored for a test, gets keys of its own before anybody uses it. It comes with production's, so what it encrypts or signs would count in production too. Whoever can write to production's database could carry over the row that makes them an admin in the copy, or the password that they set there. While no instance of the copy runs:
 
@@ -561,3 +490,56 @@ Name it in `DATABASE_URL`, and in each `<MODULE>_DATABASE_URL`, of the check's s
 2. Run `bento keys rotate --all`, and then `bento keys relock`, with these settings. From then on, the copy encrypts and signs with keys that production does not know, and that its root key does not open.
 3. Take production's root key out of the copy's settings.
 4. The older versions are still production's, and the copy's root key opens them now. Once `bento keys list` shows no row on them, delete them, as with `DELETE FROM notifications.data_keys WHERE version < (SELECT max(version) FROM notifications.data_keys)`, in the schema of each module that has keys. Then start the copy.
+
+## 6. Start anew with the accounts that are there
+
+For two cases, in which nothing shows what the server wrote, and what somebody else did:
+
+- the root key [is lost](#1-set-the-root-key), and `APP_ENCRYPTION` was `on`;
+- [somebody could write to the database](../product/runbook.md#cybersecurity-procedure-selection) while it was `both` or `off`, or while they had the root key, and there is no backup from before to go back to.
+
+So nobody goes through the rows to find out. The modules that let people in, that say what each may do, and that do something for them later begin again, as in a new project: `access`, `identity`, `jobs` and `notifications`. What stays is the accounts, by their ids alone, and what the other modules hold, such as orders and files.
+
+1. **Shut everybody out.** Let nobody but you reach the API, through the proxy or past it, until step 7. Then stop every instance.
+2. **Save what the next step takes out.** It proves nothing, since somebody else may have written it. But you can look things up there later, such as who changed what in these modules, and it is all that is left to open if the root key turns up after all. Keep it as you keep a backup, and go on only once each file ends with `PostgreSQL database dump complete`:
+
+   ```sh
+   pg_dump -n access -f access.sql "${ACCESS_DATABASE_URL:-$DATABASE_URL}"
+   pg_dump -n identity -f identity.sql "${IDENTITY_DATABASE_URL:-$DATABASE_URL}"
+   pg_dump -n jobs -f jobs.sql "${JOBS_DATABASE_URL:-$DATABASE_URL}"
+   pg_dump -n notifications -f notifications.sql "${NOTIFICATIONS_DATABASE_URL:-$DATABASE_URL}"
+   pg_dump -n users -f users.sql "${USERS_DATABASE_URL:-$DATABASE_URL}"
+   ```
+
+   Do the same for each module of yours that encrypts or signs something.
+
+3. **Take out the four modules' tables, and everyone's address and name**, as the login that owns the tables:
+
+   ```sh
+   psql "${ACCESS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 \
+     -c "DROP SCHEMA IF EXISTS access CASCADE"
+   psql "${IDENTITY_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 \
+     -c "DROP SCHEMA IF EXISTS identity CASCADE"
+   psql "${JOBS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 \
+     -c "DROP SCHEMA IF EXISTS jobs CASCADE"
+   psql "${NOTIFICATIONS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 \
+     -c "DROP SCHEMA IF EXISTS notifications CASCADE"
+   psql "${USERS_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 --single-transaction \
+     -c "UPDATE users.users SET email = gen_random_uuid() || '@lost.invalid', name = 'Lost', encrypted_email = NULL, encrypted_name = NULL, email_fingerprint = NULL, key_version = NULL, created_at = CASE WHEN created_at > '-infinity' AND created_at < '10000-01-01' THEN created_at ELSE now() END" \
+     -c "DELETE FROM users.erasures WHERE ended_at IS NULL RETURNING user_id" \
+     -c "DELETE FROM users.data_keys"
+   ```
+
+   Note the ids that this prints: of these people, a deletion was not finished, as step 7 says. Of a module of yours, take out each row that it signs. Where the root key is lost, take out what it encrypts too, with the readable copy, and its `data_keys`.
+
+4. **Start with new keys.** Make a new `AUTH_JWT_SECRET`, and list the old one nowhere, so that no token from before lets anybody in. Where the root key is lost, make a new one too. Otherwise [change it](#4-change-the-keys) as soon as you are done here: until then, rows and keys that somebody kept count again if they are put back. With these settings, run `bento migrate`, as a deployment does, which makes the four modules' tables anew. If [the check has a login of its own](#5-find-what-does-not-count), run its grants again, and so the optional revokes of [two database roles](../product/build-and-deployment.md#two-database-roles). If you had [linked users of a provider to accounts yourself](use-an-identity-provider.md#bring-existing-users-along), add those links again now, from a list of your own. Then run `bento keys rotate --all`, with `APP_ENCRYPTION=both` for this command alone, and start the instances without that setting.
+5. **Make the first admin**, as [RB-02](../product/runbook.md#rb-02-give-the-first-admin-a-role) says, with an account that you make anew. Behind an identity provider, your first call leads to the account that you had. See that `bento admins` then names this account, and nobody else.
+6. **Shut out who has left**, or should not get in for another reason, and can still sign in at your identity provider. [Block them there](use-an-identity-provider.md#when-someone-leaves-a-company), as step 2 of that guide says, and wait until the last token that they got has expired. A policy that denied them everything here is gone.
+7. **Let everybody reach the API again, and give back what you know:**
+
+   - **An account goes back to its owner** where you know from elsewhere than this database whose the id is. Give it its address again, as [RB-12](../product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name) step 3 says, and they set a new password. Everybody else signs up anew. Behind an identity provider, whoever signs in there is in their account again, since Bento makes its id of who they are there, and only the address and the name are lost.
+   - **Everybody may do what they may in a new project.** Give a role to a person who has read you their id with their own token, as step 3 of RB-02 says. Make policies, roles and groups of your own anew. `access.sql` shows those that there were: take over only what you have read, and meant.
+   - **Each of your programs gets a [new service account](call-the-api-from-another-service.md)**, with what it needs.
+   - **What waited in Postgres's queue is not done**, such as work of your own modules. What waits in SQS or RabbitMQ still is. With either, the rest of a deletion is not done: step 3 printed whose, but somebody may have added one there. So only of those whom you know to have been deleted, delete what is left in `files`, where `GET /api/v1/files?ownerId=<id>` shows it to an admin, and in your modules.
+
+   An admin can delete the accounts that nobody comes back for.

@@ -267,6 +267,8 @@ mod tests {
         assert_eq!(refused("0.6.1", "0.5.0", on("0.5.0")), None);
         assert_eq!(refused("0.7.0", "0.5.0", None), None);
         assert_eq!(refused("0.7.0", "0.6.1", on("0.6.1")), None);
+        // Another branch has brought it there already.
+        assert_eq!(refused("0.6.1", "0.5.0", on("0.6.1")), None);
         for (to, recorded, deployed, why) in [
             (
                 "0.6.0",
@@ -340,6 +342,27 @@ mod tests {
         is("0.5.0", "main");
         run(&here, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         is("0.6.0", "origin/main");
+    }
+
+    /// A project may keep its lockfile to itself, but its manifest it cannot.
+    #[test]
+    fn without_a_lockfile_the_record_says_what_is_deployed() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let run = |words: &[&str]| {
+            let who = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+            git(folder.path(), &[&who[..], words].concat()).expect("git does it")
+        };
+        let manifest = "[workspace.metadata.bento]\nrelease = \"0.6.0\"\n";
+        fs::write(folder.path().join("Cargo.toml"), manifest).expect("write the manifest");
+        run(&["init", "--quiet", "--initial-branch=main"]);
+        run(&["add", "--all"]);
+        run(&["commit", "--quiet", "--message", "A project"]);
+        assert_eq!(deployed(folder.path()), Ok(on("0.6.0")));
+
+        // Nor does a branch need a commit in common with the one deployed.
+        run(&["switch", "--quiet", "--orphan", "another"]);
+        run(&["commit", "--quiet", "--allow-empty", "--message", "Anew"]);
+        assert_eq!(deployed(folder.path()), Ok(on("0.6.0")));
     }
 
     /// Of one that has only the last commit of each branch, the tip of `main`
@@ -425,6 +448,15 @@ mod tests {
             let refused = back(source, release, was).expect(why);
             assert!(refused.contains(why), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_release_whose_guide_leaves_it_out_is_named() {
+        let sample = Sample::new();
+        let release = Release::at(sample.root(), Source::Tag("v1.2.3".to_owned()));
+        let said = unknown(&release.expect("a release"), version("1.2.3"));
+        let why = "the upgrade guide of Bento v1.2.3 says nothing of 1.2.3";
+        assert!(said.contains(why), "{said}");
     }
 
     #[test]

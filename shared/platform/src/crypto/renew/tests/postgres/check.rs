@@ -174,8 +174,10 @@ async fn each_row_that_does_not_count_is_named_with_the_reason(pool: PgPool) {
     for (id, why) in expected {
         let found = found.get(&id).unwrap_or_else(|| panic!("{why}"));
         assert!(found.contains(why), "{found}");
+        // By chance, an id may have the code in it.
+        let said = found.replace(&id.to_string(), "");
         assert!(
-            !found.contains("forged") && !found.contains("4711"),
+            !said.contains("forged") && !said.contains("4711"),
             "{found}"
         );
     }

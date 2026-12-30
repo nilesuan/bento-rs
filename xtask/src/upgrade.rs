@@ -219,8 +219,10 @@ impl Section {
                 FROM.0, FROM.1
             ))
         })?;
-        if version.is_some_and(|version| from > version) {
-            return Err(wrong(format!("one deploy cannot go back from {from}")));
+        if version.is_some_and(|version| from >= version) {
+            return Err(wrong(format!(
+                "one deploy takes a project here from an older release, and {from} is none"
+            )));
         }
 
         let mut asks = Vec::new();
@@ -572,6 +574,18 @@ Nothing to do.
                 "{refused}"
             );
         }
+        // One that ends may hide a release too, but not another heading.
+        let intro = "What it is.\n";
+        let shows = |heading: &str| {
+            let text = TEXT.replace(intro, &format!("{intro}\n```md\n{heading}\n```\n"));
+            assert_ne!(text, TEXT);
+            Guide::parse(&text).map(|guide| guide.sections.len())
+        };
+        assert_eq!(shows("## A heading"), Ok(5));
+        for heading in ["## Unreleased", "## 0.8.0"] {
+            let refused = shows(heading).expect_err(heading);
+            assert!(refused.ends_with("ends below the heading of a release"));
+        }
     }
 
     #[test]
@@ -612,7 +626,9 @@ Nothing to do.
                 format!("## 0.6.0\n{from}### A\n- **Search for:** b\n- **Do:** c\n"),
                 "`### A` has to say",
             ),
-            (format!("## 0.4.0\n{from}{NOTHING}\n"), "cannot go back"),
+            (format!("## 0.4.0\n{from}{NOTHING}\n"), "0.5.0 is none"),
+            // No project could get to it.
+            (format!("## 0.5.0\n{from}{NOTHING}\n"), "0.5.0 is none"),
             (
                 format!("## 0.6.0\n{from}{NOTHING}\n## 0.6.0\n{from}{NOTHING}\n"),
                 "0.6.0 stands above 0.6.0",

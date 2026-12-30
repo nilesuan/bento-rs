@@ -362,6 +362,11 @@ mod tests {
             said(&["git = \"x\"", "tag = \"2\""]),
             Some("it = { git = \"x\", tag = \"2\" } # Why.\n".to_owned())
         );
+        // Nothing else has a short form.
+        assert_eq!(
+            said(&["path = \"../it\""]),
+            Some("it = { path = \"../it\" } # Why.\n".to_owned())
+        );
     }
 
     #[test]

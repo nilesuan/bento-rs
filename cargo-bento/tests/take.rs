@@ -12,6 +12,9 @@ use toml_edit::{Document, Item};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
+/// What a package in a folder says of its files, for Cargo to compare none.
+const NO_SUMS: &str = "{\"files\":{}}";
+
 /// The project's name, which no file of the repository holds.
 const NAME: &str = "zephyr";
 
@@ -49,6 +52,12 @@ dependencies = ["bento-kernel"]
 [[package]]
 name = "bento-kernel"
 version = "9.8.7"
+dependencies = ["helper"]
+
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
     ),
     (".gitignore", "/target\n"),
@@ -56,7 +65,7 @@ version = "9.8.7"
     ("docs/why.md", "# Why\n"),
     (
         "framework/UPGRADE.md",
-        "# Upgrade\n\n## 9.8.7\n\nOne deploy takes a project here from 9.8.7 or later.\n\n\
+        "# Upgrade\n\n## 9.8.7\n\nOne deploy takes a project here from 9.8.0 or later.\n\n\
          Nothing to do.\n",
     ),
     (
@@ -95,6 +104,9 @@ name = "kernel"
 
 [features]
 testing = []
+
+[dev-dependencies]
+helper = "1"
 
 [lints]
 workspace = true
@@ -180,7 +192,8 @@ impl World {
         this.commit(&origin);
         this.git(&origin, &["tag", "v9.8.7"]);
         let commit = this.git(&origin, &["rev-parse", "HEAD"]);
-        this.publish();
+        this.stand_in_for_crates_io();
+        this.publish("9.8.7");
 
         let options = options
             .iter()
@@ -195,54 +208,68 @@ impl World {
         this
     }
 
-    /// Puts the release into a folder that stands in for crates.io, as Cargo
-    /// publishes it: what a package takes from its workspace is written out in
-    /// a manifest of Cargo's own, and the command's package holds the files
-    /// that a project is made of.
-    fn publish(&self) {
+    /// Puts the release `version`, which the repository is at, into a folder
+    /// that stands in for crates.io, as Cargo publishes it: what a package
+    /// takes from its workspace is written out in a manifest of Cargo's own,
+    /// and the command's package holds the files that a project is made of.
+    fn publish(&self, version: &str) {
         let published = |manifest: &str| {
+            let kernel =
+                format!("kernel = {{ package = \"bento-kernel\", version = \"={version}\" }}");
             manifest
-                .replace("version.workspace = true", "version = \"9.8.7\"")
+                .replace(
+                    "version.workspace = true",
+                    &format!("version = \"{version}\""),
+                )
                 .replace("edition.workspace = true", "edition = \"2024\"")
                 .replace("publish.workspace = true\n", "")
-                .replace(
-                    "kernel.workspace = true",
-                    "kernel = { package = \"bento-kernel\", version = \"=9.8.7\" }",
-                )
+                .replace("kernel.workspace = true", &kernel)
                 .replace("[lints]\nworkspace = true\n", "")
         };
-        let registry = self.path("registry");
-        for package in ["framework", "shared/kernel", "command"] {
-            write(
-                &registry.join(package).join(".cargo-checksum.json"),
-                "{\"files\":{}}",
-            );
-        }
-        for (path, text) in FILES {
-            let mut held = format!("command/repository/{path}");
+        let origin = self.path("bento-rs");
+        // Each package has a folder of its own right below it.
+        let folder = |package: &str| self.path(&format!("registry/{package}-{version}"));
+        let files = self.git(&origin, &["ls-files"]);
+        for path in files.lines() {
+            let text = fs::read_to_string(origin.join(path)).expect(path);
+            let mut held = format!("repository/{path}");
             if path.ends_with("Cargo.toml") {
                 held.push_str(".packed");
             }
-            write(&registry.join(held), text);
-            if path.starts_with("framework/") || path.starts_with("shared/kernel/") {
-                if path.ends_with("Cargo.toml") {
-                    write(&registry.join(path), &published(text));
-                    write(&registry.join(format!("{path}.orig")), text);
-                } else {
-                    write(&registry.join(path), text);
+            write(&folder("command").join(held), &text);
+            for (package, place) in [("framework", "framework/"), ("kernel", "shared/kernel/")] {
+                match path.strip_prefix(place) {
+                    Some("Cargo.toml") => {
+                        write(&folder(package).join("Cargo.toml"), &published(&text));
+                        write(&folder(package).join("Cargo.toml.orig"), &text);
+                    }
+                    Some(path) => write(&folder(package).join(path), &text),
+                    None => {}
                 }
             }
         }
-        let listed: Vec<&str> = FILES.iter().map(|(path, _)| *path).collect();
-        write(&registry.join("command/repository.txt"), &listed.join("\n"));
-        write(
-            &registry.join("command/Cargo.toml"),
-            "[package]\nname = \"cargo-bento\"\nversion = \"9.8.7\"\nedition = \"2024\"\n",
+        write(&folder("command").join("repository.txt"), &files);
+        let command = format!(
+            "[package]\nname = \"cargo-bento\"\nversion = \"{version}\"\nedition = \"2024\"\n"
         );
-        write(&registry.join("command/src/lib.rs"), "");
-        // Each package has a folder of its own right below it.
-        fs::rename(registry.join("shared/kernel"), registry.join("kernel")).expect("move it");
-        fs::remove_dir(registry.join("shared")).expect("remove the folder");
+        write(&folder("command").join("Cargo.toml"), &command);
+        write(&folder("command").join("src/lib.rs"), "");
+        for package in ["framework", "kernel", "command"] {
+            write(&folder(package).join(".cargo-checksum.json"), NO_SUMS);
+        }
+    }
+
+    /// Has Cargo take that folder for crates.io, which has two versions of what
+    /// the tests of a package use: the one that Bento was tested with, and a
+    /// newer one.
+    fn stand_in_for_crates_io(&self) {
+        for version in ["1.0.0", "1.1.0"] {
+            let helper = self.path(&format!("registry/helper-{version}"));
+            let manifest = format!("[package]\nname = \"helper\"\nversion = \"{version}\"\n");
+            write(&helper.join("Cargo.toml"), &manifest);
+            write(&helper.join("src/lib.rs"), "");
+            write(&helper.join(".cargo-checksum.json"), NO_SUMS);
+        }
         write(
             &self.path(".cargo/config.toml"),
             "[source.crates-io]\nreplace-with = \"here\"\n\n\
@@ -398,6 +425,9 @@ name = "kernel"
 [features]
 testing = []
 
+[dev-dependencies]
+helper = "1"
+
 [lints]
 workspace = true
 "#
@@ -422,6 +452,13 @@ workspace = true
             ]
         );
 
+        // What its tests alone need comes as the release was tested with it.
+        let lockfile = world.read("Cargo.lock");
+        assert!(
+            lockfile.contains("name = \"helper\"\nversion = \"1.0.0\"\n"),
+            "{lockfile}"
+        );
+
         // Cargo knows of the copy alone, and the other package uses it.
         assert_eq!(world.sources("bento-kernel"), [None]);
         assert_eq!(world.program(), "The kernel says theirs.\n");
@@ -434,11 +471,24 @@ workspace = true
     }
 }
 
-/// Bento changes a package after a project took it over: an update brings
-/// that into the copy, beside what the project changed there.
 #[test]
 fn an_update_merges_the_release_into_the_copy() {
-    let world = World::new(&["--tag", "v9.8.7"]);
+    let source = format!("git+{REPOSITORY}?tag=v9.9.0#");
+    a_release_goes_into_the_copy(&["--tag", "v9.8.7"], "v9.9.0", &source);
+}
+
+/// The tags say which releases there are, and where to go is another matter.
+#[test]
+fn a_project_that_takes_its_packages_from_crates_io_stays_with_that() {
+    a_release_goes_into_the_copy(&["--crates-io", "9.8.7"], "9.9.0", "registry+");
+}
+
+/// Bento changes a package after a project took it over, which is made as
+/// `options` say: an update brings that into the copy, beside what the project
+/// changed there. It is to the release `to`, whose other packages are from
+/// `source`.
+fn a_release_goes_into_the_copy(options: &[&str], to: &str, source: &str) {
+    let world = World::new(options);
     let project = world.project("");
     world.commit(&project);
     world.take("bento-kernel").expect("a copy");
@@ -476,11 +526,12 @@ fn an_update_merges_the_release_into_the_copy() {
     write(&origin.join("framework/UPGRADE.md"), guide);
     world.commit(&origin);
     world.git(&origin, &["tag", "v9.9.0"]);
+    world.publish("9.9.0");
 
     let told = said(&world.run(&project, &["update"]));
     let told = told.split("What each release").next().expect("its start");
     for part in [
-        "zephyr is on Bento v9.9.0 now",
+        &format!("zephyr is on Bento {to} now"),
         "merged with your own changes: shared/kernel/src/lib.rs\n",
         "new: shared/kernel/src/new.rs\n",
     ] {
@@ -500,6 +551,11 @@ fn an_update_merges_the_release_into_the_copy() {
             .contains("/blob/v9.9.0/docs/why.md")
     );
     assert_eq!(world.sources("bento-kernel"), [None]);
+    let framework = world.sources("bento-framework");
+    assert!(
+        matches!(framework.as_slice(), [Some(from)] if from.starts_with(source)),
+        "{framework:?}"
+    );
     assert_eq!(world.program(), "The kernel says ours!\n");
 }
 

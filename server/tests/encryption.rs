@@ -8,8 +8,9 @@
 //! `keys relock` puts another root key in the place of the old one, which each
 //! start says is needed for as long as it is, and `keys rotate` leaves a key
 //! alone once a newer release has changed the module's tables (ADR 0181).
-//! Once the root key is lost, the guide's steps keep what counted readable, and
-//! nothing that somebody put beside what was encrypted.
+//! Once the root key is lost, the guide's steps keep what counted readable. And
+//! by its steps to start anew with the accounts that are there, nothing that
+//! somebody else wrote lets anybody in, or gives them anything.
 //! Whatever a query finds that somebody changed the meaning of, `serve` lets
 //! nobody in with it (ADR 0182). Whoever can write to the database, and puts
 //! the address of an account of their own on somebody else's, is sent no link
@@ -40,7 +41,6 @@ use identity_domain::{ExternalIdentity, TokenHash};
 use identity_infrastructure::testing::{AUDIENCE, FakeProvider};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
-use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -471,100 +471,62 @@ mod binary {
         assert_eq!(execute(&database, rows), 1, "it is the same version");
     }
 
-    fn guide() -> String {
-        fs::read_to_string(concat!(
+    /// The statements that the guide has `psql` run, in its order, from
+    /// `begins` up to the next section.
+    fn statements_of_the_guide(begins: &str) -> Vec<String> {
+        let guide = fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docs/guides/encrypt-sensitive-data.md"
         ))
-        .expect("the guide can be read")
-    }
-
-    /// What the guide has an operator run once the root key is lost, a
-    /// statement each, in its order, where `APP_ENCRYPTION` was `mode`.
-    fn statements_for_a_lost_root_key(mode: &str) -> Vec<String> {
-        let guide = guide();
-        let (_, steps) = guide
-            .split_once("- **When the root key is lost**")
-            .expect("the guide has the steps");
-        let (steps, _) = steps.split_once("\n## ").expect("the next section");
-        // What the statements are for that come next: either, or one mode.
-        let mut only_for = None;
-        let mut statements = Vec::new();
-        for line in steps.lines().map(str::trim_start) {
-            if line.starts_with("Where `APP_ENCRYPTION` was `on`") {
-                only_for = Some("on");
-            } else if line.starts_with("Where it was `both` or `off`") {
-                only_for = Some("both");
-            } else if line.starts_with(|first: char| first.is_ascii_digit()) {
-                only_for = None;
-            } else if let Some(rest) = line.strip_prefix("-c \"")
-                && only_for.is_none_or(|only| only == mode)
-            {
-                let (statement, _) = rest.split_once('"').expect("a whole statement");
-                statements.push(statement.to_owned());
-            }
-        }
+        .expect("the guide can be read");
+        let (_, steps) = guide.split_once(begins).expect("the guide has the steps");
+        let steps = steps.split("\n## ").next().unwrap_or_default();
+        let lines = steps.lines().map(str::trim_start);
+        let statements: Vec<_> = lines
+            .filter_map(|line| line.strip_prefix("-c \""))
+            .map(|rest| {
+                rest.split_once('"')
+                    .expect("a whole statement")
+                    .0
+                    .to_owned()
+            })
+            .collect();
+        assert!(!statements.is_empty(), "{begins}");
         statements
     }
 
-    /// Once the root key is lost, nothing shows which links to a provider's
-    /// users the server made, and the next step signs each that is there. So
-    /// the guide lists those that lead to another account than the server's.
-    #[test]
-    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn links_that_the_server_did_not_make_are_listed_once_the_root_key_is_lost() {
-        const ISSUER: &str = "https://id.example.com/";
-        let (database, _dir) = migrated("lost_root_key_links");
-        let own = |issuer: &str, subject: &str| {
-            let [issuer, subject] = [issuer, subject].map(str::to_owned);
-            ExternalIdentity { issuer, subject }.account_id()
-        };
-        let link = |issuer: &str, subject: &str, user: Uuid| {
-            let insert = format!(
-                "INSERT INTO identity.external_identities \
-                     (id, issuer, subject, user_id, linked_at) \
-                 VALUES (gen_random_uuid(), '{issuer}', '{subject}', '{user}', now())"
-            );
-            assert_eq!(execute(&database, &insert), 1, "{subject}");
-        };
-        // The server's own: enough of them for each kind of id that it makes,
-        // and one whose names are more bytes than characters.
-        for number in 0..40 {
-            let subject = format!("user-{number}");
-            link(ISSUER, &subject, own(ISSUER, &subject));
-        }
-        let [issuer, subject] = ["https://id.example.com/ünï", "zoë|✓"];
-        link(issuer, subject, own(issuer, subject));
-        // Somebody's, to the account of another, and one that an operator
-        // added, for a user from before the provider.
-        link(ISSUER, "mallory", own(ISSUER, "user-7"));
-        link(ISSUER, "from-before", Uuid::now_v7());
+    /// Where the guide says what to do once the root key is lost, on a
+    /// database whose readable values counted.
+    const LOST: &str = "- **When the root key is lost**";
 
-        let statements = statements_for_a_lost_root_key("on");
-        let list = statements
-            .iter()
-            .find(|statement| statement.starts_with("SELECT id, issuer, subject, user_id FROM"));
-        let list = list.expect("the guide lists them");
-        assert_eq!(execute(&database, list), 2);
-        for subject in ["mallory", "from-before"] {
-            let one = format!("SELECT 1 FROM ({list}) AS listed WHERE subject = '{subject}'");
-            assert_eq!(execute(&database, &one), 1, "{subject}");
-        }
+    /// Where it says how to start anew with the accounts that are there.
+    const ANEW: &str = "\n## 6. Start anew with the accounts that are there\n";
 
-        // It is taken out by its id: whoever added it chose the rest.
-        let guide = guide();
-        let begins = "DELETE FROM identity.external_identities WHERE id = '<id>'";
-        let removed = guide.split('`').find(|code| code.starts_with(begins));
-        let hers = format!("(SELECT id FROM ({list}) AS listed WHERE subject = 'mallory')");
-        let removed = removed.expect("the statement").replace("'<id>'", &hers);
-        assert_eq!(execute(&database, &removed), 1);
-        assert_eq!(
-            execute(&database, list),
-            1,
-            "the one that the operator added"
-        );
-        let kept = "SELECT 1 FROM identity.external_identities WHERE subject = 'user-7'";
-        assert_eq!(execute(&database, kept), 1);
+    /// Does what that section says, with `both` in `env` for the one command
+    /// that needs it. It leaves nothing that lets anybody in, or gives them
+    /// anything, which are the tables that a module signs, and nothing that
+    /// waits.
+    fn start_anew(kept: &Kept, env: &[(&str, &str)]) {
+        let database = &kept.database;
+        for statement in statements_of_the_guide(ANEW) {
+            execute(database, &statement);
+        }
+        for left in [
+            "information_schema.columns WHERE column_name = 'signature'",
+            "information_schema.schemata WHERE schema_name IN ('jobs', 'notifications')",
+            "information_schema.tables WHERE table_name = 'data_keys' AND table_schema <> 'users'",
+            "users.data_keys",
+            "users.erasures WHERE ended_at IS NULL",
+            "users.users WHERE email NOT LIKE '%@lost.invalid' OR name <> 'Lost' \
+                 OR num_nonnulls(encrypted_email, encrypted_name, email_fingerprint) > 0",
+        ] {
+            let left = format!("SELECT 1 FROM {left}");
+            assert_eq!(execute(database, &left), 0, "{left}");
+        }
+        let accounts = execute(database, "SELECT 1 FROM users.users");
+        assert_ne!(accounts, 0, "the accounts stay");
+        kept.done(&["migrate"], &[]);
+        kept.done(&["keys", "rotate", "--all"], env);
     }
 
     /// The headers of a request as whoever this answer signed in.
@@ -605,45 +567,105 @@ mod binary {
         "\\x".to_owned() + &digits.collect::<String>()
     }
 
+    /// What somebody signs up with, and signs in with.
+    fn account(name: &str) -> Value {
+        let email = format!("{name}@example.com");
+        json!({ "name": name, "email": email, "password": format!("the password of {name}") })
+    }
+
+    fn sign_up(server: &Server, name: &str) -> Value {
+        let (status, person) = server.post_json("/api/v1/auth/sign-up", &account(name));
+        assert_eq!(status, 201, "{:?}", person.get("code"));
+        person
+    }
+
+    /// The status of a sign-in with `email` and the password of `name`.
+    fn sign_in(server: &Server, email: &str, name: &str) -> u16 {
+        let account = json!({ "email": email, "password": format!("the password of {name}") });
+        server.post_json("/api/v1/auth/sign-in", &account).0
+    }
+
+    /// The database of a test that loses its root key, or has to do without,
+    /// and what its commands run with.
+    struct Kept {
+        database: Database,
+        dir: tempfile::TempDir,
+    }
+
+    impl Kept {
+        fn migrated(test: &str) -> Self {
+            let (database, dir) = migrated(test);
+            Self { database, dir }
+        }
+
+        fn serve(&self, env: &[(&str, &str)]) -> Server {
+            Server::start(&self.database, self.dir.path(), env)
+        }
+
+        /// What a command that has to succeed prints.
+        fn done(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+            let output = run(args, &self.database, self.dir.path(), env);
+            assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        /// The id of whoever `person` is, an admin from now on.
+        fn make_an_admin(&self, person: &Value, env: &[(&str, &str)]) -> String {
+            let id = person["userId"].as_str().expect("an id");
+            self.done(&["grant-role", id, "admin"], env);
+            id.to_owned()
+        }
+    }
+
+    const fn with(key: &'static str, mode: &'static str) -> [(&'static str, &'static str); 2] {
+        [("APP_ENCRYPTION_KEY", key), ("APP_ENCRYPTION", mode)]
+    }
+
+    const NOBODY: &str = "nobody has an admin's power\n";
+
+    /// A client secret that somebody made up, with the dates and the
+    /// signature of a program's own.
+    fn add_a_secret(database: &Database) {
+        let added = format!(
+            "INSERT INTO identity.client_secrets \
+                 (id, service_account_id, token_hash, created_at, expires_at, \
+                  key_version, signature) \
+             SELECT gen_random_uuid(), service_account_id, '{}', created_at, expires_at, \
+                    key_version, signature \
+             FROM identity.client_secrets",
+            stored(MADE_UP)
+        );
+        assert_eq!(execute(database, &added), 1);
+    }
+
     /// A database that was on `on`, where Eve, who can write to it, has put
     /// things of her own beside what is encrypted or signed: an address and
     /// the hash of a password that she knows on the account of the admin Ada, a
-    /// secret with the dates of a program's own, and an email. Nothing showed
-    /// of it. Then the root key is lost.
+    /// secret with the dates of a program's own, a role for herself, and an
+    /// email. Nothing showed of it. Then the root key is lost.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn a_lost_root_key_lets_nobody_in_by_what_they_put_beside_an_admins_values() {
-        let (database, dir) = migrated("lost_root_key_on");
-        let with = |key, mode| [("APP_ENCRYPTION_KEY", key), ("APP_ENCRYPTION", mode)];
-        let account = |name: &str, password: &str| {
-            let email = format!("{name}@example.com");
-            json!({ "name": name, "email": email, "password": password })
-        };
-        let sign_up = |server: &Server, account: &Value| {
-            let (status, person) = server.post_json("/api/v1/auth/sign-up", account);
-            assert_eq!(status, 201, "{}", person["code"]);
-            person
-        };
-        let make_an_admin = |person: &Value, key| {
-            let id = person["userId"].as_str().expect("an id");
-            let grant = ["grant-role", id, "admin"];
-            let granted = run(&grant, &database, dir.path(), &with(key, "on"));
-            assert!(granted.status.success(), "{}", stderr(&granted));
-            id.to_owned()
-        };
-        let [adas, eves] = ["correct horse battery staple", "a brand new passphrase"];
-        let server = Server::start(&database, dir.path(), &with(ROOT_KEY, "both"));
-        sign_up(&server, &account("eve", eves));
+        let kept = Kept::migrated("lost_root_key_on");
+        let database = &kept.database;
+        let server = kept.serve(&with(ROOT_KEY, "both"));
+        let eve = sign_up(&server, "eve");
         drop(server);
         // While `both` leaves it readable: with `on`, the workers empty it.
-        let kept = "CREATE TABLE public.eves AS \
+        let hers = "CREATE TABLE public.eves AS \
                     SELECT password_hash FROM identity.credentials WHERE password_hash <> ''";
-        assert_eq!(execute(&database, kept), 1);
-        let server = Server::start(&database, dir.path(), &with(ROOT_KEY, "on"));
-        let session = sign_up(&server, &account("ada", adas));
-        let ada = make_an_admin(&session, ROOT_KEY);
+        assert_eq!(execute(database, hers), 1);
+        let server = kept.serve(&with(ROOT_KEY, "on"));
+        let session = sign_up(&server, "ada");
+        let ada = kept.make_an_admin(&session, &with(ROOT_KEY, "on"));
         let worker = make_a_program(&server, &headers(&session));
         let secret = give_a_secret(&server, &headers(&session), &worker);
+        // Whose erasure has a last pass, an hour or more after the first,
+        // and nothing ends it once the queue is gone.
+        let heidi = sign_up(&server, "heidi");
+        let path = format!("/api/v1/users/{}", heidi["userId"].as_str().expect("an id"));
+        let (status, _) = server.request("DELETE", &path, &headers(&session), "");
+        assert_eq!(status, 204);
         // In two statements each, so that no trigger takes the encrypted one.
         for statement in [
             "CREATE TABLE public.kept AS SELECT id, encrypted_email FROM users.users".to_owned(),
@@ -670,13 +692,9 @@ mod binary {
                  WHERE hers.user_id = '{ada}' AND hashes.user_id = hers.user_id"
             ),
             format!(
-                "INSERT INTO identity.client_secrets \
-                     (id, service_account_id, token_hash, created_at, expires_at, \
-                      key_version, signature) \
-                 SELECT gen_random_uuid(), service_account_id, '{}', created_at, expires_at, \
-                        key_version, signature \
-                 FROM identity.client_secrets",
-                stored(MADE_UP)
+                "INSERT INTO access.role_assignments (principal_id, role_id, assigned_at) \
+                 SELECT '{}', role_id, assigned_at FROM access.role_assignments",
+                eve["userId"].as_str().expect("an id")
             ),
             "INSERT INTO notifications.notifications \
                  (id, channel, recipient, subject, body, status, attempts, created_at, \
@@ -685,82 +703,162 @@ mod binary {
                      'Confirm it on Eve''s page.', 'pending', 0, now(), now())"
                 .to_owned(),
         ] {
-            execute(&database, &statement);
+            execute(database, &statement);
         }
+        let pending = "SELECT 1 FROM users.erasures WHERE ended_at IS NULL";
+        assert_eq!(execute(database, pending), 1);
+        add_a_secret(database);
         let answers = |server: &Server| [&secret, MADE_UP].map(|it| ask_as(server, &worker, it).0);
         assert_eq!(answers(&server), [200, 401]);
         drop(server);
 
-        for statement in statements_for_a_lost_root_key("on") {
-            execute(&database, &statement);
-        }
-        let emails = "SELECT 1 FROM notifications.notifications";
-        assert_eq!(execute(&database, emails), 0);
-        let both = with(ANOTHER, "both");
-        let admins = run(&["admins"], &database, dir.path(), &both);
-        let listed = String::from_utf8_lossy(&admins.stdout).into_owned();
-        assert!(listed.contains(&ada), "{listed}{}", stderr(&admins));
-        let rotated = run(&["keys", "rotate", "--all"], &database, dir.path(), &both);
-        assert!(rotated.status.success(), "{}", stderr(&rotated));
+        start_anew(&kept, &with(ANOTHER, "both"));
 
         let on = with(ANOTHER, "on");
-        let found = run(&["users", "find", &ada], &database, dir.path(), &on);
-        let shown = String::from_utf8_lossy(&found.stdout).into_owned();
+        assert_eq!(kept.done(&["admins"], &on), NOBODY);
+        let shown = kept.done(&["users", "find", &ada], &on);
         let hers = shown.strip_prefix("email\t");
         let hers = hers.and_then(|hers| hers.strip_suffix("\nname\tLost\n"));
-        let hers = hers.unwrap_or_else(|| panic!("{shown}{}", stderr(&found)));
+        let hers = hers.expect("an address, and no name");
         assert!(hers.ends_with("@lost.invalid"), "{hers}");
-        let server = Server::start(&database, dir.path(), &on);
+        let server = kept.serve(&on);
         for email in ["eve2@example.com", "ada@example.com", hers] {
-            for (whose, password) in [("eve", eves), ("ada", adas)] {
-                let account = json!({ "email": email, "password": password });
-                let (status, _) = server.post_json("/api/v1/auth/sign-in", &account);
+            for whose in ["eve", "ada"] {
+                let status = sign_in(&server, email, whose);
                 assert_eq!(status, 401, "{email} with the password of {whose}");
             }
         }
-        // Nobody can tell the program's own secret from hers, so it needs a
-        // new one too.
+        // Nobody can tell the program's own secret from hers, nor whose its
+        // id is, so an admin makes it an account anew.
         assert_eq!(answers(&server), [401, 401]);
-        let session = sign_up(&server, &account("grace", adas));
-        make_an_admin(&session, ANOTHER);
+        let session = sign_up(&server, "grace");
+        let grace = kept.make_an_admin(&session, &on);
+        let admins = kept.done(&["admins"], &on);
+        assert_eq!(admins.lines().count(), 1);
+        assert!(admins.contains(&grace), "Grace, and nobody else");
+        let worker = make_a_program(&server, &headers(&session));
         let new = give_a_secret(&server, &headers(&session), &worker);
         assert_eq!(ask_as(&server, &worker, &new).0, 200);
     }
 
-    /// On a database that was on `both`, and on `on` before: Ada's row is from
-    /// then, and nothing opens it any more, while Bob's is readable.
+    /// A database on `both`, behind an identity provider, where Mallory, who
+    /// can write to it, has linked her own user there to the account of the
+    /// admin Ada, written an admin's rules into a policy that everybody has,
+    /// and taken out Bob's account, as if his erasure went on, so that he is
+    /// refused. All of it counts, and nothing tells it from what the server
+    /// wrote.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn what_somebody_wrote_where_every_row_counts_is_gone_once_the_accounts_start_anew() {
+        const ME: &str = "/api/v1/users/me";
+        /// What an admin may list, and nobody else.
+        const ROLES: &str = "/api/v1/roles";
+        let kept = Kept::migrated("written_on_both");
+        let database = &kept.database;
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let provider = runtime.block_on(FakeProvider::start());
+        let env = |key, mode| {
+            let provider = [
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", provider.issuer()),
+                ("AUTH_OIDC_AUDIENCE", AUDIENCE),
+            ];
+            [&with(key, mode)[..], &provider].concat()
+        };
+        let account_id = |subject: &str| {
+            let [issuer, subject] = [provider.issuer(), subject].map(str::to_owned);
+            let identity = ExternalIdentity { issuer, subject };
+            identity.account_id().to_string()
+        };
+        let [ada, bob, mallory] = ["ada", "bob", "mallory"].map(account_id);
+        let me = |server: &Server, subject: &str| {
+            let (status, me) = server.get(ME, &provider.token(subject));
+            assert_eq!(status, 200, "{}", me["code"]);
+            me["id"].as_str().expect("an id").to_owned()
+        };
+        let lists_roles = |server: &Server, subject: &str| {
+            let (status, _) = server.get(ROLES, &provider.token(subject));
+            status
+        };
+        // Without a message that prints the ids.
+        let each_is_who_they_are = |server: &Server| {
+            assert!(me(server, "mallory") == mallory, "Mallory is somebody else");
+            assert!(me(server, "ada") == ada, "Ada is somebody else");
+            assert!(me(server, "bob") == bob, "Bob is somebody else");
+        };
+        let both = env(ROOT_KEY, "both");
+        let server = kept.serve(&both);
+        each_is_who_they_are(&server);
+        kept.done(&["grant-role", &ada, "admin"], &both);
+        assert_eq!(lists_roles(&server, "mallory"), 403);
+
+        // As if a later release had written it, so that no start puts it right.
+        let rules = "UPDATE access.policies SET built_in_revision = 1000, document = \
+                         (SELECT document FROM access.policies \
+                          WHERE name = 'AdministratorAccess') \
+                     WHERE name = 'AccessSelfService'";
+        assert_eq!(execute(database, rules), 1);
+        assert_eq!(lists_roles(&server, "mallory"), 200);
+        let link = format!(
+            "UPDATE identity.external_identities SET user_id = '{ada}' WHERE subject = 'mallory'"
+        );
+        assert_eq!(execute(database, &link), 1);
+        assert!(me(&server, "mallory") == ada, "she is not Ada");
+        for statement in [
+            format!("DELETE FROM users.users WHERE id = '{bob}'"),
+            format!(
+                "INSERT INTO users.erasures (user_id, erasure_id, begun_at) \
+                 VALUES ('{bob}', gen_random_uuid(), now())"
+            ),
+        ] {
+            assert_eq!(execute(database, &statement), 1);
+        }
+        assert_ne!(server.get(ME, &provider.token("bob")).0, 200);
+        drop(server);
+
+        start_anew(&kept, &env(ANOTHER, "both"));
+
+        let on = env(ANOTHER, "on");
+        assert_eq!(kept.done(&["admins"], &on), NOBODY);
+        let server = kept.serve(&on);
+        // In an account of their own again, as who they are at the provider.
+        each_is_who_they_are(&server);
+        kept.done(&["grant-role", &ada, "admin"], &on);
+        assert_eq!(lists_roles(&server, "mallory"), 403);
+        assert_eq!(lists_roles(&server, "ada"), 200);
+        let admins = kept.done(&["admins"], &on);
+        assert_eq!(admins.lines().count(), 1, "Ada, and nobody else");
+        assert!(
+            admins.starts_with(&format!("user {ada}\t")),
+            "it is not Ada"
+        );
+    }
+
+    /// On a database that was on `both`, what counted is readable, so people
+    /// and programs go on as before once the root key is lost. It was on `on`
+    /// before: Ada's row is from then, and nothing opens it any more.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn what_counted_readable_outlives_a_lost_root_key() {
-        let (database, dir) = migrated("lost_root_key");
-        let count = |rows: &str| execute(&database, &format!("SELECT 1 FROM {rows}"));
-        let with = |key, mode| [("APP_ENCRYPTION_KEY", key), ("APP_ENCRYPTION", mode)];
-        let account = |name: &str| {
-            json!({
-                "name": name,
-                "email": format!("{name}@example.com"),
-                "password": "correct horse battery staple",
-            })
-        };
-        let [_, bob] = [("ada", "on"), ("bob", "both")].map(|(name, mode)| {
-            let server = Server::start(&database, dir.path(), &with(ROOT_KEY, mode));
-            let (status, person) = server.post_json("/api/v1/auth/sign-up", &account(name));
-            assert_eq!(status, 201, "{person}");
-            person["userId"].as_str().expect("an id").to_owned()
-        });
+        let kept = Kept::migrated("lost_root_key");
+        let database = &kept.database;
+        let count = |rows: &str| execute(database, &format!("SELECT 1 FROM {rows}"));
+        let server = kept.serve(&with(ROOT_KEY, "on"));
+        sign_up(&server, "ada");
+        drop(server);
         let both = with(ROOT_KEY, "both");
-        let granted = run(&["grant-role", &bob, "admin"], &database, dir.path(), &both);
-        assert!(granted.status.success(), "{}", stderr(&granted));
+        let server = kept.serve(&both);
+        let session = sign_up(&server, "bob");
+        let bob = kept.make_an_admin(&session, &both);
+        let worker = make_a_program(&server, &headers(&session));
+        let secret = give_a_secret(&server, &headers(&session), &worker);
+        drop(server);
 
-        for statement in statements_for_a_lost_root_key("both") {
-            execute(&database, &statement);
+        for statement in statements_of_the_guide(LOST) {
+            execute(database, &statement);
         }
         let both = with(ANOTHER, "both");
-        let admins = run(&["admins"], &database, dir.path(), &both);
-        let listed = String::from_utf8_lossy(&admins.stdout).into_owned();
-        assert!(listed.contains(&bob), "{listed}{}", stderr(&admins));
-        let rotated = run(&["keys", "rotate", "--all"], &database, dir.path(), &both);
-        assert!(rotated.status.success(), "{}", stderr(&rotated));
+        kept.done(&["keys", "rotate", "--all"], &both);
 
         for rows in [
             "users.users WHERE email = 'bob@example.com' AND name = 'bob'",
@@ -768,27 +866,17 @@ mod binary {
         ] {
             assert_eq!(count(rows), 1, "{rows}");
         }
-        // Whoever wrote a hash of a password, it is gone. Bob gets a link for
-        // a new one at his address.
-        let server = Server::start(&database, dir.path(), &with(ANOTHER, "on"));
-        for name in ["ada", "bob"] {
-            let (status, _) = server.post_json("/api/v1/auth/sign-in", &account(name));
-            assert_eq!(status, 401, "{name}");
-        }
-        let forgotten = json!({ "email": "bob@example.com" });
-        let (status, _) = server.post_json("/api/v1/auth/request-password-reset", &forgotten);
-        assert_eq!(status, 202);
-        let sent = format!("notifications.notifications WHERE account_id = '{bob}'");
-        let before = count(&sent);
-        let mut waited = 0;
-        while count(&format!("{sent} AND subject ILIKE '%reset%'")) == 0 {
-            assert!(
-                waited < 100,
-                "no link after 10 seconds, and {before} emails"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            waited += 1;
-        }
+        let server = kept.serve(&both);
+        assert_eq!(sign_in(&server, "ada@example.com", "ada"), 401);
+        assert_eq!(sign_in(&server, "bob@example.com", "bob"), 200);
+        let refreshed = json!({ "refreshToken": session["refreshToken"] });
+        let (status, session) = server.post_json("/api/v1/auth/refresh", &refreshed);
+        assert_eq!(status, 200, "{}", session["code"]);
+        let token = session["accessToken"].as_str().expect("a token");
+        assert_eq!(server.get("/api/v1/roles", token).0, 200, "still an admin");
+        assert_eq!(ask_as(&server, &worker, &secret).0, 200);
+        assert!(kept.done(&["admins"], &both).contains(&bob));
+        kept.done(&["keys", "check"], &both);
     }
 
     /// It may encrypt or sign what this one knows nothing of, in rows that it

@@ -406,6 +406,46 @@ mod postgres {
         }
     }
 
+    /// Adds a way into `user`'s account of each kind that there is.
+    async fn add_every_way_in(pool: &PgPool, user: Uuid) {
+        let some = format!("sha256('{user}'::text::bytea)");
+        let added = format!(
+            "INSERT INTO identity.credentials (user_id, password_hash, created_at, updated_at)
+               VALUES ('{user}', 'a hash', now(), now());
+             INSERT INTO identity.refresh_tokens
+                 (id, token_hash, session_id, user_id, issued_at, expires_at)
+               VALUES (gen_random_uuid(), {some}, gen_random_uuid(), '{user}', now(), now());
+             INSERT INTO identity.one_time_tokens
+                 (id, token_hash, user_id, purpose, issued_at, expires_at)
+               VALUES (gen_random_uuid(), {some}, '{user}', 'reset_password', now(), now());
+             INSERT INTO identity.connected_apps
+                 (id, user_id, address, resource, return_address, code_challenge,
+                  connected_at, expires_at)
+               VALUES (gen_random_uuid(), '{user}', 'https://app.example.com/', '', '',
+                       {some}, now(), now());
+             INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+               VALUES (gen_random_uuid(), 'https://id.example.com/', '{user}', '{user}', now());"
+        );
+        sqlx::raw_sql(AssertSqlSafe(added))
+            .execute(pool)
+            .await
+            .expect("a way in of each kind");
+    }
+
+    /// The tables that say whose a password, a session, a link or a secret
+    /// is: one that a later migration adds too, which the runbook then has to
+    /// name as well.
+    async fn tables_of_the_ways_in(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.columns \
+                 WHERE table_schema = 'identity' \
+                     AND column_name IN ('user_id', 'service_account_id') ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("the module's tables")
+    }
+
     /// Whoever wrote in the row of somebody's account may have added a way
     /// into it too, which lets them in whatever its address is. So RB-12
     /// takes each out, before it gives the account an address.
@@ -415,28 +455,7 @@ mod postgres {
         migrated(&pool).await;
         let [broken, ada] = [(); 2].map(|()| Uuid::now_v7());
         for user in [broken, ada] {
-            let some = format!("sha256('{user}'::text::bytea)");
-            let added = format!(
-                "INSERT INTO identity.credentials (user_id, password_hash, created_at, updated_at)
-                   VALUES ('{user}', 'a hash', now(), now());
-                 INSERT INTO identity.refresh_tokens
-                     (id, token_hash, session_id, user_id, issued_at, expires_at)
-                   VALUES (gen_random_uuid(), {some}, gen_random_uuid(), '{user}', now(), now());
-                 INSERT INTO identity.one_time_tokens
-                     (id, token_hash, user_id, purpose, issued_at, expires_at)
-                   VALUES (gen_random_uuid(), {some}, '{user}', 'reset_password', now(), now());
-                 INSERT INTO identity.connected_apps
-                     (id, user_id, address, resource, return_address, code_challenge,
-                      connected_at, expires_at)
-                   VALUES (gen_random_uuid(), '{user}', 'https://app.example.com/', '', '',
-                           {some}, now(), now());
-                 INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
-                   VALUES (gen_random_uuid(), 'https://id.example.com/', '{user}', '{user}', now());"
-            );
-            sqlx::raw_sql(AssertSqlSafe(added))
-                .execute(&pool)
-                .await
-                .expect("a way in of each kind");
+            add_every_way_in(&pool, user).await;
         }
 
         let taken = statements_with("DELETE FROM identity.credentials");
@@ -446,24 +465,66 @@ mod postgres {
             .await
             .expect("the runbook's statements run");
 
-        // Of every table that names a user, one that a later migration adds
-        // too: the runbook then has to name it as well.
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT table_name::text FROM information_schema.columns \
-                 WHERE table_schema = 'identity' AND column_name = 'user_id'",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("the module's tables");
-        assert!(tables.len() >= 5, "{tables:?}");
+        let tables = tables_of_the_ways_in(&pool).await;
+        assert!(tables.len() >= 6, "{tables:?}");
         for table in tables {
+            // A program's, which is nobody's account.
+            if table == "client_secrets" {
+                continue;
+            }
             let left = format!("SELECT user_id FROM identity.{table}");
             let left: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(left))
                 .fetch_all(&pool)
                 .await
                 .expect("whose the rows are");
-            assert_eq!(left, [ada], "{table}");
+            assert!(left == [ada], "{table} keeps Ada's row, and no other");
         }
+    }
+
+    /// An older password, session or client secret that somebody put back
+    /// counts, and looks like any other. So where somebody could write to the
+    /// database, the runbook takes out every way in that there is, whosever.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn no_way_in_is_left_where_somebody_could_put_an_older_one_back(pool: PgPool) {
+        migrated(&pool).await;
+        for user in [(); 2].map(|()| Uuid::now_v7()) {
+            add_every_way_in(&pool, user).await;
+        }
+        let program = Uuid::now_v7();
+        let added = format!(
+            "INSERT INTO identity.service_accounts (id, name, description, created_at)
+               VALUES ('{program}', 'reporting', '', now());
+             INSERT INTO identity.client_secrets
+                 (id, service_account_id, token_hash, created_at, expires_at)
+               VALUES (gen_random_uuid(), '{program}', sha256('x'::bytea), now(), now());"
+        );
+        sqlx::raw_sql(AssertSqlSafe(added))
+            .execute(&pool)
+            .await
+            .expect("a program with its way in");
+        let counted = async |table: &str| -> i64 {
+            let rows = format!("SELECT count(*) FROM identity.{table}");
+            sqlx::query_scalar(AssertSqlSafe(rows))
+                .fetch_one(&pool)
+                .await
+                .expect("how many rows the table has")
+        };
+        let tables = tables_of_the_ways_in(&pool).await;
+        for table in &tables {
+            assert_ne!(counted(table).await, 0, "{table} holds a way in");
+        }
+
+        let taken = statements_with("DELETE FROM identity.credentials;");
+        sqlx::raw_sql(AssertSqlSafe(taken))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statements run");
+
+        for table in &tables {
+            assert_eq!(counted(table).await, 0, "{table}");
+        }
+        assert_eq!(counted("service_accounts").await, 1, "the program stays");
     }
 
     #[sqlx::test]

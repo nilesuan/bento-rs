@@ -305,6 +305,8 @@ mod tests {
         assert!(text.contains("ended early: the disk is full"), "{text}");
         assert!(text.contains("Take back what it did so far"), "{text}");
         assert!(!text.contains("commit"), "{text}");
+        // Of files that it did nothing to, there is nothing to say.
+        assert!(!text.contains("Its files"), "{text}");
     }
 
     #[test]

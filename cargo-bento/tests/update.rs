@@ -60,6 +60,7 @@ impl World {
             this.origin().display()
         );
         fs::write(this.path("gitconfig"), instead).expect("write git's settings");
+        this.publish();
         fs::create_dir(this.origin()).expect("make the folder");
         this.git(&this.origin(), &["init", "--quiet"]);
 
@@ -82,7 +83,7 @@ impl World {
             ("files/both.txt", &lines("one two three")),
             ("files/ours.txt", &lines("one two three")),
             ("files/theirs.txt", &lines("one two three")),
-            ("files/gone.txt", &lines("one two three")),
+            ("files/gone/Cargo.toml", "[package]\nname = \"gone\"\n"),
             ("files/old.txt", &lines("one two three")),
             ("cargo-bento/template/recipe.toml", RECIPE),
             ("cargo-bento/template/Cargo.toml.tmpl", PROJECT),
@@ -93,7 +94,7 @@ impl World {
         ] {
             this.write(&this.origin(), path, text);
         }
-        this.release("1.0.0", "1.0.0", NOTHING, &hello("1.0.0"));
+        this.release("1.0.0", "0.9.0", NOTHING, &hello("1.0.0"));
 
         let made = this.run(this.folder.path(), &["new", "shop", "--tag", "v1.0.0"]);
         said(&made);
@@ -119,8 +120,24 @@ impl World {
         fs::write(path, text).expect("write the file");
     }
 
+    /// Stands in for crates.io, which has each version of what Bento uses, and
+    /// a newer one than any release was tested with.
+    fn publish(&self) {
+        let settings = "[source.crates-io]\nreplace-with = \"here\"\n\n\
+                        [source.here]\ndirectory = \"registry\"\n";
+        self.write(self.folder.path(), ".cargo/config.toml", settings);
+        for version in ["1.0.0", "1.0.1", "1.1.0", "1.2.0", "1.9.0"] {
+            let helper = self.path(&format!("registry/helper-{version}"));
+            let manifest = format!("[package]\nname = \"helper\"\nversion = \"{version}\"\n");
+            self.write(&helper, "Cargo.toml", &manifest);
+            self.write(&helper, "src/lib.rs", "");
+            self.write(&helper, ".cargo-checksum.json", "{\"files\":{}}");
+        }
+    }
+
     /// Bento's next release, whose files `kernel` and those that the test has
-    /// changed until now are, and which asks for `asks`.
+    /// changed until now are, and which asks for `asks`. It was tested with the
+    /// `helper` of its own number.
     fn release(&mut self, version: &str, from: &str, asks: &str, kernel: &str) {
         self.guide.insert(0, section(version, from, asks));
         let guide = format!("# Upgrade\n\n{}", self.guide.join("\n"));
@@ -135,14 +152,20 @@ impl World {
         let locked = format!(
             "version = 4\n\n[[package]]\nname = \"bento-framework\"\nversion = \"{version}\"\n\
              dependencies = [\n \"bento-kernel\",\n]\n\n\
-             [[package]]\nname = \"bento-kernel\"\nversion = \"{version}\"\n"
+             [[package]]\nname = \"bento-kernel\"\nversion = \"{version}\"\n\
+             dependencies = [\n \"helper\",\n]\n\n\
+             [[package]]\nname = \"helper\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
         );
         for (path, text) in [
             ("Cargo.toml", ROOT.replace("0.0.0", version)),
             ("Cargo.lock", locked),
             ("framework/Cargo.toml", manifest("framework", needs)),
             ("framework/UPGRADE.md", guide),
-            ("kernel/Cargo.toml", manifest("kernel", "")),
+            (
+                "kernel/Cargo.toml",
+                manifest("kernel", "\n[dependencies]\nhelper = \"1\"\n"),
+            ),
             ("kernel/src/lib.rs", kernel.to_owned()),
         ] {
             self.write(&origin, path, &text);
@@ -164,7 +187,7 @@ impl World {
         ] {
             self.write(&origin, path, &text);
         }
-        for path in ["files/gone.txt", "files/old.txt"] {
+        for path in ["files/gone/Cargo.toml", "files/old.txt"] {
             fs::remove_file(origin.join(path)).expect("remove the file");
         }
         self.release("1.1.0", "1.0.0", AN_EDIT, &greet("1.1.0"));
@@ -230,7 +253,7 @@ impl World {
     }
 
     /// The release that the project's manifest names, and that Cargo locked,
-    /// each once.
+    /// each once, with what it was tested with.
     fn on(&self, version: &str) {
         let manifest = self.read("Cargo.toml");
         let git = format!("git = \"{REPOSITORY}\", tag = \"v{version}\"");
@@ -243,6 +266,8 @@ impl World {
         let locked = format!("source = \"git+{REPOSITORY}?tag=v{version}#");
         assert_eq!(lock.matches(&locked).count(), 2, "{lock}");
         assert_eq!(lock.matches("name = \"bento-").count(), 2, "{lock}");
+        let helper = format!("name = \"helper\"\nversion = \"{version}\"\n");
+        assert_eq!(lock.matches(&helper).count(), 1, "{lock}");
     }
 }
 
@@ -376,6 +401,7 @@ fn a_patch_that_asks_for_nothing() {
             "git stash push --include-untracked -- .",
         ],
     );
+    assert!(!done.contains("is out too"), "{done}");
     world.on("1.0.1");
     assert_eq!(world.read("Dockerfile"), lines(words));
     assert_eq!(world.read("README.md"), own.replace("1.0.0", "1.0.1"));
@@ -421,7 +447,7 @@ fn a_release_that_changes_what_the_project_changed() {
             "shop is on Bento v1.1.0 now, and was on Bento v1.0.0.",
             "merged with your own changes: Dockerfile\n",
             "new: files/new.txt\n",
-            "gone: files/gone.txt\n",
+            "gone: files/gone/Cargo.toml\n",
             "kept, since you changed what Bento has no more: files/old.txt\n",
             "still deleted, though Bento changed them: files/theirs.txt\n",
             "in conflict, in so many places: files/both.txt (1)\n",
@@ -453,7 +479,7 @@ fn a_release_that_changes_what_the_project_changed() {
     ] {
         assert_eq!(world.read(path), text, "{path}");
     }
-    for gone in ["files/gone.txt", "files/theirs.txt"] {
+    for gone in ["files/gone/Cargo.toml", "files/theirs.txt"] {
         assert!(!project.join(gone).exists(), "{gone}");
     }
 
@@ -461,7 +487,7 @@ fn a_release_that_changes_what_the_project_changed() {
     let undo = ["stash", "push", "--include-untracked", "--", "."];
     world.git(&project, &undo);
     world.on("1.0.0");
-    assert!(project.join("files/gone.txt").exists());
+    assert!(project.join("files/gone/Cargo.toml").exists());
     assert!(!project.join("files/new.txt").exists());
     world.git(&project, &["stash", "pop"]);
     world.on("1.1.0");
@@ -493,10 +519,11 @@ fn an_upgrade_that_something_else_began() {
         &[
             "shop is on Bento v1.1.0 now, and was on Bento v1.0.0.",
             "new: files/new.txt\n",
-            "gone: files/gone.txt, files/old.txt\n",
+            "gone: files/gone/Cargo.toml, files/old.txt\n",
             "### Call `greet`",
         ],
     );
+    assert!(!done.contains("asked for"), "{done}");
     world.on("1.1.0");
     assert_eq!(world.read("server/src/lib.rs"), program("greet"));
     assert_eq!(world.read("server/schema.graphql"), "Hello 1.1.0");
@@ -551,6 +578,15 @@ fn no_further_than_one_deploy() {
         &["shop is on Bento v1.1.0.", waits],
     );
     assert_eq!(world.uncommitted(), Vec::<String>::new());
+    // Nor may it go back from a commit that is as far.
+    let commit = world.git(&world.origin(), &["rev-parse", "v1.1.0"]);
+    said(&world.update(&["--rev", commit.trim()]));
+    world.commit("The same by its commit");
+    in_order(
+        &said(&world.update(&[])),
+        &["shop is on Bento at commit ", waits],
+    );
+    world.git(&project, &["reset", "--quiet", "--hard", "HEAD~1"]);
     let manifest = world.read("Cargo.toml").replace("v1.1.0", "v1.2.0");
     world.write(&project, "Cargo.toml", &manifest);
     world.commit("The newest again");

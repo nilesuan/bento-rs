@@ -187,7 +187,7 @@ fn manifests(root: &Path) -> Result<Vec<(String, String)>, String> {
     paths
         .filter_map(|path| match fs::read_to_string(root.join(&path)) {
             Ok(text) => Some(Ok((path, text))),
-            // Git has it until the change is committed.
+            // A link to nothing.
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => Some(Err(format!("could not read {path}: {err}"))),
         })
@@ -504,6 +504,8 @@ fn describe_the_api(mut cargo: Command) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use checks::upgrade::Guide;
+
     use super::*;
     use crate::{project::Answers, sample::Sample};
 
@@ -525,6 +527,82 @@ mod tests {
         ] {
             let refused = read(words).expect_err(why);
             assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    #[test]
+    fn names_only_the_first_of_many_changes() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let root = folder.path();
+        crate::git::git(root, &["init", "--quiet"]).expect("git does it");
+        assert_eq!(refuse_uncommitted(root), Ok(()));
+        let with = |files: std::ops::Range<usize>| {
+            for file in files {
+                fs::write(root.join(format!("{file:02}.txt")), "").expect("write the file");
+            }
+            refuse_uncommitted(root).expect_err("a change")
+        };
+        let ten = with(0..10);
+        assert!(ten.ends_with("\n  08.txt\n  09.txt"), "{ten}");
+        assert_eq!(with(10..12), format!("{ten}\n  and 2 more"));
+    }
+
+    /// What a release took away is still git's until that is committed, and a
+    /// link of the project's may have led there.
+    #[test]
+    fn a_manifest_that_is_gone_is_passed_over_and_one_that_is_no_text_is_not() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let root = folder.path();
+        let (here, gone) = (root.join("Cargo.toml"), root.join("gone/Cargo.toml"));
+        fs::create_dir(root.join("gone")).expect("make the folder");
+        for path in [&here, &gone] {
+            fs::write(path, "[workspace]\n").expect("write the file");
+        }
+        for words in [&["init", "--quiet"][..], &["add", "--all"]] {
+            crate::git::git(root, words).expect("git does it");
+        }
+        fs::remove_file(gone).expect("remove the file");
+        fs::create_dir(root.join("link")).expect("make the folder");
+        std::os::unix::fs::symlink("../gone/Cargo.toml", root.join("link/Cargo.toml"))
+            .expect("make a link");
+        let found = manifests(root).expect("the manifests");
+        assert_eq!(
+            found,
+            [("Cargo.toml".to_owned(), "[workspace]\n".to_owned())]
+        );
+        fs::write(here, [0xff]).expect("write the file");
+        let refused = manifests(root).expect_err("no text");
+        assert!(
+            refused.starts_with("could not read Cargo.toml: "),
+            "{refused}"
+        );
+    }
+
+    /// A release on the way there may have been taken back.
+    #[test]
+    fn says_what_a_later_release_waits_for() {
+        let guide = "## 1.2.0\n\nOne deploy takes a project here from 1.1.0 or later.\n\n\
+                     Nothing to do.\n";
+        let version = |text| Version::parse(text).expect("a version");
+        let waits = |goes_to, deployed| {
+            let goal = Goal {
+                release: None,
+                version: version(goes_to),
+                passed: Vec::new(),
+                newest: Guide::parse(guide).expect("a guide").sections.pop(),
+                deployed: Some(Deployed {
+                    version: version(deployed),
+                    branch: "main".to_owned(),
+                }),
+            };
+            goal.waits().expect("the newest is further")
+        };
+        for (goes_to, deployed, said) in [
+            ("1.1.0", "1.0.0", "Merge and deploy 1.1.0 first"),
+            ("1.0.0", "1.0.0", "No release that 1.0.0 can go to leads"),
+        ] {
+            let waits = waits(goes_to, deployed);
+            assert!(waits.contains(said), "{waits}");
         }
     }
 
