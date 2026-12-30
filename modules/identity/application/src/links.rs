@@ -61,7 +61,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        ResetPasswordInput, SendPasswordReset,
+        ResetPasswordInput, SendPasswordReset, SignUpInput,
         testing::{FoundThenCorrected, Harness},
     };
 
@@ -115,6 +115,22 @@ mod tests {
         let verify = &harness.accounts.verify_email;
         let refused = verify.execute(&first.expect("a link")).await.unwrap_err();
         assert_eq!(refused.code(), "identity.invalid_link");
+        verify.execute(&link.expect("a link")).await.unwrap();
+
+        // And the first such link, of a sign-up that is still under way.
+        let accounts = Arc::new(FoundThenCorrected::new(&harness, "eve@example.com"));
+        let flows = harness.on(accounts);
+        let sign_up = &flows.accounts().unwrap().sign_up;
+        let input = SignUpInput {
+            email: "eve@exmaple.com".to_owned(),
+            name: "Eve".to_owned(),
+            password: Uuid::now_v7().to_string(),
+        };
+        sign_up.execute(&Actor::anonymous(), input).await.unwrap();
+
+        let to_the_old = harness.mailer.last_link("verify-email", "eve@exmaple.com");
+        assert_eq!(to_the_old, None);
+        let link = harness.mailer.last_link("verify-email", "eve@example.com");
         verify.execute(&link.expect("a link")).await.unwrap();
     }
 }

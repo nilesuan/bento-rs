@@ -2,17 +2,28 @@
 //! mistyped address or name right, called as the system. An operator cannot
 //! do either with SQL, since both are encrypted in the table (ADR 0184). Once
 //! somebody has another address, the sessions that they had end, and so do the
-//! links in the emails that they got (ADR 0186).
+//! links in the emails that they got (ADR 0186): those of this server, not of
+//! an identity provider.
 
 use std::time::Duration;
 
 use kernel::{Actor, AppError, SecondsFormat};
-use users_application::{CorrectUserInput, UsersUseCases};
-use users_contracts::UserDirectory;
+use users_application::CorrectUserInput;
 use users_domain::{Corrected, UserError};
 use uuid::Uuid;
 
-use crate::{commands::spelled_out, standard_input::read_line, time_limit::within};
+use crate::{
+    Modules,
+    commands::spelled_out,
+    standard_input::read_line,
+    time_limit::{within, within_or_say},
+};
+
+/// What the correction of an address that was stopped may leave: it saves the
+/// address first.
+const MAY_BE_CORRECTED: &str = "the address may be corrected, but the sessions and the links in \
+                                emails from before may still work. Correct it once more, to the \
+                                same address";
 
 /// What to do about a person's account.
 ///
@@ -100,22 +111,21 @@ impl UsersCommand {
     pub async fn run(
         &self,
         typed: String,
-        users: &UsersUseCases,
-        directory: &dyn UserDirectory,
+        modules: &Modules,
         limit: Duration,
     ) -> Result<String, AppError> {
-        within(limit, self.answer(typed, users, directory)).await
+        let answer = self.answer(typed, modules);
+        match self {
+            Self::CorrectEmail(..) => within_or_say(limit, MAY_BE_CORRECTED, answer).await,
+            _ => within(limit, answer).await,
+        }
     }
 
-    async fn answer(
-        &self,
-        typed: String,
-        users: &UsersUseCases,
-        directory: &dyn UserDirectory,
-    ) -> Result<String, AppError> {
-        let system = Actor::system();
+    async fn answer(&self, typed: String, modules: &Modules) -> Result<String, AppError> {
+        let (system, users) = (Actor::system(), &modules.users);
         match *self {
             Self::Find => {
+                let directory = &modules.user_directory;
                 let found = directory.find_user_by_email(&typed).await?;
                 let id = found.ok_or(UserError::NotFound)?.id;
                 let user = users.get_user.execute(&system, id).await?;
@@ -132,21 +142,8 @@ impl UsersCommand {
                 let is_a_person = sure == Sure::IsAPerson;
                 let correct = &users.correct_user;
                 let corrected = correct.execute(&system, id, &input, is_a_person).await?;
-                Ok(match corrected {
-                    Corrected::Whole => format!(
-                        "{id} has the new address. The sessions that they had have ended, and so \
-                         have the links in the emails that they got. Without a cache server \
-                         (CACHE_URL), an access token that they already have works until it \
-                         expires. Their password and their roles stay: if somebody else may have \
-                         set that password, have them ask for a new one at the new address.\n"
-                    ),
-                    Corrected::NameUnreadable => format!(
-                        "{id} has the new address. The sessions that it had have ended, and so \
-                         have the links in the emails that it got. Nobody can read its name \
-                         either, so nobody signs in with it yet: give it a name too, with `users \
-                         correct {id} --name`.\n"
-                    ),
-                })
+                let by_a_provider = modules.identity.accounts().is_err();
+                Ok(has_the_address(id, corrected, by_a_provider))
             }
             Self::CorrectName(id, sure) => {
                 let input = CorrectUserInput::Name(typed);
@@ -156,6 +153,37 @@ impl UsersCommand {
                 Ok(format!("{id} has the new name.\n"))
             }
         }
+    }
+}
+
+/// What to print of the user with this id once they have another address,
+/// where an identity provider keeps the accounts, or this server does.
+fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> String {
+    let name = format!(
+        "Nobody can read its name either, so nobody signs in with it yet: give it a name too, \
+         with `users correct {id} --name`."
+    );
+    match (corrected, by_a_provider) {
+        (Corrected::Whole, false) => format!(
+            "{id} has the new address. The sessions that they had have ended, and so have the \
+             links in the emails that they got. Without a cache server (CACHE_URL), an access \
+             token that they already have works until it expires. Their password and their roles \
+             stay: if somebody else may have set that password, have them ask for a new one at \
+             the new address.\n"
+        ),
+        (Corrected::NameUnreadable, false) => format!(
+            "{id} has the new address. The sessions that it had have ended, and so have the \
+             links in the emails that it got. {name}\n"
+        ),
+        (Corrected::Whole, true) => format!(
+            "{id} has the new address here. Their sessions go on, since they are the identity \
+             provider's, as their password is. Correct the address there too, and end the \
+             sessions there.\n"
+        ),
+        (Corrected::NameUnreadable, true) => format!(
+            "{id} has the new address here. {name} Its sessions go on, since they are the \
+             identity provider's. Correct the address there too, and end the sessions there.\n"
+        ),
     }
 }
 
@@ -237,9 +265,25 @@ mod tests {
     /// What `users <call>` prints on `modules`, with `typed` on standard input.
     async fn run(modules: &Modules, call: UsersCommand, typed: &str) -> Result<String, AppError> {
         let limit = Duration::from_secs(30);
-        let directory = &*modules.user_directory;
-        call.run(typed.to_owned(), &modules.users, directory, limit)
-            .await
+        call.run(typed.to_owned(), modules, limit).await
+    }
+
+    #[test]
+    fn behind_an_identity_provider_it_says_that_the_sessions_go_on() {
+        let id = Uuid::now_v7();
+        for corrected in [Corrected::Whole, Corrected::NameUnreadable] {
+            for (by_a_provider, says) in [(true, "sessions go on"), (false, "have ended")] {
+                let said = has_the_address(id, corrected, by_a_provider);
+                assert!(said.starts_with(&format!("{id} has the new address")));
+                assert!(said.contains(says), "{said}");
+                assert_eq!(said.contains("have ended"), !by_a_provider, "{said}");
+                assert_eq!(
+                    said.contains("--name"),
+                    corrected == Corrected::NameUnreadable,
+                    "{said}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

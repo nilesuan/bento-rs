@@ -1441,9 +1441,15 @@ mod binary {
             format!("email\t{MISTYPED}\nname\tAlice Martin\n")
         );
 
-        // Another address ends her sessions, and the links in her emails.
+        // Another address ends the sessions that she has here, from before the
+        // provider kept the accounts, and the links in her emails.
         for (field, typed, others) in [("--name", "Alice Costa", 6), ("--email", RIGHT, 5)] {
             let said = succeeds(&["users", "correct", id, field], typed);
+            assert_eq!(
+                said.contains("Their sessions go on, since they are the identity provider's"),
+                field == "--email",
+                "{said}"
+            );
             assert!(said.starts_with(id), "{said}");
             assert!(
                 !said.contains(RIGHT) && !said.contains("Costa"),
@@ -1473,8 +1479,9 @@ mod binary {
 
     /// The access tokens of the sessions that it ends stop at once where a
     /// cache server keeps the list of revoked ones (ADR 0186). Where that
-    /// server refuses, they work on, and whoever runs it hears so, though the
-    /// address is there: it is done again once the server answers.
+    /// server refuses, or the database keeps it waiting, they work on, and
+    /// whoever runs it hears so, though the address is there: it is done again
+    /// once both answer.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn users_correct_lists_the_sessions_that_it_ends_and_says_when_it_cannot() {
@@ -1487,12 +1494,15 @@ mod binary {
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        let run = |cache: &FakeCache, args: &[&str], typed: &str| {
+        let run_within = |secs: &str, cache: &FakeCache, args: &[&str], typed: &str| {
             let cache = ("IDENTITY_CACHE_URL", cache.url.as_str());
-            let env = [JWT_SECRET, SEED_PASSWORD, cache];
+            let limit = ("APP_REQUEST_TIMEOUT_SECS", secs);
+            let env = [JWT_SECRET, SEED_PASSWORD, cache, limit];
             let command = command(args, &database.url, dir.path(), &files, &env);
             output_once_typed(command, typed)
         };
+        let run =
+            |cache: &FakeCache, args: &[&str], typed: &str| run_within("30", cache, args, typed);
         let refuses = FakeCache::answering(None, Some(NOPERM));
         let seeded = run(&refuses, &["seed"], "");
         let stderr = String::from_utf8_lossy(&seeded.stderr);
@@ -1515,7 +1525,38 @@ mod binary {
         let shown = String::from_utf8(shown.stdout).expect("text");
         assert!(shown.starts_with(&format!("email\t{RIGHT}\n")), "{shown}");
 
+        // A transaction that someone left open.
         let answers = FakeCache::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in [
+            "BEGIN",
+            "LOCK TABLE identity.one_time_tokens IN EXCLUSIVE MODE",
+        ] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+        let stopped = run_within("2", &answers, &correct, "alice.costa@example.org");
+        runtime.block_on(other.close()).expect("the lock is free");
+        let stderr = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "Error: request.timeout: it took longer than 2 seconds, and was stopped; the \
+                 address may be corrected, but the sessions and the links"
+            ),
+            "{stderr}"
+        );
+        let shown = run(&answers, &["users", "find", id], "");
+        let shown = String::from_utf8(shown.stdout).expect("text");
+        assert!(shown.starts_with("email\talice.costa@"), "{shown}");
+
         let corrected = run(&answers, &correct, RIGHT);
         let stderr = String::from_utf8_lossy(&corrected.stderr);
         assert!(corrected.status.success(), "{stderr}");

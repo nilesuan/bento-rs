@@ -10,7 +10,7 @@ use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
     attempts::{Attempts, Target},
     credentials::find_if_still_opened_by,
-    links::issue_link_token,
+    links::issue_link,
     sessions::SessionIssuer,
 };
 
@@ -105,16 +105,20 @@ impl SignUp {
             return Err(IdentityError::AccountExists.into());
         }
 
-        let token = issue_link_token(
+        let link = issue_link(
+            &*self.accounts,
             &*self.one_time_tokens,
             &*self.clock,
             account.id,
             TokenPurpose::VerifyEmail,
-        )
-        .await?;
-        self.mailer
-            .send_email_verification(&account, &token)
-            .await?;
+        );
+        // Nobody is there any more to send it to where the user was deleted
+        // meanwhile.
+        if let Some((account, token)) = link.await? {
+            self.mailer
+                .send_email_verification(&account, &token)
+                .await?;
+        }
 
         let session_id = SessionId::new();
         let session = self

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AttemptFlow, Credential, CredentialRepository, IdentityError, Password, PasswordHash,
+    Account, AttemptFlow, Credential, CredentialRepository, IdentityError, Password, PasswordHash,
     PasswordHasher, UserAccounts,
 };
 use kernel::{AppError, Clock};
@@ -9,8 +9,14 @@ use uuid::Uuid;
 
 use crate::{
     IdentityPorts,
+    accounts::still_has_its_address,
     quiet::{LOG_EVERY, QuietPeriods},
 };
+
+/// Why a flow is refused that began with what opened the account, and ended
+/// without: for the log.
+pub(crate) const REPLACED: &str =
+    "the address or the password was replaced, or the account deleted, meanwhile";
 
 /// The user's credential as it is stored now, if `typed`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`
@@ -64,14 +70,21 @@ impl PasswordSignIn {
         }
     }
 
-    /// The credential of the account with this email, if `typed` is its
+    /// The account with this email, and its credential, if `typed` is its
     /// password. Every failure is the same `identity.invalid_credentials`,
     /// and an unknown email takes as long to refuse as a wrong password: its
     /// credential is looked for too, by an id that nobody has.
-    pub(crate) async fn check(&self, email: &str, typed: &str) -> Result<Credential, AppError> {
+    pub(crate) async fn check(
+        &self,
+        email: &str,
+        typed: &str,
+    ) -> Result<(Account, Credential), AppError> {
         let account = self.accounts.find_by_email(email).await?;
-        let user_id = account.map_or_else(Uuid::now_v7, |account| account.id);
-        let Some(credential) = self.credentials.find(user_id).await? else {
+        let user_id = account
+            .as_ref()
+            .map_or_else(Uuid::now_v7, |account| account.id);
+        let credential = self.credentials.find(user_id).await?;
+        let (Some(account), Some(credential)) = (account, credential) else {
             self.passwords.verify_decoy(typed).await?;
             return Err(self.refusal("no account signs in with this email"));
         };
@@ -82,19 +95,23 @@ impl PasswordSignIn {
         {
             return Err(self.refusal("wrong password"));
         }
-        Ok(credential)
+        Ok((account, credential))
     }
 
-    /// The credential as it is stored now, if `typed`, which opened
-    /// `checked`, still opens it ([`find_if_still_opened_by`]). A flow asks
-    /// once it has stored the session that the password bought, which it
-    /// must end if this is `None`, and then answer
-    /// [`replaced`](Self::replaced).
+    /// The credential as it is stored now, if the email and `typed`, which
+    /// opened `account` and `checked`, still do ([`still_has_its_address`],
+    /// [`find_if_still_opened_by`]). A flow asks once it has stored the
+    /// session that they bought, which it must end if this is `None`, and
+    /// then answer [`replaced`](Self::replaced).
     pub(crate) async fn if_still_opens(
         &self,
         typed: &str,
+        account: &Account,
         checked: &Credential,
     ) -> Result<Option<Credential>, AppError> {
+        if !still_has_its_address(&*self.accounts, account).await? {
+            return Ok(None);
+        }
         find_if_still_opened_by(
             typed,
             checked.password_hash(),
@@ -105,10 +122,10 @@ impl PasswordSignIn {
         .await
     }
 
-    /// The refusal of a password that opened the account as it was checked,
-    /// and no longer does.
+    /// The refusal of an email and a password that opened the account as they
+    /// were checked, and no longer do.
     pub(crate) fn replaced(&self) -> AppError {
-        self.refusal("the password was replaced, or its account erased, meanwhile")
+        self.refusal(REPLACED)
     }
 
     /// The one error of every refusal. It logs the reason, once in

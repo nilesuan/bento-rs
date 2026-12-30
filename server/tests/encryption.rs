@@ -425,7 +425,7 @@ mod binary {
     /// which she asked for. `serve` runs while an operator corrects it.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn an_address_that_an_operator_corrects_leaves_nothing_that_its_reader_had() {
+    fn an_address_that_an_operator_corrects_leaves_no_session_and_no_link() {
         const LINKS: &str = "SELECT 1 FROM identity.one_time_tokens";
         let kept = Kept::migrated("corrected_address");
         let env = [("APP_ENCRYPTION_KEY", ROOT_KEY)];

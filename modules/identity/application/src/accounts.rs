@@ -19,6 +19,22 @@ pub(crate) async fn find_account(
         .transpose()
 }
 
+/// Whether the user still has the address that `found` has, the account that a
+/// flow began with. Not once they have another one, nor once they are deleted.
+///
+/// A flow in which somebody proves with a password whose account it is looks
+/// again once it has stored the session that they get, and ends that session
+/// where this says no. Whoever corrects an address saves the new one first, and
+/// then ends the sessions that are there (ADR 0186): one that is stored later
+/// finds the new address here.
+pub(crate) async fn still_has_its_address(
+    accounts: &dyn UserAccounts,
+    found: &Account,
+) -> Result<bool, AppError> {
+    let account = find_account(accounts, found.id).await?;
+    Ok(account.is_some_and(|account| account.email == found.email))
+}
+
 /// `account`, if it is the one with `id`, which was asked for.
 ///
 /// Whoever can change a database can have it find somebody else's row (ADR

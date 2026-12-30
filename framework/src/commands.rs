@@ -656,9 +656,8 @@ async fn run_with(
             // First: whoever types it may take a while.
             let typed = call.read()?;
             let modules = modules(program, configured, off, &resources, &command).await?;
-            let directory = &*modules.user_directory;
             let limit = config.http.request_timeout;
-            let answer = call.run(typed, &modules.users, directory, limit).await;
+            let answer = call.run(typed, &modules, limit).await;
             // The job that ends sessions where the list of revoked access
             // tokens refused to.
             modules.queue.settled().await;
