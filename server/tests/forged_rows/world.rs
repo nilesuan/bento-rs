@@ -38,10 +38,11 @@ const SHOWS_PEOPLE: [&[&str]; 3] = [
 ];
 
 /// The types that show all that they hold once Postgres writes them as text:
-/// bytes as hexadecimal digits. An array shows what it holds, and a domain
-/// what it is of. Others do not: a `tsvector` keeps the stem of each word,
-/// and an `oid` may name a large object, which is in no table.
-const SHOWS_ALL: [&str; 16] = [
+/// bytes as hexadecimal digits, a transaction's number (`xid`) as decimal
+/// ones. An array shows what it holds, and a domain what it is of. Others do
+/// not: a `tsvector` keeps the stem of each word, and an `oid` may name a
+/// large object, which is in no table.
+const SHOWS_ALL: [&str; 17] = [
     "bigint",
     "boolean",
     "bytea",
@@ -58,6 +59,7 @@ const SHOWS_ALL: [&str; 16] = [
     "text",
     "timestamp with time zone",
     "uuid",
+    "xid",
 ];
 
 pub struct World {

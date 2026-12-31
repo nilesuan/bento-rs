@@ -9,7 +9,6 @@ use identity_application::{AttemptLimits, FlowLimits};
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
 use identity_infrastructure::{
     InMemoryAttemptLimiter, JwtAccessTokens, PgAttemptLimiter, RedisAttemptLimiter,
-    RememberingAttemptLimiter,
 };
 use kernel::{AppError, TimeDelta};
 use opentelemetry::{
@@ -96,11 +95,6 @@ pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result
 /// Where the counts are kept, which every instance shares: on the identity
 /// module's cache server, or in its `database` when there is none (ADR 0232).
 ///
-/// Anyone can try as often as they like, and in the database each attempt
-/// takes a connection of the pool that every request shares. So once it has
-/// refused a key there, each process refuses it by itself until its window
-/// ends, and asks the database nothing.
-///
 /// Behind an identity provider without a cache server, they are in this
 /// process's memory: nobody signs in here, so nothing counts an attempt.
 pub fn attempt_limiter(
@@ -112,10 +106,7 @@ pub fn attempt_limiter(
         return Arc::new(RedisAttemptLimiter::new(server));
     }
     match authentication {
-        Authentication::Builtin { .. } => {
-            let counts = PgAttemptLimiter::new(database);
-            Arc::new(RememberingAttemptLimiter::new(counts, MOST_IN_MEMORY))
-        }
+        Authentication::Builtin { .. } => Arc::new(PgAttemptLimiter::new(database, MOST_IN_MEMORY)),
         Authentication::Provider { .. } => Arc::new(InMemoryAttemptLimiter::default()),
     }
 }
@@ -167,7 +158,7 @@ pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(
 /// `work` call it once as they start, where [`check_attempt_script`] has no
 /// cache server to ask, and stop on the error it returns.
 pub async fn check_attempt_table(database: &Database) -> Result<(), AppError> {
-    PgAttemptLimiter::new(database.clone()).check().await
+    PgAttemptLimiter::new(database.clone(), 1).check().await
 }
 
 /// An [`AttemptLimiter`] that counts what it refuses, by flow: the

@@ -57,8 +57,8 @@ const KEY_PREFIX: &str = "server:requests";
 /// They are the callers it counts, and past that many, every count of that
 /// kind starts again ([`InMemoryAttemptLimiter::holding_at_most`]); or, with
 /// a cache server, those that it refused, and past that many, it is asked
-/// about each again ([`RememberingAttemptLimiter`]). So are those whom the
-/// database refused an attempt at signing in and the like, without one
+/// about each again ([`RememberingAttemptLimiter`]). As many attempts at
+/// signing in and the like are counted here beside the database, without one
 /// ([`attempt_limiter`](crate::attempts::attempt_limiter)).
 pub(crate) const MOST_IN_MEMORY: usize = 200_000;
 

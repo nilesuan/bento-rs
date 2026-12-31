@@ -367,17 +367,15 @@ impl AttemptLimiter for RedisAttemptLimiter {
     }
 }
 
-/// What is to follow from an attempt, given those of its limits whose keys
-/// were full, each with how long it stays so: none where it was allowed.
-type Then = Box<dyn FnOnce(&[(AttemptLimit, TimeDelta)]) + Send>;
+/// What is to follow from what became of an attempt.
+type Then = Box<dyn FnOnce(Attempt) + Send>;
 
 /// An [`AttemptLimiter`] that [`RememberingAttemptLimiter`] can ask.
 #[async_trait]
 pub trait AttemptThen: AttemptLimiter {
     /// Makes an [`attempt`](AttemptLimiter::attempt), and calls `then` with
-    /// the limits that refused it, unless it fails: once it is counted, even
-    /// when whoever made it no longer waits. One that cannot tell which of
-    /// several limits refused it names none.
+    /// what became of it, unless it fails: once it is counted, even when
+    /// whoever made it no longer waits.
     ///
     /// So one that waits for an answer has to do this itself. It is done
     /// here for one that answers at once, as in memory: nobody leaves before.
@@ -388,19 +386,8 @@ pub trait AttemptThen: AttemptLimiter {
         then: Then,
     ) -> Result<Attempt, AppError> {
         let attempt = self.attempt(flow, limits).await?;
-        then(the_only_one_full(limits, attempt).as_slice());
+        then(attempt);
         Ok(attempt)
-    }
-}
-
-/// The limit that refused `attempt`, where it was held to one alone.
-fn the_only_one_full(
-    limits: &[AttemptLimit],
-    attempt: Attempt,
-) -> Option<(AttemptLimit, TimeDelta)> {
-    match (limits, attempt) {
-        (&[limit], Attempt::Refused { retry_after }) => Some((limit, retry_after)),
-        _ => None,
     }
 }
 
@@ -415,13 +402,12 @@ impl AttemptThen for RedisAttemptLimiter {
         then: Then,
     ) -> Result<Attempt, AppError> {
         if limits.is_empty() {
-            then(&[]);
+            then(Attempt::Allowed);
             return Ok(Attempt::Allowed);
         }
-        let held_to = limits.to_vec();
-        let counted = move |left: Result<i64, AppError>| {
+        let counted = |left: Result<i64, AppError>| {
             let attempt = answered(left?)?;
-            then(the_only_one_full(&held_to, attempt).as_slice());
+            then(attempt);
             Ok(attempt)
         };
         self.server
@@ -439,9 +425,7 @@ impl AttemptThen for RedisAttemptLimiter {
 /// it sends. For counts that anyone can add to as they like, such as those
 /// of requests: every key's attempts wait in one line for the connection to
 /// Redis, so enough of one caller's would hold up everyone else's, and one
-/// that got no answer in time would pause them all ([`RedisCache`]). In
-/// Postgres, each would wait for the row of its key with a connection of the
-/// pool that every request shares ([`PgAttemptLimiter`]).
+/// that got no answer in time would pause them all ([`RedisCache`]).
 ///
 /// A caller that hangs up before each answer is remembered too
 /// ([`AttemptThen`]).
@@ -449,11 +433,9 @@ impl AttemptThen for RedisAttemptLimiter {
 /// It remembers `most` keys at most, of 65 to 130 bytes each. When it holds
 /// that many, and more than half of their windows are still open, it
 /// forgets them all, and asks about each again. It does not remember a
-/// refusal against several limits where the other cannot say which of their
-/// keys were full. An attempt against several, one of which is remembered,
-/// is told to wait for that one alone: another may be full for longer. A key
-/// whose count the other loses stays refused here until its window would
-/// have ended.
+/// refusal against more than one limit, which does not say which of them is
+/// full. A key whose count the other loses stays refused here until its
+/// window would have ended.
 #[derive(Debug)]
 pub struct RememberingAttemptLimiter<L> {
     limiter: L,
@@ -483,31 +465,34 @@ impl<L: AttemptThen> AttemptLimiter for RememberingAttemptLimiter<L> {
         flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
-        // Counted from before it asks, a window never ends later here than
+        let &[limit] = limits else {
+            return self.limiter.attempt(flow, limits).await;
+        };
+        // Counted from before it asks, the window never ends later here than
         // there.
         let asked = {
             let full = lock(&self.full);
             let now = Instant::now();
-            let left = limits.iter().filter_map(|limit| full.left(limit, now));
-            if let Some(left) = left.max() {
+            if let Some(left) = full.left(&limit, now) {
                 return Ok(refused_for(left));
             }
             now
         };
         let full = Arc::clone(&self.full);
-        let remember = move |refused: &[(AttemptLimit, TimeDelta)]| {
-            for (limit, retry_after) in refused {
-                let mut full = lock(&full);
-                // Those that it drops for want of room are asked about again.
-                let _ = full.prune(Instant::now());
-                full.open.insert(
-                    limit.key,
-                    Window {
-                        count: limit.limit.max.get(),
-                        ends: asked + Duration::from_millis(millis(*retry_after)),
-                    },
-                );
-            }
+        let remember = move |attempt| {
+            let Attempt::Refused { retry_after } = attempt else {
+                return;
+            };
+            let mut full = lock(&full);
+            // Those that it drops for want of room are asked about again.
+            let _ = full.prune(Instant::now());
+            full.open.insert(
+                limit.key,
+                Window {
+                    count: limit.limit.max.get(),
+                    ends: asked + Duration::from_millis(millis(retry_after)),
+                },
+            );
         };
         self.limiter
             .attempt_then(flow, limits, Box::new(remember))

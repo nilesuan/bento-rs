@@ -1,15 +1,20 @@
 //! The counts of attempts in Postgres, for a module without a cache server
 //! (ADR 0232).
 
-use std::num::NonZeroU32;
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
-use kernel::{AppError, TimeDelta};
+use kernel::AppError;
 use platform::database::Database;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{AttemptThen, CHECK_WINDOW, Then, millis};
+use super::{CHECK_WINDOW, Window, Windows, lock, millis, refused_for};
 use crate::brief_writes::{begin, to_its_end};
 
 /// Counts an attempt against each key of `$2`, with a row's id from `$1` and
@@ -47,21 +52,42 @@ const DELETE_ENDED: &str = "DELETE FROM identity.attempt_counts WHERE id IN ( \
 /// answer, the attempt fails, never allowed (ADR 0038).
 ///
 /// The table is unlogged: a count waits for no disk, and for no replica.
-/// Postgres empties it once it has crashed, and on a replica that takes over,
-/// which only lets each key try again sooner.
+/// Postgres empties it once it has crashed, and on a replica that takes over.
 ///
-/// Every attempt past a limit would cost a transaction too, and wait for the
-/// others of its key with a connection of the pool that every request shares:
-/// ask it through a [`RememberingAttemptLimiter`](super::RememberingAttemptLimiter).
+/// Each process counts the attempts that it allows in its memory too, and
+/// refuses one that is past the limit there. So where counts are gone from the
+/// table, or whoever can change the database takes them out as fast as they
+/// come, a key still gets no more than the limit from each instance. The same
+/// memory holds the keys that the table refused: until its window ends, each
+/// is refused there, and costs the database nothing. In the table, every
+/// attempt at one key waits for the one before, with a connection of the pool
+/// that every request shares.
 #[derive(Debug, Clone)]
 pub struct PgAttemptLimiter {
     database: Database,
+    /// What this process counts. A key that the table refused has had its
+    /// most here too.
+    here: Arc<Mutex<Windows>>,
+}
+
+/// What the table counts for a key, this attempt included, and how long its
+/// window lasts.
+struct Counted {
+    attempts: i64,
+    left: Duration,
 }
 
 impl PgAttemptLimiter {
-    pub fn new(database: impl Into<Database>) -> Self {
+    /// Holds `most` counts in memory at most, of 65 to 130 bytes each. When
+    /// it holds that many, and more than half of their windows are still
+    /// open, it forgets them all, and goes by the table alone for each.
+    pub fn new(database: impl Into<Database>, most: usize) -> Self {
         Self {
             database: database.into(),
+            here: Arc::new(Mutex::new(Windows {
+                most: Some(most),
+                ..Windows::default()
+            })),
         }
     }
 
@@ -82,62 +108,116 @@ impl PgAttemptLimiter {
     }
 }
 
-/// Counts an attempt against each of `limits`, unless one of their keys has
-/// had its most, and returns those that have, with how long each stays so.
+/// Counts an attempt against the key of each of `limits`, in their order.
 async fn count(
-    database: &Database,
+    connection: &mut PgConnection,
     limits: &[AttemptLimit],
-) -> Result<Vec<(AttemptLimit, TimeDelta)>, AppError> {
+) -> Result<Vec<Counted>, AppError> {
     let ids: Vec<Uuid> = limits.iter().map(|_| Uuid::now_v7()).collect();
     let keys: Vec<Vec<u8>> = limits
         .iter()
         .map(|limit| limit.key.as_bytes().to_vec())
         .collect();
-    let windows: Vec<i64> = limits.iter().map(lasts).collect();
-    let mut tx = begin(database).await?;
-    let counted: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(COUNT)
+    let windows: Vec<i64> = limits
+        .iter()
+        .map(|limit| i64::try_from(millis(limit.limit.window)).unwrap_or(i64::MAX))
+        .collect();
+    let rows: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(COUNT)
         .bind(ids)
         .bind(keys)
         .bind(windows)
-        .fetch_all(&mut *tx)
+        .fetch_all(connection)
         .await
         .map_err(AppError::internal)?;
-    let mut full = Vec::new();
-    for limit in limits {
-        let counted = counted
-            .iter()
-            .find(|(key, ..)| key.as_slice() == limit.key.as_bytes());
+    let counted = |limit: &AttemptLimit| {
+        let key = limit.key.as_bytes();
+        let row = rows.iter().find(|(counted, ..)| counted.as_slice() == key);
         let &(_, attempts, left) =
-            counted.ok_or_else(|| AppError::internal("an attempt was not counted by its key"))?;
-        if attempts > i64::from(limit.limit.max.get()) {
-            // Another attempt may have opened the window while this one
-            // waited for it, and so a little later than this one began.
-            let left = left.clamp(1, lasts(limit));
-            full.push((*limit, TimeDelta::milliseconds(left)));
-        }
-    }
-    let ended = if full.is_empty() {
-        tx.commit().await
-    } else {
-        tx.rollback().await
+            row.ok_or_else(|| AppError::internal("an attempt was not counted by its key"))?;
+        // Another attempt may have opened the window while this one waited for
+        // the row, and so later than this one's transaction began.
+        let left = u64::try_from(left).unwrap_or(0);
+        Ok(Counted {
+            attempts,
+            left: Duration::from_millis(left.clamp(1, millis(limit.limit.window))),
+        })
     };
-    ended.map_err(AppError::internal)?;
-    Ok(full)
+    limits.iter().map(counted).collect()
 }
 
-/// How long the window of `limit` lasts, in milliseconds.
-fn lasts(limit: &AttemptLimit) -> i64 {
-    i64::try_from(millis(limit.limit.window)).unwrap_or(i64::MAX)
+/// Counts the attempt in `here` as well, unless the table, or `here`, says
+/// that a key had its most before: how long it has to wait then. `asked` is
+/// when the table was asked, so that no window ends later here than there.
+fn count_here(
+    here: &mut Windows,
+    asked: Instant,
+    limits: &[AttemptLimit],
+    counted: &[Counted],
+) -> Option<Duration> {
+    let now = Instant::now();
+    // Those that it drops for want of room go by the table alone.
+    let _ = here.prune(now);
+    let mut wait = None;
+    for (limit, there) in limits.iter().zip(counted) {
+        let most = limit.limit.max.get();
+        if there.attempts > i64::from(most) {
+            let full = Window {
+                count: most,
+                ends: asked + there.left,
+            };
+            here.open.insert(limit.key, full);
+            wait = wait.max(Some(there.left));
+        }
+        wait = wait.max(here.left(limit, now));
+    }
+    if wait.is_some() {
+        return wait;
+    }
+    for (limit, there) in limits.iter().zip(counted) {
+        let opened = Window {
+            count: 0,
+            ends: asked + there.left,
+        };
+        let window = here.get(&limit.key, now).unwrap_or(opened);
+        let count = window.count.saturating_add(1);
+        here.open.insert(limit.key, Window { count, ..window });
+    }
+    None
 }
 
 #[async_trait]
 impl AttemptLimiter for PgAttemptLimiter {
     async fn attempt(
         &self,
-        flow: AttemptFlow,
+        _flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
-        self.attempt_then(flow, limits, Box::new(|_| ())).await
+        if limits.is_empty() {
+            return Ok(Attempt::Allowed);
+        }
+        let asked = Instant::now();
+        let full = {
+            let here = lock(&self.here);
+            let left = limits.iter().filter_map(|limit| here.left(limit, asked));
+            left.max()
+        };
+        if let Some(left) = full {
+            return Ok(refused_for(left));
+        }
+        let (database, here) = (self.database.clone(), Arc::clone(&self.here));
+        let limits = limits.to_vec();
+        to_its_end(async move {
+            let mut tx = begin(&database).await?;
+            let counted = count(&mut tx, &limits).await?;
+            let wait = count_here(&mut lock(&here), asked, &limits, &counted);
+            if let Some(wait) = wait {
+                tx.rollback().await.map_err(AppError::internal)?;
+                return Ok(refused_for(wait));
+            }
+            tx.commit().await.map_err(AppError::internal)?;
+            Ok(Attempt::Allowed)
+        })
+        .await
     }
 
     async fn delete_ended(&self, limit: u32) -> Result<u64, AppError> {
@@ -147,33 +227,5 @@ impl AttemptLimiter for PgAttemptLimiter {
             .await
             .map_err(AppError::internal)?;
         Ok(deleted.rows_affected())
-    }
-}
-
-#[async_trait]
-impl AttemptThen for PgAttemptLimiter {
-    async fn attempt_then(
-        &self,
-        _flow: AttemptFlow,
-        limits: &[AttemptLimit],
-        then: Then,
-    ) -> Result<Attempt, AppError> {
-        if limits.is_empty() {
-            then(&[]);
-            return Ok(Attempt::Allowed);
-        }
-        let database = self.database.clone();
-        let limits = limits.to_vec();
-        to_its_end(async move {
-            let full = count(&database, &limits).await?;
-            then(&full);
-            let longest = full.iter().map(|(_, left)| *left).max();
-            Ok(
-                longest.map_or(Attempt::Allowed, |retry_after| Attempt::Refused {
-                    retry_after,
-                }),
-            )
-        })
-        .await
     }
 }

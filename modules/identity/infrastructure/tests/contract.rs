@@ -3042,11 +3042,12 @@ mod revoked_tokens {
         list.revoke_sessions(&[], MINUTE)
             .await
             .expect("revoke none");
-        let sessions = [SessionId::new(), SessionId::new()];
+        let (one, other) = (SessionId::new(), SessionId::new());
+        let sessions = [one, other, one];
 
         list.revoke_sessions(&sessions, MINUTE)
             .await
-            .expect("revoke two");
+            .expect("revoke two, one of them named twice");
 
         for session in sessions {
             assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
@@ -3123,17 +3124,7 @@ mod attempts {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => {
-            PgAttemptLimiter::new(with_read_only_reader(pool))
-        };
-
-        // As `framework` asks it.
-        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
-        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres_remembering(pool: PgPool) => {
-            let limiter = PgAttemptLimiter::new(with_read_only_reader(pool));
-            RememberingAttemptLimiter::new(limiter, 1_000)
-        };
+        postgres(pool: PgPool) => PgAttemptLimiter::new(with_read_only_reader(pool), 1_000);
     }
 
     /// What the keys of one check's own start with.
@@ -3324,9 +3315,7 @@ mod attempts {
             #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
             #[ignore = "needs DATABASE_URL; run with --include-ignored"]
             postgres(pool: PgPool) => {
-                let instance = || {
-                    RememberingAttemptLimiter::new(PgAttemptLimiter::new(pool.clone()), 1_000)
-                };
+                let instance = || PgAttemptLimiter::new(pool.clone(), 1_000);
                 (instance(), instance())
             };
         }
