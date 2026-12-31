@@ -83,7 +83,7 @@ The open maintenance work:
 - the actions in the [risk register](risks.md#actions);
 - the [known issues](known-issues.md);
 - the [technical debt register](tech-debt.md);
-- the "Next" items on the [roadmap](roadmap.md);
+- the fixes among the [open issues](https://github.com/nilesuan/bento-rs/issues), each in the milestone of its release ([roadmap](roadmap.md));
 - each ignore in [`deny.toml`](../../deny.toml), before it ends: none since #114 replaced chrono, and removed the ignore of its advisory, RUSTSEC-2026-0543;
 - each ignore in [`osv-scanner.toml`](../../osv-scanner.toml), which Scorecard reads, before it ends: RUSTSEC-2026-0543, chrono is unmaintained, until 2027-03-26, for object_store still needs chrono ([ADR 0157](../adr/0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md)).
 
