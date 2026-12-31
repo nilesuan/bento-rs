@@ -1,0 +1,53 @@
+name: Publish documentation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A later push supersedes an unfinished build. Recheck main before publishing, too.
+concurrency:
+  group: bento-rs-dev
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish bento-rs.dev
+    if: github.repository == 'nilesuan/bento-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: bento-rs.dev
+      url: https://bento-rs.dev
+    env:
+      BENTO_SHA: ${{ github.sha }}
+      # Pin the site builder separately from the Rust docs it imports at BENTO_SHA.
+      SITE_COMMIT: 0306adfa655b8b59d334112ea66ae59ff158b7c518d71790ea4a78f891e535d8
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Fetch the pinned site builder
+        # The site repository uses SHA-256 Git objects. This anonymous checkout
+        # never stores the job token, and does not run the Rust project's code.
+        run: |
+          git init --object-format=sha256
+          git fetch --no-tags --depth=1 https://github.com/nilesuan/bento-rs-site.git "$SITE_COMMIT"
+          git checkout --detach "$SITE_COMMIT"
+      - name: Import docs, build static pages and validate the site
+        run: |
+          npm ci
+          npm run build:docs
+      - name: Publish verified assets to Cloudflare
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run deploy:built
