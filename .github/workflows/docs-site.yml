@@ -25,7 +25,7 @@ jobs:
     env:
       BENTO_SHA: ${{ github.sha }}
       # Pin the site builder separately from the Rust docs it imports at BENTO_SHA.
-      SITE_COMMIT: 0306adfa655b8b59d334112ea66ae59ff158b7c518d71790ea4a78f891e535d8
+      SITE_COMMIT: 9ceae1a46bee2108b08b21ca026d9ecf0f9db6c5857042d9b4697ca24fe9d8bf
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
