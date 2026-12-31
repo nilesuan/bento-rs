@@ -6,11 +6,7 @@ use std::time::Duration;
 
 use kernel::AppError;
 use platform::{database::Database, telemetry};
-use sqlx::{
-    PgTransaction, Postgres,
-    postgres::PgArguments,
-    query::Query,
-};
+use sqlx::{PgTransaction, Postgres, postgres::PgArguments, query::Query};
 use tracing::{Instrument, instrument::WithSubscriber};
 
 /// Postgres ends such a transaction by itself once a statement of it has

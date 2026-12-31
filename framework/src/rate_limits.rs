@@ -57,8 +57,10 @@ const KEY_PREFIX: &str = "server:requests";
 /// They are the callers it counts, and past that many, every count of that
 /// kind starts again ([`InMemoryAttemptLimiter::holding_at_most`]); or, with
 /// a cache server, those that it refused, and past that many, it is asked
-/// about each again ([`RememberingAttemptLimiter`]).
-const MOST_IN_MEMORY: usize = 200_000;
+/// about each again ([`RememberingAttemptLimiter`]). So are those whom the
+/// database refused an attempt at signing in and the like, without one
+/// ([`attempt_limiter`](crate::attempts::attempt_limiter)).
+pub(crate) const MOST_IN_MEMORY: usize = 200_000;
 
 /// How often a bucket's refusals are logged, at most, and requests that no
 /// limit can count, and those that fail because the store cannot count
@@ -620,6 +622,10 @@ mod tests {
                 .unwrap()
                 .extend(limits.iter().map(|limit| limit.key));
             self.counts.attempt(flow, limits).await
+        }
+
+        async fn delete_ended(&self, limit: u32) -> Result<u64, AppError> {
+            self.counts.delete_ended(limit).await
         }
     }
 
@@ -1196,6 +1202,10 @@ mod tests {
             _flow: AttemptFlow,
             _limits: &[AttemptLimit],
         ) -> Result<Attempt, AppError> {
+            Err(AppError::internal("the store is down"))
+        }
+
+        async fn delete_ended(&self, _: u32) -> Result<u64, AppError> {
             Err(AppError::internal("the store is down"))
         }
     }

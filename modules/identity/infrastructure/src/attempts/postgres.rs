@@ -168,9 +168,11 @@ impl AttemptThen for PgAttemptLimiter {
             let full = count(&database, &limits).await?;
             then(&full);
             let longest = full.iter().map(|(_, left)| *left).max();
-            Ok(longest.map_or(Attempt::Allowed, |retry_after| Attempt::Refused {
-                retry_after,
-            }))
+            Ok(
+                longest.map_or(Attempt::Allowed, |retry_after| Attempt::Refused {
+                    retry_after,
+                }),
+            )
         })
         .await
     }

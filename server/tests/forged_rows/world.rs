@@ -214,9 +214,6 @@ impl World {
             );
             thread::sleep(Duration::from_millis(20));
         }
-        // It takes no token of a second before it began: another may have
-        // revoked it, and kept that in its memory.
-        thread::sleep(Duration::from_millis(1100));
         self.server = Some(server);
     }
 

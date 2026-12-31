@@ -163,10 +163,8 @@ fn has_the_address(id: Uuid, corrected: Corrected, by_a_provider: bool) -> Strin
     match (corrected, by_a_provider) {
         (Corrected::Whole, false) => format!(
             "{id} has the new address. The sessions that they had have ended, and so have the \
-             links in the emails that they got. Without a cache server (CACHE_URL), an access \
-             token that they already have works until it expires. Their password and their roles \
-             stay: if somebody else may have set that password, have them ask for a new one at \
-             the new address.\n"
+             links in the emails that they got. Their password and their roles stay: if somebody \
+             else may have set that password, have them ask for a new one at the new address.\n"
         ),
         (Corrected::NameUnreadable, false) => format!(
             "{id} has the new address. The sessions that it had have ended, and so have the \
