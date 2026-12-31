@@ -468,8 +468,10 @@ mod tests {
         }
     }
 
+    /// Only new passwords are held to the rules (ADR 0229). This one is too
+    /// short, and easy to guess.
     #[tokio::test]
-    async fn a_password_shorter_than_the_policy_of_now_signs_in_and_keeps_its_hash() {
+    async fn a_password_that_the_rules_of_now_refuse_signs_in_and_gets_a_new_hash() {
         // Of the password below, with the settings of `HASH_WITH_OTHER_SETTINGS`.
         const HASH: &str = "$argon2id$v=19$m=16,t=1,p=1$zEGCvMHoFJNIWdLx6LqBkg\
              $/UFaddeVzaa9/gtfo1DRxxRfkcNpOULHjINpbQpMs1Y";
@@ -484,8 +486,8 @@ mod tests {
             assert!(harness.works(&signed_in.unwrap().access_token).await);
         }
 
-        let kept = harness.password_hash(ada).await.unwrap();
-        assert_eq!(kept.as_str(), HASH);
+        let replaced = harness.password_hash(ada).await.unwrap();
+        assert!(!harness.ports().passwords.needs_rehash(&replaced));
         assert_eq!(traced.events(), [], "nothing for an operator to look at");
     }
 

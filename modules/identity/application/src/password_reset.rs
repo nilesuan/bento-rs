@@ -2,8 +2,8 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 use identity_domain::{
-    AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
-    TokenHash, TokenPurpose, UserAccounts,
+    AttemptFlow, IdentityError, IdentityMailer, KnownWords, NewPassword, OneTimeTokenRepository,
+    PasswordHasher, TokenHash, TokenPurpose, UserAccounts,
     jobs::{PasswordResetToSend, RevocationFlow, SEND_PASSWORD_RESET},
 };
 use kernel::{Actor, AppError, Clock, Job, JobHandler, Jobs, NewJob};
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     AttemptLimits, IdentityPorts,
+    accounts::find_account,
     attempts::{Attempts, Target},
     links::issue_link,
     revocations::SessionRevocations,
@@ -152,6 +153,11 @@ impl fmt::Debug for ResetPasswordInput {
 /// A user who has no password yet, because sign-up failed half way, gets
 /// one: this is how such accounts are repaired.
 ///
+/// A new password that is easy to guess is refused, also for somebody who
+/// knows the user's name and address, and the link works on: the user tries
+/// another with it (ADR 0229). Only who brings a link that works is told, so
+/// nobody else has a password judged, which takes a processor some time.
+///
 /// A link works once. It is spent in the store before the new password is
 /// hashed, so of the requests that bring one link at once only the first
 /// hashes it, at 19 MiB and tens of milliseconds; the rest are refused.
@@ -172,26 +178,43 @@ impl fmt::Debug for ResetPasswordInput {
 /// password, which the erasure's pass then deletes.
 #[derive(Clone)]
 pub struct ResetPassword {
+    accounts: Arc<dyn UserAccounts>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     revocations: SessionRevocations,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
+    service: KnownWords,
 }
 
 impl ResetPassword {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
+            accounts: ports.accounts.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             revocations: SessionRevocations::new(ports),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
+            service: ports.service.clone(),
         }
     }
 
     pub async fn execute(&self, input: ResetPasswordInput) -> Result<(), AppError> {
-        let password = Password::parse(&input.password)?;
+        let password = NewPassword::parse(&input.password)?;
         let hash = TokenHash::of(&input.token);
         let now = self.clock.now();
+        // Before the link is spent: whoever chose a weak password tries
+        // another with it.
+        let link = self
+            .one_time_tokens
+            .find(&hash)
+            .await?
+            .filter(|link| link.is_usable_for(TokenPurpose::ResetPassword, now))
+            .ok_or(IdentityError::InvalidLink)?;
+        let account = find_account(&*self.accounts, link.user_id()).await?;
+        let theirs = account
+            .iter()
+            .flat_map(|account| [account.email.as_str(), account.name.as_str()]);
+        let password = password.judge(&self.service.with(theirs))?;
         // Spend the link in the store first, before the expensive hash, so
         // that a client who drops the request once the hash starts cannot
         // free the link to start another: one link runs at most one hash,
@@ -227,8 +250,8 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     use identity_domain::{
-        Account, OtherSessions, PasswordHash, RefreshToken, RefreshTokenRepository, SecretToken,
-        SessionId,
+        Account, OtherSessions, Password, PasswordHash, RefreshToken, RefreshTokenRepository,
+        SecretToken, SessionId,
         jobs::{JOBS, RevocationToList},
     };
     use kernel::{ErrorKind, TimeDelta, Timestamp, testing::FakeJobs};
@@ -245,7 +268,7 @@ mod tests {
 
     /// The password that the resets set: drawn once, as a test first reads
     /// it, the same for every test after, and 36 characters long, within
-    /// the 12 to 128 that a password takes.
+    /// the 15 to 128 that a password takes.
     static NEW_PASSWORD: LazyLock<String> = LazyLock::new(|| Uuid::now_v7().to_string());
 
     /// A hasher whose work always fails, to show what a reset does when the
@@ -393,10 +416,10 @@ mod tests {
         }
     }
 
-    fn input(token: &str, password: &str) -> ResetPasswordInput {
+    fn input(token: &str, typed: &str) -> ResetPasswordInput {
         ResetPasswordInput {
             token: token.to_owned(),
-            password: password.to_owned(),
+            password: typed.to_owned(),
         }
     }
 
@@ -1113,5 +1136,27 @@ mod tests {
         assert_eq!(wrong_purpose.code(), "identity.invalid_link");
         assert_eq!(expired.code(), "identity.invalid_link");
         assert_eq!(weak.code(), "identity.weak_password");
+    }
+    #[tokio::test]
+    async fn an_easy_password_leaves_the_link_for_another_try() {
+        let harness = Harness::new();
+        harness.sign_up("ada.lovelace@example.com").await;
+        let link = reset_link(&harness, "ada.lovelace@example.com").await;
+        let reset = &harness.accounts.reset_password;
+        let work = harness.password_work();
+
+        for easy in ["ada.lovelace@example.com", "bento-bento-bento"] {
+            let refused = reset.execute(input(&link, easy)).await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Validation);
+            assert_eq!(refused.code(), "identity.weak_password");
+            // Only who may set a password has one judged.
+            let refused = reset.execute(input("no such link", easy)).await;
+            assert_eq!(refused.unwrap_err().code(), "identity.invalid_link");
+        }
+
+        assert_eq!(harness.password_work(), work, "no password hashed");
+        reset.execute(input(&link, &NEW_PASSWORD)).await.unwrap();
+        let email = "ada.lovelace@example.com";
+        assert!(harness.sign_in(email, &NEW_PASSWORD).await.is_ok());
     }
 }

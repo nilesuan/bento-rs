@@ -322,6 +322,11 @@ uuid = { version = "1.29.3", features = ["serde", "v7"] }
 # It is the one made for the Verus of `[workspace.metadata.prove]`, below:
 # move the two together.
 vstd = "=0.0.0-2026-12-20-0236"
+# How many guesses reach a new password (ADR 0229). Without `builder`, which
+# only its own tests need. A new release may find other words and patterns, so
+# read what it changes: `identity-domain`'s tests hold the passwords that must
+# pass and must not, and how long the slowest may take.
+zxcvbn = { version = "3.1.2", default-features = false }
 
 # The Verus release that `cargo xtask prove` fetches (ADR 0091): the version
 # of Rust it runs on, and the SHA-256 of its archive for each platform. How
@@ -374,4 +379,9 @@ debug = "line-tables-only"
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# It looks up every part of a new password in its lists of words, which
+# takes it 50 times longer unoptimised.
+[profile.dev.package.zxcvbn]
 opt-level = 3

@@ -482,6 +482,11 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "Verus's library: the contracts and proofs that `cargo xtask prove` checks, in kernel \
          and the domains alone (ADR 0091)",
     ),
+    (
+        "zxcvbn",
+        "how many guesses reach a new password, in identity's domain; it reads the clock, for \
+         which year it is, and nothing else (ADR 0229)",
+    ),
 ];
 
 /// Crates that bring I/O or a framework. An inner layer is refused every
