@@ -919,7 +919,8 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bento-access-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
@@ -935,21 +936,22 @@ dependencies = [
 
 [[package]]
 name = "bento-access-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-access-contracts",
  "bento-access-domain",
- "bento-access-infrastructure",
  "bento-kernel",
  "serde_json",
- "tokio",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-access-contracts"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -958,11 +960,11 @@ dependencies = [
 
 [[package]]
 name = "bento-access-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
- "proptest",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
@@ -972,21 +974,22 @@ dependencies = [
 
 [[package]]
 name = "bento-access-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-access-domain",
  "bento-kernel",
  "bento-platform",
- "serde_json",
  "sqlx",
- "tokio",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-audit-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1000,24 +1003,25 @@ dependencies = [
 
 [[package]]
 name = "bento-audit-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "bento-audit-domain",
  "bento-kernel",
- "tokio",
- "uuid",
 ]
 
 [[package]]
 name = "bento-audit-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "bento-kernel",
 ]
 
 [[package]]
 name = "bento-checks"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "proc-macro2",
  "pulldown-cmark",
@@ -1025,14 +1029,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "syn 2.0.119",
- "tempfile",
  "time",
  "unicode-properties",
 ]
 
 [[package]]
 name = "bento-features-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1047,24 +1051,23 @@ dependencies = [
 
 [[package]]
 name = "bento-features-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-features-domain",
- "bento-features-infrastructure",
  "bento-kernel",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-features-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
- "proptest",
  "sha2 0.11.3",
  "thiserror",
  "uuid",
@@ -1072,20 +1075,21 @@ dependencies = [
 
 [[package]]
 name = "bento-features-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-features-domain",
  "bento-kernel",
  "bento-platform",
  "sqlx",
- "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "bento-files-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "async-trait",
@@ -1095,10 +1099,8 @@ dependencies = [
  "bento-web",
  "futures-util",
  "serde",
- "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -1106,36 +1108,34 @@ dependencies = [
 
 [[package]]
 name = "bento-files-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-files-domain",
- "bento-files-infrastructure",
  "bento-kernel",
- "bytes",
  "serde",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-files-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
  "bytes",
- "proptest",
  "thiserror",
- "tokio",
  "uuid",
  "vstd",
 ]
 
 [[package]]
 name = "bento-files-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-files-domain",
@@ -1145,7 +1145,6 @@ dependencies = [
  "futures-util",
  "object_store",
  "sqlx",
- "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -1153,14 +1152,14 @@ dependencies = [
 
 [[package]]
 name = "bento-framework"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "anyhow",
  "async-graphql",
  "async-graphql-value",
  "async-trait",
  "axum",
- "base64 0.22.1",
  "bento-access-api",
  "bento-access-application",
  "bento-access-contracts",
@@ -1200,16 +1199,13 @@ dependencies = [
  "bento-web",
  "dotenvy",
  "http-body",
- "http-body-util",
  "hyper",
  "hyper-util",
  "opentelemetry",
- "opentelemetry_sdk",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "socket2",
  "sqlx",
  "tokio",
@@ -1217,8 +1213,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
+ "unicode-properties",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -1226,7 +1221,8 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1235,9 +1231,7 @@ dependencies = [
  "bento-kernel",
  "bento-web",
  "serde",
- "serde_json",
  "serde_urlencoded",
- "tokio",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -1245,22 +1239,21 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-identity-contracts",
  "bento-identity-domain",
- "bento-identity-infrastructure",
  "bento-kernel",
- "serde_json",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-identity-contracts"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1269,27 +1262,25 @@ dependencies = [
 
 [[package]]
 name = "bento-identity-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bento-kernel",
  "getrandom 0.4.3",
  "hmac 0.13.0",
- "proptest",
- "regex-syntax",
  "serde",
- "serde_json",
  "sha2 0.11.3",
  "thiserror",
- "url",
  "uuid",
  "vstd",
 ]
 
 [[package]]
 name = "bento-identity-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1298,7 +1289,6 @@ dependencies = [
  "bento-kernel",
  "bento-platform",
  "ed25519-dalek",
- "getrandom 0.4.3",
  "jsonwebtoken",
  "redis",
  "reqwest",
@@ -1308,13 +1298,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
 [[package]]
 name = "bento-jobs-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1330,20 +1320,20 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-jobs-domain",
- "bento-jobs-infrastructure",
  "bento-kernel",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-jobs-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1354,12 +1344,13 @@ dependencies = [
 
 [[package]]
 name = "bento-jobs-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-sqs",
- "bento-jobs-application",
+ "base64 0.22.1",
  "bento-jobs-domain",
  "bento-kernel",
  "bento-platform",
@@ -1374,37 +1365,36 @@ dependencies = [
 
 [[package]]
 name = "bento-kernel"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "proptest",
  "serde",
  "serde_json",
  "time",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-notifications-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
  "bento-notifications-contracts",
  "bento-notifications-domain",
- "bento-notifications-infrastructure",
  "serde",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-notifications-contracts"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1413,18 +1403,19 @@ dependencies = [
 
 [[package]]
 name = "bento-notifications-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
- "proptest",
  "thiserror",
  "uuid",
 ]
 
 [[package]]
 name = "bento-notifications-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1445,9 +1436,11 @@ dependencies = [
 
 [[package]]
 name = "bento-platform"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bento-kernel",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -1457,7 +1450,6 @@ dependencies = [
  "reqwest",
  "sentry",
  "sqlx",
- "tempfile",
  "thiserror",
  "time",
  "tokio",
@@ -1470,10 +1462,9 @@ dependencies = [
 
 [[package]]
 name = "bento-testing"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
- "anyhow",
- "async-graphql",
  "async-trait",
  "axum",
  "bento-access-application",
@@ -1487,28 +1478,24 @@ dependencies = [
  "bento-notifications-domain",
  "bento-notifications-infrastructure",
  "bento-platform",
- "bento-web",
  "http-body-util",
- "serde",
+ "rustls",
  "serde_json",
- "tempfile",
  "tokio",
  "tower",
  "url",
- "utoipa",
- "utoipa-axum",
  "uuid",
 ]
 
 [[package]]
 name = "bento-users-api"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
  "bento-kernel",
  "bento-users-application",
- "bento-users-domain",
  "bento-web",
  "serde",
  "utoipa",
@@ -1518,22 +1505,22 @@ dependencies = [
 
 [[package]]
 name = "bento-users-application"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
  "bento-users-contracts",
  "bento-users-domain",
- "bento-users-infrastructure",
  "serde",
- "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-users-contracts"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -1542,42 +1529,41 @@ dependencies = [
 
 [[package]]
 name = "bento-users-domain"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
- "proptest",
- "regex-syntax",
  "thiserror",
  "uuid",
 ]
 
 [[package]]
 name = "bento-users-infrastructure"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-trait",
  "bento-kernel",
  "bento-platform",
  "bento-users-domain",
  "sqlx",
- "tokio",
+ "thiserror",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "bento-web"
-version = "0.4.0"
+version = "0.5.0"
+source = "git+https://github.com/nilesuan/bento-rs?tag=v0.5.0#609e53f99c052d6d4fc54a883cfce015d415eb28"
 dependencies = [
  "async-graphql",
  "axum",
  "bento-kernel",
  "bytes",
  "http-body-util",
- "proptest",
  "serde",
- "serde_json",
- "tokio",
  "tracing",
  "utoipa",
  "uuid",
@@ -2811,7 +2797,6 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tokio",
 ]
 
 [[package]]
@@ -3827,12 +3812,11 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
 name = "orders-api"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -3848,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "orders-application"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -3860,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "orders-domain"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -3870,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "orders-infrastructure"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bento-kernel",
@@ -4263,22 +4247,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proptest"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
-dependencies = [
- "bitflags",
- "chacha20",
- "core_detect",
- "num-traits",
- "rand 0.10.4",
- "rand_xorshift",
- "regex-syntax",
- "unarray",
-]
-
-[[package]]
 name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4467,15 +4435,6 @@ name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
-dependencies = [
- "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xorshift"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -5096,50 +5055,20 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-graphql",
  "async-trait",
  "axum",
- "base64 0.22.1",
- "bento-access-application",
- "bento-files-application",
- "bento-files-domain",
- "bento-files-infrastructure",
  "bento-framework",
- "bento-identity-api",
- "bento-identity-application",
- "bento-identity-domain",
- "bento-identity-infrastructure",
- "bento-jobs-application",
- "bento-jobs-infrastructure",
  "bento-kernel",
- "bento-notifications-application",
- "bento-notifications-domain",
- "bento-notifications-infrastructure",
- "bento-platform",
  "bento-testing",
- "bento-users-application",
- "bento-users-domain",
- "futures-util",
- "http-body-util",
- "opentelemetry",
- "opentelemetry_sdk",
  "orders-api",
  "orders-application",
  "orders-domain",
  "orders-infrastructure",
  "serde_json",
- "serde_urlencoded",
- "sha2 0.11.3",
- "sqlx",
- "tempfile",
  "tokio",
- "tower",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -5651,19 +5580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.3",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6051,12 +5967,6 @@ checksum = "b72f89f0ca32e4db1c04e2a72f5345d59796d4866a1ee0609084569f73683dc8"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "unarray"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"
@@ -6735,6 +6645,13 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "bento-checks",
+]
 
 [[package]]
 name = "xxhash-rust"

@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "bento",
+    "title": "my-api",
     "description": "The REST API. Every route under `/api/v1` is here, generated from its handler and its wire types. Errors are RFC 9457 problem details with a stable `code`, but the token endpoint's, which are OAuth's. A caller without a token is anonymous; policies decide what each caller may do.",
-    "version": "0.4.0"
+    "version": "0.1.0"
   },
   "paths": {
     "/api/v1/access/changes": {
@@ -3792,10 +3792,12 @@
       },
       "FeatureDto": {
         "type": "object",
-        "description": "A feature that is being released, and who it is on for.",
+        "description": "A feature that an admin turns on and off, and who it is on for.",
         "required": [
           "name",
           "description",
+          "lasting",
+          "allOrNothing",
           "rollout"
         ],
         "properties": {
@@ -3806,6 +3808,14 @@
           "description": {
             "type": "string",
             "description": "What turning it on changes."
+          },
+          "lasting": {
+            "type": "boolean",
+            "description": "Whether it stays: it turns an optional part of the server on and off,\nfor as long as the server has that part. Any other is being released,\nand goes once it is on for everyone."
+          },
+          "allOrNothing": {
+            "type": "boolean",
+            "description": "Whether it is on for everyone or for no one, since it turns on what\nthe server does by itself: `percent` and `users` are refused\n(`features.all_or_nothing`, 422)."
           },
           "rollout": {
             "$ref": "#/components/schemas/RolloutDto"

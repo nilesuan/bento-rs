@@ -3,15 +3,15 @@ services:
   postgres:
     image: postgres:18-alpine
     environment:
-      POSTGRES_USER: bento
-      POSTGRES_PASSWORD: bento
-      POSTGRES_DB: bento
+      POSTGRES_USER: my-api
+      POSTGRES_PASSWORD: my-api
+      POSTGRES_DB: my-api
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U bento -d bento"]
+      test: ["CMD-SHELL", "pg_isready -U my-api -d my-api"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -25,12 +25,14 @@ services:
       - "127.0.0.1:8025:8025"
 
   # An S3 API on http://localhost:9090, for FILES_STORAGE=s3 (bucket
-  # `bento`) and for the S3 contract tests (bucket `bento-test`). Contents
-  # are kept in memory: restarting it empties both buckets.
+  # `my-api`) and for tests (bucket `testing`, by that name in every project,
+  # as a package that a project takes over asks for it there too; no project
+  # can be called that). Contents are kept in memory: restarting it empties
+  # both buckets.
   s3mock:
     image: adobe/s3mock:5
     environment:
-      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,bento-test
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: my-api,testing
     ports:
       - "127.0.0.1:9090:9090"
     # Ready once its API answers; `docker compose up --wait` waits for it.
@@ -42,9 +44,9 @@ services:
       retries: 10
 
   # An SQS API on http://localhost:9324, for JOBS_QUEUE=sqs (the queue
-  # `bento-jobs`, from docker/elasticmq.conf) and for the SQS contract tests,
-  # which make queues of their own. Messages are kept in memory: restarting
-  # it empties every queue.
+  # `my-api-jobs`, from docker/elasticmq.conf) and for tests, which make
+  # queues of their own. Messages are kept in memory: restarting it empties
+  # every queue.
   elasticmq:
     image: softwaremill/elasticmq-native:1.7.1
     ports:
@@ -59,15 +61,14 @@ services:
       retries: 10
 
   # An AMQP broker on localhost:5672, for JOBS_QUEUE=rabbitmq
-  # (JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672) and for the
-  # RabbitMQ contract tests, which make queues of their own. Its management
-  # UI is on http://localhost:15672. Jobs that wait need RabbitMQ 4.4 or
-  # later, which holds a message in a quorum queue until its time.
+  # (JOBS_RABBITMQ_URL=amqp://localhost:5672) and for tests, which make
+  # queues of their own. Its user is RabbitMQ's own, `guest`, which a URL
+  # that names none signs in as: so tests need not know what the project is
+  # called. Its management UI is on http://localhost:15672, password `guest`.
+  # Jobs that wait need RabbitMQ 4.4 or later, which holds a message in a
+  # quorum queue until its time.
   rabbitmq:
     image: rabbitmq:4.4.1-management-alpine
-    environment:
-      RABBITMQ_DEFAULT_USER: bento
-      RABBITMQ_DEFAULT_PASS: bento
     ports:
       - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"
@@ -84,8 +85,8 @@ services:
       retries: 20
 
   # A cache with the Redis protocol, for CACHE_URL=redis://localhost:6379
-  # and for the Redis contract tests. Valkey is the open-source (BSD) fork
-  # of Redis; the redis:// URL and the client are the same for either.
+  # and for tests. Valkey is the open-source (BSD) fork of Redis; the
+  # redis:// URL and the client are the same for either.
   valkey:
     image: valkey/valkey:9-alpine
     ports:

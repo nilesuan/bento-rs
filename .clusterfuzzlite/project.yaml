@@ -1,3 +1,0 @@
-# ClusterFuzzLite's settings (ADR 0062). Rust is fuzzed with
-# AddressSanitizer alone, ClusterFuzzLite's default.
-language: rust

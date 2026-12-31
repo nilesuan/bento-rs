@@ -1,39 +1,114 @@
 name: CI
 
-# The whole test pyramid, on each push to main, and from Run workflow on any
-# branch: every check of commit.yml, of secrets.yml and of pull-request.yml,
-# on every package, with every service, whatever changed (ADR 0045). A push
-# to a branch runs the checks that need no service, on what it can affect,
-# and a pull request adds the integration tests its change calls for; this
-# run is the one that checks everything, so a change that slipped past those
-# choices fails here.
+# What a change passes, in a pull request and once more on main: the format,
+# the lints and the tests, the migrations, the dependencies and the image.
 on:
   push:
     branches: [main]
-  workflow_dispatch:
+  pull_request:
 
-# Each run finishes: one for every commit on main.
+# A push to a pull request stops the checks of the one before it. On main,
+# each push is checked to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
+# Every job reads the code, and nothing more.
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit, which a tag cannot move, and Dependabot
+# proposes new ones. dtolnay/rust-toolchain has no versions: its commit is of
+# its master branch.
+
 jobs:
-  # zizmor asks that each call name its workflow with `$/`, GitHub's
-  # self-repository syntax since July 2026, rather than `./`. actionlint
-  # 1.7.12, its newest release, rejects `$/`: switch once it accepts it
-  # (ADR 0059).
-  commit:
-    name: Commit checks
-    uses: ./.github/workflows/commit.yml # zizmor: ignore[self-repository] the reason is above
-    with:
-      all: true
+  test:
+    name: Format, lint and test
+    runs-on: ubuntu-latest
+    # A test that waits forever fails, rather than run for GitHub's 6 hours.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # What the tests that are ignored elsewhere need. Name here each other
+      # service of docker-compose.yml that tests of yours come to need.
+      - run: docker compose up --detach --wait postgres
+      # The architecture check is one of the tests, and so are the snapshots
+      # of the API.
+      - run: cargo test --workspace --locked -- --include-ignored
+        env:
+          DATABASE_URL: postgres://my-api:my-api@localhost:5432/my-api
+      # The contracts that crates state in `verus!` blocks, once any does.
+      - run: cargo --locked xtask prove
 
-  pull-request:
-    name: Pull request checks
-    uses: ./.github/workflows/pull-request.yml # zizmor: ignore[self-repository] the reason is above `commit`
-    with:
-      all: true
+  # A migration on main never changes, and a new one keeps the release that
+  # runs working.
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # With the history, to tell the new migrations from those on main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check the migrations
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo --locked xtask migrations --base refs/remotes/origin/main
+          elif [[ "$BEFORE" =~ [^0] ]]; then
+            cargo --locked xtask migrations --base "$BEFORE"
+          else
+            # The push that makes main has nothing before it.
+            cargo --locked xtask migrations --all
+          fi
 
-  secrets:
-    name: Secret checks
-    uses: ./.github/workflows/secrets.yml # zizmor: ignore[self-repository] the reason is above `commit`
+  # Every crate that the project is built with, Bento's among them: the
+  # advisories, licences and sources that deny.toml allows.
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # The release's own binary, checked against the hash that the action
+      # holds for it, and nothing else in its place.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - run: cargo deny --locked check
+
+  # What is deployed. Its last stage has only the libraries that the program
+  # is known to need, so the program is started there once.
+  image:
+    name: Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg GIT_COMMIT="$GITHUB_SHA" --tag my-api:ci .
+      - run: docker run --rm my-api:ci routes

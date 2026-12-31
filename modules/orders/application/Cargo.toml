@@ -4,8 +4,6 @@ description = "Orders use cases. Depends on the domain's ports, never on their i
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
 publish.workspace = true
 
 [dependencies]

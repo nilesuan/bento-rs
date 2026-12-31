@@ -1,3 +1,0 @@
-[migrate]
-create-schemas = ["access"]
-table-name = "access._sqlx_migrations"

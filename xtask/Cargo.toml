@@ -1,34 +1,13 @@
 [package]
-name = "bento-checks"
-description = "What `cargo xtask` runs: the checks of a project's architecture, migrations and proofs, and the commands that write a module, a use case or a migration."
+name = "xtask"
+description = "What `cargo xtask` runs: Bento's checks of this project, and its commands that write a module, a use case or a migration."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-publish.workspace = true
-
-[lib]
-name = "checks"
-
-# `cargo xtask`, here. A project has an `xtask` of its own, which calls the
-# library in the same way (ADR 0200).
-[[bin]]
-name = "xtask"
-path = "src/main.rs"
+publish = false
 
 [dependencies]
-proc-macro2.workspace = true
-pulldown-cmark.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-syn.workspace = true
-time.workspace = true
-unicode-properties.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+checks.workspace = true
 
 [lints]
 workspace = true

@@ -4,8 +4,11 @@
 //! `customers::<adapter>::<check>`. The adapters of [`OrderRepository`]
 //! keep the records of cancels that its `update` saves, and read them as a
 //! [`ChangeLog`].
-//! Postgres is ignored by default; see
-//! `modules/users/infrastructure/tests/contract.rs`.
+//!
+//! The runs on Postgres are ignored by default, because they need it:
+//! `DATABASE_URL` must point at a server where the user may create
+//! databases (`docker compose up -d` gives you one). Run them with
+//! `cargo test -- --include-ignored`; CI does.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).

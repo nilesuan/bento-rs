@@ -263,7 +263,7 @@ type DeadJobEdge {
 }
 
 """
-A feature that is being released, and who it is on for.
+A feature that an admin turns on and off, and who it is on for.
 """
 type Feature {
 	"""
@@ -274,6 +274,18 @@ type Feature {
 	What turning it on changes.
 	"""
 	description: String!
+	"""
+	Whether it stays: it turns an optional part of the server on and off,
+	for as long as the server has that part. Any other is being released,
+	and goes once it is on for everyone.
+	"""
+	lasting: Boolean!
+	"""
+	Whether it is on for everyone or for no one, since it turns on what
+	the server does by itself: `percent` and `users` are refused
+	(`features.all_or_nothing`, 422).
+	"""
+	allOrNothing: Boolean!
 	rollout: Rollout!
 	"""
 	When its rollout was last set. Null if it never was: it is off.

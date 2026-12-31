@@ -1,17 +1,15 @@
 [package]
 name = "server"
-description = "The bento binary: what it is called, and the modules that it adds to the framework's own."
+description = "The my-api program: what it is called, and the modules that it adds to Bento's own."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
 publish.workspace = true
 
-# The one binary. `cargo xtask rename` changes this name; the package stays
-# `server`, so `cargo run -p server` always works.
+# The one binary. The package stays `server`, whatever the binary is called,
+# so `cargo run -p server` always works.
 [[bin]]
-name = "bento"
+name = "my-api"
 path = "src/main.rs"
 
 [dependencies]
@@ -24,51 +22,12 @@ orders-infrastructure.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 
-# What the tests call the program with, and look into it by. They test the
-# framework's modules too, end to end, which `src/` may not name.
 [dev-dependencies]
 testing.workspace = true
-access-application.workspace = true
-files-application.workspace = true
-files-domain.workspace = true
-files-infrastructure.workspace = true
-identity-api.workspace = true
-identity-application.workspace = true
-identity-domain.workspace = true
-identity-infrastructure = { workspace = true, features = ["testing"] }
-jobs-application.workspace = true
-jobs-infrastructure.workspace = true
-kernel = { workspace = true, features = ["testing"] }
-notifications-application.workspace = true
-notifications-domain.workspace = true
-notifications-infrastructure.workspace = true
-platform = { workspace = true, features = ["testing"] }
-users-application.workspace = true
-users-domain.workspace = true
-async-graphql.workspace = true
 axum.workspace = true
-base64.workspace = true
-futures-util.workspace = true
-# `channel`: a request body that never ends, to run out the request's time.
-http-body-util = { workspace = true, features = ["channel"] }
-opentelemetry.workspace = true
 serde_json.workspace = true
-# The query that an app opens the page with where a person lets it in.
-serde_urlencoded.workspace = true
-# The hashes of the pages' own scripts, which their policies must name.
-sha2.workspace = true
-sqlx.workspace = true
-tempfile.workspace = true
-# `test-util`: tests that stop the clock, so that what they time does not
-# hang on the machine's load.
-tokio = { workspace = true, features = ["test-util"] }
-tower.workspace = true
-tracing.workspace = true
+tokio.workspace = true
 uuid.workspace = true
-# A tracer and a meter that keep what they record.
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tracing-opentelemetry.workspace = true
-tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

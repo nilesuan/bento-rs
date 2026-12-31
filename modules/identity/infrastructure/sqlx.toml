@@ -1,3 +1,0 @@
-[migrate]
-create-schemas = ["identity"]
-table-name = "identity._sqlx_migrations"

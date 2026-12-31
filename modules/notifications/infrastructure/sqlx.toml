@@ -1,3 +1,0 @@
-[migrate]
-create-schemas = ["notifications"]
-table-name = "notifications._sqlx_migrations"

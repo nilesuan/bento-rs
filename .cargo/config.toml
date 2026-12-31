@@ -1,6 +1,7 @@
 [alias]
-# Repository automation: `cargo xtask` lists its commands.
-xtask = "run --quiet --package bento-checks --"
+# This project's checks, and the commands that write a module, a use case or a
+# migration: `cargo xtask` lists them.
+xtask = "run --quiet --package xtask --"
 
 # No `target-dir` or `build-dir` that checkouts would share: Cargo takes what
 # it compiled of one's code for the other's (ADR 0114).

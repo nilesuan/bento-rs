@@ -1,16 +1,16 @@
 # What this project uses: the APIs and the modules that run.
 #
-# Each is a switch, `true` or `false`, read once, as `bento` starts: restart
+# Each is a switch, `true` or `false`, read once, as `my-api` starts: restart
 # it after a change. The Docker image carries this file. A variable wins over
 # it, for one environment: APP_GRAPHQL, and for a module its name in capitals
 # and _ENABLED, such as FILES_ENABLED.
 #
 # Everything else is somewhere else: other settings, and every secret, are
 # variables (.env.example), and a feature inside a module is turned on by an
-# admin, or with `bento set-rollout`, while the server runs. REST and the
+# admin, or with `my-api set-rollout`, while the server runs. REST and the
 # other modules of Bento always run, and have no switch.
 #
-# See docs/architecture.md#switches.
+# See https://github.com/nilesuan/bento-rs/blob/v0.5.0/docs/architecture.md#switches.
 
 [apis]
 # POST /graphql: the same use cases as REST.

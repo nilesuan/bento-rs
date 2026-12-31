@@ -1,8 +1,8 @@
 //! The program: what it is called, and the modules that it adds to the
-//! framework's own, each plugged in by a file of its own here, such as
-//! `orders.rs`. What every program shares is in the `framework` crate: its
-//! commands, the HTTP server, the workers, and the modules for accounts,
-//! access, features, files, emails, jobs and the audit log.
+//! framework's own, each plugged in by a file of its own here. What every
+//! program shares is in the `framework` crate: its commands, the HTTP server,
+//! the workers, and the modules for accounts, access, features, files,
+//! emails, jobs and the audit log.
 
 mod orders;
 
@@ -22,7 +22,7 @@ pub fn program_with(orders: Orders) -> Program {
         // the queue on RabbitMQ, unless AUTH_JWT_ISSUER and
         // JOBS_RABBITMQ_QUEUE say otherwise: a new name refuses the tokens
         // issued before it, and leaves behind the jobs in the old queue.
-        name: "bento",
+        name: "my-api",
         version: env!("CARGO_PKG_VERSION"),
         commit: commit(option_env!("GIT_COMMIT")),
     })

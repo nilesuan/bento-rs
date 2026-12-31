@@ -1,14 +1,14 @@
-//! Runs the architecture check on this workspace, so `cargo test` fails as
-//! soon as a crate breaks the dependency rule. The failure message explains
-//! each violation and how to fix it.
+//! Runs Bento's checks on this project, so that `cargo test` fails as soon as
+//! a crate breaks the dependency rule. The failure message explains each
+//! violation and how to fix it.
 
 #[test]
-fn the_workspace_follows_the_architecture_rules() {
+fn the_project_follows_the_architecture_rules() {
     let violations = checks::architecture::check(&checks::workspace_root())
-        .expect("could not inspect the workspace");
+        .expect("could not inspect the project");
     assert!(
         violations.is_empty(),
-        "\n\n{}\n\nThe rules and their reasons are in docs/architecture.md.\n",
+        "\n\n{}\n",
         violations
             .iter()
             .map(|violation| format!("- {violation}"))
