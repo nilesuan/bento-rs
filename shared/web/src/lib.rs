@@ -43,6 +43,7 @@ mod date_time;
 mod error;
 mod extract;
 mod nullable_int_object;
+mod objects;
 mod openapi;
 mod page;
 mod who;
