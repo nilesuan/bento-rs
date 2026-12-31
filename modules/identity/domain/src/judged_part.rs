@@ -96,7 +96,7 @@ pub(crate) fn judged_chars(text: &[char]) -> (judged: usize)
     0
 }
 
-/// [`ways_to_read`] of the first `chars` characters of `text`.
+/// `ways_to_read` of the first `chars` characters of `text`.
 fn ways_to_read_first(text: &[char], chars: usize) -> (ways: usize)
     requires
         chars <= text.len(),
@@ -149,7 +149,7 @@ fn ways_to_read_first(text: &[char], chars: usize) -> (ways: usize)
     a * c * g * i * l * s * t
 }
 
-/// [`choices`].
+/// `choices`.
 fn or_one(held: usize) -> (choices: usize)
     requires
         held <= 4,
@@ -161,7 +161,7 @@ fn or_one(held: usize) -> (choices: usize)
     if held == 0 { 1 } else { held }
 }
 
-/// [`held`], by the first `chars` characters of `text`.
+/// `held`, by the first `chars` characters of `text`.
 fn count(text: &[char], chars: usize, symbol: char) -> (count: usize)
     requires
         chars <= text.len(),
