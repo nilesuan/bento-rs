@@ -6,7 +6,7 @@
 - Amends [0015](0015-identity-providers.md): behind an identity provider, a claim that a setting names says which tenant a caller is in
 - Amends [0025](0025-service-accounts.md): a service account is a tenant's or the deployment's
 - Amends [0026](0026-revoke-access-tokens.md): the list of what is revoked holds tenants too
-- Related: [0220](0220-keep-each-tenants-rows-apart-in-one-database.md) and [0221](0221-give-each-tenant-policies-of-its-own-under-the-deployments.md)
+- Related: [0220](0220-keep-each-tenants-rows-apart.md) and [0221](0221-give-each-tenant-policies-of-its-own.md)
 
 ## Context
 
@@ -27,7 +27,7 @@ A person may work for one customer of a deployment and advise another ([#88](htt
 - **Signing in may name a tenant.** Without a name, somebody who belongs to one tenant is in that one. Somebody who belongs to several is in none, and the answer lists theirs to choose from. A tenant that they do not belong to is refused like one that does not exist.
 - **Going to another tenant gives new tokens**, and ends the session that asked, so that one session is never in two. Nobody signs in again for it.
 - **A request never says which tenant it is for.** That comes from the token alone, as who is calling does.
-- **A system admin may enter a tenant that they do not belong to**, by `tenants:EnterTenant`. The tenant's records say so, for its admin to see. They then hold nothing of the tenant's, and reach what the deployment's policies let them, if any names tenants' things ([ADR 0221](0221-give-each-tenant-policies-of-its-own-under-the-deployments.md)).
+- **A system admin may enter a tenant that they do not belong to**, by `tenants:EnterTenant`. The tenant's records say so, for its admin to see. They then hold nothing of the tenant's, and reach what the deployment's policies let them, if any names tenants' things ([ADR 0221](0221-give-each-tenant-policies-of-its-own.md)).
 - **An app that a person let in** is in the tenant that they were in.
 - **A service account** is made in a tenant, by its admin, or in the deployment. Its tokens name its own, and it has no other.
 
@@ -43,7 +43,7 @@ An invitation goes to an address and says the roles there. It works once, for 7 
 
 **A suspended tenant lets nobody in, and loses nothing.** Its tokens stop at once: the list of what is revoked holds the tenant, until every access token from before has expired. Signing in, refreshing and going there answer 403 `tenants.suspended`. Its jobs wait. Resuming undoes it.
 
-**A deleted one is suspended, and erased after 30 days** (`TENANTS_ERASE_AFTER_DAYS`), as [ADR 0220](0220-keep-each-tenants-rows-apart-in-one-database.md#erasing) says. Until then a system admin can bring it back. Its people keep their accounts.
+**A deleted one is suspended, and erased after 30 days** (`TENANTS_ERASE_AFTER_DAYS`), as [ADR 0220](0220-keep-each-tenants-rows-apart.md#erasing) says. Until then a system admin can bring it back. Its people keep their accounts.
 
 ### Behind an identity provider
 

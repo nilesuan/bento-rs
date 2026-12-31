@@ -7,7 +7,7 @@
 - Amends [0019](0019-background-jobs.md): a job holds the tenant that it was queued in, and runs in it
 - Amends [0042](0042-erase-a-user-in-every-module.md): a deleted user's data is erased in each tenant that they were ever in
 - Amends [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md): with tenants on, the server's login must not own the tables
-- Related: [0221](0221-give-each-tenant-policies-of-its-own-under-the-deployments.md), who may do what in a tenant, and [0222](0222-let-one-account-belong-to-several-tenants-and-a-session-be-in-one.md), who belongs to one
+- Related: [0221](0221-give-each-tenant-policies-of-its-own.md), who may do what in a tenant, and [0222](0222-let-one-account-belong-to-several-tenants.md), who belongs to one
 
 ## Context
 
@@ -37,7 +37,7 @@ Everything below was tried on 2026-12-31 (UTC), on PostgreSQL 18.7, straight and
 | A tenant's, and looked up across tenants too | hidden outside their tenant, unless the code asks for all of them | roles, groups, policies, service accounts, who belongs to a tenant |
 | The deployment's | not hidden, by a reason that the list gives | people's accounts, their passwords and sessions, rollouts, keys, jobs and emails that wait |
 
-A person's account is the deployment's, since it may belong to several tenants ([ADR 0222](0222-let-one-account-belong-to-several-tenants-and-a-session-be-in-one.md)). Jobs, emails and sessions name their tenant in a column, for the code that takes them up. No tenant's people read those tables, and the server has to find what is due in any of them.
+A person's account is the deployment's, since it may belong to several tenants ([ADR 0222](0222-let-one-account-belong-to-several-tenants.md)). Jobs, emails and sessions name their tenant in a column, for the code that takes them up. No tenant's people read those tables, and the server has to find what is due in any of them.
 
 **A table of a tenant's has one more column, filled from the first release on:**
 
