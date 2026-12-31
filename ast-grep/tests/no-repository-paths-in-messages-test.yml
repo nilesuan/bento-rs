@@ -1,0 +1,100 @@
+id: no-repository-paths-in-messages
+valid:
+  - |
+    const RUNBOOK: &str = kernel::document!("docs/product/runbook.md#rb-05-handle-dead-jobs");
+  - |
+    use kernel::document;
+    const RUNBOOK: &str = document!("docs/product/runbook.md");
+  - |
+    fn check(cache: &Cache) -> anyhow::Result<()> {
+        cache.ping().context(concat!(
+            "the cache server must answer. What else it needs: ",
+            kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
+        ))
+    }
+  - |
+    fn warn(table: &str) {
+        tracing::warn!(
+            table,
+            "a row does not count: {} says what to do",
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
+        );
+    }
+  - |
+    #[derive(Debug, thiserror::Error)]
+    pub enum KeysError {
+        #[error(
+            "{table} has rows that are not signed: {} has the steps",
+            kernel::document!("docs/guides/encrypt-sensitive-data.md")
+        )]
+        Unsigned { table: &'static str },
+    }
+  # What every project has, what a service or a browser is asked for, and a
+  # place that is no file.
+  - |
+    const SWITCHES: &str = "turn it on under [apis] in app.toml, or see .env.example";
+  - |
+    const PAGE: &str = "/docs/index.html";
+  - |
+    const PAGE: &str = "https://docs.example.com/docs/index.html";
+  - |
+    const POLICY: &str = include_str!("../../docs/policy.json");
+  - |
+    const FOLDER: &str = "Bento keeps its documents in docs/, and its rules in ADRs, such as ADR 0236";
+  - |
+    // docs/product/runbook.md has the steps.
+    /// As docs/product/runbook.md says.
+    fn repair() {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn runbook() -> String {
+            read("docs/product/runbook.md")
+        }
+    }
+invalid:
+  - |
+    #[derive(Debug, thiserror::Error)]
+    pub enum KeysError {
+        #[error("{table} has rows that are not signed: docs/product/runbook.md has the SQL")]
+        Unsigned { table: &'static str },
+    }
+  - |
+    fn warn() {
+        tracing::error!(
+            "a user was left out of a list, since their row is broken: RB-12 of \
+             docs/product/runbook.md puts it right"
+        );
+    }
+  - |
+    fn check(cache: &Cache) -> anyhow::Result<()> {
+        cache.ping().context("the cache server must answer (docs/guides/run-the-image.md)")
+    }
+  - |
+    fn print() {
+        println!("Look it up:\ndocs/guides/run-the-image.md");
+    }
+  # The address of one file, and the path of another.
+  - |
+    fn warn() {
+        tracing::warn!(
+            "docs/architecture.md says why, and {} how",
+            kernel::document!("docs/guides/run-the-image.md")
+        );
+    }
+  - |
+    const RUNBOOK: &str = r#"see "docs/product/runbook.md""#;
+  - |
+    const UPGRADE: &str = "framework/UPGRADE.md says what to change";
+  - |
+    const RULES: &str = "as modules/identity/AGENTS.md says";
+  - |
+    const POLICY: &str = "report it, as SECURITY.md says";
+  # Written by hand, it stays with one version.
+  - |
+    const RUNBOOK: &str = "https://github.com/someone/something/blob/main/docs/product/runbook.md";
+  # A module that is not called `tests` is no test.
+  - |
+    mod attests {
+        const RUNBOOK: &str = "docs/product/runbook.md";
+    }

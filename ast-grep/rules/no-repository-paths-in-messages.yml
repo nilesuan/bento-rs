@@ -1,0 +1,53 @@
+id: no-repository-paths-in-messages
+language: rust
+severity: error
+message: A message names a file of Bento's repository by its path, which leads whoever reads it nowhere.
+note: |
+  ADR 0236: a project that is built on Bento's packages has no `docs/`, and
+  whoever runs a server may have its image alone. Give the address of the
+  file as the release of this code has it, with a heading's anchor where the
+  message is about one, and a space or nothing after it:
+
+      "{table} has rows that are not signed: {} says what to do",
+      kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
+
+  It is a literal: the arguments of `format!`, of tracing's macros and of
+  `#[error(…)]` take it, and `concat!` does. Do not write the address by
+  hand, since it would name the same version, or `main`, for ever. In
+  `server/` and `modules/orders`, whose code a project copies, say what to do
+  in the message itself.
+files:
+  - framework/src/**/*.rs
+  - shared/*/src/**/*.rs
+  - modules/*/*/src/**/*.rs
+  - testing/src/**/*.rs
+  - server/src/**/*.rs
+# Tests in files of their own. What other packages' tests call, in a
+# `testing.rs`, is read: its messages reach whoever wrote a module's tests.
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**"
+rule:
+  all:
+    - any:
+        - kind: string_literal
+        - kind: raw_string_literal
+    # A path from the repository's root, of a file that a project lacks. It
+    # starts a word, or follows what `blob/<a tag or a branch>/` starts in an
+    # address of GitHub's. A folder alone is a place, and no file to read.
+    - regex: (^|[^\w./-]|\\[nrt]|/(blob|tree|raw)/[^/\s]+/)((docs|framework|shared|modules|testing|xtask|cargo-bento|ast-grep)/\w|(CHANGELOG|CODE_OF_CONDUCT|CONTRIBUTING|GOVERNANCE|SECURITY)\.md\b)
+    # The path that the macro is given.
+    - not:
+        inside:
+          kind: token_tree
+          follows:
+            regex: ^!$
+            follows:
+              regex: (^|::)document$
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$
