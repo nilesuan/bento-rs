@@ -16,6 +16,7 @@ mod retention;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod timestamp;
+pub mod webhooks;
 
 pub use actor::Actor;
 pub use audit::{Author, Change, ChangeFilter, ChangeRecords};

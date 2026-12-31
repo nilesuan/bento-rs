@@ -94,6 +94,14 @@ impl Feature {
     pub const fn is_all_or_nothing(self) -> bool {
         self.all_or_nothing
     }
+
+    /// What a caller is told of any feature that is off for them, as of one
+    /// that no module declares: `feature.unavailable` (404). Use
+    /// [`FeatureFlags::require`], unless a name that a caller sent has to be
+    /// a feature's first, or the feature needs more than its flag.
+    pub fn unavailable() -> AppError {
+        AppError::not_found("feature.unavailable", "this feature is not available")
+    }
 }
 
 impl fmt::Display for Feature {
@@ -196,10 +204,7 @@ fn available(on: bool) -> Result<(), AppError> {
     if on {
         Ok(())
     } else {
-        Err(AppError::not_found(
-            "feature.unavailable",
-            "this feature is not available",
-        ))
+        Err(Feature::unavailable())
     }
 }
 
