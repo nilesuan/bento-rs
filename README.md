@@ -1,8 +1,10 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-    <img src="docs/assets/hero-light.svg" width="100%" alt="bento-rs: your next Rust API, neatly packed">
-  </picture>
+  <a href="https://bento-rs.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+      <img src="docs/assets/hero-light.png" width="100%" alt="bento-rs — Rust APIs, out of the box. A smiling crab waves from a bento box.">
+    </picture>
+  </a>
 </p>
 
 <p align="center">
@@ -23,7 +25,9 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#start-a-new-project">Start a new project</a> ·
   <a href="#how-it-fits-together">How it fits together</a> ·
-  <a href="docs/README.md">Docs</a> ·
+  <a href="https://bento-rs.dev/docs/">Docs</a> ·
+  <a href="https://bento-rs.dev/api/">API reference</a> ·
+  <a href="https://bento-rs.dev/ai/">AI tools</a> ·
   <a href="#contributing">Contributing</a>
 </p>
 
@@ -242,7 +246,7 @@ To see it in code, follow an order: [the rule](modules/orders/domain/src/order.r
 
 ## Contributing
 
-<img align="right" width="30%" src="docs/assets/crab.svg" alt="">
+<img align="right" width="76" src="docs/assets/bento.svg" alt="">
 
 Come and cook with us, whether you write the code yourself or with an agent. Bento is young, so what you add shapes what it becomes.
 
