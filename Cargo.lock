@@ -3292,6 +3292,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "load-tests"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "dotenvy",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

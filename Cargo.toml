@@ -7,6 +7,7 @@ members = [
     "server",
     "framework",
     "testing",
+    "load-tests",
     "shared/kernel",
     "shared/platform",
     "shared/web",
