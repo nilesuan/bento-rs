@@ -75,7 +75,6 @@ mod list_revoked_tokens;
 mod list_service_accounts;
 mod password_reset;
 mod provider;
-mod quiet;
 mod refresh_app_session;
 mod refresh_session;
 mod refresh_tokens;

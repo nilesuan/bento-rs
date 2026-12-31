@@ -13,18 +13,27 @@
 //! among the jobs of its kind: its [`UniqueKey`] is kept in [`UniqueKeys`]
 //! while it waits or runs, whatever the queue, for up to [`KEY_HOLD`] past
 //! the time it is next due.
+//!
+//! A module also declares the webhooks that it takes from other systems, as
+//! `kernel::webhooks::IncomingWebhook`s, which the [`WebhookCatalog`]
+//! collects. What a sender signed queues a job of the module's once for each
+//! [`WebhookDelivery`], which [`UniqueKeys`] remembers too (ADR 0228).
 
 pub mod authorization;
 mod catalog;
 mod error;
 mod job;
 mod ports;
+mod webhooks;
 
 pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
-pub use error::JobsError;
+pub use error::{JobsError, WEBHOOK_REFUSED};
 pub use job::{
     ClaimedJob, DeadJob, JobId, KEY_HOLD, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QUEUING_HOLD,
     QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
     put_off_delay, retry_delay,
 };
-pub use ports::{Backlog, ChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
+pub use ports::{
+    Backlog, ChangeLog, DeadJobRepository, Deliveries, JobQueue, UniqueKeys, WebhookCounts,
+};
+pub use webhooks::{Received, Webhook, WebhookCatalog, WebhookDelivery};

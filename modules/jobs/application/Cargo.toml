@@ -24,6 +24,8 @@ kernel = { workspace = true, features = ["testing"] }
 jobs-infrastructure.workspace = true
 # `test-util`: tests that stop the clock, so that a wait takes no time.
 tokio = { workspace = true, features = ["test-util"] }
+# Reads what is logged of a refused webhook.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

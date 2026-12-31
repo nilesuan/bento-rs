@@ -297,6 +297,10 @@ mod tests {
             Err(internal("the store did not answer"))
         }
 
+        async fn is_dead(&self, _: JobId) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
         async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
             Err(internal("the store did not answer"))
         }
@@ -359,6 +363,10 @@ mod tests {
 
         async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
             self.releases.lock().unwrap().push(held.len());
+            Err(internal("the store did not answer"))
+        }
+
+        async fn delete_expired_before(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
             Err(internal("the store did not answer"))
         }
     }

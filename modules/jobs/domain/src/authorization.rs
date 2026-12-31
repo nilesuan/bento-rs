@@ -1,11 +1,17 @@
 //! What the jobs module asks the authorizer (`kernel::Authorizer`), and
 //! the policies it ships, in `policies/`.
 //!
-//! Only dead jobs are exposed: what failed, why, and what it carried.
-//! Payloads can name people, so no role sees them by default. Admins have
-//! every action through `AdministratorAccess`, and a project can attach
-//! `JobsReadOnlyAccess` to its support staff. The access module checks
-//! every policy against [`MODULE_ACCESS`].
+//! Of the queue, only dead jobs are exposed: what failed, why, and what it
+//! carried. Payloads can name people, so no role sees them by default. Admins
+//! have every action through `AdministratorAccess`, and a project can attach
+//! `JobsReadOnlyAccess` to its support staff.
+//!
+//! Anyone may send to a webhook, signed in or not, through
+//! `JobsReceiveWebhooks`: it is the sender's signature that lets a request
+//! in (ADR 0227). An admin can narrow that, to the addresses that a sender
+//! sends from for instance.
+//!
+//! The access module checks every policy against [`MODULE_ACCESS`].
 
 use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
 
@@ -19,6 +25,8 @@ pub const GET_DEAD_JOB: Action = Action::new("jobs:GetDeadJob");
 pub const RETRY_DEAD_JOB: Action = Action::new("jobs:RetryDeadJob");
 /// Forgetting a dead job without running it.
 pub const DELETE_DEAD_JOB: Action = Action::new("jobs:DeleteDeadJob");
+/// Sending to a webhook that a module declares.
+pub const RECEIVE_WEBHOOK: Action = Action::new("jobs:ReceiveWebhook");
 
 /// The kind of the job, such as `files:DeleteContent`, so that a policy
 /// can cover one module's jobs.
@@ -30,6 +38,12 @@ pub const ALL_DEAD_JOBS: &str = kernel::urn!("jobs", "dead-job", "*");
 /// `urn:bento::jobs:dead-job/<id>`.
 pub fn dead_job(id: JobId) -> String {
     kernel::urn("jobs", "dead-job", id)
+}
+
+/// `urn:bento::jobs:incoming-webhook/<name>`, such as
+/// `urn:bento::jobs:incoming-webhook/orders:ParcelNews`.
+pub fn incoming_webhook(name: &str) -> String {
+    kernel::urn("jobs", "incoming-webhook", name)
 }
 
 /// `action` on `job`, with its facts.
@@ -44,8 +58,9 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         GET_DEAD_JOB,
         RETRY_DEAD_JOB,
         DELETE_DEAD_JOB,
+        RECEIVE_WEBHOOK,
     ],
-    resource_types: &["dead-job"],
+    resource_types: &["dead-job", "incoming-webhook"],
     condition_keys: &[KIND],
     policies: &[
         BuiltInPolicy {
@@ -62,8 +77,15 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             document: include_str!("../policies/JobsFullAccess.json"),
             attach_to: &[],
         },
+        BuiltInPolicy {
+            name: "JobsReceiveWebhooks",
+            description: "Send to any webhook that is on and has a secret. Everyone may, since \
+                          only a request that the webhook's sender signed is taken.",
+            document: include_str!("../policies/JobsReceiveWebhooks.json"),
+            attach_to: &["anonymous", "authenticated", "service"],
+        },
     ],
-    revision: 1,
+    revision: 2,
     retired_policies: &[],
 };
 

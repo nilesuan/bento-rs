@@ -1,20 +1,26 @@
 //! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
 //! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
 //! worker runs each try with. [`MeasureBacklog`] and [`CountDeadJobs`] are
-//! what its metrics read. The rest is what admins do with dead jobs, and
-//! [`DeleteOldDeadJobs`], which `framework` runs to forget those that no admin
-//! acted on. What admins did is recorded, for the audit module.
+//! what its metrics read. [`ReceiveWebhook`] takes what other systems send,
+//! and [`EnqueueOnce`] queues the job of each delivery once. The rest is what
+//! admins do with dead jobs, and [`DeleteOldDeadJobs`] and
+//! [`DeleteExpiredKeys`], which `framework` runs to forget the dead jobs that
+//! no admin acted on, and the keys that no job holds any more. What admins did
+//! is recorded, for the audit module.
 
 mod change_records;
 mod claim_jobs;
 mod count_dead_jobs;
 mod delete_dead_job;
+mod delete_expired_keys;
 mod delete_old_dead_jobs;
 mod enqueue_job;
+mod enqueue_once;
 mod finish_job;
 mod get_dead_job;
 mod list_dead_jobs;
 mod measure_backlog;
+mod receive_webhook;
 mod retry_dead_job;
 mod view;
 
@@ -28,12 +34,17 @@ use crate::change_records::Records;
 pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
 pub use count_dead_jobs::CountDeadJobs;
 pub use delete_dead_job::DeleteDeadJob;
+pub use delete_expired_keys::DeleteExpiredKeys;
 pub use delete_old_dead_jobs::DeleteOldDeadJobs;
 pub use enqueue_job::EnqueueJob;
+pub use enqueue_once::EnqueueOnce;
 pub use finish_job::{FinishJob, NO_TURN_WHILE_OFF, Outcome};
 pub use get_dead_job::GetDeadJob;
+/// What [`ReceiveWebhook`] answers.
+pub use jobs_domain::Received;
 pub use list_dead_jobs::ListDeadJobs;
 pub use measure_backlog::MeasureBacklog;
+pub use receive_webhook::ReceiveWebhook;
 pub use retry_dead_job::RetryDeadJob;
 pub use view::DeadJobView;
 
@@ -42,6 +53,7 @@ pub use view::DeadJobView;
 #[derive(Clone)]
 pub struct JobsUseCases {
     pub enqueue_job: EnqueueJob,
+    pub enqueue_once: EnqueueOnce,
     pub claim_jobs: ClaimJobs,
     pub finish_job: FinishJob,
     pub list_dead_jobs: ListDeadJobs,
@@ -49,6 +61,7 @@ pub struct JobsUseCases {
     pub retry_dead_job: RetryDeadJob,
     pub delete_dead_job: DeleteDeadJob,
     pub delete_old_dead_jobs: DeleteOldDeadJobs,
+    pub delete_expired_keys: DeleteExpiredKeys,
     pub measure_backlog: MeasureBacklog,
     pub count_dead_jobs: CountDeadJobs,
     /// Every kind of job the modules declare.
@@ -77,13 +90,16 @@ impl JobsUseCases {
         dead_retention: TimeDelta,
     ) -> Self {
         let catalog = Arc::new(catalog);
+        let enqueue_job =
+            EnqueueJob::new(queue.clone(), keys.clone(), catalog.clone(), clock.clone());
         Self {
-            enqueue_job: EnqueueJob::new(
-                queue.clone(),
+            enqueue_once: EnqueueOnce::new(
+                enqueue_job.clone(),
                 keys.clone(),
-                catalog.clone(),
+                dead.clone(),
                 clock.clone(),
             ),
+            enqueue_job,
             claim_jobs: ClaimJobs::new(
                 queue.clone(),
                 dead.clone(),
@@ -91,7 +107,8 @@ impl JobsUseCases {
                 catalog.clone(),
                 clock.clone(),
             ),
-            finish_job: FinishJob::new(queue.clone(), dead.clone(), keys, clock.clone()),
+            finish_job: FinishJob::new(queue.clone(), dead.clone(), keys.clone(), clock.clone()),
+            delete_expired_keys: DeleteExpiredKeys::new(keys, clock.clone()),
             measure_backlog: MeasureBacklog::new(queue.clone(), clock.clone()),
             count_dead_jobs: CountDeadJobs::new(dead.clone()),
             list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
@@ -123,13 +140,19 @@ impl JobsUseCases {
 /// allow is tested end to end, in `server/tests/api/`.
 #[cfg(test)]
 mod testing {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use jobs_domain::{ChangeLog, JobCatalog};
+    use async_trait::async_trait;
+    use jobs_domain::{Backlog, ChangeLog, ClaimedJob, JobCatalog, JobQueue, QueuedJob};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
         Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, TimeDelta,
-        Timestamp, testing::FakeAuthorizer,
+        Timestamp,
+        testing::{FakeAuthorizer, TracedErrors},
     };
     use uuid::Uuid;
 
@@ -218,6 +241,101 @@ mod testing {
                 .await
                 .unwrap()
                 .into_items()
+        }
+    }
+
+    /// A queue that takes no job: each call fails, once this long has
+    /// passed.
+    pub struct Broken(pub Duration);
+
+    impl Broken {
+        async fn answer<T>(&self) -> Result<T, AppError> {
+            tokio::time::sleep(self.0).await;
+            Err(internal("the queue did not answer"))
+        }
+    }
+
+    #[async_trait]
+    impl JobQueue for Broken {
+        async fn push(&self, _: &QueuedJob) -> Result<bool, AppError> {
+            self.answer().await
+        }
+
+        async fn claim(
+            &self,
+            _: Timestamp,
+            _: Timestamp,
+            _: u32,
+        ) -> Result<Vec<ClaimedJob>, AppError> {
+            self.answer().await
+        }
+
+        async fn complete(&self, _: &ClaimedJob) -> Result<bool, AppError> {
+            self.answer().await
+        }
+
+        async fn retry(&self, _: &ClaimedJob, _: Timestamp, _: &str) -> Result<(), AppError> {
+            self.answer().await
+        }
+
+        async fn pass_over(
+            &self,
+            _: &ClaimedJob,
+            _: Timestamp,
+            _: Option<Timestamp>,
+        ) -> Result<(), AppError> {
+            self.answer().await
+        }
+
+        async fn backlog(&self, _: Timestamp) -> Result<Backlog, AppError> {
+            self.answer().await
+        }
+    }
+
+    /// What this thread logs from `WARN` up while it is held, a line for
+    /// each event.
+    pub struct Log {
+        written: Arc<Mutex<Vec<u8>>>,
+        _default: tracing::subscriber::DefaultGuard,
+    }
+
+    impl Log {
+        pub fn start() -> Self {
+            // The test binary's own subscriber first. While tracing knows of
+            // one only, it asks that one alone whether to log an event that a
+            // thread reaches first, and keeps the answer, which a test beside
+            // this one could make a no.
+            drop(TracedErrors::start());
+            let written = Arc::<Mutex<Vec<u8>>>::default();
+            let writer = written.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || Writer(writer.clone()))
+                .finish();
+            Self {
+                written,
+                _default: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        pub fn lines(&self) -> Vec<String> {
+            let written = self.written.lock().unwrap();
+            let lines = str::from_utf8(&written).unwrap().lines();
+            lines.map(str::to_owned).collect()
+        }
+    }
+
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 

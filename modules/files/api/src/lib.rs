@@ -4,7 +4,6 @@
 
 mod dto;
 mod graphql;
-mod places;
 mod rest;
 
 pub use dto::FileDto;

@@ -51,6 +51,20 @@ impl EnqueueJob {
     /// the key: `framework` runs it in a task of its own, so that a request
     /// that ends early does not drop it.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
+        let id = JobId::generate();
+        let queued = self.queue(id, job, trace).await?;
+        Ok(queued.as_uuid())
+    }
+
+    /// As [`execute`](Self::execute), under `id`, which no job has yet.
+    /// Returns the job that does the work: `id`, or another that holds the
+    /// same key.
+    pub(crate) async fn queue(
+        &self,
+        id: JobId,
+        job: NewJob,
+        trace: Option<String>,
+    ) -> Result<JobId, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
             return Err(JobsError::UnknownKind(kind.to_owned()).into());
@@ -64,7 +78,6 @@ impl EnqueueJob {
             .into());
         }
         let now = self.clock.now();
-        let id = JobId::generate();
         let key = job.unique_key().map(UniqueKey::of);
         let queued = QueuedJob::new(
             id,
@@ -78,7 +91,7 @@ impl EnqueueJob {
         let Some(key) = key else {
             // A new id, so the queue adds it: no job there has that id.
             self.queue.push(&queued).await?;
-            return Ok(id.as_uuid());
+            return Ok(id);
         };
         let holder = self
             .keys
@@ -90,14 +103,14 @@ impl EnqueueJob {
                 job.kind = kind,
                 "a job with the same key waits or runs; nothing queued"
             );
-            return Ok(holder.as_uuid());
+            return Ok(holder);
         }
         if let Err(err) = self.queue.push(&queued).await {
             release(&*self.keys, [&queued]).await;
             return Err(err);
         }
         refresh(&*self.keys, [&queued], queued.run_at()).await;
-        Ok(id.as_uuid())
+        Ok(id)
     }
 }
 
@@ -170,7 +183,7 @@ mod tests {
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
-    use crate::testing::{DELETE_CONTENT, Jobs, at, internal};
+    use crate::testing::{Broken, DELETE_CONTENT, Jobs, at, internal};
 
     #[tokio::test]
     async fn queues_a_job_due_now_with_the_trace_that_queued_it() {
@@ -352,59 +365,6 @@ mod tests {
         let expired = dispatch(&jobs, at(0) + KEY_HOLD, "files/1").await;
         assert_ne!(expired, first, "due an hour ago, and never claimed");
         assert_eq!(dispatch(&jobs, at(1) + KEY_HOLD, "files/1").await, expired);
-    }
-
-    /// A queue that takes no job: each call fails, once this long has
-    /// passed.
-    struct Broken(Duration);
-
-    impl Broken {
-        async fn answer<T>(&self) -> Result<T, AppError> {
-            tokio::time::sleep(self.0).await;
-            Err(internal("the queue did not answer"))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl JobQueue for Broken {
-        async fn push(&self, _: &QueuedJob) -> Result<bool, AppError> {
-            self.answer().await
-        }
-
-        async fn claim(
-            &self,
-            _: kernel::Timestamp,
-            _: kernel::Timestamp,
-            _: u32,
-        ) -> Result<Vec<jobs_domain::ClaimedJob>, AppError> {
-            self.answer().await
-        }
-
-        async fn complete(&self, _: &jobs_domain::ClaimedJob) -> Result<bool, AppError> {
-            self.answer().await
-        }
-
-        async fn retry(
-            &self,
-            _: &jobs_domain::ClaimedJob,
-            _: kernel::Timestamp,
-            _: &str,
-        ) -> Result<(), AppError> {
-            self.answer().await
-        }
-
-        async fn pass_over(
-            &self,
-            _: &jobs_domain::ClaimedJob,
-            _: kernel::Timestamp,
-            _: Option<kernel::Timestamp>,
-        ) -> Result<(), AppError> {
-            self.answer().await
-        }
-
-        async fn backlog(&self, _: kernel::Timestamp) -> Result<jobs_domain::Backlog, AppError> {
-            self.answer().await
-        }
     }
 
     /// Queues to a [`Broken`] queue that takes `answers_after` to fail, with

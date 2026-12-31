@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SendToAnyWebhook",
+      "Effect": "Allow",
+      "Action": ["jobs:ReceiveWebhook"],
+      "Resource": "urn:bento::jobs:incoming-webhook/*"
+    }
+  ]
+}

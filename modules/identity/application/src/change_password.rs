@@ -6,14 +6,13 @@ use identity_domain::{
     authorization::{self, CHANGE_PASSWORD},
     jobs::RevocationFlow,
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, LOG_EVERY, QuietPeriods};
 
 use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
     accounts::find_account,
     attempts::{Attempts, Target},
     credentials::find_if_still_opened_by,
-    quiet::{LOG_EVERY, QuietPeriods},
     revocations::SessionRevocations,
     sessions::{REVOCATION_TTL, SessionIssuer},
 };

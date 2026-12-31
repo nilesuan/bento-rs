@@ -796,6 +796,28 @@ impl UniqueKeys for PgUniqueKeys {
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
         self.make(KeyChange::new(held, None)).await
     }
+
+    async fn delete_expired_before(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
+        // In the order of unique_keys_expires_at_idx. SKIP LOCKED: whoever
+        // takes or keeps a key at this moment decides what becomes of it.
+        let deleted = sqlx::query(
+            "WITH expired AS ( \
+                 SELECT id FROM jobs.unique_keys \
+                 WHERE expires_at < $1 \
+                 ORDER BY expires_at \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM jobs.unique_keys USING expired \
+             WHERE jobs.unique_keys.id = expired.id",
+        )
+        .bind(PgTimestamp::from(before))
+        .bind(i64::from(limit))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
+    }
 }
 
 /// The module's records of changes (ADR 0049).
@@ -941,6 +963,16 @@ impl DeadJobRepository for PgDeadJobRepository {
         }
         let keys = self.keys.to_read([row.key_version]).await?;
         row.into_dead(&keys).map(Some)
+    }
+
+    async fn is_dead(&self, id: JobId) -> Result<bool, AppError> {
+        // From the writer: a job that a replica has yet to hear of as dead
+        // would keep its delivery from being taken again.
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs.dead_jobs WHERE id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(self.db.writer())
+            .await
+            .map_err(AppError::internal)
     }
 
     async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError> {

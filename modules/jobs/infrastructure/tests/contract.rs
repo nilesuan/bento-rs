@@ -803,6 +803,7 @@ mod keys {
             keys_kept_together_are_each_kept_for_the_job_that_holds_it,
             only_the_job_that_holds_a_key_releases_it,
             keys_released_together_are_each_freed_for_the_job_that_holds_it,
+            a_key_that_expired_long_ago_is_forgotten_and_those_first_first,
             takes_made_at_once_give_the_key_to_one_job,
             a_take_waits_to_see_the_job_that_holds_the_key_queued,
             a_take_that_waits_takes_the_key_once_it_is_released,
@@ -983,6 +984,43 @@ mod keys {
                 .expect("take"),
             third,
             "an expired key that no other job took is its job's to keep"
+        );
+    }
+
+    async fn a_key_that_expired_long_ago_is_forgotten_and_those_first_first(keys: &dyn UniqueKeys) {
+        let now = now();
+        let at = |seconds| now + TimeDelta::seconds(seconds);
+        let [last, first, second, at_the_time] =
+            ["reports/1", "reports/2", "reports/3", "reports/4"].map(UniqueKey::of);
+        let job = JobId::generate();
+        for (key, until) in [(last, 30), (first, 10), (second, 20), (at_the_time, 25)] {
+            dispatch(keys, key, job, now, at(until)).await;
+        }
+        let forget = |limit| keys.delete_expired_before(at(25), limit);
+        // Those that another job can take, at a time when each is still held.
+        let free = async || {
+            let mut free = Vec::new();
+            for key in [first, second, at_the_time, last] {
+                let another = JobId::generate();
+                let holder = keys.take(SWEEP, key, another, now, at(1)).await;
+                if holder.expect("take") == another {
+                    let taken = [(SWEEP, key, another)];
+                    keys.release(&taken).await.expect("release");
+                    free.push(key);
+                }
+            }
+            free
+        };
+
+        assert!(free().await.is_empty());
+        assert_eq!(forget(1).await.expect("forget"), 1);
+        assert!(free().await == [first], "one, which expired first");
+        assert_eq!(forget(10).await.expect("forget"), 1);
+        assert!(free().await == [first, second]);
+        assert_eq!(
+            forget(10).await.expect("forget"),
+            0,
+            "expired at 25 or later"
         );
     }
 
@@ -1786,11 +1824,15 @@ mod dead_jobs {
             dead_jobs.find(job.id()).await.expect("find"),
             Some(job.clone())
         );
-        assert_eq!(dead_jobs.find(JobId::generate()).await.expect("find"), None);
+        assert!(dead_jobs.is_dead(job.id()).await.expect("is dead"));
+        let another = JobId::generate();
+        assert_eq!(dead_jobs.find(another).await.expect("find"), None);
+        assert!(!dead_jobs.is_dead(another).await.expect("is dead"));
 
         let deletion = by_an_admin(DELETE_DEAD_JOB, &job, SystemClock.now());
         dead_jobs.delete(job.id(), &deletion).await.expect("delete");
         assert_eq!(dead_jobs.find(job.id()).await.expect("find"), None);
+        assert!(!dead_jobs.is_dead(job.id()).await.expect("is dead"));
         let again = by_an_admin(DELETE_DEAD_JOB, &job, SystemClock.now());
         let err = dead_jobs.delete(job.id(), &again).await.expect_err("gone");
         assert_eq!(err.code(), "jobs.not_found");

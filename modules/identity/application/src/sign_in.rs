@@ -117,13 +117,12 @@ mod tests {
     use identity_domain::{
         Credential, CredentialRepository, Password, PasswordHash, PasswordHasher,
     };
-    use kernel::{Actor, AppError, ErrorKind, TimeDelta, Timestamp};
+    use kernel::{Actor, AppError, ErrorKind, LOG_EVERY, TimeDelta, Timestamp};
     use uuid::Uuid;
 
     use crate::{
         AttemptLimits, FlowLimits, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPasswordInput,
         SessionSettings, SignIn, SignInInput,
-        quiet::LOG_EVERY,
         testing::{
             ADDRESS, DeletedWhileUnderWay, FoundThenDeleted, HASH_WITH_OTHER_SETTINGS, Harness,
             InterruptedPasswords, IssuedRefreshTokens, Logged, MovingClock, OTHER_ADDRESS,

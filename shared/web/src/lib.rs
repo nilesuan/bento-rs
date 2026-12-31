@@ -22,7 +22,8 @@
 //!   caller who is not a user before the handler runs, so a handler that
 //!   reads a large body can refuse an unauthenticated one before reading it.
 //! - [`Who`] says whose requests count together, where one caller may only
-//!   have so much at once.
+//!   have so much at once. [`Places`] limits how many requests of a kind that
+//!   takes much memory the process carries at once, and one caller of those.
 //! - [`Costly`] guards the GraphQL fields that cost the most, such as those
 //!   that check a password or send an email, so that one HTTP request runs
 //!   one of them.
@@ -45,6 +46,7 @@ mod extract;
 mod nullable_int_object;
 mod openapi;
 mod page;
+mod places;
 mod who;
 
 pub use actor::{CurrentActor, CurrentUser, graphql_actor};
@@ -60,4 +62,5 @@ pub use extract::{Bytes, Json, Path, Query};
 pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
 pub use openapi::{ApiConventions, BEARER};
 pub use page::{PageDto, connection, graphql_page};
+pub use places::{NoPlace, Place, Places, PlacesFor};
 pub use who::Who;

@@ -1,7 +1,7 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{Json as JsonScalar, SimpleObject};
-use jobs_application::DeadJobView;
+use jobs_application::{DeadJobView, Received};
 use serde::Serialize;
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -42,6 +42,37 @@ impl From<DeadJobView> for DeadJobDto {
             enqueued_at: job.enqueued_at.into(),
             died_at: job.died_at.into(),
             error: job.error,
+        }
+    }
+}
+
+/// What became of a request that a webhook's sender signed.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookAnswerDto {
+    pub outcome: ReceivedDto,
+}
+
+/// What became of it: nothing more is to be sent, whichever it is.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceivedDto {
+    /// Its work is queued.
+    Accepted,
+    /// The same delivery came before, and its work was queued then.
+    Repeated,
+    /// It is nothing that this server needs to know.
+    Ignored,
+}
+
+impl From<Received> for WebhookAnswerDto {
+    fn from(received: Received) -> Self {
+        Self {
+            outcome: match received {
+                Received::Accepted => ReceivedDto::Accepted,
+                Received::Repeated => ReceivedDto::Repeated,
+                Received::Ignored => ReceivedDto::Ignored,
+            },
         }
     }
 }

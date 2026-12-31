@@ -3,10 +3,8 @@ use std::sync::Arc;
 use identity_domain::{
     Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, IdentityError, Limit,
 };
-use kernel::{Actor, AppError, Clock};
+use kernel::{Actor, AppError, Clock, LOG_EVERY, QuietPeriods};
 use uuid::Uuid;
-
-use crate::quiet::{LOG_EVERY, QuietPeriods};
 
 /// How often a flow may be tried in a window: from one address, and at
 /// one account, from anywhere. `None` leaves that count out.
@@ -189,7 +187,6 @@ mod tests {
     use super::*;
     use crate::{
         AccountUseCases, IdentityPorts, SessionSettings, SignInInput,
-        quiet::LOG_EVERY,
         testing::{Harness, MovingClock, PASSWORD, TracedWarnings, limit},
     };
 
