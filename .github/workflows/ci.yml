@@ -4,7 +4,7 @@ name: CI
 # the lints and the tests, the migrations, the dependencies and the image.
 on:
   push:
-    branches: [main]
+    branches: [main, claude/project-thread-8jg72k]
   pull_request:
 
 # A push to a pull request stops the checks of the one before it. On main,
