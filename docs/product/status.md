@@ -114,6 +114,7 @@ Done on 2026-12-31: 0.5.0 released. The request merged, the release gates passed
 The next actions, in order:
 1. Decide, as the Maintainer, whether to accept NFR-17's result for 0.1.0 ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #136).
 2. Review, as the Maintainer, the answers behind the OpenSSF Best Practices badge against what 0.4.0 and 0.5.0 changed: the [maintenance plan](maintenance-plan.md#maintenance-schedule) sets that review before each release, and it ran before neither.
+3. Try `cargo bento new --tag v0.5.0` and `cargo bento update` from GitHub, which no test can before the tag is there, and record the result here.
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -283,6 +284,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **The [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.5.0):** published the same day, at 00:14:26Z. Its notes are a summary that links to the changelog's section, which is longer than GitHub takes, and list the advisory. One of their sentences promised a workaround in each advisory, which #464's does not give: it is to be cut, and the publishing script no longer writes it.
 - **The advisory:** [GHSA-pgqx-qh76-9h4m](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-pgqx-qh76-9h4m), of #464, of medium severity, published the same day at 00:14:27Z, with 0.5.0 as patched and every release up to 0.4.0 as affected. The maintainer decided on 2026-12-30 to publish it, the one that Claude proposed: what else the Security entries of 0.5.0's section fix takes somebody who can already read or write the database, or a quantum computer that nobody is known to have.
 - **The upgrade from 0.4.0, tried before the release,** on builds of `v0.4.0` and of #560's branch at `d8b8371`, whose code is the release's, with PostgreSQL 16, Redis, RabbitMQ 4.4.1 and ElasticMQ 1.7.1 in place of SQS, by the scripts of the encryption's pull requests: the Required action's steps in their order, there and back, some 415 checks; the changes of the keys, 42; and the runbook's repairs, 464. Each held, but for one check that the scripts expect to fail, written for an earlier draft; so they did on `e94d45e`, before #558. NOT RUN: a real deployment's move, SQS itself, a table with millions of rows, PostgreSQL 14 or 15.
+- **`cargo bento new` and `cargo bento update` from the tag:** NOT RUN yet. No test can run them before the tag is there: the third next action.
 - **Not run before the release:** the review of the answers behind the OpenSSF Best Practices badge, which the [maintenance plan](maintenance-plan.md#maintenance-schedule) sets before each release, is the maintainer's: the coding agent cannot change the entry.
 
 This record is maintained by hand. Update it when evidence, ownership, requirements, dependencies or the release state change.
