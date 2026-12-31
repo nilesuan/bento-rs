@@ -346,7 +346,7 @@ Four behaviours to plan for in operations ([runbook](runbook.md)):
 
 ## Closure evidence
 
-Some rows were written before CI had run on their change, and say so with NOT RUN. The push run of `ci.yml` on `ddb6b1d`, 0.3.0's commit, [51685209974](https://github.com/nilesuan/bento-rs/actions/runs/51685209974), on 2026-12-24, ran every test of the workspace, those that need Postgres, Redis, S3, SQS or RabbitMQ among them, and each passed. So did that on `678fcd7`, 0.4.0's commit, [52034997829](https://github.com/nilesuan/bento-rs/actions/runs/52034997829), on 2026-12-27: 2,538 tests without those services, and the 422 that need them.
+Some rows were written before CI had run on their change, and say so with NOT RUN. The push run of `ci.yml` on `ddb6b1d`, 0.3.0's commit, [51685209974](https://github.com/nilesuan/bento-rs/actions/runs/51685209974), on 2026-12-24, ran every test of the workspace, those that need Postgres, Redis, S3, SQS or RabbitMQ among them, and each passed. So did that on `678fcd7`, 0.4.0's commit, [52034997829](https://github.com/nilesuan/bento-rs/actions/runs/52034997829), on 2026-12-27: 2,538 tests without those services, and the 422 that need them. And so did that on `609e53f`, 0.5.0's commit, [52857774126](https://github.com/nilesuan/bento-rs/actions/runs/52857774126), on 2026-12-30: 3,135 tests without those services, and the 1,070 that need them.
 
 | Issue | Fixed by | Evidence |
 |---|---|---|
