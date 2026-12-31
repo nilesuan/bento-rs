@@ -34,7 +34,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 and 0045 |
-| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0014, 0015, 0025, 0026, 0038, 0039, 0085 and 0146 |
+| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0014, 0015, 0025, 0026, 0038, 0039, 0085, 0146 and 0229 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140 and 0183 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0014, 0016, 0039, 0102, 0103 and 0180 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0012, 0097, 0148, 0150, 0151, 0162, 0164 and 0213 |
@@ -208,3 +208,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted; amended by 0212 |
 | [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md) | Keep the dismissed alerts when another scan takes over: leave what default setup uploaded, and keep the names of the workflow's scans (amends 0211) | accepted |
 | [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md) | Ask Postgres first for a post-quantum key exchange, and let no crate of a program take that back: a test and `deny.toml` refuse the library ring (amends 0011, 0012 and 0056) | accepted |
+| [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md) | Refuse a new password that is easy to guess: one that many people use, one that zxcvbn reaches too soon, or one made of the person's address or name or of the service's; and ask for 15 characters (amends 0008) | accepted |

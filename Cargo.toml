@@ -382,6 +382,6 @@ opt-level = 3
 opt-level = 3
 
 # It looks up every part of a new password in its lists of words, which
-# takes it 50 times longer unoptimised.
+# takes ten times as long unoptimised.
 [profile.dev.package.zxcvbn]
 opt-level = 3

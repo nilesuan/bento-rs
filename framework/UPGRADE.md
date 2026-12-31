@@ -26,6 +26,16 @@ ignore = [
 
 **While Bento is not on crates.io,** Cargo takes it from its repository, by the tag of a release. It never moves a tag, so `cargo update` brings no release of Bento, not even a fix. And no advisory reaches a project: `cargo deny` and Dependabot match one only to packages from crates.io. Watch the [releases](https://github.com/nilesuan/bento-rs/releases) and the [security advisories](https://github.com/nilesuan/bento-rs/security/advisories) of the repository instead.
 
+## Unreleased
+
+One deploy takes a project here from 0.5.0 or later.
+
+### Ask people for a password that is hard to guess
+
+- **Likely to matter:** to a project whose people sign in with a password, and hardly to one behind an identity provider. A new password now has 15 to 128 characters, not 12, and is refused if many people use it, if it follows a pattern, such as a row of keys, and if it is made of the person's address or name, of the program's name, or of the address of the web app. Whoever has a password that would be refused now still signs in with it.
+- **Search for:** `weak_password`, and a least length of 12, in the web app and in every other client that signs people up, resets a password or changes one; `SEED_PASSWORD` wherever it is set; and `"password"` in `server/tests/`, for tests that sign up with a password of their own.
+- **Do:** have each form ask for 15 characters, suggest a few words that have nothing to do with each other, and show the answer's `detail` where its `code` is `identity.weak_password`: it says why, and what to choose instead. Give `SEED_PASSWORD` and the tests a password that passes, such as `testing::PASSWORD`.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.

@@ -228,7 +228,7 @@ mod tests {
 
         for (easy, why) in [
             ("ada.lovelace@example.com", Weakness::Known),
-            ("bento-bento-bento", Weakness::Known),
+            ("bento-bento-bento-bento", Weakness::Known),
             ("30secondstomars", Weakness::Common),
             ("zq3zq3zq3zq3zq3zq3", Weakness::Pattern),
         ] {
@@ -258,9 +258,10 @@ mod tests {
         };
         let sign_up = harness.accounts_limited(&limits).sign_up;
         let from = Actor::anonymous().with_source_ip(ADDRESS);
+        let easy = "bento-bento-bento-bento";
 
         let mut codes = Vec::new();
-        for new in ["bento-bento-bento", "bento-bento-bento", PASSWORD] {
+        for new in [easy, easy, PASSWORD] {
             let refused = sign_up.execute(&from, input("ada@example.com", new)).await;
             codes.push(refused.unwrap_err().code());
         }

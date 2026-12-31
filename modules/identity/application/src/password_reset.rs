@@ -1145,7 +1145,7 @@ mod tests {
         let reset = &harness.accounts.reset_password;
         let work = harness.password_work();
 
-        for easy in ["ada.lovelace@example.com", "bento-bento-bento"] {
+        for easy in ["ada.lovelace@example.com", "bento-bento-bento-bento"] {
             let refused = reset.execute(input(&link, easy)).await.unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::Validation);
             assert_eq!(refused.code(), "identity.weak_password");

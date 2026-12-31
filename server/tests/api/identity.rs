@@ -37,19 +37,89 @@ async fn signing_up_returns_a_session_that_is_never_cached() {
     assert!(response.body["refreshToken"].is_string());
 }
 
+const SIGN_UP: &str = "mutation($input: SignUpInput!) { signUp(input: $input) { accessToken } }";
+const RESET_PASSWORD: &str =
+    "mutation($input: ResetPasswordInput!) { resetPassword(input: $input) }";
+
 #[tokio::test]
 async fn weak_passwords_are_refused() {
     let app = TestApp::in_memory().await;
+    let email = "ada.lovelace@example.com";
+    let ada = app.sign_up(email).await;
+    let asked = json!({ "email": email });
+    app.post("/api/v1/auth/request-password-reset", asked).await;
+    let link = app.emailed_token(email, "reset-password").await;
+    let length = "passwords must be 15 to 128 characters long";
+    let known = "your email address, your name or the name of this service";
+    let common = "a password, a word or a name that many people use";
+    let pattern = "it repeats itself or follows a pattern";
 
-    let response = app
-        .post(
-            "/api/v1/auth/sign-up",
-            json!({ "email": "ada@example.com", "name": "Ada", "password": "short" }),
-        )
-        .await;
+    for (weak, why) in [
+        ("password1234", length),
+        ("123456789123", length),
+        ("qwerty123456", length),
+        ("aaaaaaaaaaaa", length),
+        ("short", length),
+        (email, known),
+        ("bento-bento-bento-bento", known),
+        ("password12345678", common),
+        ("zq3zq3zq3zq3zq3zq3", pattern),
+    ] {
+        let sign_up = json!({ "email": email, "name": "Ada Lovelace", "password": weak });
+        let reset = json!({ "token": link, "password": weak });
+        let change = json!({ "currentPassword": PASSWORD, "newPassword": weak });
+        let input = |input: &Value| json!({ "input": input });
+        let over_graphql = [
+            app.graphql(SIGN_UP, input(&sign_up)).await,
+            app.graphql(RESET_PASSWORD, input(&reset)).await,
+            app.graphql_as(&ada, CHANGE_PASSWORD, input(&change)).await,
+        ];
+        let over_rest = [
+            app.post("/api/v1/auth/sign-up", sign_up).await,
+            app.post("/api/v1/auth/reset-password", reset).await,
+            app.post_as(&ada, "/api/v1/auth/change-password", change)
+                .await,
+        ];
 
-    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(response.body["code"], "identity.weak_password");
+        for answer in over_rest {
+            assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(answer.body["code"], "identity.weak_password");
+            let detail = answer.body["detail"].as_str().unwrap();
+            assert!(detail.contains(why), "{detail}");
+            assert!(!answer.body.to_string().contains(weak), "it is repeated");
+        }
+        for answer in over_graphql {
+            let error = &answer["errors"][0];
+            assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT");
+            assert_eq!(error["extensions"]["reason"], "identity.weak_password");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+            assert!(!answer.to_string().contains(weak), "it is repeated");
+        }
+    }
+
+    // Nothing changed, and the link that was refused each time still works.
+    let before = app.sign_in(email, PASSWORD).await;
+    assert_eq!(before.status, StatusCode::OK, "{before:?}");
+    let reset = json!({ "token": link, "password": Uuid::now_v7().to_string() });
+    let reset = app.post("/api/v1/auth/reset-password", reset).await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT, "{reset:?}");
+}
+
+#[tokio::test]
+async fn a_few_words_make_a_strong_password() {
+    let app = TestApp::in_memory().await;
+
+    for (name, phrase) in [
+        ("ada", "correct horse battery staple"),
+        ("bob", "purple monkey dishwasher"),
+        ("cy", "summer holiday 2026"),
+    ] {
+        let email = format!("{name}@example.com");
+        let sign_up = json!({ "email": email, "name": name, "password": phrase });
+        let signed_up = app.post("/api/v1/auth/sign-up", sign_up).await;
+        assert_eq!(signed_up.status, StatusCode::CREATED, "{signed_up:?}");
+    }
 }
 
 #[tokio::test]

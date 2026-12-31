@@ -82,7 +82,8 @@ input ChangePasswordInput {
 	"""
 	currentPassword: String!
 	"""
-	The password that replaces it: 12 to 128 characters.
+	The password that replaces it: 15 to 128 characters, and hard to
+	guess.
 	"""
 	newPassword: String!
 }
@@ -1070,7 +1071,7 @@ input ResetPasswordInput {
 	"""
 	token: String!
 	"""
-	The new password: 12 to 128 characters.
+	The new password: 15 to 128 characters, and hard to guess.
 	"""
 	password: String!
 }
@@ -1240,7 +1241,7 @@ input SignUpInput {
 	email: String!
 	name: String!
 	"""
-	12 to 128 characters.
+	15 to 128 characters, and hard to guess.
 	"""
 	password: String!
 }

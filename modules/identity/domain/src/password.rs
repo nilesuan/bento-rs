@@ -128,7 +128,7 @@ mod tests {
         let kept = judge("correct horse battery staple").unwrap();
         assert_eq!(kept.expose(), "correct horse battery staple");
         assert_eq!(
-            judge("bento-bento-bento"),
+            judge("bento-bento-bento-bento"),
             Err(IdentityError::WeakPassword(Weakness::Known))
         );
     }

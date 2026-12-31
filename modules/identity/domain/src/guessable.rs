@@ -256,7 +256,7 @@ mod tests {
             "adalovelaceadalovelace",
             // Backwards, and with look-alikes.
             "ecalevol.ada2026",
-            "l0vel4ce-4d4-b3nt0-ex4mple",
+            "l0vel4ce-4d4-ex4mple-2026",
             // The service, by its name and by where its web app is.
             "bento-bento-bento",
             "Acme-Widgets-2026!",

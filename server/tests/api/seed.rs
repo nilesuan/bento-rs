@@ -120,7 +120,7 @@ async fn it_makes_nothing_where_there_is_a_user_or_the_password_is_too_short() {
     let password = new_password();
 
     // One character fewer than a password needs.
-    let short = &password[..11];
+    let short = &password[..14];
     let weak = seed(app.modules(), short).await.expect_err("too short");
     assert_eq!(weak.code(), "identity.weak_password");
 

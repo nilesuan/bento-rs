@@ -430,7 +430,7 @@ mod tests {
         let (user, here) = (Actor::user(ada.user_id), harness.in_session(&ada));
         let work = harness.password_work();
 
-        for easy in ["ada.lovelace@example.com", "bento-bento-bento"] {
+        for easy in ["ada.lovelace@example.com", "bento-bento-bento-bento"] {
             let refused = change.execute(&user, here, input(PASSWORD, easy)).await;
             let refused = refused.unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::Validation);
