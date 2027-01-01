@@ -2824,9 +2824,20 @@ mod binary {
             &database,
             &format!(
                 "DO $$ BEGIN CREATE ROLE {role}; GRANT USAGE ON SCHEMA identity TO {role}; \
-                 GRANT ALL ON ALL TABLES IN SCHEMA identity TO {role}; END $$"
+                 GRANT ALL ON ALL TABLES IN SCHEMA identity TO {role}; \
+                 REVOKE ALL ON identity.revoked_tokens, identity.attempt_counts FROM {role}; \
+                 END $$"
             ),
         );
+        // On the two, it has the rights that the runbook has the operator
+        // give it, and no more.
+        let runbook = runbook();
+        let gives = runbook
+            .split('`')
+            .find(|code| code.starts_with("GRANT") && code.contains("identity.revoked_tokens"))
+            .expect("RB-07 gives the statement")
+            .replace("<role>", &role);
+        execute(&database, &gives);
         let separator = if database.url.contains('?') { '&' } else { '?' };
         let as_role = format!("{}{separator}options[role]={role}", database.url);
         let start = |args: &str, env: &[(&'static str, &str)]| {
@@ -2874,7 +2885,7 @@ mod binary {
             // Nor either table with a cache server.
             let cache = FakeCache::new(Some("noeviction"));
             starts("serve", &[("IDENTITY_CACHE_URL", cache.url.as_str())]);
-            execute(&database, &format!("GRANT UPDATE ON {table} TO {role}"));
+            execute(&database, &gives);
         }
         for args in ["serve", "work"] {
             starts(args, &[]);
