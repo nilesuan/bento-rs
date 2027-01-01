@@ -48,7 +48,7 @@ src/graphql.rs         the GraphQL schema, merged from every module that is on; 
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
-src/webhooks.rs        the secrets of the webhooks that modules declare, the warning at a start that lacks one, and jobs.webhook.requests (ADR 0227)
+src/webhooks.rs        webhooks' secrets, and their counter (ADR 0227)
 src/pools.rs           how many connections each database pool has, and may have, read then too (ADR 0113)
 src/retention.rs       the Sweeper: every hour, has each module delete what it keeps past its retention period, and queues the next day's sweep of the contents that no file names;
                        every minute, queues a job for each overdue email, and writes anew the rows that an older version of a module's key encrypted or signed (ADR 0181)

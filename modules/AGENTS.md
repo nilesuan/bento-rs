@@ -1,6 +1,6 @@
 # Modules
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. A module that has rules of its own has an `AGENTS.md` too, which [the root's list](../AGENTS.md#where-things-are) names.
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. A module with rules of its own has an `AGENTS.md` too, [listed there](../AGENTS.md#where-things-are).
 
 Copy from the example, [`orders`](orders/): private data, ownership, and policies with conditions.
 
@@ -12,7 +12,7 @@ modules/<module>/
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
                          features.rs (its feature flags: FEATURES; optional),
-                         jobs.rs (the kinds of background job it runs: JOBS; optional), webhooks.rs (WEBHOOKS; optional)
+                         jobs.rs (its kinds of job: JOBS; optional), webhooks.rs (WEBHOOKS; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
@@ -66,9 +66,9 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Declare its kind in the module's `domain/src/jobs.rs`, in `JOBS`, and list its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. Whatever the queue, count on neither order nor a single run: a handler is idempotent. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Declare its kind in `domain/src/jobs.rs`, in `JOBS`, and list its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. Whatever the queue, count on neither order nor a single run: a handler is idempotent. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets ([guide](../docs/guides/run-work-in-the-background.md)).
 
-A webhook from another system gets no route of its own: an `IncomingWebhook` in `domain/src/webhooks.rs` names the job that it queues ([guide](../docs/guides/take-webhooks-from-other-systems.md)).
+Another system's webhook needs no route: declare it ([guide](../docs/guides/take-webhooks-from-other-systems.md)).
 
 ## Erase a deleted user
 
