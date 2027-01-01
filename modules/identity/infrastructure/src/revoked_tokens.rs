@@ -1,7 +1,9 @@
 //! The list of revoked access tokens ([`RevokedTokens`], ADR 0026): in
-//! Redis, which every instance of the server shares
-//! ([`RedisRevokedTokens`]), or in this process's memory
-//! ([`InMemoryRevokedTokens`]).
+//! Redis ([`RedisRevokedTokens`]) or in Postgres ([`PgRevokedTokens`]),
+//! either of which every instance of the server shares, or in this process's
+//! memory ([`InMemoryRevokedTokens`]).
+
+mod postgres;
 
 use std::{
     collections::HashMap,
@@ -17,6 +19,8 @@ use identity_domain::{RevokedTokens, SessionId};
 use kernel::{AppError, TimeDelta, Timestamp};
 use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
+
+pub use postgres::PgRevokedTokens;
 
 /// What an entry refuses: the tokens of a session, or every token of a
 /// principal.
@@ -143,10 +147,11 @@ const BEGIN_ON_RUN: &str = "local began = redis.call('GET', KEYS[1]) \
 /// second, in milliseconds. Its script writes them, as it writes an entry.
 const CHECK_MILLIS: u64 = 1_000;
 
-/// [`RevokedTokens`] in this process's memory, for tests and for a server
-/// that runs as one instance. Each instance has its own list: with more
-/// than one, a token revoked through one keeps working on the others until
-/// it expires.
+/// [`RevokedTokens`] in this process's memory, for tests, and for a server
+/// whose accounts an identity provider keeps, where nothing asks whether a
+/// token is revoked. Each instance has its own list: with more than one, a
+/// token revoked through one would keep working on the others until it
+/// expires.
 ///
 /// The list begins empty when the process starts, so it refuses every
 /// token issued before ([`InMemoryRevokedTokens::starting_at`]): after a
@@ -237,6 +242,10 @@ impl RevokedTokens for InMemoryRevokedTokens {
                 || session.is_some_and(|session| listed(Entry::session(session)))
         };
         Ok(listed || refuses_for_its_age(issued_at, self.began).await)
+    }
+
+    async fn delete_expired(&self, _limit: u32) -> Result<u64, AppError> {
+        Ok(0)
     }
 }
 
@@ -711,6 +720,10 @@ impl RevokedTokens for RedisRevokedTokens {
             .collect();
         let (listed, began) = self.begun(&entries).await?;
         Ok(listed || refuses_for_its_age(issued_at, began).await)
+    }
+
+    async fn delete_expired(&self, _limit: u32) -> Result<u64, AppError> {
+        Ok(0)
     }
 }
 

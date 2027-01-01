@@ -7,7 +7,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use identity_application::{AttemptLimits, FlowLimits};
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
-use identity_infrastructure::{InMemoryAttemptLimiter, JwtAccessTokens, RedisAttemptLimiter};
+use identity_infrastructure::{
+    InMemoryAttemptLimiter, JwtAccessTokens, PgAttemptLimiter, RedisAttemptLimiter,
+};
 use kernel::{AppError, TimeDelta};
 use opentelemetry::{
     KeyValue, global,
@@ -16,7 +18,10 @@ use opentelemetry::{
 use platform::{
     cache::{RedisCache, Unchecked},
     config::AttemptLimitsConfig,
+    database::Database,
 };
+
+use crate::{Authentication, rate_limits::MOST_IN_MEMORY};
 
 /// The longest `AUTH_LIMIT_WINDOW_SECS` may be: a day. A count lasts its
 /// window, so a longer one would lock a real user out for longer than a
@@ -87,19 +92,22 @@ pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result
     })
 }
 
-/// Where the counts are kept: on the identity module's cache server, which
-/// every instance shares, or in this process's memory when there is none.
-pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimiter> {
-    match cache_server {
-        Some(server) => Arc::new(RedisAttemptLimiter::new(server)),
-        None => {
-            tracing::info!(
-                "attempts at signing in, signing up, changing a password, asking for emails \
-                 and for tokens are counted in this process: with more than one instance, each \
-                 counts its own, so set CACHE_URL or IDENTITY_CACHE_URL"
-            );
-            Arc::new(InMemoryAttemptLimiter::default())
-        }
+/// Where the counts are kept, which every instance shares: on the identity
+/// module's cache server, or in its `database` when there is none (ADR 0232).
+///
+/// Behind an identity provider without a cache server, they are in this
+/// process's memory: nobody signs in here, so nothing counts an attempt.
+pub fn attempt_limiter(
+    cache_server: Option<RedisCache>,
+    database: Database,
+    authentication: &Authentication,
+) -> Arc<dyn AttemptLimiter> {
+    if let Some(server) = cache_server {
+        return Arc::new(RedisAttemptLimiter::new(server));
+    }
+    match authentication {
+        Authentication::Builtin { .. } => Arc::new(PgAttemptLimiter::new(database, MOST_IN_MEMORY)),
+        Authentication::Provider { .. } => Arc::new(InMemoryAttemptLimiter::default()),
     }
 }
 
@@ -119,8 +127,9 @@ pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
 /// limit on attempts is on (`BuiltinAuthConfig::counts_attempts`): behind
 /// an identity provider, or with every `AUTH_LIMIT_*` count at 0, nothing
 /// counts attempts. A server that does not answer is no refusal: it warns,
-/// and the command starts. Without a cache server, the counts are in this
-/// process's memory, and nothing is run.
+/// and the command starts. Without a cache server, the counts are in the
+/// module's database, and nothing is run: [`check_attempt_table`] counts one
+/// there.
 pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
@@ -139,6 +148,17 @@ pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(
         }
         outcome => outcome,
     }
+}
+
+/// Counts an attempt in the identity module's `database`, through
+/// [`PgAttemptLimiter::check`], by a key that no caller's attempts are counted
+/// by, for a second. A role that may not read the table, or write to it, would
+/// fail each sign-in, sign-up, change of a password, request for a reset or
+/// verification link, and request for a service account's token: `serve` and
+/// `work` call it once as they start, where [`check_attempt_script`] has no
+/// cache server to ask, and stop on the error it returns.
+pub async fn check_attempt_table(database: &Database) -> Result<(), AppError> {
+    PgAttemptLimiter::new(database.clone(), 1).check().await
 }
 
 /// An [`AttemptLimiter`] that counts what it refuses, by flow: the
@@ -183,6 +203,10 @@ impl AttemptLimiter for CountedAttempts {
             self.refused.add(1, &[KeyValue::new("flow", flow.name())]);
         }
         Ok(attempt)
+    }
+
+    async fn delete_ended(&self, limit: u32) -> Result<u64, AppError> {
+        self.inner.delete_ended(limit).await
     }
 }
 

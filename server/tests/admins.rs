@@ -36,7 +36,7 @@ use files_infrastructure::InMemoryBlobStore;
 use framework::{App, ClientIp, Health, Modules, RequestLimits, Settings, files::FileLimits};
 use http_body_util::BodyExt as _;
 use jobs_infrastructure::InMemoryJobQueue;
-use kernel::{Actor, Clock as _, SystemClock};
+use kernel::{Actor, SystemClock};
 use notifications_infrastructure::InMemoryMailbox;
 use platform::{
     config::Config,
@@ -131,12 +131,6 @@ impl Server {
             )
             .await
             .expect("the modules start");
-        // The list of revoked tokens, kept in this process, refuses every
-        // token issued in the second it began, or before.
-        let started = SystemClock.now().timestamp();
-        while SystemClock.now().timestamp() <= started {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         let router = App {
             modules: modules.clone(),
             health: Health::default(),

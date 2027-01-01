@@ -10,6 +10,9 @@
 mod postgres {
     use std::{collections::BTreeSet, time::Duration};
 
+    use identity_domain::RevokedTokens as _;
+    use identity_infrastructure::PgRevokedTokens;
+    use kernel::{TimeDelta, Timestamp};
     use platform::database::MIGRATION_LOCK;
     use sqlx::{AssertSqlSafe, Column as _, PgConnection, PgPool, Row as _};
     use uuid::Uuid;
@@ -638,6 +641,51 @@ mod postgres {
             found,
             ["access:DetachRolePolicy", "access:AttachRolePolicy"]
         );
+    }
+
+    /// Postgres cannot tell that an entry is gone from the list of revoked
+    /// tokens where its machine was put back to a snapshot of its memory
+    /// (ADR 0231), so there the operator empties the table.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn emptying_the_list_of_revoked_tokens_refuses_every_token_from_before(pool: PgPool) {
+        migrated(&pool).await;
+        let list = PgRevokedTokens::new(pool.clone());
+        list.begin().await.expect("the list begins");
+        sqlx::raw_sql(
+            "UPDATE identity.revoked_tokens
+             SET began = began - 3600, written_by = pg_current_xact_id()::xid",
+        )
+        .execute(&pool)
+        .await
+        .expect("it began an hour ago");
+        // The operator waits a minute before they empty it.
+        let (user, issued) = (Uuid::now_v7(), Timestamp::now() - TimeDelta::minutes(1));
+        let refused = async || {
+            let refused = list.is_revoked(user, None, issued).await;
+            refused.expect("the list answers")
+        };
+        assert!(!refused().await, "nothing revoked it");
+
+        let runbook = runbook();
+        let empties = runbook
+            .split("-c '")
+            .filter_map(|rest| rest.split_once('\''))
+            .map(|(statement, _)| statement)
+            .find(|statement| statement.contains("identity.revoked_tokens"))
+            .expect("RB-07 gives the statement that empties the list");
+        sqlx::raw_sql(AssertSqlSafe(empties))
+            .execute(&pool)
+            .await
+            .expect("the runbook's statement runs");
+
+        assert!(refused().await, "{empties}");
+        let guide = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/guides/run-the-image.md"
+        ))
+        .expect("the guide can be read");
+        assert!(guide.contains(&format!("`{empties}`")), "{empties}");
     }
 
     #[sqlx::test]
