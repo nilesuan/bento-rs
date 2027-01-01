@@ -29,7 +29,9 @@
 //! as one whose ACL does not let its user run `INFO`, or whose `INFO` names
 //! no `run_id`, does, or the script that counts attempts, as one whose ACL
 //! does not let its user reach the counts' keys does, naming the variable
-//! and never its password. Behind an identity provider, which keeps the
+//! and never its password. Without one, the list and the counts are in the
+//! module's database, and they stop when their role may not read or write
+//! either, naming the table. Behind an identity provider, which keeps the
 //! accounts, nothing reads the list; there, or with every `AUTH_LIMIT_*`
 //! count at 0, nothing counts attempts, and they do not run that script; the
 //! other commands neither ask it nor run either script, and still run where

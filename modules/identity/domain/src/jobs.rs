@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// behind the flow's.
 ///
 /// Once another run of the list's server answers, as after a restart, a
-/// failover or a restore, the list begins again (ADR 0099), and refuses the
+/// failover or a restore, the list begins again (ADRs 0099 and 0231), and refuses the
 /// tokens of every job queued before, as it refuses every token issued
 /// before it began: such a job lists them all the same, which does no harm.
 pub const LIST_REVOKED_TOKENS: JobKind =
