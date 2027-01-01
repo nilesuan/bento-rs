@@ -5,14 +5,14 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 - **Secrets are kept as hashes** (rule 14): passwords with Argon2id, then encrypted, refresh tokens and client secrets with SHA-256. A client secret is shown once, when it is made.
 - **Rows that say who someone is are signed** (ADR 0182): list a new column in `SIGNED`, or give the test a reason. Use and sign only what you asked for (`asked_for`, `find_account`). Without a lock, change one only while it has the signature you read.
 - **A revoked token stays refused until it expires** ([ADR 0026](../../docs/adr/0026-revoke-access-tokens.md)).
-  - `RevokedTokens` is not a cache: it must not lose an entry. It runs commands on the module's `cache_server`, never through the `Cache` port, or without one in its database (ADR 0231), and an error from it is an error.
+  - `RevokedTokens` is no cache: it must not lose an entry. It is on the module's `cache_server`, never behind the `Cache` port, or in its database without one (ADR 0231), and an error from it is an error.
   - `Authenticate` fails closed: when the list cannot answer, the request fails with 500.
   - In Redis, it counts only on the server's run that it began on: issue a token at `issue_time` (ADR 0099).
   - Where you can, write to the list before you change the database.
   - List with `SessionRevocations`.
 - **Flows that check a password or client secret, or send an email, are limited** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)): each calls `self.attempts.count` before all but cheap parsing, and has a test that it is refused before the costly work.
-  - Count by keyed hash, never a raw address or email; record only the flow, and log a refusal once in 5 seconds for each flow (`QuietPeriods`, ADR 0137). `AttemptLimiter` is no cache: it runs on `cache_server_apart`, or in the database (ADR 0232), and flows fail closed without it.
-  - Where this server keeps the accounts and a limit on attempts is on, `serve` and `work` run `RedisAttemptLimiter::check` as they start, as they run `RedisRevokedTokens::check`, and stop where the server refuses the script (ADR 0096). Each check runs its script on a key of the kind that it writes, with each of its commands: keep it so when you change a script, or what reads the list.
+  - Count by keyed hash, never a raw address or email; record only the flow, and log a refusal once in 5 seconds for each flow (`QuietPeriods`, ADR 0137). `AttemptLimiter` is no cache: it is on `cache_server_apart`, or in the database (ADR 0232), and flows fail closed without it.
+  - Where this server keeps the accounts, `serve` and `work` run the `check` of each as they start, and stop where the cache server or the database refuses it (ADR 0096). It runs each command or statement that the adapter does, on a key of the kind that it writes: keep it so when you change one.
 - **What a signed-in user changes about how they sign in asks the authorizer** (ADR 0155): add its action to `IdentityUserSelfService`, and take the current password too.
 - **A refresh token used twice and a refused password are logged without saying whose, and seldom** (ADR 0133): a flow and a reason, the first once a session (`log_used_twice`), the second once in 5 seconds for each reason (`QuietPeriods`).
 - **Tokens that stopped working are deleted** `AUTH_TOKEN_RETENTION_DAYS` later, by `DeleteExpiredTokens` (ADR 0039). Until then, a reused refresh token still ends its session.
