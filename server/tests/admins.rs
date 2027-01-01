@@ -392,7 +392,7 @@ mod binary {
             let warned = stderr(&done);
             let warned = warned.lines().filter(|line| {
                 line.contains("can make themselves an admin")
-                    && line.contains("docs/guides/encrypt-sensitive-data.md")
+                    && line.contains(kernel::document!("docs/guides/encrypt-sensitive-data.md"))
             });
             assert_eq!(warned.count(), usize::from(mode == "off"), "{mode}");
             printed(&done)
@@ -422,6 +422,10 @@ mod binary {
             let said = stderr(&stopped);
             assert_eq!(stopped.status.code(), Some(1), "{said}");
             assert!(said.contains(why), "{said}");
+            // Nothing starts now, so this is all that an operator can go by.
+            let sql =
+                kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection");
+            assert!(said.contains(sql), "{said}");
             let shown = [line(ada, ""), line(eve, unsigned), line(mallory, unsigned)];
             for _ in 0..2 {
                 assert_eq!(admins("both"), shown);

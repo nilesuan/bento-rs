@@ -16,6 +16,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Fixed
 
+- **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
+
+  On Windows, `cargo xtask prove` says to leave the proofs to CI, and no longer names a job that a project's CI does not have.
+
+  A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
+
 - **Every command stops at a line of `.env` that it cannot read** (#606), and names the file and the line. Until now Bento stopped reading there and said nothing, so what that line sets, and all that the lines after it set, counted as unset. A space in a value with no quotes is enough: with `APP_ALLOWED_HOSTS=localhost, 127.0.0.1` the server answered for every host, and with such a list in `ACCESS_ADMINS` anyone could be made an admin. A deployment that sets real environment variables, and has no `.env`, is not affected.
 
   **Breaking** for whoever has a `.env` with such a line: [put its value in quotes](framework/UPGRADE.md#put-quotes-around-a-value-with-a-space-in-env). A project that holds a copy of Bento takes `read_env_file` and `unreadable_line` in `framework/src/commands.rs`, and the call of the first in `run`.

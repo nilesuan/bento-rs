@@ -49,8 +49,9 @@ pub(crate) fn asked_for(account: Account, id: Uuid) -> Result<Account, AppError>
     }
     Err(AppError::internal(format!(
         "the account {} came back where {id} was asked for, so nothing was made for either: \
-         somebody may have changed what the database finds (the runbook says how to look)",
-        account.id
+         somebody may have changed what the database finds. {} says how to look",
+        account.id,
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     )))
 }
 
