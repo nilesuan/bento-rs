@@ -59,7 +59,10 @@ impl UsersCommand {
              correct <id> --email, or {program} users correct <id> --name. The address to find, \
              and the new address or name, are read from standard input: in the arguments, they \
              would stay in the shell's history. A correction takes --is-a-person as well, which \
-             docs/product/runbook.md explains in RB-12"
+             {} explains",
+            kernel::document!(
+                "docs/product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name"
+            )
         )
     }
 
