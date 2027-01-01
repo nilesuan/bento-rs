@@ -6,6 +6,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Changed
+
+- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
+
+  Nothing in the binary changes, and a project has nothing to port.
+
 ### Fixed
 
 - **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
