@@ -19,10 +19,10 @@ use std::{
 use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{
-    Claim, ClaimJobs, EnqueueJob, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
+    Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
 };
 use jobs_domain::{JobCatalog, QUEUING_HOLD};
-use kernel::{AppError, Job, JobHandler, JobKind, Jobs, NewJob};
+use kernel::{Actor, AppError, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Histogram, Meter},
@@ -137,7 +137,7 @@ impl TracedJobs {
     /// key it took does, and runs in a [task](Self::spawn) that its caller
     /// does not stop. And a connection to the broker that takes longer to
     /// open than a caller waits would never open.
-    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Uuid, AppError> {
+    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Enqueued, AppError> {
         let headers: BTreeMap<String, String> = telemetry::trace_headers(&Span::current())
             .into_iter()
             .collect();
@@ -147,9 +147,19 @@ impl TracedJobs {
             Some(serde_json::to_string(&headers).map_err(AppError::internal)?)
         };
         let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
-        tokio::time::timeout(limit, enqueue.execute(job, trace))
+        tokio::time::timeout(limit, enqueue.execute_and_tell(job, trace))
             .await
             .map_err(|_| no_answer(limit))?
+    }
+
+    /// As [`enqueue`](Jobs::enqueue), and says whether the id is that of
+    /// `job`, or of another that holds its key.
+    pub(crate) async fn enqueue_and_tell(&self, job: NewJob) -> Result<Enqueued, AppError> {
+        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
+        tokio::time::timeout(self.patience, queuing)
+            .await
+            .map_err(|_| no_answer(self.patience))?
+            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
     }
 }
 
@@ -161,11 +171,7 @@ fn no_answer(waited: Duration) -> AppError {
 #[async_trait]
 impl Jobs for TracedJobs {
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
-        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
-        tokio::time::timeout(self.patience, queuing)
-            .await
-            .map_err(|_| no_answer(self.patience))?
-            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
+        Ok(self.enqueue_and_tell(job).await?.id())
     }
 
     fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
@@ -256,6 +262,26 @@ impl Handlers {
         }))
     }
 
+    /// Has each job of `kind`, whoever queued it, ask `features` at its turn
+    /// whether `feature` is still on, and drops it if not: the kind runs on a
+    /// schedule that the feature turns on, and is to stop once it is off. A
+    /// kind without a handler, of a module that is not built, stays without.
+    pub(crate) fn run_while_on(
+        &mut self,
+        kind: JobKind,
+        feature: Feature,
+        features: Arc<dyn FeatureFlags>,
+    ) {
+        if let Some(handler) = self.0.remove(kind.name()) {
+            let handler = WhileOn {
+                feature,
+                features,
+                handler,
+            };
+            self.0.insert(kind.name(), Arc::new(handler));
+        }
+    }
+
     /// Fails unless every kind of job in `catalog` has a handler, and every
     /// handler runs a kind in it: a job nothing runs would only ever die.
     pub fn check(&self, catalog: &JobCatalog) -> anyhow::Result<()> {
@@ -272,6 +298,25 @@ impl Handlers {
 
     fn get(&self, kind: JobKind) -> Option<Arc<dyn JobHandler>> {
         self.0.get(kind.name()).cloned()
+    }
+}
+
+/// A handler whose jobs run while a feature is on: see
+/// [`Handlers::run_while_on`].
+struct WhileOn {
+    feature: Feature,
+    features: Arc<dyn FeatureFlags>,
+    handler: Arc<dyn JobHandler>,
+}
+
+#[async_trait]
+impl JobHandler for WhileOn {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let features = &self.features;
+        if !features.still_on(&Actor::system(), self.feature).await? {
+            return Ok(());
+        }
+        self.handler.handle(job).await
     }
 }
 
@@ -615,7 +660,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
+    use jobs_infrastructure::{
+        InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    };
     use kernel::{
         Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
@@ -808,6 +855,7 @@ mod tests {
             dead.clone(),
             dead,
             Arc::new(InMemoryUniqueKeys::default()),
+            Arc::new(InMemorySchedules::default()),
             JobCatalog::new([WORKS, SLOW, PANICS, OTHER]).unwrap(),
             Arc::new(SystemClock),
             TimeDelta::days(90),
@@ -1092,6 +1140,7 @@ mod tests {
                 dead.clone(),
                 dead.clone(),
                 Arc::new(InMemoryUniqueKeys::default()),
+                Arc::new(InMemorySchedules::default()),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
                 TimeDelta::days(90),

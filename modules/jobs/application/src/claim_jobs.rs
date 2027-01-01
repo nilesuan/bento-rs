@@ -8,7 +8,7 @@ use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
 use crate::{
     enqueue_job::{refresh, release},
-    finish_job::bury,
+    finish_job::{Death, bury},
 };
 
 /// How much longer than the longest try a lease lasts: time for a worker
@@ -188,8 +188,13 @@ impl ClaimJobs {
     async fn bury(&self, job: &ClaimedJob, reason: &str, now: Timestamp) -> bool {
         let queued = job.job();
         // This claim runs nothing: the job was tried one time fewer.
-        let tries = queued.attempts().saturating_sub(1);
-        match bury(&*self.queue, &*self.dead, job, tries, reason, now).await {
+        let death = Death {
+            job,
+            tries: queued.attempts().saturating_sub(1),
+            error: reason,
+            now,
+        };
+        match bury(&*self.queue, &*self.dead, &self.catalog, death).await {
             Ok(ended) => {
                 tracing::error!(
                     error = %reason,
@@ -314,6 +319,10 @@ mod tests {
         }
 
         async fn forget_retried(&self, _: &DeadJob, _: &Change) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
             Err(internal("the store did not answer"))
         }
 

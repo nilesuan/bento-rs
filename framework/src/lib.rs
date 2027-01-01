@@ -48,6 +48,7 @@ mod rate_limits;
 mod read_your_writes;
 mod retention;
 mod routes;
+mod schedules;
 mod seed;
 mod serve;
 mod set_rollout;
@@ -91,6 +92,7 @@ pub use rate_limits::{
 };
 pub use retention::{KEYS_INTERVAL, REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
+pub use schedules::{LOOK_INTERVAL, Scheduler};
 pub use seed::seed;
 pub use serve::{ConnectionLimits, listen, serve};
 pub use set_rollout::SetRollout;

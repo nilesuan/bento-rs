@@ -6,7 +6,7 @@ use std::{
 use async_trait::async_trait;
 use jobs_domain::{
     Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
-    QueuedJob, UniqueKey, UniqueKeys,
+    QueuedJob, Schedules, TimeClaim, UniqueKey, UniqueKeys,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
@@ -266,6 +266,129 @@ impl UniqueKeys for InMemoryUniqueKeys {
     }
 }
 
+/// [`Schedules`] kept in memory, for tests and for running the server without
+/// a database. Behaves like [`PgSchedules`](crate::PgSchedules), within one
+/// process, but for the check of an instance's clock: there is only one.
+#[derive(Debug, Clone, Default)]
+pub struct InMemorySchedules {
+    /// By the name of the kind of job.
+    schedules: Arc<Mutex<BTreeMap<String, Progress>>>,
+}
+
+/// How far a schedule has come.
+#[derive(Debug)]
+struct Progress {
+    done_until: Timestamp,
+    queued_at: Option<Timestamp>,
+    /// Who is queuing its next job, and until when.
+    claim: Option<(Uuid, Timestamp)>,
+}
+
+impl Progress {
+    /// Of a schedule that nothing was queued for yet.
+    fn done(until: Timestamp) -> Self {
+        Self {
+            done_until: until,
+            queued_at: None,
+            claim: None,
+        }
+    }
+
+    fn end_claim(&mut self, by: Uuid) {
+        self.claim = self.claim.filter(|(holder, _)| *holder != by);
+    }
+}
+
+#[async_trait]
+impl Schedules for InMemorySchedules {
+    async fn claim(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<TimeClaim, AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let progress = schedules
+            .entry(kind.to_owned())
+            .or_insert_with(|| Progress::done(now));
+        if progress.done_until >= time {
+            return Ok(TimeClaim::Done(progress.done_until));
+        }
+        if progress
+            .claim
+            .is_some_and(|(holder, until)| holder != by && until > now)
+        {
+            return Ok(TimeClaim::Held);
+        }
+        progress.claim = Some((by, until));
+        Ok(TimeClaim::Taken)
+    }
+
+    async fn note(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        queued_at: Option<Timestamp>,
+    ) -> Result<(), AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(progress) = schedules.get_mut(kind) {
+            progress.done_until = progress.done_until.max(time);
+            progress.queued_at = progress.queued_at.max(queued_at);
+            progress.end_claim(by);
+        }
+        Ok(())
+    }
+
+    async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(progress) = schedules.get_mut(kind) {
+            progress.end_claim(by);
+        }
+        Ok(())
+    }
+
+    async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let progress = schedules
+            .entry(kind.to_owned())
+            .or_insert_with(|| Progress::done(time));
+        if progress.done_until < time {
+            progress.done_until = time;
+            progress.queued_at = None;
+        }
+        Ok(())
+    }
+
+    async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
+        let schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(kinds
+            .iter()
+            .filter_map(|kind| {
+                let queued_at = schedules.get(*kind)?.queued_at?;
+                Some(((*kind).to_owned(), queued_at))
+            })
+            .collect())
+    }
+}
+
 /// [`DeadJobRepository`] and [`ChangeLog`] kept in memory, for tests and
 /// for running the server without a database. Behaves like
 /// [`PgDeadJobRepository`](crate::PgDeadJobRepository).
@@ -350,6 +473,16 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         }
         state.changes.push(change.clone());
         Ok(kept)
+    }
+
+    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &mut state.jobs;
+        let before = jobs.len();
+        jobs.retain(|_, kept| {
+            kept.kind() != job.kind() || (kept.died_at(), kept.id()) >= (job.died_at(), job.id())
+        });
+        Ok((before - jobs.len()) as u64)
     }
 
     async fn delete_died_before(

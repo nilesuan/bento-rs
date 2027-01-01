@@ -7,6 +7,24 @@ use jobs_domain::{
 use kernel::{AppError, Clock, NewJob, Timestamp};
 use uuid::Uuid;
 
+/// What became of a job that was to be queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    /// It is queued, under this id.
+    New(Uuid),
+    /// It is not: this one, with the same unique key, waits or runs.
+    Held(Uuid),
+}
+
+impl Enqueued {
+    /// The job that waits or runs now.
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::New(id) | Self::Held(id) => id,
+        }
+    }
+}
+
 /// Queues a job that a module asks for: the jobs module's side of
 /// `kernel::Jobs`, which `framework` implements with it.
 ///
@@ -51,6 +69,16 @@ impl EnqueueJob {
     /// the key: `framework` runs it in a task of its own, so that a request
     /// that ends early does not drop it.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
+        Ok(self.execute_and_tell(job, trace).await?.id())
+    }
+
+    /// As [`execute`](Self::execute), and says whether the id is that of
+    /// `job`, or of another that holds its key.
+    pub async fn execute_and_tell(
+        &self,
+        job: NewJob,
+        trace: Option<String>,
+    ) -> Result<Enqueued, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
             return Err(JobsError::UnknownKind(kind.to_owned()).into());
@@ -78,7 +106,7 @@ impl EnqueueJob {
         let Some(key) = key else {
             // A new id, so the queue adds it: no job there has that id.
             self.queue.push(&queued).await?;
-            return Ok(id.as_uuid());
+            return Ok(Enqueued::New(id.as_uuid()));
         };
         let holder = self
             .keys
@@ -90,14 +118,14 @@ impl EnqueueJob {
                 job.kind = kind,
                 "a job with the same key waits or runs; nothing queued"
             );
-            return Ok(holder.as_uuid());
+            return Ok(Enqueued::Held(holder.as_uuid()));
         }
         if let Err(err) = self.queue.push(&queued).await {
             release(&*self.keys, [&queued]).await;
             return Err(err);
         }
         refresh(&*self.keys, [&queued], queued.run_at()).await;
-        Ok(id.as_uuid())
+        Ok(Enqueued::New(id.as_uuid()))
     }
 }
 

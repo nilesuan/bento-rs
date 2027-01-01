@@ -3,7 +3,7 @@ use std::{error::Error as _, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use jobs_domain::{
     Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
-    QueuedJob, UniqueKey, UniqueKeys,
+    QueuedJob, Schedules, TimeClaim, UniqueKey, UniqueKeys,
 };
 use kernel::{
     AppError, Change, ChangeFilter, CursorKey as _, Direction, Page, PageRequest, TimeAndId,
@@ -15,9 +15,9 @@ use platform::{
     database::{Database, PgTimestamp, list_changes, push_page, record_change},
 };
 use sqlx::{
-    FromRow, PgPool, Postgres, QueryBuilder,
+    FromRow, PgPool, Postgres, QueryBuilder, Transaction,
     postgres::{PgArguments, PgRow},
-    query::QueryAs,
+    query::{Query, QueryAs},
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -461,9 +461,10 @@ impl JobQueue for PgJobQueue {
 /// its metrics: this keeps that quick, however many jobs wait or died.
 const MOST_COUNTED: i64 = 100_000;
 
-/// Begins a count. The database ends it by itself once it has taken 2
-/// seconds, as when a migration locks the table. Given up on from here
-/// alone, it would hold its connection until the lock ends.
+/// Begins a count, or another read for a metric. The database ends it by
+/// itself once it has taken 2 seconds, as when a migration locks the table.
+/// Given up on from here alone, it would hold its connection until the lock
+/// ends.
 const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
      SET LOCAL statement_timeout = '2s'; \
      SET LOCAL idle_in_transaction_session_timeout = '2s'";
@@ -488,15 +489,15 @@ where
     Ok(counted)
 }
 
-/// How long a change to the unique keys may take, the wait for a
-/// connection included.
-const KEYS_ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// How long a change to the unique keys, or to how far a schedule has come,
+/// may take, the wait for a connection included.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
-/// Begins a change to the unique keys. The database ends it by itself once
-/// its statement has taken 2 seconds, as when it waits for a lock, or once
-/// nothing has followed for as long, as when its instance is gone. Given up
-/// on from here alone, a statement would hold its connection until the lock
-/// ends, and could then go through after all.
+/// Begins such a change. The database ends it by itself once a statement of
+/// it has taken 2 seconds, as when it waits for a lock, or once nothing has
+/// followed for as long, as when its instance is gone. Given up on from here
+/// alone, a statement would hold its connection until the lock ends, and
+/// could then go through after all.
 const BEGIN_CHANGE: &str = "BEGIN; \
      SET LOCAL statement_timeout = '2s'; \
      SET LOCAL idle_in_transaction_session_timeout = '2s'";
@@ -744,17 +745,17 @@ impl KeyChange {
     }
 }
 
-/// What `change` answers, or an error once it has taken
-/// [`KEYS_ANSWER_WITHIN`], as when a failover leaves its connection silent.
-/// A worker keeps the keys of the jobs it claimed before it runs them, so
-/// waiting for good would hold back every job, from any queue.
+/// What `change` answers, or an error once it has taken [`ANSWER_WITHIN`], as
+/// when a failover leaves its connection silent. A worker keeps the keys of
+/// the jobs it claimed before it runs them, so waiting for good would hold
+/// back every job, from any queue.
 async fn answer<T>(change: impl Future<Output = Result<T, AppError>>) -> Result<T, AppError> {
-    tokio::time::timeout(KEYS_ANSWER_WITHIN, change)
+    tokio::time::timeout(ANSWER_WITHIN, change)
         .await
         .map_err(|_| {
             AppError::internal(format!(
                 "the jobs database did not answer within {}s",
-                KEYS_ANSWER_WITHIN.as_secs()
+                ANSWER_WITHIN.as_secs()
             ))
         })?
 }
@@ -795,6 +796,190 @@ impl UniqueKeys for PgUniqueKeys {
 
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
         self.make(KeyChange::new(held, None)).await
+    }
+}
+
+/// [`Schedules`] backed by the `jobs.schedules` table, whatever queue the jobs
+/// wait in. The lock of a schedule's row decides between instances that claim
+/// its times at once.
+#[derive(Debug, Clone)]
+pub struct PgSchedules {
+    db: Database,
+}
+
+impl PgSchedules {
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
+    }
+
+    /// Begins a change that goes by `time` having come, unless the database's
+    /// clock says that it comes in more than five minutes: then this server's
+    /// clock is wrong. Clocks that differ by less do little harm, since a time
+    /// that comes early for one server has come for all.
+    async fn begin(
+        &self,
+        kind: &str,
+        time: Timestamp,
+    ) -> Result<Transaction<'static, Postgres>, AppError> {
+        let begun = self.db.writer().begin_with(BEGIN_CHANGE).await;
+        let mut tx = begun.map_err(AppError::internal)?;
+        let (ahead,): (bool,) =
+            sqlx::query_as("SELECT $1 > clock_timestamp() + interval '5 minutes'")
+                .bind(PgTimestamp::from(time))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+        if ahead {
+            return Err(AppError::internal(format!(
+                "this server's clock is wrong, or the jobs database's: by this one, the time \
+                 {time} has come for the schedule of {kind}, and by that one, it comes in more \
+                 than five minutes"
+            )));
+        }
+        Ok(tx)
+    }
+
+    /// Makes `change` alone.
+    async fn change(&self, change: Query<'_, Postgres, PgArguments>) -> Result<(), AppError> {
+        answer(async {
+            let made = async {
+                let mut tx = self.db.writer().begin_with(BEGIN_CHANGE).await?;
+                change.execute(&mut *tx).await?;
+                tx.commit().await
+            };
+            made.await.map_err(AppError::internal)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl Schedules for PgSchedules {
+    async fn claim(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<TimeClaim, AppError> {
+        answer(async {
+            let mut tx = self.begin(kind, time).await?;
+            // By the earlier of the two clocks, so that a wrong one keeps no
+            // other instance from the times that come next.
+            sqlx::query(
+                "INSERT INTO jobs.schedules (id, kind, done_until) \
+                 VALUES ($1, $2, LEAST($3, clock_timestamp())) \
+                 ON CONFLICT (kind) DO NOTHING",
+            )
+            .bind(Uuid::now_v7())
+            .bind(kind)
+            .bind(PgTimestamp::from(now))
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+            let claimed = sqlx::query(
+                "UPDATE jobs.schedules SET claimed_by = $3, claimed_until = $5 \
+                 WHERE kind = $1 AND done_until < $2 \
+                     AND (claimed_by IS NULL OR claimed_by = $3 OR claimed_until <= $4)",
+            )
+            .bind(kind)
+            .bind(PgTimestamp::from(time))
+            .bind(by)
+            .bind(PgTimestamp::from(now))
+            .bind(PgTimestamp::from(until))
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+            let claim = if claimed.rows_affected() == 1 {
+                TimeClaim::Taken
+            } else {
+                let (done_until,): (PgTimestamp,) =
+                    sqlx::query_as("SELECT done_until FROM jobs.schedules WHERE kind = $1")
+                        .bind(kind)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(AppError::internal)?;
+                let done_until = Timestamp::from(done_until);
+                if done_until >= time {
+                    TimeClaim::Done(done_until)
+                } else {
+                    TimeClaim::Held
+                }
+            };
+            tx.commit().await.map_err(AppError::internal)?;
+            Ok(claim)
+        })
+        .await
+    }
+
+    async fn note(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        queued_at: Option<Timestamp>,
+    ) -> Result<(), AppError> {
+        let noted = sqlx::query(
+            "UPDATE jobs.schedules \
+             SET done_until = GREATEST(done_until, $2), queued_at = GREATEST(queued_at, $4), \
+                 claimed_by = NULLIF(claimed_by, $3), \
+                 claimed_until = CASE WHEN claimed_by = $3 THEN NULL ELSE claimed_until END \
+             WHERE kind = $1",
+        )
+        .bind(kind)
+        .bind(PgTimestamp::from(time))
+        .bind(by)
+        .bind(queued_at.map(PgTimestamp::from));
+        self.change(noted).await
+    }
+
+    async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError> {
+        let released = sqlx::query(
+            "UPDATE jobs.schedules SET claimed_by = NULL, claimed_until = NULL \
+             WHERE kind = $1 AND claimed_by = $2",
+        )
+        .bind(kind)
+        .bind(by);
+        self.change(released).await
+    }
+
+    async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError> {
+        answer(async {
+            let mut tx = self.begin(kind, time).await?;
+            sqlx::query(
+                "INSERT INTO jobs.schedules AS schedule (id, kind, done_until) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (kind) DO UPDATE \
+                 SET done_until = EXCLUDED.done_until, queued_at = NULL \
+                 WHERE schedule.done_until < EXCLUDED.done_until",
+            )
+            .bind(Uuid::now_v7())
+            .bind(kind)
+            .bind(PgTimestamp::from(time))
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+            tx.commit().await.map_err(AppError::internal)
+        })
+        .await
+    }
+
+    async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
+        let read = async {
+            let mut tx = self.db.reader().begin_with(BEGIN_COUNT).await?;
+            let rows: Vec<(String, PgTimestamp)> = sqlx::query_as(
+                "SELECT kind, queued_at FROM jobs.schedules \
+                 WHERE kind = ANY($1) AND queued_at IS NOT NULL",
+            )
+            .bind(kinds)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(rows)
+        };
+        let rows = read.await.map_err(AppError::internal)?;
+        Ok(rows.into_iter().map(|(kind, at)| (kind, at.0)).collect())
     }
 }
 
@@ -1037,6 +1222,18 @@ impl DeadJobRepository for PgDeadJobRepository {
         record_change(&mut tx, CHANGES, change).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(deleted.rows_affected() == 1)
+    }
+
+    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError> {
+        let deleted =
+            sqlx::query("DELETE FROM jobs.dead_jobs WHERE kind = $1 AND (died_at, id) < ($2, $3)")
+                .bind(job.kind())
+                .bind(PgTimestamp::from(job.died_at()))
+                .bind(job.id().as_uuid())
+                .execute(self.db.writer())
+                .await
+                .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
     }
 
     async fn delete_died_before(

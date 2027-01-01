@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
+use uuid::Uuid;
 
 use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
 
@@ -170,6 +171,77 @@ pub trait UniqueKeys: Send + Sync {
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError>;
 }
 
+/// How far each schedule has come, for every instance that queues its jobs:
+/// until which time it is done, and who is queuing the next job. Implemented
+/// in `jobs-infrastructure` (Postgres and in-memory), whatever queue the jobs
+/// wait in.
+///
+/// A schedule goes by the name of its kind of job. It never goes back: a time
+/// before the one that it is done until changes nothing.
+#[async_trait]
+pub trait Schedules: Send + Sync {
+    /// Claims the times of `kind` until `time`, which has come, for `by`,
+    /// who then queues one job for them. Calls made at once, from any number
+    /// of instances, give them to one, until it [notes](Self::note) that it
+    /// did, [releases](Self::release) them, or `until` has passed: it may
+    /// have stopped. Claiming what `by` holds already succeeds again, since
+    /// only the answer may have been lost.
+    ///
+    /// A schedule that is not known yet begins at `now`: it is done until
+    /// then, so that nothing makes up for the times before.
+    ///
+    /// Fails if `time` is minutes ahead of the store's own clock, where it
+    /// has one: an instance whose clock is that wrong would leave out, for
+    /// every other, the times until then.
+    async fn claim(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<TimeClaim, AppError>;
+
+    /// Notes that `kind` is done until `time`, and ends the claim that `by`
+    /// has on it, if it still has one. `queued_at` is when a job was queued
+    /// for that time, or `None` where it was left out.
+    async fn note(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        queued_at: Option<Timestamp>,
+    ) -> Result<(), AppError>;
+
+    /// Ends the claim that `by` has on `kind`, if it has one: it queued no
+    /// job, and another instance may.
+    async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError>;
+
+    /// Lets the times of `kind` until `time` pass, for a schedule that is
+    /// off, and forgets when its last job was queued. Whoever holds a claim
+    /// on it keeps that.
+    ///
+    /// Fails as [`claim`](Self::claim) does where `time` is minutes ahead.
+    async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError>;
+
+    /// When the last job of each of `kinds` was queued, by name: none for
+    /// those that had none yet, or that are off. May lag a moment behind the
+    /// writes. It is asked for often, and a caller may stop waiting for the
+    /// answer.
+    async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError>;
+}
+
+/// What became of a [claim](Schedules::claim) on the times of a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeClaim {
+    /// They are the caller's.
+    Taken,
+    /// Another instance holds them, and is queuing a job.
+    Held,
+    /// They are dealt with already: the schedule is done until this time.
+    Done(Timestamp),
+}
+
 /// Where dead jobs are kept until an admin retries or deletes them.
 /// Implemented in `jobs-infrastructure` (Postgres and in-memory), whatever
 /// queue the jobs ran from.
@@ -209,6 +281,11 @@ pub trait DeadJobRepository: Send + Sync {
     /// again since: it was queued again either way. Returns whether it
     /// forgot it.
     async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError>;
+
+    /// Forgets the dead jobs of `job`'s kind that died before it, and returns
+    /// how many: of those that ran on a schedule, only the newest is kept for
+    /// an admin (ADR 0225).
+    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError>;
 
     /// Forgets up to `limit` dead jobs that died before `before`, those
     /// that died first first, and returns how many it forgot. It passes

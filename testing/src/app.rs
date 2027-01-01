@@ -18,14 +18,14 @@ use axum::{
 use files_domain::jobs::SWEEP_UNUSED_CONTENT;
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
-    App, ClientIp, Health, InMemory, Modules, Program, RequestLimits, SetRollout, Settings,
-    Sweeper, Swept, Worker,
+    App, ClientIp, Health, InMemory, Modules, Program, RequestLimits, Scheduler, SetRollout,
+    Settings, Sweeper, Swept, Worker,
     files::{BlobKey, BlobStore, Content, FileLimits, Pieces, StoredBlob},
     notifications::{DeliveryError, Email, EmailSender},
 };
 use identity_domain::{AppDocuments, RevokedTokens};
 use identity_infrastructure::{InMemoryAppDocuments, InMemoryRevokedTokens};
-use kernel::{AppError, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
+use kernel::{AppError, Clock, JobKind, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::jobs::SEND_EMAIL;
 use notifications_infrastructure::InMemoryMailbox;
 use platform::database::ReadYourWrites;
@@ -101,6 +101,8 @@ impl Default for Options {
 pub struct TestApp {
     pub(crate) router: Router,
     modules: Modules,
+    /// What queues the jobs that run on a schedule, as the process keeps it.
+    scheduler: tokio::sync::Mutex<Scheduler>,
     /// What the probes answer, as the process keeps it.
     health: Health,
     mail_server: Arc<MailServer>,
@@ -245,9 +247,13 @@ impl TestApp {
             read_your_writes: options.read_your_writes,
         }
         .router();
+        // As the workers do when a server starts: each schedule begins now.
+        let mut scheduler = Scheduler::new(&modules);
+        scheduler.look().await;
         Self {
             router,
             modules,
+            scheduler: scheduler.into(),
             health,
             mail_server,
             sent: Mutex::default(),
@@ -324,6 +330,16 @@ impl TestApp {
     pub async fn requeue_emails(&self) -> u32 {
         let (_running, shutdown) = watch::channel(false);
         Sweeper::new(&self.modules).requeue_emails(&shutdown).await
+    }
+
+    /// Queues the job of each schedule of which a time has come since the
+    /// last look, or since the app started, as the server does every second,
+    /// and returns the kinds of those jobs. [`run_jobs`](Self::run_jobs) then
+    /// runs them. A schedule that a feature turns on queues nothing until the
+    /// test has turned that on ([`turn_on`](Self::turn_on)), and
+    /// [`advance`](Self::advance) has its times come.
+    pub async fn queue_scheduled_jobs(&self) -> Vec<JobKind> {
+        self.scheduler.lock().await.look().await
     }
 
     /// Queues `job` as a module would, and returns its id.

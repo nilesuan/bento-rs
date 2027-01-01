@@ -1,7 +1,9 @@
 //! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
-//! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
-//! worker runs each try with. [`MeasureBacklog`] and [`CountDeadJobs`] are
-//! what its metrics read. The rest is what admins do with dead jobs, and
+//! of `kernel::Jobs`, and [`QueueScheduledJob`] queues the jobs of the
+//! modules' `kernel::Schedule`s. [`ClaimJobs`] and [`FinishJob`] are what the
+//! server's worker runs each try with. [`MeasureBacklog`], [`CountDeadJobs`]
+//! and [`MeasureSchedules`] are what its metrics read. The rest is what admins
+//! do with dead jobs, and
 //! [`DeleteOldDeadJobs`], which `framework` runs to forget those that no admin
 //! acted on. What admins did is recorded, for the audit module.
 
@@ -15,13 +17,15 @@ mod finish_job;
 mod get_dead_job;
 mod list_dead_jobs;
 mod measure_backlog;
+mod measure_schedules;
+mod queue_scheduled_job;
 mod retry_dead_job;
 mod view;
 
 use std::sync::Arc;
 
-use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue, UniqueKeys};
-use kernel::{Authorizer, ChangeRecords, Clock, TimeDelta};
+use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue, Schedules, UniqueKeys};
+use kernel::{Authorizer, ChangeRecords, Clock, FeatureFlags, TimeDelta};
 
 use crate::change_records::Records;
 
@@ -29,11 +33,13 @@ pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
 pub use count_dead_jobs::CountDeadJobs;
 pub use delete_dead_job::DeleteDeadJob;
 pub use delete_old_dead_jobs::DeleteOldDeadJobs;
-pub use enqueue_job::EnqueueJob;
+pub use enqueue_job::{EnqueueJob, Enqueued};
 pub use finish_job::{FinishJob, NO_TURN_WHILE_OFF, Outcome};
 pub use get_dead_job::GetDeadJob;
 pub use list_dead_jobs::ListDeadJobs;
 pub use measure_backlog::MeasureBacklog;
+pub use measure_schedules::MeasureSchedules;
+pub use queue_scheduled_job::{Looked, Progress, QueueScheduledJob};
 pub use retry_dead_job::RetryDeadJob;
 pub use view::DeadJobView;
 
@@ -51,9 +57,12 @@ pub struct JobsUseCases {
     pub delete_old_dead_jobs: DeleteOldDeadJobs,
     pub measure_backlog: MeasureBacklog,
     pub count_dead_jobs: CountDeadJobs,
+    pub measure_schedules: MeasureSchedules,
     /// Every kind of job the modules declare.
     pub catalog: Arc<JobCatalog>,
     changes: Arc<dyn ChangeLog>,
+    schedules: Arc<dyn Schedules>,
+    clock: Arc<dyn Clock>,
 }
 
 impl JobsUseCases {
@@ -61,10 +70,11 @@ impl JobsUseCases {
     /// access module's, in the server. `queue` is where jobs wait, and
     /// `dead` where those that die are kept, which may be another store.
     /// `changes` reads the records that `dead` saves when an admin retries
-    /// or deletes one. `keys` holds the keys of the jobs unique by one,
-    /// whatever the queue. `catalog` holds every kind of job the modules
-    /// declare, and `dead_retention` is how long a dead job waits for an
-    /// admin before it is forgotten.
+    /// or deletes one. `keys` holds the keys of the jobs unique by one, and
+    /// `schedules` how far each schedule has come, whatever the queue.
+    /// `catalog` holds every kind of job the modules declare, and
+    /// `dead_retention` is how long a dead job waits for an admin before it is
+    /// forgotten.
     #[allow(clippy::too_many_arguments)] // one argument per store, then the settings
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
@@ -72,6 +82,7 @@ impl JobsUseCases {
         dead: Arc<dyn DeadJobRepository>,
         changes: Arc<dyn ChangeLog>,
         keys: Arc<dyn UniqueKeys>,
+        schedules: Arc<dyn Schedules>,
         catalog: JobCatalog,
         clock: Arc<dyn Clock>,
         dead_retention: TimeDelta,
@@ -91,9 +102,16 @@ impl JobsUseCases {
                 catalog.clone(),
                 clock.clone(),
             ),
-            finish_job: FinishJob::new(queue.clone(), dead.clone(), keys, clock.clone()),
+            finish_job: FinishJob::new(
+                queue.clone(),
+                dead.clone(),
+                keys,
+                catalog.clone(),
+                clock.clone(),
+            ),
             measure_backlog: MeasureBacklog::new(queue.clone(), clock.clone()),
             count_dead_jobs: CountDeadJobs::new(dead.clone()),
+            measure_schedules: MeasureSchedules::new(schedules.clone(), clock.clone()),
             list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
             get_dead_job: GetDeadJob::new(authorizer.clone(), dead.clone()),
             retry_dead_job: RetryDeadJob::new(
@@ -104,10 +122,24 @@ impl JobsUseCases {
                 clock.clone(),
             ),
             delete_dead_job: DeleteDeadJob::new(authorizer, dead.clone(), clock.clone()),
-            delete_old_dead_jobs: DeleteOldDeadJobs::new(dead, &catalog, clock, dead_retention),
+            delete_old_dead_jobs: DeleteOldDeadJobs::new(
+                dead,
+                &catalog,
+                clock.clone(),
+                dead_retention,
+            ),
             catalog,
             changes,
+            schedules,
+            clock,
         }
+    }
+
+    /// Queues the jobs of the modules' schedules, where `features` says that
+    /// the feature of each is on. It claims their times as one instance:
+    /// a process makes one, and keeps it.
+    pub fn queue_scheduled_job(&self, features: Arc<dyn FeatureFlags>) -> QueueScheduledJob {
+        QueueScheduledJob::new(self.schedules.clone(), features, self.clock.clone())
     }
 
     /// The records of what admins did with dead jobs: `framework` gives them
@@ -126,10 +158,12 @@ mod testing {
     use std::{sync::Arc, time::Duration};
 
     use jobs_domain::{ChangeLog, JobCatalog};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
+    use jobs_infrastructure::{
+        InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    };
     use kernel::{
-        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, TimeDelta,
-        Timestamp, testing::FakeAuthorizer,
+        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, Schedule,
+        TimeDelta, Timestamp, When, testing::FakeAuthorizer,
     };
     use uuid::Uuid;
 
@@ -142,6 +176,10 @@ mod testing {
         JobKind::new("orders:SendReceipt").with_timeout(Duration::from_secs(300));
     /// One whose dead jobs wait for an admin however long that takes.
     pub const ERASE_USER_DATA: JobKind = JobKind::new("users:EraseUserData").never_swept();
+    /// One that runs on a schedule, tried twice at most.
+    pub const SEND_SUMMARY: JobKind = JobKind::new("orders:SendSummary").with_max_attempts(2);
+    pub const EACH_QUARTER: Schedule = Schedule::always(SEND_SUMMARY, When::every_minutes(15));
+    const KINDS: [JobKind; 4] = [DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA, SEND_SUMMARY];
 
     pub fn at(seconds: i64) -> Timestamp {
         Timestamp::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
@@ -157,6 +195,7 @@ mod testing {
         pub queue: Arc<InMemoryJobQueue>,
         pub dead: Arc<InMemoryDeadJobRepository>,
         pub keys: Arc<InMemoryUniqueKeys>,
+        pub schedules: Arc<InMemorySchedules>,
         pub authorizer: Arc<FakeAuthorizer>,
     }
 
@@ -170,19 +209,20 @@ mod testing {
                 queue: Arc::default(),
                 dead: Arc::default(),
                 keys: Arc::default(),
+                schedules: Arc::default(),
                 authorizer: Arc::new(authorizer),
             }
         }
 
         /// The use cases, with the clock at `now`.
         pub fn at(&self, now: Timestamp) -> JobsUseCases {
-            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA])
+            self.with_kinds(now, &KINDS)
         }
 
         /// The use cases of a release that also knows `kind`, such as a
         /// newer one, with the clock at `now`.
         pub fn knowing(&self, now: Timestamp, kind: JobKind) -> JobsUseCases {
-            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA, kind])
+            self.with_kinds(now, &[&KINDS[..], &[kind]].concat())
         }
 
         fn with_kinds(&self, now: Timestamp, kinds: &[JobKind]) -> JobsUseCases {
@@ -192,7 +232,10 @@ mod testing {
                 self.dead.clone(),
                 self.dead.clone(),
                 self.keys.clone(),
-                JobCatalog::new(kinds.iter().copied()).unwrap(),
+                self.schedules.clone(),
+                JobCatalog::new(kinds.iter().copied())
+                    .unwrap()
+                    .with_schedules([EACH_QUARTER]),
                 Arc::new(FixedClock(now)),
                 TimeDelta::days(90),
             )

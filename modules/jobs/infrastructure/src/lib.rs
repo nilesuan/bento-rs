@@ -2,10 +2,11 @@
 //! [`RabbitJobQueue`] and [`InMemoryJobQueue`] for
 //! [`JobQueue`](jobs_domain::JobQueue),
 //! [`PgDeadJobRepository`] and [`InMemoryDeadJobRepository`] for
-//! [`DeadJobRepository`](jobs_domain::DeadJobRepository), and
+//! [`DeadJobRepository`](jobs_domain::DeadJobRepository),
 //! [`PgUniqueKeys`] and [`InMemoryUniqueKeys`] for
-//! [`UniqueKeys`](jobs_domain::UniqueKeys). Dead jobs and unique keys stay
-//! in Postgres whatever the queue.
+//! [`UniqueKeys`](jobs_domain::UniqueKeys), and [`PgSchedules`] and
+//! [`InMemorySchedules`] for [`Schedules`](jobs_domain::Schedules). Dead
+//! jobs, unique keys and schedules stay in Postgres whatever the queue.
 //!
 //! What a job carries, and why it failed, is encrypted with the module's own
 //! key in the tables and in a broker's messages ([`ENCRYPTED`], ADR 0184).
@@ -23,8 +24,10 @@ mod sqs;
 mod wait;
 
 pub use keys::ENCRYPTED;
-pub use memory::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
-pub use postgres::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
+pub use memory::{
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+};
+pub use postgres::{PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys};
 pub use rabbitmq::RabbitJobQueue;
 pub use sqs::SqsJobQueue;
 

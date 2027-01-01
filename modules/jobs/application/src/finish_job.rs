@@ -1,8 +1,8 @@
 use std::{error::Error as _, sync::Arc};
 
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UNKNOWN_KIND_PATIENCE, UniqueKeys,
-    clip_error, pass_over_delay, put_off_delay, retry_delay,
+    ClaimedJob, DeadJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE,
+    UniqueKeys, clip_error, pass_over_delay, put_off_delay, retry_delay,
 };
 use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
@@ -24,6 +24,7 @@ pub struct FinishJob {
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
     keys: Arc<dyn UniqueKeys>,
+    catalog: Arc<JobCatalog>,
     clock: Arc<dyn Clock>,
 }
 
@@ -60,12 +61,14 @@ impl FinishJob {
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
         keys: Arc<dyn UniqueKeys>,
+        catalog: Arc<JobCatalog>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             queue,
             dead,
             keys,
+            catalog,
             clock,
         }
     }
@@ -180,7 +183,13 @@ impl FinishJob {
         details: &str,
         now: Timestamp,
     ) -> Result<Outcome, AppError> {
-        let ended = bury(&*self.queue, &*self.dead, &claim.job, tries, details, now).await?;
+        let death = Death {
+            job: &claim.job,
+            tries,
+            error: details,
+            now,
+        };
+        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await?;
         if ended {
             release(&*self.keys, [claim.job.job()]).await;
         }
@@ -193,30 +202,48 @@ impl FinishJob {
     }
 }
 
-/// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
-/// `error`, then takes it out of the queue. Returns whether it did: the
-/// caller then releases the job's unique key. If its lease has run out and
-/// another claim holds it, the dead job is forgotten again: the job is not
-/// dead, and the other claim's try decides what becomes of it, and of its
-/// key.
+/// A job that dies at `now`, after `tries` tries, because of `error`.
+pub(crate) struct Death<'a> {
+    pub job: &'a ClaimedJob,
+    pub tries: u32,
+    pub error: &'a str,
+    pub now: Timestamp,
+}
+
+/// Keeps the job of `death` as a dead job, then takes it out of the queue.
+/// Returns whether it did: the caller then releases the job's unique key. If
+/// its lease has run out and another claim holds it, the dead job is forgotten
+/// again: the job is not dead, and the other claim's try decides what becomes
+/// of it, and of its key.
+///
+/// Of the dead jobs of a schedule, this keeps the newest, as `catalog` says.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
-    job: &ClaimedJob,
-    tries: u32,
-    error: &str,
-    now: Timestamp,
+    catalog: &JobCatalog,
+    death: Death<'_>,
 ) -> Result<bool, AppError> {
+    let job = death.job.job();
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
-    let record = DeadJob::new(job.job(), tries, error, now);
+    let record = DeadJob::new(job, death.tries, death.error, death.now);
     dead.insert(&record).await?;
-    if !queue.complete(job).await? {
+    if !queue.complete(death.job).await? {
         // Only this death: if the other claim's try killed the job too, it
         // kept a dead job of its own in place of this one, which stays.
         dead.forget(&record).await?;
         tracing::warn!("the job's lease ran out before it died; another worker holds it");
         return Ok(false);
+    }
+    if catalog.keeps_newest_dead(job.kind())
+        && let Err(err) = dead.forget_older(&record).await
+    {
+        tracing::warn!(
+            error = ?err,
+            job.kind = job.kind(),
+            "could not forget the dead jobs of a schedule from before this one; the next one \
+             that dies takes them with it"
+        );
     }
     Ok(true)
 }
@@ -249,7 +276,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::testing::{DELETE_CONTENT, Jobs, at, enqueue, internal};
+    use crate::testing::{
+        DELETE_CONTENT, Jobs, SEND_SUMMARY, at, enqueue, internal, kill, kill_one_of,
+    };
 
     #[tokio::test]
     async fn a_job_that_succeeds_is_done() {
@@ -341,6 +370,33 @@ mod tests {
     /// What killed the job is the event's error, so that an error tracker
     /// files dead jobs by it: an internal error's cause, or the error
     /// itself. `details` holds the text that admins read.
+    /// One that fails each time leaves one, not one after another.
+    #[tokio::test]
+    async fn of_the_dead_jobs_of_a_schedule_the_newest_is_kept() {
+        let jobs = Jobs::new();
+        for now in [at(0), at(900), at(1_800)] {
+            kill_one_of(&jobs, SEND_SUMMARY, now).await;
+            kill(&jobs, now).await;
+        }
+
+        let dead = jobs.dead_jobs().await;
+
+        let died: Vec<_> = dead
+            .iter()
+            .map(|dead| (dead.kind.as_str(), dead.died_at))
+            .collect();
+        let (summary, content) = (SEND_SUMMARY.name(), DELETE_CONTENT.name());
+        assert_eq!(
+            died,
+            [
+                (content, at(1_800)),
+                (summary, at(1_800)),
+                (content, at(900)),
+                (content, at(0))
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_dead_job_is_logged_with_what_killed_it_as_the_error() {
         let jobs = Jobs::new();

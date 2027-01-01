@@ -1,9 +1,9 @@
 //! The contracts of the jobs ports: checks that every adapter must pass, so
 //! that any of them can replace another. `kernel::contract_tests!` runs
 //! each check against each adapter, as `queue::<adapter>::<check>`,
-//! `dead_jobs::<adapter>::<check>` and `keys::<adapter>::<check>`; and
-//! `unique::<queue>::<check>` runs the use cases that queue, claim and end
-//! jobs unique by a key over each queue.
+//! `dead_jobs::<adapter>::<check>`, `keys::<adapter>::<check>` and
+//! `schedules::<adapter>::<check>`; and `unique::<queue>::<check>` runs the
+//! use cases that queue, claim and end jobs unique by a key over each queue.
 //! Postgres is ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
 //! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
@@ -17,12 +17,12 @@
 mod support;
 
 use jobs_domain::{
-    Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey,
-    UniqueKeys, clip_error,
+    Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Schedules,
+    TimeClaim, UniqueKey, UniqueKeys, clip_error,
 };
 use jobs_infrastructure::{
-    ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys,
-    PgDeadJobRepository, PgJobQueue, PgUniqueKeys,
+    ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys,
 };
 use kernel::{AppError, Clock, Page, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
 use platform::{
@@ -1200,6 +1200,240 @@ mod keys {
     }
 }
 
+/// How far each schedule has come, and who queues its next job.
+mod schedules {
+    use std::collections::BTreeMap;
+
+    use tokio::task::JoinSet;
+    use uuid::Uuid;
+
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_new_schedule_begins_now,
+            one_instance_gets_the_times_that_it_claims_until_it_notes_them,
+            claims_made_at_once_go_to_one_instance,
+            an_instance_that_lost_the_answer_claims_again,
+            another_instance_claims_once_a_claim_has_ended,
+            an_instance_that_queued_nothing_lets_another_claim,
+            a_schedule_never_goes_back,
+            a_schedule_that_is_off_lets_its_times_pass,
+            says_when_the_last_job_of_each_was_queued,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemorySchedules::default();
+
+        #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgSchedules::new(with_read_only_reader(pool));
+    }
+
+    const SUMMARY: &str = "orders:SendDailySummary";
+    const CLEANUP: &str = "orders:CloseUnpaid";
+
+    /// `minutes` after a moment two hours ago, so that a check may go some
+    /// way ahead and stay behind the clock of a database.
+    fn at(minutes: i64) -> Timestamp {
+        static START: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+        *START.get_or_init(|| SystemClock.now() - TimeDelta::hours(2)) + TimeDelta::minutes(minutes)
+    }
+
+    /// `by` claims the times until `time`, at that moment, for a minute.
+    async fn claim(schedules: &dyn Schedules, kind: &str, time: i64, by: Uuid) -> TimeClaim {
+        schedules
+            .claim(kind, at(time), by, at(time), at(time + 1))
+            .await
+            .expect("claim")
+    }
+
+    /// A schedule that began at the start.
+    async fn begin(schedules: &dyn Schedules, kind: &str) {
+        let begun = claim(schedules, kind, 0, Uuid::now_v7()).await;
+        assert_eq!(begun, TimeClaim::Done(at(0)));
+    }
+
+    async fn note(schedules: &dyn Schedules, time: i64, by: Uuid, queued_at: Option<i64>) {
+        schedules
+            .note(SUMMARY, at(time), by, queued_at.map(at))
+            .await
+            .expect("note");
+    }
+
+    async fn last_queued(schedules: &dyn Schedules, kinds: &[&str]) -> BTreeMap<String, Timestamp> {
+        let queued = schedules.last_queued(kinds).await.expect("last queued");
+        queued.into_iter().collect()
+    }
+
+    async fn a_new_schedule_begins_now(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        let first_look = schedules.claim(SUMMARY, at(0), by, at(5), at(6)).await;
+
+        assert_eq!(first_look.expect("claim"), TimeClaim::Done(at(5)));
+        assert_eq!(
+            claim(schedules, SUMMARY, 4, by).await,
+            TimeClaim::Done(at(5))
+        );
+        assert_eq!(claim(schedules, SUMMARY, 6, by).await, TimeClaim::Taken);
+    }
+
+    async fn one_instance_gets_the_times_that_it_claims_until_it_notes_them(
+        schedules: &dyn Schedules,
+    ) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for kind in [SUMMARY, CLEANUP] {
+            begin(schedules, kind).await;
+        }
+
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Held);
+        assert_eq!(
+            claim(schedules, CLEANUP, 10, other).await,
+            TimeClaim::Taken,
+            "another schedule's are its own"
+        );
+        note(schedules, 10, one, Some(10)).await;
+
+        for by in [one, other] {
+            assert_eq!(
+                claim(schedules, SUMMARY, 10, by).await,
+                TimeClaim::Done(at(10))
+            );
+        }
+        assert_eq!(claim(schedules, CLEANUP, 10, one).await, TimeClaim::Held);
+        assert_eq!(
+            claim(schedules, SUMMARY, 11, other).await,
+            TimeClaim::Taken,
+            "the next time is anyone's, and the claim is over"
+        );
+    }
+
+    async fn claims_made_at_once_go_to_one_instance(
+        schedules: &(impl Schedules + Clone + 'static),
+    ) {
+        // The first look of a new schedule too, which ten make at once.
+        for (time, taken) in [(0, 0), (10, 1)] {
+            let mut claims = JoinSet::new();
+            for _ in 0..10 {
+                let schedules = schedules.clone();
+                claims.spawn(async move { claim(&schedules, SUMMARY, time, Uuid::now_v7()).await });
+            }
+            let claims = claims.join_all().await;
+
+            let took = claims.iter().filter(|claim| **claim == TimeClaim::Taken);
+            assert_eq!(took.count(), taken, "{claims:?}");
+            let held = claims.iter().filter(|claim| **claim == TimeClaim::Held);
+            assert_eq!(held.count(), 9 * taken, "{claims:?}");
+        }
+    }
+
+    async fn an_instance_that_lost_the_answer_claims_again(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Held);
+    }
+
+    /// It may have stopped with a job queued, or without.
+    async fn another_instance_claims_once_a_claim_has_ended(schedules: &dyn Schedules) {
+        let (one, other, third) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+        let look = |by, now, until| schedules.claim(SUMMARY, at(10), by, now, until);
+        let end = at(11);
+
+        let before = look(other, end - TimeDelta::microseconds(1), at(20)).await;
+        assert_eq!(before.expect("claim"), TimeClaim::Held);
+        let then = look(other, end, at(20)).await;
+        assert_eq!(then.expect("claim"), TimeClaim::Taken);
+
+        // The first was only slow. What it ends is its own claim, not that
+        // of the other.
+        schedules.release(SUMMARY, one).await.expect("release");
+        assert_eq!(claim(schedules, SUMMARY, 12, third).await, TimeClaim::Held);
+        note(schedules, 10, one, Some(10)).await;
+        assert_eq!(claim(schedules, SUMMARY, 12, third).await, TimeClaim::Held);
+        assert_eq!(claim(schedules, SUMMARY, 12, other).await, TimeClaim::Taken);
+    }
+
+    async fn an_instance_that_queued_nothing_lets_another_claim(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        schedules.release(SUMMARY, one).await.expect("release");
+
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Taken);
+        schedules
+            .release("orders:Unknown", one)
+            .await
+            .expect("nothing to release");
+    }
+
+    async fn a_schedule_never_goes_back(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        begin(schedules, SUMMARY).await;
+        note(schedules, 10, by, Some(10)).await;
+
+        note(schedules, 5, by, Some(5)).await;
+        schedules.pass(SUMMARY, at(5)).await.expect("pass");
+
+        assert_eq!(
+            claim(schedules, SUMMARY, 9, by).await,
+            TimeClaim::Done(at(10))
+        );
+        let queued = last_queued(schedules, &[SUMMARY]).await;
+        assert_eq!(queued.get(SUMMARY), Some(&at(10)));
+    }
+
+    async fn a_schedule_that_is_off_lets_its_times_pass(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        // One that was never on, and one that is turned off.
+        schedules.pass(CLEANUP, at(10)).await.expect("pass");
+        begin(schedules, SUMMARY).await;
+        note(schedules, 5, one, Some(5)).await;
+        assert_eq!(claim(schedules, SUMMARY, 9, one).await, TimeClaim::Taken);
+        schedules.pass(SUMMARY, at(10)).await.expect("pass");
+
+        for kind in [CLEANUP, SUMMARY] {
+            assert_eq!(
+                claim(schedules, kind, 10, other).await,
+                TimeClaim::Done(at(10)),
+                "nothing makes up for it"
+            );
+        }
+        assert_eq!(
+            last_queued(schedules, &[CLEANUP, SUMMARY]).await,
+            BTreeMap::new()
+        );
+        assert_eq!(claim(schedules, CLEANUP, 11, other).await, TimeClaim::Taken);
+        let while_it_queues = schedules.claim(SUMMARY, at(11), other, at(9), at(10)).await;
+        assert_eq!(while_it_queues.expect("claim"), TimeClaim::Held);
+    }
+
+    async fn says_when_the_last_job_of_each_was_queued(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        for kind in [SUMMARY, CLEANUP] {
+            begin(schedules, kind).await;
+        }
+        let both = [SUMMARY, CLEANUP, "orders:Unknown"];
+        assert_eq!(last_queued(schedules, &both).await, BTreeMap::new());
+
+        note(schedules, 10, by, Some(12)).await;
+        // The next time is left out.
+        note(schedules, 20, by, None).await;
+
+        let summary = BTreeMap::from([(SUMMARY.to_owned(), at(12))]);
+        assert_eq!(last_queued(schedules, &both).await, summary);
+        assert_eq!(last_queued(schedules, &[CLEANUP]).await, BTreeMap::new());
+        assert_eq!(last_queued(schedules, &[]).await, BTreeMap::new());
+    }
+}
+
 /// Jobs unique by a key, over each queue: the use cases that queue, claim
 /// and end them, with the queue under test and a store of keys. The broker
 /// checks keep the keys in memory: Postgres keeps them whatever the queue,
@@ -1232,7 +1466,11 @@ mod unique {
         ];
 
         #[tokio::test]
-        in_memory() => Unique::told(InMemoryJobQueue::default(), InMemoryUniqueKeys::default());
+        in_memory() => Unique::told(
+            InMemoryJobQueue::default(),
+            InMemoryUniqueKeys::default(),
+            InMemorySchedules::default(),
+        );
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
@@ -1292,7 +1530,8 @@ mod unique {
         let keys = keys_of(&pool, mode).await;
         Unique::told(
             PgJobQueue::new(with_read_only_reader(pool.clone()), keys.clone()),
-            PgUniqueKeys::new(with_read_only_reader(pool), keys),
+            PgUniqueKeys::new(with_read_only_reader(pool.clone()), keys),
+            PgSchedules::new(with_read_only_reader(pool)),
         )
     }
 
@@ -1322,6 +1561,7 @@ mod unique {
     struct Unique {
         queue: Arc<dyn JobQueue>,
         keys: Arc<dyn UniqueKeys>,
+        schedules: Arc<dyn Schedules>,
         dead: Arc<InMemoryDeadJobRepository>,
         told: Option<Arc<Mutex<Timestamp>>>,
         /// The queue that the check made on a broker, deleted when it ends.
@@ -1329,10 +1569,15 @@ mod unique {
     }
 
     impl Unique {
-        fn told(queue: impl JobQueue + 'static, keys: impl UniqueKeys + 'static) -> Self {
+        fn told(
+            queue: impl JobQueue + 'static,
+            keys: impl UniqueKeys + 'static,
+            schedules: impl Schedules + 'static,
+        ) -> Self {
             Self {
                 queue: Arc::new(queue),
                 keys: Arc::new(keys),
+                schedules: Arc::new(schedules),
                 dead: Arc::default(),
                 told: Some(Arc::new(Mutex::new(SystemClock.now()))),
                 _scratch: None,
@@ -1343,6 +1588,7 @@ mod unique {
             Self {
                 queue: Arc::new(queue),
                 keys: Arc::new(InMemoryUniqueKeys::default()),
+                schedules: Arc::new(InMemorySchedules::default()),
                 dead: Arc::default(),
                 told: None,
                 _scratch: scratch,
@@ -1358,6 +1604,7 @@ mod unique {
                 self.dead.clone(),
                 self.dead.clone(),
                 self.keys.clone(),
+                self.schedules.clone(),
                 JobCatalog::new([SWEEP, BUILD]).expect("a catalog"),
                 Arc::new(Now {
                     told: self.told.clone(),
@@ -1573,6 +1820,7 @@ mod dead_jobs {
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
             passes_over_the_kinds_it_keeps_however_old,
+            forgets_those_of_a_kind_that_died_before_one,
             counts_the_dead_jobs_of_every_kind,
         ];
 
@@ -1763,6 +2011,28 @@ mod dead_jobs {
             Some(erasure),
             "kept, however old"
         );
+    }
+
+    async fn forgets_those_of_a_kind_that_died_before_one(dead_jobs: &dyn DeadJobRepository) {
+        let now = SystemClock.now();
+        let oldest = dead_at(DELETE_CONTENT, now - TimeDelta::hours(2));
+        let older = dead_at(DELETE_CONTENT, now);
+        let newest = dead_at(DELETE_CONTENT, now);
+        let later = dead_at(DELETE_CONTENT, now + TimeDelta::seconds(1));
+        let other = dead_at(ERASE_USER_DATA, now - TimeDelta::hours(3));
+        assert!(older.id() < newest.id(), "they died at the same moment");
+        for job in [&oldest, &older, &newest, &later, &other] {
+            dead_jobs.insert(job).await.expect("insert");
+        }
+
+        assert_eq!(dead_jobs.forget_older(&newest).await.expect("forget"), 2);
+        assert_eq!(dead_jobs.forget_older(&newest).await.expect("forget"), 0);
+
+        let left = dead_jobs
+            .list(None, PageRequest::default())
+            .await
+            .expect("list");
+        assert_eq!(left.items(), [later, newest, other]);
     }
 
     async fn counts_the_dead_jobs_of_every_kind(dead_jobs: &dyn DeadJobRepository) {

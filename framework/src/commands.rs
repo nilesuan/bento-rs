@@ -104,9 +104,9 @@ use uuid::Uuid;
 
 use crate::{
     App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, EmailsCommand, Health, Heartbeat,
-    InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout,
-    Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_eviction_policy,
-    check_request_script, check_revocation_reads, check_revocation_script,
+    InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, Scheduler,
+    SetRollout, Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script,
+    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
@@ -1024,11 +1024,11 @@ async fn blob_store(program: &Program, files: &FilesConfig) -> anyhow::Result<Ar
 }
 
 /// The background workers, running until `stopped` turns true: the one
-/// that runs the modules' jobs, and the one that deletes what is kept past
-/// its retention period, and finds the emails that no job sends. With them,
-/// the heartbeats of the loops that liveness watches. Each instance may run
-/// them; leases and skipped locks keep two instances from doing the same
-/// work.
+/// that runs the modules' jobs, the one that deletes what is kept past its
+/// retention period, and finds the emails that no job sends, and the one that
+/// queues the jobs of what runs on a schedule. With them, the heartbeats of
+/// the loops that liveness watches. Each instance may run them; leases,
+/// claims and skipped locks keep two instances from doing the same work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
@@ -1040,7 +1040,9 @@ fn start_workers(
         config.workers.job_concurrency,
     );
     let sweeper = Sweeper::new(modules);
-    let heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
+    let scheduler = Scheduler::new(modules);
+    let mut heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
+    heartbeats.extend(scheduler.heartbeats());
     tracing::info!(
         concurrency = config.workers.job_concurrency.get(),
         "running background jobs"
@@ -1050,6 +1052,10 @@ fn start_workers(
         (
             "the retention sweeper",
             tokio::spawn(sweeper.run(stopped.clone())),
+        ),
+        (
+            "the scheduler",
+            tokio::spawn(scheduler.run(stopped.clone())),
         ),
     ];
     (workers, heartbeats)
@@ -1065,11 +1071,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers until Ctrl-C or SIGTERM, and with
 /// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
-/// else: liveness fails when the job worker, or the search for overdue
-/// emails, is stuck or has ended, readiness when a database does not
-/// answer, or the job worker has not reached its queue yet or could not the
-/// last time it tried. Readiness answers 503 from the signal on, and the
-/// probes are answered until the workers have stopped.
+/// else: liveness fails when the job worker, the search for overdue emails
+/// or the looks at a schedule are stuck or have ended, readiness when a
+/// database does not answer, or the job worker has not reached its queue yet
+/// or could not the last time it tried. Readiness answers 503 from the signal
+/// on, and the probes are answered until the workers have stopped.
 async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
