@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use jobs_domain::{QUEUING_HOLD, Schedules, TimeClaim};
-use kernel::{Actor, AppError, Clock, FeatureFlags, NewJob, Schedule, ScheduledRun, Timestamp};
+use kernel::{Actor, AppError, Clock, FeatureFlags, NewJob, Schedule, Timestamp};
 use uuid::Uuid;
 
-use crate::Enqueued;
+use crate::{Enqueued, take_turn::OwnRun};
 
 /// Looks whether a time of a schedule has come, and queues its job if so: one
 /// for each time, however many instances look at the same moment (ADR 0225).
@@ -20,10 +20,8 @@ use crate::Enqueued;
 ///
 /// The instance that claims a time queues the job, then notes that it did. If
 /// it stops in between, another claims the time a minute later. Where the first
-/// job still waits or runs, it holds the unique key, so nothing more is queued.
-/// Where it is over, it noted its time itself as it began
-/// ([`TakeTurn`](crate::TakeTurn)). Only if that failed too does a second job
-/// run for the same time.
+/// job waits or runs, it holds the unique key, so nothing more is queued. Where
+/// it has begun, its time was noted with that ([`TakeTurn`](crate::TakeTurn)).
 ///
 /// Only the system looks, so it takes no actor (ADR 0033).
 #[derive(Clone)]
@@ -105,7 +103,7 @@ impl QueueScheduledJob {
         }
         let claimed = self
             .schedules
-            .claim(kind, time, self.instance, now, now + QUEUING_HOLD)
+            .claim(kind, time, self.instance, now, QUEUING_HOLD)
             .await?;
         match claimed {
             TimeClaim::Taken => {}
@@ -115,7 +113,7 @@ impl QueueScheduledJob {
                 return Ok(Looked::NothingDue);
             }
         }
-        let job = ScheduledRun { time }.job(schedule.kind())?;
+        let job = OwnRun::job(schedule.kind(), time)?;
         let (looked, queued_at) = match enqueue(job).await {
             Ok(Enqueued::New(id)) => {
                 tracing::debug!(job.id = %id, job.kind = kind, %time, "queued a schedule's job");
@@ -187,12 +185,12 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use kernel::{ErrorKind, Feature, TimeDelta, Weekday, When};
+    use kernel::{ErrorKind, Feature, ScheduledRun, TimeDelta, Weekday, When};
 
     use super::*;
     use crate::{
         Claim, Outcome,
-        testing::{EACH_QUARTER, Jobs, SEND_SUMMARY, internal},
+        testing::{EACH_QUARTER, Falters, Jobs, SEND_SUMMARY, internal},
     };
 
     const DAILY_SUMMARY: Feature =
@@ -305,12 +303,20 @@ mod tests {
         use_cases.finish_job.execute(claim, with).await.unwrap()
     }
 
-    /// Runs the one job that is due at `now`, and returns the time it is for.
+    /// Runs the one job that is due at `now`, as the worker does, and returns
+    /// the time it is for.
     async fn run(jobs: &Jobs, now: Timestamp) -> Timestamp {
-        let claim = claim(jobs, now).await;
-        let run: ScheduledRun = claim.job().payload().unwrap();
-        assert_eq!(end(jobs, now, &claim, Ok(())).await, Outcome::Done);
-        run.time
+        let mut claim = claim(jobs, now).await;
+        let mut time = None;
+        let take_turn = jobs.at(now).take_turn;
+        let handled = take_turn.execute(&mut claim, |job| {
+            let run: ScheduledRun = job.payload().unwrap();
+            time = Some(run.time);
+            async { Ok(()) }
+        });
+        let handled = handled.await;
+        assert_eq!(end(jobs, now, &claim, handled).await, Outcome::Done);
+        time.expect("it ran")
     }
 
     async fn nothing_due(jobs: &Jobs, now: Timestamp) {
@@ -412,88 +418,33 @@ mod tests {
         );
     }
 
-    /// A store that takes no note of what was done.
-    struct TakesNoNote {
-        schedules: Arc<dyn Schedules>,
-        for_now: Mutex<bool>,
-    }
-
-    impl TakesNoNote {
-        fn of(jobs: &Jobs) -> Arc<Self> {
-            Arc::new(Self {
-                schedules: jobs.schedules.clone(),
-                for_now: Mutex::new(true),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl Schedules for TakesNoNote {
-        async fn claim(
-            &self,
-            kind: &str,
-            time: Timestamp,
-            by: Uuid,
-            now: Timestamp,
-            until: Timestamp,
-        ) -> Result<TimeClaim, AppError> {
-            self.schedules.claim(kind, time, by, now, until).await
-        }
-
-        async fn note(
-            &self,
-            kind: &str,
-            time: Timestamp,
-            by: Uuid,
-            queued_at: Option<Timestamp>,
-        ) -> Result<(), AppError> {
-            if *self.for_now.lock().unwrap() {
-                return Err(internal("the database does not answer"));
-            }
-            self.schedules.note(kind, time, by, queued_at).await
-        }
-
-        async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError> {
-            self.schedules.release(kind, by).await
-        }
-
-        async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError> {
-            self.schedules.pass(kind, time).await
-        }
-
-        async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
-            self.schedules.last_queued(kinds).await
-        }
-    }
-
-    /// No time is without its job, and no two run at once.
+    /// No time is without its job, and none gets two.
     #[tokio::test]
     async fn another_server_takes_over_from_one_that_stops_after_it_queued() {
         for over in [false, true] {
             let jobs = Jobs::new();
-            let mut stops = Server::with(&jobs, TakesNoNote::of(&jobs));
+            let mut stops = Server::with(&jobs, Falters::new(&jobs, &["note"]));
             let mut other = Server::new(&jobs);
             other.look(DAILY, today(6, 0)).await;
             assert_eq!(stops.look(DAILY, today(6, 30)).await, Looked::Queued);
             drop(stops);
             if over {
-                run(&jobs, today(6, 30)).await;
+                // It notes its time itself.
+                assert_eq!(run(&jobs, today(6, 30)).await, today(6, 30));
             }
 
             let within_a_minute = today(6, 31) - TimeDelta::seconds(1);
-            assert_eq!(other.look(DAILY, within_a_minute).await, Looked::Held);
-            let looked = other.look(DAILY, today(6, 31)).await;
+            let looked = other.look(DAILY, within_a_minute).await;
+            let then = other.look(DAILY, today(6, 31)).await;
 
             if over {
-                assert_eq!(looked, Looked::Queued, "it may run twice");
+                assert_eq!([looked, then], [Looked::NothingDue; 2]);
+                nothing_due(&jobs, today(6, 32)).await;
             } else {
-                assert_eq!(
-                    looked,
-                    Looked::LeftOut,
-                    "it waits, so nothing more is queued"
-                );
+                // It waits, so nothing more is queued.
+                assert_eq!([looked, then], [Looked::Held, Looked::LeftOut]);
+                assert_eq!(run(&jobs, today(6, 32)).await, today(6, 30));
             }
-            assert_eq!(run(&jobs, today(6, 32)).await, today(6, 30), "one waits");
             assert_eq!(other.look(DAILY, today(6, 32)).await, Looked::NothingDue);
         }
     }
@@ -505,9 +456,8 @@ mod tests {
         other.look(DAILY, today(6, 0)).await;
         let now = today(6, 30);
         let until = now + QUEUING_HOLD;
-        let claimed = jobs
-            .schedules
-            .claim(SEND_SUMMARY.name(), now, Uuid::now_v7(), now, until);
+        let (kind, stopped) = (SEND_SUMMARY.name(), Uuid::now_v7());
+        let claimed = jobs.schedules.claim(kind, now, stopped, now, QUEUING_HOLD);
         assert_eq!(claimed.await.unwrap(), TimeClaim::Taken);
 
         assert_eq!(other.look(DAILY, now).await, Looked::Held);
@@ -519,21 +469,21 @@ mod tests {
     #[tokio::test]
     async fn a_job_that_could_not_be_noted_is_not_queued_again() {
         let jobs = Jobs::new();
-        let store = TakesNoNote::of(&jobs);
+        let store = Falters::new(&jobs, &["note"]);
         let mut server = Server::with(&jobs, store.clone());
         server.look(EACH_QUARTER, today(6, 0)).await;
         assert_eq!(
             server.look(EACH_QUARTER, today(6, 15)).await,
             Looked::Queued
         );
-        run(&jobs, today(6, 15)).await;
 
         let err = server.try_to_look(EACH_QUARTER, today(6, 16)).await;
         assert_eq!(err.unwrap_err().kind(), ErrorKind::Internal, "still down");
-        *store.for_now.lock().unwrap() = false;
+        store.recover();
         let looked = server.look(EACH_QUARTER, today(6, 16)).await;
 
         assert_eq!(looked, Looked::NothingDue);
+        assert_eq!(run(&jobs, today(6, 16)).await, today(6, 15));
         nothing_due(&jobs, today(6, 16)).await;
         let mut other = Server::new(&jobs);
         let looked = other.look(EACH_QUARTER, today(6, 16)).await;

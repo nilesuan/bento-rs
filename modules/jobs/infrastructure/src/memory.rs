@@ -6,7 +6,7 @@ use std::{
 use async_trait::async_trait;
 use jobs_domain::{
     Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
-    QueuedJob, Schedules, TimeClaim, UniqueKey, UniqueKeys,
+    QueuedJob, Run, Schedules, TimeClaim, Turn, UniqueKey, UniqueKeys,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
@@ -99,7 +99,9 @@ impl JobQueue for InMemoryJobQueue {
             .get_mut(&job.job().id())
             .filter(|entry| holds(entry, job))
         {
-            entry.job = with(&entry.job, run_at, entry.job.attempts(), Some(error), None);
+            // With what its try had it carry, as every queue stores it.
+            let tried = job.job();
+            entry.job = with(tried, run_at, tried.attempts(), Some(error), None);
             entry.lease = None;
         }
         Ok(())
@@ -287,13 +289,18 @@ pub struct InMemorySchedules {
     schedules: Arc<Mutex<BTreeMap<String, Progress>>>,
 }
 
-/// How far a schedule has come.
+/// How far a schedule has come, and which run of it goes.
 #[derive(Debug)]
 struct Progress {
     done_until: Timestamp,
     queued_at: Option<Timestamp>,
     /// Who is queuing its next job, and until when.
     claim: Option<(Uuid, Timestamp)>,
+    /// The last of its own jobs that began, and until which time it stands for
+    /// all of them.
+    begun: Option<(JobId, Timestamp)>,
+    /// The run that goes, and until when.
+    run: Option<(Uuid, Timestamp)>,
 }
 
 impl Progress {
@@ -303,11 +310,41 @@ impl Progress {
             done_until: until,
             queued_at: None,
             claim: None,
+            begun: None,
+            run: None,
         }
     }
 
     fn end_claim(&mut self, by: Uuid) {
         self.claim = self.claim.filter(|(holder, _)| *holder != by);
+    }
+
+    /// Begins `run`, if it may at `now`, until `until`.
+    fn begin(&mut self, run: Run, now: Timestamp, until: Timestamp) -> Turn {
+        let last = self.begun.filter(|_| run.queued_at.is_some());
+        if let Some((job, stands_until)) = last
+            && job != run.job
+            && stands_until >= run.time
+        {
+            return Turn::StoodFor(job);
+        }
+        if self.run.is_some_and(|(_, until)| until > now) {
+            return Turn::Busy;
+        }
+        self.run = Some((run.id, until));
+        let Some(queued_at) = run.queued_at else {
+            return Turn::Begun(run.time);
+        };
+        if self.done_until < run.time {
+            self.done_until = run.time;
+            self.queued_at = self.queued_at.max(Some(queued_at));
+        }
+        let time = match last {
+            Some((job, stands_until)) if job == run.job => stands_until,
+            _ => self.done_until,
+        };
+        self.begun = Some((run.job, time));
+        Turn::Begun(time)
     }
 }
 
@@ -319,7 +356,7 @@ impl Schedules for InMemorySchedules {
         time: Timestamp,
         by: Uuid,
         now: Timestamp,
-        until: Timestamp,
+        hold: TimeDelta,
     ) -> Result<TimeClaim, AppError> {
         let mut schedules = self
             .schedules
@@ -337,7 +374,7 @@ impl Schedules for InMemorySchedules {
         {
             return Ok(TimeClaim::Held);
         }
-        progress.claim = Some((by, until));
+        progress.claim = Some((by, now + hold));
         Ok(TimeClaim::Taken)
     }
 
@@ -382,6 +419,38 @@ impl Schedules for InMemorySchedules {
         if progress.done_until < time {
             progress.done_until = time;
             progress.queued_at = None;
+        }
+        Ok(())
+    }
+
+    async fn begin_run(
+        &self,
+        kind: &str,
+        run: Run,
+        now: Timestamp,
+        hold: TimeDelta,
+    ) -> Result<Turn, AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let progress = schedules.entry(kind.to_owned()).or_insert_with(|| {
+            // A job of its own shows that it had come that far.
+            Progress {
+                queued_at: run.queued_at,
+                ..Progress::done(run.queued_at.map_or(now, |_| run.time))
+            }
+        });
+        Ok(progress.begin(run, now, now + hold))
+    }
+
+    async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError> {
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(progress) = schedules.get_mut(kind) {
+            progress.run = progress.run.filter(|(goes, _)| *goes != id);
         }
         Ok(())
     }

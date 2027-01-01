@@ -315,7 +315,8 @@ mod tests {
 
     use async_trait::async_trait;
     use jobs_domain::{
-        ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Schedules, TimeClaim,
+        ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules,
+        TimeClaim, Turn,
     };
     use kernel::{Change, FixedClock, Page, PageRequest, SystemClock, Timestamp};
     use notifications_domain::{
@@ -482,7 +483,7 @@ mod tests {
             _: Timestamp,
             _: Uuid,
             _: Timestamp,
-            _: Timestamp,
+            _: TimeDelta,
         ) -> Result<TimeClaim, AppError> {
             unreachable!("a gauge only asks")
         }
@@ -502,6 +503,20 @@ mod tests {
         }
 
         async fn pass(&self, _: &str, _: Timestamp) -> Result<(), AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn begin_run(
+            &self,
+            _: &str,
+            _: Run,
+            _: Timestamp,
+            _: TimeDelta,
+        ) -> Result<Turn, AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn end_run(&self, _: &str, _: Uuid) -> Result<(), AppError> {
             unreachable!("a gauge only asks")
         }
     }

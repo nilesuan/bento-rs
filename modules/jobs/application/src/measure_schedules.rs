@@ -46,8 +46,7 @@ mod tests {
         let jobs = Jobs::new();
         let queued_at = async |kind, when: Option<Timestamp>| {
             let (time, by) = (at(0), Uuid::now_v7());
-            let begun = jobs.schedules.claim(kind, time, by, time, time).await;
-            begun.unwrap();
+            jobs.schedules.pass(kind, time).await.unwrap();
             let noted = jobs.schedules.note(kind, time, by, when).await;
             noted.unwrap();
         };

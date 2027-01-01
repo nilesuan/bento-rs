@@ -239,7 +239,7 @@ mod tests {
 
     use async_trait::async_trait;
     use jobs_application::EnqueueJob;
-    use jobs_domain::{JobCatalog, JobQueue as _, Schedules, TimeClaim};
+    use jobs_domain::{JobCatalog, JobQueue as _, Run, Schedules, TimeClaim, Turn};
     use jobs_infrastructure::{InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys};
     use kernel::{Clock, Feature, TimeDelta, Timestamp, When, testing::FakeFeatures};
     use opentelemetry::metrics::MeterProvider as _;
@@ -316,7 +316,7 @@ mod tests {
             time: Timestamp,
             by: Uuid,
             now: Timestamp,
-            until: Timestamp,
+            hold: TimeDelta,
         ) -> Result<TimeClaim, AppError> {
             if kind == REMIND.name() {
                 self.claims.fetch_add(1, Ordering::SeqCst);
@@ -336,7 +336,7 @@ mod tests {
                     }
                 }
             }
-            self.schedules.claim(kind, time, by, now, until).await
+            self.schedules.claim(kind, time, by, now, hold).await
         }
 
         async fn note(
@@ -355,6 +355,20 @@ mod tests {
 
         async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError> {
             self.schedules.pass(kind, time).await
+        }
+
+        async fn begin_run(
+            &self,
+            kind: &str,
+            run: Run,
+            now: Timestamp,
+            hold: TimeDelta,
+        ) -> Result<Turn, AppError> {
+            self.schedules.begin_run(kind, run, now, hold).await
+        }
+
+        async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError> {
+            self.schedules.end_run(kind, id).await
         }
 
         async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {

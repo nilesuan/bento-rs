@@ -42,7 +42,7 @@ pub use measure_backlog::MeasureBacklog;
 pub use measure_schedules::MeasureSchedules;
 pub use queue_scheduled_job::{Looked, Progress, QueueScheduledJob};
 pub use retry_dead_job::RetryDeadJob;
-pub use take_turn::TakeTurn;
+pub use take_turn::{ASK_AGAIN_AFTER, TakeTurn};
 pub use view::DeadJobView;
 
 /// Every jobs use case, cloned into each transport (REST, GraphQL), and
@@ -105,12 +105,7 @@ impl JobsUseCases {
                 catalog.clone(),
                 clock.clone(),
             ),
-            take_turn: TakeTurn::new(
-                keys.clone(),
-                schedules.clone(),
-                catalog.clone(),
-                clock.clone(),
-            ),
+            take_turn: TakeTurn::new(schedules.clone(), catalog.clone(), clock.clone()),
             finish_job: FinishJob::new(
                 queue.clone(),
                 dead.clone(),
@@ -164,9 +159,15 @@ impl JobsUseCases {
 /// allow is tested end to end, in `server/tests/api/`.
 #[cfg(test)]
 mod testing {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use jobs_domain::{Backlog, ChangeLog, ClaimedJob, JobCatalog, JobQueue, QueuedJob};
+    use jobs_domain::{
+        Backlog, ChangeLog, ClaimedJob, JobCatalog, JobQueue, QueuedJob, Run, Schedules, TimeClaim,
+        Turn,
+    };
     use jobs_infrastructure::{
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
@@ -324,6 +325,91 @@ mod testing {
 
         async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
             self.0.backlog(now).await
+        }
+    }
+
+    /// A store of schedules that does nothing for the calls that it is silent
+    /// to, and fails them.
+    pub struct Falters {
+        schedules: Arc<InMemorySchedules>,
+        silent_to: Mutex<&'static [&'static str]>,
+    }
+
+    impl Falters {
+        pub fn new(jobs: &Jobs, silent_to: &'static [&'static str]) -> Arc<Self> {
+            Arc::new(Self {
+                schedules: jobs.schedules.clone(),
+                silent_to: Mutex::new(silent_to),
+            })
+        }
+
+        pub fn recover(&self) {
+            *self.silent_to.lock().unwrap() = &[];
+        }
+
+        fn hear(&self, call: &str) -> Result<(), AppError> {
+            let silent_to = *self.silent_to.lock().unwrap();
+            if silent_to.contains(&call) {
+                return Err(internal("the database did not answer"));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Schedules for Falters {
+        async fn claim(
+            &self,
+            kind: &str,
+            time: Timestamp,
+            by: Uuid,
+            now: Timestamp,
+            hold: TimeDelta,
+        ) -> Result<TimeClaim, AppError> {
+            self.hear("claim")?;
+            self.schedules.claim(kind, time, by, now, hold).await
+        }
+
+        async fn note(
+            &self,
+            kind: &str,
+            time: Timestamp,
+            by: Uuid,
+            queued_at: Option<Timestamp>,
+        ) -> Result<(), AppError> {
+            self.hear("note")?;
+            self.schedules.note(kind, time, by, queued_at).await
+        }
+
+        async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError> {
+            self.hear("release")?;
+            self.schedules.release(kind, by).await
+        }
+
+        async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError> {
+            self.hear("pass")?;
+            self.schedules.pass(kind, time).await
+        }
+
+        async fn begin_run(
+            &self,
+            kind: &str,
+            run: Run,
+            now: Timestamp,
+            hold: TimeDelta,
+        ) -> Result<Turn, AppError> {
+            self.hear("begin_run")?;
+            self.schedules.begin_run(kind, run, now, hold).await
+        }
+
+        async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError> {
+            self.hear("end_run")?;
+            self.schedules.end_run(kind, id).await
+        }
+
+        async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
+            self.hear("last_queued")?;
+            self.schedules.last_queued(kinds).await
         }
     }
 

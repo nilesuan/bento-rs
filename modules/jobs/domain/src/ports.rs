@@ -69,8 +69,9 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the
-    /// try that failed and the tries made so far. A worker that knows its
-    /// kind has tried it, so it forgets when it was passed over.
+    /// try that failed, the tries made so far, and what the try left it to
+    /// [carry](ClaimedJob::carry). A worker that knows its kind has tried it,
+    /// so it forgets when it was passed over.
     async fn retry(&self, job: &ClaimedJob, run_at: Timestamp, error: &str)
     -> Result<(), AppError>;
 
@@ -177,43 +178,44 @@ pub trait UniqueKeys: Send + Sync {
     async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
 }
 
-/// How far each schedule has come, for every instance that queues its jobs:
-/// until which time it is done, and who is queuing the next job. Implemented
-/// in `jobs-infrastructure` (Postgres and in-memory), whatever queue the jobs
+/// How far each schedule has come, and which run of it goes, for every
+/// instance that queues its jobs or runs them. Implemented in
+/// `jobs-infrastructure` (Postgres and in-memory), whatever queue the jobs
 /// wait in.
 ///
 /// A schedule goes by the name of its kind of job. It never goes back: a time
 /// before the one that it is done until changes nothing.
+///
+/// How long a claim or a run holds goes by the store's own clock, where it has
+/// one. An instance whose clock is wrong then keeps no other waiting for
+/// longer.
 #[async_trait]
 pub trait Schedules: Send + Sync {
     /// Claims the times of `kind` until `time`, which has come, for `by`,
     /// who then queues one job for them. Calls made at once, from any number
     /// of instances, give them to one, until it [notes](Self::note) that it
-    /// did, [releases](Self::release) them, or `until` has passed: it may
-    /// have stopped. Claiming what `by` holds already succeeds again, since
-    /// only the answer may have been lost.
+    /// did, [releases](Self::release) them, or has held them for `hold`: it
+    /// may have stopped. Claiming what `by` holds already succeeds again,
+    /// since only the answer may have been lost.
     ///
     /// A schedule that is not known yet begins at `now`: it is done until
     /// then, so that nothing makes up for the times before.
     ///
-    /// Fails if `time` is minutes ahead of the store's own clock, where it
-    /// has one: an instance whose clock is that wrong would leave out, for
-    /// every other, the times until then.
+    /// Fails if `now` is minutes ahead of the store's own clock, where it has
+    /// one. An instance whose clock is that wrong would leave out, for every
+    /// other, the times until then, and no other would find its job due.
     async fn claim(
         &self,
         kind: &str,
         time: Timestamp,
         by: Uuid,
         now: Timestamp,
-        until: Timestamp,
+        hold: TimeDelta,
     ) -> Result<TimeClaim, AppError>;
 
     /// Notes that `kind` is done until `time`, and ends the claim that `by`
     /// has on it, if it still has one. `queued_at` is when a job was queued
     /// for that time, or `None` where it was left out.
-    ///
-    /// The instance that claimed the time calls this, and the job too, by its
-    /// own id, as it begins: that instance may have stopped before it did.
     async fn note(
         &self,
         kind: &str,
@@ -233,6 +235,36 @@ pub trait Schedules: Send + Sync {
     /// Fails as [`claim`](Self::claim) does where `time` is minutes ahead.
     async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError>;
 
+    /// Begins `run`, a try of a job of `kind`, at `now`, unless another goes:
+    /// one that began, did not [end](Self::end_run), and has gone for less
+    /// than its `hold`, after which its worker has stopped. Of calls made at
+    /// once, from any number of instances, one begins.
+    ///
+    /// Of the jobs that the schedule queued itself ([`Run::queued_at`]), one
+    /// run does for all that have come. So the first to begin is told the
+    /// newest time that the schedule is done until, which is the same in each
+    /// try of its job. Another job for a time until then no longer begins: it
+    /// is a copy, which the queue took without an answer, or it waited for
+    /// too long. Its time is done then, should the instance that queued it
+    /// have stopped before it [noted](Self::note) that.
+    ///
+    /// If this fails, `run` may have begun all the same, with only the answer
+    /// lost. It is then ended soon after, as a rule, and has gone for `hold`
+    /// at the latest.
+    async fn begin_run(
+        &self,
+        kind: &str,
+        run: Run,
+        now: Timestamp,
+        hold: TimeDelta,
+    ) -> Result<Turn, AppError>;
+
+    /// Ends the run `id` of `kind`, if it is the one that goes.
+    ///
+    /// Fails after a few seconds without an answer, and then goes on trying
+    /// in the background for a few minutes, as [`UniqueKeys::release`] does.
+    async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError>;
+
     /// When the last job of each of `kinds` was queued, by name: none for
     /// those that had none yet, or that are off. May lag a moment behind the
     /// writes. It is asked for often, and a caller may stop waiting for the
@@ -249,6 +281,34 @@ pub enum TimeClaim {
     Held,
     /// They are dealt with already: the schedule is done until this time.
     Done(Timestamp),
+}
+
+/// A try of a job of a schedule, which is [to begin](Schedules::begin_run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// Of this try alone: a queue may hand out one job twice, and then the
+    /// second waits as that of any other job.
+    pub id: Uuid,
+    pub job: JobId,
+    /// The time that the job is for.
+    pub time: Timestamp,
+    /// When the schedule queued the job. `None` for one that somebody asked
+    /// for: it is for its own time, whatever else ran, and stands for no
+    /// other.
+    pub queued_at: Option<Timestamp>,
+}
+
+/// What became of a [run](Schedules::begin_run) that was to begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// It goes, for this time: that of its job, or a newer one that came while
+    /// the job waited.
+    Begun(Timestamp),
+    /// Another goes, and this one asks again later.
+    Busy,
+    /// This other job has begun for the same time, or for a newer one, and
+    /// stands for it.
+    StoodFor(JobId),
 }
 
 /// Where dead jobs are kept until an admin retries or deletes them.

@@ -8,7 +8,7 @@ use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
 use crate::{
     enqueue_job::{refresh, release},
-    finish_job::{Death, bury, leaves_its_key},
+    finish_job::{Death, bury},
 };
 
 /// How much longer than the longest try a lease lasts: time for a worker
@@ -194,8 +194,8 @@ impl ClaimJobs {
             error: reason,
             now,
         };
-        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
-        match &ended {
+        let buried = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
+        match buried.died {
             Ok(_) => tracing::error!(
                 error = %reason,
                 job.id = %queued.id(),
@@ -203,13 +203,13 @@ impl ClaimJobs {
                 "the job died; an admin can retry it"
             ),
             Err(err) => tracing::error!(
-                error = err.source().unwrap_or(err),
+                error = err.source().unwrap_or(&err),
                 details = ?err,
                 job.id = %queued.id(),
                 "could not keep a dead job; it will be claimed again"
             ),
         }
-        leaves_its_key(&self.catalog, queued.kind(), &ended)
+        buried.leaves_its_key
     }
 }
 

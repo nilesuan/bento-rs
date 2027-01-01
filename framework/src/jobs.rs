@@ -19,11 +19,13 @@ use std::{
 use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{
-    Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
-    TakeTurn,
+    ASK_AGAIN_AFTER, Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases,
+    NO_TURN_WHILE_OFF, Outcome, TakeTurn,
 };
 use jobs_domain::{JobCatalog, QUEUING_HOLD};
-use kernel::{Actor, AppError, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob};
+use kernel::{
+    Actor, AppError, ErrorKind, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob,
+};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Histogram, Meter},
@@ -265,8 +267,9 @@ impl Handlers {
 
     /// Has each job of `kind`, whoever queued it, ask `features` at its turn
     /// whether `feature` is still on, and drops it if not: the kind runs on a
-    /// schedule that the feature turns on, and is to stop once it is off. A
-    /// kind without a handler, of a module that is not built, stays without.
+    /// schedule that the feature turns on, and is to stop once it is off. Where
+    /// nothing can tell, the job waits. A kind without a handler, of a module
+    /// that is not built, stays without.
     pub(crate) fn run_while_on(
         &mut self,
         kind: JobKind,
@@ -314,10 +317,28 @@ struct WhileOn {
 impl JobHandler for WhileOn {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
         let features = &self.features;
-        if !features.still_on(&Actor::system(), self.feature).await? {
-            return Ok(());
+        match features.still_on(&Actor::system(), self.feature).await {
+            Ok(true) => self.handler.handle(job).await,
+            Ok(false) => Ok(()),
+            // Its handler never began, so this costs it no try: an outage
+            // would use them all up within minutes.
+            Err(err) if err.kind() == ErrorKind::Internal => {
+                tracing::warn!(
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    feature = self.feature.name(),
+                    "could not tell whether the feature of a schedule is on; the job is put off \
+                     for some seconds"
+                );
+                Err(AppError::too_many_requests(
+                    "job.feature_unreadable",
+                    "nothing can tell whether its feature is on",
+                    ASK_AGAIN_AFTER,
+                ))
+            }
+            // Its module is off in this process: another may have it on.
+            Err(err) => Err(err),
         }
-        self.handler.handle(job).await
     }
 }
 
@@ -503,7 +524,7 @@ impl Worker {
     /// to the one that queued the job. Errors logged during it reach Sentry
     /// as `job <kind>`. It waits up to [`TAKE_BACK_PATIENCE`] for the queue
     /// to take the job back, which goes on after that.
-    async fn run_one(self, claim: Claim) {
+    async fn run_one(self, mut claim: Claim) {
         let kind = claim.kind();
         let job = claim.job();
         let name = format!("job {kind}");
@@ -531,12 +552,8 @@ impl Worker {
         let tags = [("job.id", id.as_str()), ("job.kind", kind.name())];
         let attempt = async {
             let started = Instant::now();
-            let result = match self.turn.execute(&claim).await {
-                Ok(true) => self.try_job(kind, job).await,
-                // Another job of its schedule runs in its place: it is done.
-                Ok(false) => Ok(()),
-                Err(err) => Err(err),
-            };
+            let try_it = |job| self.try_job(kind, job);
+            let result = self.turn.execute(&mut claim, try_it).await;
             let done = result.is_ok();
             let ending = self.clone().end(claim, result, started);
             if done {
@@ -667,16 +684,14 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use jobs_domain::{
-        Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys as _, retry_delay,
-    };
+    use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
     use jobs_infrastructure::{
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
     use kernel::{
         Actor, Clock, ErrorKind, FixedClock, PageRequest, Schedule, ScheduledRun, SystemClock,
         TimeDelta, Timestamp, When,
-        testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
+        testing::{ErrorEvent, FakeAuthorizer, FakeFeatures, TracedErrors},
     };
     use notifications_domain::{
         DeliveryError, Email, EmailAddress, Message, Notification, Subject, jobs::SEND_EMAIL,
@@ -698,7 +713,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::{DeadJobs, observability::propagate_by_default};
+    use crate::{DeadJobs, observability::propagate_by_default, switches::FeaturesOff};
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -711,6 +726,8 @@ mod tests {
     const OTHER: JobKind = JobKind::new("tests:Other");
     /// Runs on a schedule.
     const SWEEP: JobKind = JobKind::new("tests:Sweep");
+    /// What may turn that schedule on.
+    const SWEEPING: Feature = Feature::new("tests:Sweeping", "Sweep.").all_or_nothing();
 
     /// `APP_REQUEST_TIMEOUT_SECS`, by default.
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -851,7 +868,6 @@ mod tests {
     /// The jobs module in memory, with a handler for each kind.
     struct Setup {
         jobs: JobsUseCases,
-        keys: Arc<InMemoryUniqueKeys>,
         handlers: Handlers,
         counted: Arc<Counted>,
     }
@@ -863,13 +879,12 @@ mod tests {
     /// As [`setup`], with `queue`.
     fn setup_with(queue: Arc<dyn JobQueue>) -> Setup {
         let dead = Arc::new(InMemoryDeadJobRepository::default());
-        let keys = Arc::new(InMemoryUniqueKeys::default());
         let jobs = JobsUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
             queue,
             dead.clone(),
             dead,
-            keys.clone(),
+            Arc::new(InMemoryUniqueKeys::default()),
             Arc::new(InMemorySchedules::default()),
             JobCatalog::new([WORKS, SLOW, PANICS, OTHER, SWEEP])
                 .unwrap()
@@ -891,7 +906,6 @@ mod tests {
         handlers.check(&jobs.catalog).unwrap();
         Setup {
             jobs,
-            keys,
             handlers,
             counted,
         }
@@ -969,6 +983,37 @@ mod tests {
         let mut handlers = Handlers::default();
         handlers.add_at_most(at_once, kinds).unwrap();
         handlers
+    }
+
+    /// What becomes of a job of [`SWEEP`], whose schedule is behind a feature
+    /// that is as `features` says, and how often its handler ran.
+    async fn run_while_on(features: impl FeatureFlags + 'static) -> (Result<(), AppError>, usize) {
+        let counted = Arc::new(Counted::default());
+        let mut handlers = Handlers::default();
+        let handler = counted.clone() as Arc<dyn JobHandler>;
+        handlers.add([(SWEEP, handler)]).unwrap();
+        handlers.run_while_on(SWEEP, SWEEPING, Arc::new(features));
+
+        let handler = handlers.get(SWEEP).unwrap();
+        let ended = handler.handle(&first_try(SWEEP)).await;
+        (ended, counted.done.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_job_of_a_schedule_runs_if_its_feature_is_on_and_waits_if_nothing_can_tell() {
+        let (ended, ran) = run_while_on(FakeFeatures::on(&[SWEEPING])).await;
+        assert_eq!((ended.unwrap(), ran), ((), 1));
+        let (ended, ran) = run_while_on(FakeFeatures::off()).await;
+        assert_eq!((ended.unwrap(), ran), ((), 0), "it is dropped");
+
+        // Put off, it keeps its tries.
+        let (ended, ran) = run_while_on(FakeFeatures::unreadable()).await;
+        let waits = ended.unwrap_err().retry_after();
+        assert_eq!((waits, ran), (Some(Duration::from_secs(10)), 0));
+
+        // The worker leaves it for a process that has its module on.
+        let (ended, ran) = run_while_on(FeaturesOff).await;
+        assert_eq!((ended.unwrap_err().code(), ran), (MODULE_OFF, 0));
     }
 
     // Here and below, a paused clock moves only while every task waits.
@@ -1221,50 +1266,25 @@ mod tests {
         );
     }
 
-    /// Has `queue` hold a job of [`SWEEP`], as its schedule queues it.
-    async fn push_sweep(queue: &InMemoryJobQueue) -> UniqueKey {
-        let now = SystemClock.now();
-        let run = ScheduledRun { time: now }.job(SWEEP).unwrap();
-        let key = UniqueKey::of(run.unique_key().unwrap());
-        let (id, kind) = (JobId::generate(), SWEEP.name());
-        let job = QueuedJob::new(id, kind, run.payload(), now, now, None);
-        queue.push(&job.with_unique_key(Some(key))).await.unwrap();
-        key
-    }
-
-    /// A queue can hold two, as when its answer to the first was lost.
+    /// A queue can hold two, as when an admin asks for one while another waits.
     #[tokio::test]
-    async fn of_two_jobs_of_a_schedule_that_are_due_one_runs_and_the_other_is_done() {
+    async fn of_two_jobs_of_a_schedule_that_are_due_one_runs_while_the_other_waits() {
         let (spans, _traced) = traced();
-        let queue = InMemoryJobQueue::default();
-        let setup = setup_with(Arc::new(queue.clone()));
+        let setup = setup();
         for _ in 0..2 {
-            push_sweep(&queue).await;
+            let run = ScheduledRun {
+                time: SystemClock.now(),
+            };
+            let job = NewJob::new(SWEEP, &run).unwrap();
+            setup.port().enqueue(job).await.unwrap();
         }
 
         assert_eq!(setup.worker(4).run_due().await, [SWEEP, SWEEP]);
 
         assert_eq!(setup.counted.done.load(Ordering::SeqCst), 1);
-        assert_eq!(outcomes(&spans), ["done", "done"]);
-        assert!(setup.worker(4).run_due().await.is_empty(), "none is left");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_job_of_a_schedule_is_tried_again_where_nothing_tells_whether_another_goes() {
-        let (spans, _traced) = traced();
-        let queue = InMemoryJobQueue::default();
-        let setup = setup_with(Arc::new(queue.clone()));
-        let key = push_sweep(&queue).await;
-        // Another is being queued, and nobody can say yet whether it runs.
-        let (now, other) = (SystemClock.now(), JobId::generate());
-        let until = now + TimeDelta::minutes(1);
-        let taken = setup.keys.take(SWEEP.name(), key, other, now, until).await;
-        assert_eq!(taken.unwrap(), other);
-
-        setup.worker(4).run_due().await;
-
-        assert_eq!(setup.counted.done.load(Ordering::SeqCst), 0);
-        assert_eq!(outcomes(&spans), ["retried"]);
+        let mut outcomes = outcomes(&spans);
+        outcomes.sort();
+        assert_eq!(outcomes, ["done", "put_off"]);
     }
 
     #[tokio::test]

@@ -93,9 +93,12 @@ impl FinishJob {
     ) -> Result<Outcome, AppError> {
         let err = match outcome {
             Ok(()) => {
-                let ended = self.queue.complete(&claim.job).await;
-                self.release_key(claim, &ended).await;
-                ended?;
+                let left = self.queue.complete(&claim.job).await;
+                let job = claim.job.job();
+                if leaves_its_key(&self.catalog, job.kind(), &left) {
+                    release(&*self.keys, [job]).await;
+                }
+                left?;
                 return Ok(Outcome::Done);
             }
             Err(err) => err,
@@ -187,9 +190,11 @@ impl FinishJob {
             error: details,
             now,
         };
-        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
-        self.release_key(claim, &ended).await;
-        ended?;
+        let buried = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
+        if buried.leaves_its_key {
+            release(&*self.keys, [claim.job.job()]).await;
+        }
+        buried.died?;
         tracing::error!(
             error = err.source().unwrap_or(err),
             details = %details,
@@ -197,33 +202,21 @@ impl FinishJob {
         );
         Ok(Outcome::Dead)
     }
-
-    /// Releases the unique key of `claim`'s job, if the job has left the
-    /// queue, which answered `ended`.
-    async fn release_key(&self, claim: &Claim, ended: &Result<bool, AppError>) {
-        let job = claim.job.job();
-        if leaves_its_key(&self.catalog, job.kind(), ended) {
-            release(&*self.keys, [job]).await;
-        }
-    }
 }
 
 /// Whether the unique key of a job of `kind` is to be released, now that the
-/// queue was asked to take the job out, and answered `ended`: it is if the job
+/// queue was asked to take the job out, and answered `left`: it is if the job
 /// has left the queue. If another claim holds the job, its lease having run
 /// out, that claim's try ends it, and releases its key.
 ///
-/// Where nothing tells, the queue may have lost only its answer, and then
-/// nobody else would release the key before it expires. A job of a schedule
-/// leaves it: should it come back, it asks for the key again at its turn
-/// ([`TakeTurn`](crate::TakeTurn)). Any other keeps it, since it would not ask.
-pub(crate) fn leaves_its_key(
-    catalog: &JobCatalog,
-    kind: &str,
-    ended: &Result<bool, AppError>,
-) -> bool {
-    match ended {
-        Ok(ended) => *ended,
+/// Where the queue does not say, only its answer may be lost, and then nobody
+/// else would release the key before it expires. A job of a schedule leaves it,
+/// so that no time is left out while nothing runs: should it come back, no
+/// other runs beside it ([`TakeTurn`](crate::TakeTurn)). Any other keeps it,
+/// since only the key keeps a second one out.
+fn leaves_its_key(catalog: &JobCatalog, kind: &str, left: &Result<bool, AppError>) -> bool {
+    match left {
+        Ok(left) => *left,
         Err(_) => catalog.runs_on_a_schedule(kind),
     }
 }
@@ -236,11 +229,18 @@ pub(crate) struct Death<'a> {
     pub now: Timestamp,
 }
 
-/// Keeps the job of `death` as a dead job, then takes it out of the queue.
-/// Returns whether it did: the caller then releases the job's unique key
-/// ([`leaves_its_key`]). If its lease has run out and another claim holds it,
-/// the dead job is forgotten again: the job is not dead, and the other claim's
-/// try decides what becomes of it, and of its key.
+/// What became of a job that was to be [buried](bury).
+pub(crate) struct Buried {
+    /// Whether it died, and is kept as a dead job. If its lease has run out
+    /// and another claim holds it, it did not: that claim's try decides what
+    /// becomes of it.
+    pub died: Result<bool, AppError>,
+    /// Whether the caller is to release its unique key.
+    pub leaves_its_key: bool,
+}
+
+/// Keeps the job of `death` as a dead job, then takes it out of the queue. If
+/// another claim holds it, the dead job is forgotten again.
 ///
 /// Of the dead jobs of a schedule, this keeps the newest, as `catalog` says.
 pub(crate) async fn bury(
@@ -248,20 +248,30 @@ pub(crate) async fn bury(
     dead: &dyn DeadJobRepository,
     catalog: &JobCatalog,
     death: Death<'_>,
-) -> Result<bool, AppError> {
+) -> Buried {
     let job = death.job.job();
+    let record = DeadJob::new(job, death.tries, death.error, death.now);
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
-    let record = DeadJob::new(job, death.tries, death.error, death.now);
-    dead.insert(&record).await?;
-    if !queue.complete(death.job).await? {
+    if let Err(err) = dead.insert(&record).await {
+        return Buried {
+            died: Err(err),
+            leaves_its_key: false,
+        };
+    }
+    let left = queue.complete(death.job).await;
+    let leaves_its_key = leaves_its_key(catalog, job.kind(), &left);
+    let died = match left {
         // Only this death: if the other claim's try killed the job too, it
         // kept a dead job of its own in place of this one, which stays.
-        dead.forget(&record).await?;
-        tracing::warn!("the job's lease ran out before it died; another worker holds it");
-        return Ok(false);
-    }
-    if catalog.keeps_newest_dead(job.kind())
+        Ok(false) => dead.forget(&record).await.map(|_| {
+            tracing::warn!("the job's lease ran out before it died; another worker holds it");
+            false
+        }),
+        left => left,
+    };
+    if matches!(died, Ok(true))
+        && catalog.keeps_newest_dead(job.kind())
         && let Err(err) = dead.forget_older(&record).await
     {
         tracing::warn!(
@@ -271,7 +281,10 @@ pub(crate) async fn bury(
              that dies takes them with it"
         );
     }
-    Ok(true)
+    Buried {
+        died,
+        leaves_its_key,
+    }
 }
 
 /// Why a try failed, for admins and the logs: the error's code and

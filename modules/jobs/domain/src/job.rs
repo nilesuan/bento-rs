@@ -305,6 +305,13 @@ impl ClaimedJob {
         &self.lease
     }
 
+    /// Has the job carry `payload` from this try on: it goes back with that to
+    /// be tried again ([`JobQueue::retry`](crate::JobQueue::retry)), and is kept
+    /// with it if it dies.
+    pub fn carry(&mut self, payload: impl Into<String>) {
+        self.job.payload = payload.into();
+    }
+
     /// This try, as the handler of `kind` gets it.
     pub fn to_job(&self, kind: JobKind) -> Job {
         Job::new(

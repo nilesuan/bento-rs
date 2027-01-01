@@ -3,7 +3,7 @@ use std::{error::Error as _, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use jobs_domain::{
     Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
-    QueuedJob, Schedules, TimeClaim, UniqueKey, UniqueKeys,
+    QueuedJob, Run, Schedules, TimeClaim, Turn, UniqueKey, UniqueKeys,
 };
 use kernel::{
     AppError, Change, ChangeFilter, CursorKey as _, Direction, Page, PageRequest, TimeAndId,
@@ -16,7 +16,7 @@ use platform::{
 };
 use sqlx::{
     FromRow, PgPool, Postgres, QueryBuilder, Transaction,
-    postgres::{PgArguments, PgRow},
+    postgres::{PgArguments, PgRow, types::PgInterval},
     query::{Query, QueryAs},
 };
 use tokio::sync::Mutex;
@@ -638,20 +638,13 @@ impl PgUniqueKeys {
         made
     }
 
-    /// Makes `change` in the background: a second from now, then twice as
-    /// long after each failure, for about four minutes, which is longer than
-    /// a failover takes. An instance that stops meanwhile leaves the keys to
-    /// expire when they would have.
+    /// Makes `change` in the background, as [`make_later`] does. An instance
+    /// that stops meanwhile leaves the keys to expire when they would have.
     fn make_later(&self, change: KeyChange) {
-        let keys = self.clone();
-        tokio::spawn(async move {
-            for failures in 0..8 {
-                tokio::time::sleep(Duration::from_secs(1 << failures)).await;
-                let _turn = keys.again.lock().await;
-                if keys.try_to_make(&change).await.is_ok() {
-                    return;
-                }
-            }
+        let (keys, change) = (self.clone(), Arc::new(change));
+        make_later(&self.again, move || {
+            let (keys, change) = (keys.clone(), change.clone());
+            async move { keys.try_to_make(&change).await }
         });
     }
 
@@ -756,6 +749,25 @@ impl KeyChange {
     }
 }
 
+/// Makes `change` in the background: a second from now, then twice as long
+/// after each failure, for about four minutes, which is longer than a failover
+/// takes. Of the changes that share `again`, one is made at a time.
+fn make_later<F>(again: &Arc<Mutex<()>>, change: impl Fn() -> F + Send + 'static)
+where
+    F: Future<Output = Result<(), AppError>> + Send,
+{
+    let again = again.clone();
+    tokio::spawn(async move {
+        for failures in 0..8 {
+            tokio::time::sleep(Duration::from_secs(1 << failures)).await;
+            let _turn = again.lock().await;
+            if change().await.is_ok() {
+                return;
+            }
+        }
+    });
+}
+
 /// What `change` answers, or an error once it has taken [`ANSWER_WITHIN`], as
 /// when a failover leaves its connection silent. A worker keeps the keys of
 /// the jobs it claimed before it runs them, so waiting for good would hold
@@ -818,21 +830,29 @@ impl UniqueKeys for PgUniqueKeys {
 
 /// [`Schedules`] backed by the `jobs.schedules` table, whatever queue the jobs
 /// wait in. The lock of a schedule's row decides between instances that claim
-/// its times at once.
+/// its times, or begin its runs, at once. The database's clock says how long a
+/// claim or a run holds.
 #[derive(Debug, Clone)]
 pub struct PgSchedules {
     db: Database,
+    /// Held by the end of a run while it is made again in the background: see
+    /// [`PgUniqueKeys`].
+    again: Arc<Mutex<()>>,
 }
 
 impl PgSchedules {
     pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+        Self {
+            db: db.into(),
+            again: Arc::default(),
+        }
     }
 
-    /// Begins a change that goes by `time` having come, unless the database's
-    /// clock says that it comes in more than five minutes: then this server's
-    /// clock is wrong. Clocks that differ by less do little harm, since a time
-    /// that comes early for one server has come for all.
+    /// Begins a change to the schedule of `kind` by an instance for which
+    /// `time` has come, unless it comes in more than five minutes by the
+    /// database's clock: then this server's clock is wrong. Clocks that differ
+    /// by less do little harm, since a time that comes early for one server
+    /// has come for all.
     async fn begin(
         &self,
         kind: &str,
@@ -848,9 +868,9 @@ impl PgSchedules {
                 .map_err(AppError::internal)?;
         if ahead {
             return Err(AppError::internal(format!(
-                "this server's clock is wrong, or the jobs database's: by this one, the time \
-                 {time} has come for the schedule of {kind}, and by that one, it comes in more \
-                 than five minutes"
+                "this server's clock is wrong, or the jobs database's: {time} has come by this \
+                 one, and comes in more than five minutes by that one, so this server queues \
+                 nothing for the schedule of {kind}"
             )));
         }
         Ok(tx)
@@ -868,6 +888,27 @@ impl PgSchedules {
         })
         .await
     }
+
+    async fn try_to_end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError> {
+        let ended = sqlx::query(
+            "UPDATE jobs.schedules SET run = NULL, run_until = NULL \
+             WHERE kind = $1 AND run = $2",
+        )
+        .bind(kind)
+        .bind(id);
+        self.change(ended).await
+    }
+
+    /// Ends the run `id` of `kind` in the background, as [`make_later`] does.
+    /// An instance that stops meanwhile leaves the run to hold for as long as
+    /// it would have.
+    fn end_run_later(&self, kind: &str, id: Uuid) {
+        let (schedules, kind) = (self.clone(), kind.to_owned());
+        make_later(&self.again, move || {
+            let (schedules, kind) = (schedules.clone(), kind.clone());
+            async move { schedules.try_to_end_run(&kind, id).await }
+        });
+    }
 }
 
 #[async_trait]
@@ -878,10 +919,10 @@ impl Schedules for PgSchedules {
         time: Timestamp,
         by: Uuid,
         now: Timestamp,
-        until: Timestamp,
+        hold: TimeDelta,
     ) -> Result<TimeClaim, AppError> {
         answer(async {
-            let mut tx = self.begin(kind, time).await?;
+            let mut tx = self.begin(kind, now).await?;
             // By the earlier of the two clocks, so that a wrong one keeps no
             // other instance from the times that come next.
             sqlx::query(
@@ -896,15 +937,16 @@ impl Schedules for PgSchedules {
             .await
             .map_err(AppError::internal)?;
             let claimed = sqlx::query(
-                "UPDATE jobs.schedules SET claimed_by = $3, claimed_until = $5 \
+                "UPDATE jobs.schedules \
+                 SET claimed_by = $3, claimed_until = clock_timestamp() + $4 \
                  WHERE kind = $1 AND done_until < $2 \
-                     AND (claimed_by IS NULL OR claimed_by = $3 OR claimed_until <= $4)",
+                     AND (claimed_by IS NULL OR claimed_by = $3 \
+                          OR claimed_until <= clock_timestamp())",
             )
             .bind(kind)
             .bind(PgTimestamp::from(time))
             .bind(by)
-            .bind(PgTimestamp::from(now))
-            .bind(PgTimestamp::from(until))
+            .bind(interval(hold))
             .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
@@ -982,6 +1024,78 @@ impl Schedules for PgSchedules {
         .await
     }
 
+    async fn begin_run(
+        &self,
+        kind: &str,
+        run: Run,
+        now: Timestamp,
+        hold: TimeDelta,
+    ) -> Result<Turn, AppError> {
+        // Of one that the schedule queued, its time: `$4` is null for any
+        // other, which changes nothing but which run goes.
+        let time = run.queued_at.map(|_| PgTimestamp::from(run.time));
+        let turn = answer(async {
+            let begun = self.db.writer().begin_with(BEGIN_CHANGE).await;
+            let mut tx = begun.map_err(AppError::internal)?;
+            let begun: Option<(Option<PgTimestamp>,)> = sqlx::query_as(
+                "INSERT INTO jobs.schedules AS schedule \
+                     (id, kind, done_until, queued_at, begun_by, begun_until, run, run_until) \
+                 VALUES ($1, $2, COALESCE($4, LEAST($6, clock_timestamp())), $5, \
+                         CASE WHEN $4 IS NOT NULL THEN $3 END, $4, $7, clock_timestamp() + $8) \
+                 ON CONFLICT (kind) DO UPDATE \
+                 SET done_until = GREATEST(schedule.done_until, $4), \
+                     queued_at = CASE WHEN schedule.done_until < $4 \
+                                      THEN GREATEST(schedule.queued_at, $5) \
+                                      ELSE schedule.queued_at END, \
+                     begun_by = CASE WHEN $4 IS NOT NULL THEN $3 ELSE schedule.begun_by END, \
+                     begun_until = CASE WHEN $4 IS NULL OR schedule.begun_by = $3 \
+                                        THEN schedule.begun_until \
+                                        ELSE GREATEST(schedule.done_until, $4) END, \
+                     run = $7, run_until = clock_timestamp() + $8 \
+                 WHERE (schedule.run IS NULL OR schedule.run_until <= clock_timestamp()) \
+                     AND ($4 IS NULL OR schedule.begun_by IS NULL OR schedule.begun_by = $3 \
+                          OR schedule.begun_until < $4) \
+                 RETURNING begun_until",
+            )
+            .bind(Uuid::now_v7())
+            .bind(kind)
+            .bind(run.job.as_uuid())
+            .bind(time)
+            .bind(run.queued_at.map(PgTimestamp::from))
+            .bind(PgTimestamp::from(now))
+            .bind(run.id)
+            .bind(interval(hold))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+            let turn = if let Some((until,)) = begun {
+                let until = until.filter(|_| time.is_some());
+                Turn::Begun(until.map_or(run.time, Timestamp::from))
+            } else {
+                let other: Option<(Uuid,)> = sqlx::query_as(
+                    "SELECT begun_by FROM jobs.schedules \
+                     WHERE kind = $1 AND begun_by <> $2 AND begun_until >= $3",
+                )
+                .bind(kind)
+                .bind(run.job.as_uuid())
+                .bind(time)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+                other.map_or(Turn::Busy, |(job,)| Turn::StoodFor(JobId::from_uuid(job)))
+            };
+            tx.commit().await.map_err(AppError::internal)?;
+            Ok(turn)
+        });
+        // It may have begun all the same, and only the answer been lost.
+        turn.await.inspect_err(|_| self.end_run_later(kind, run.id))
+    }
+
+    async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError> {
+        let ended = self.try_to_end_run(kind, id).await;
+        ended.inspect_err(|_| self.end_run_later(kind, id))
+    }
+
     async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
         let read = async {
             let mut tx = self.db.reader().begin_with(BEGIN_COUNT).await?;
@@ -997,6 +1111,15 @@ impl Schedules for PgSchedules {
         };
         let rows = read.await.map_err(AppError::internal)?;
         Ok(rows.into_iter().map(|(kind, at)| (kind, at.0)).collect())
+    }
+}
+
+/// `hold` as an interval, in microseconds, as Postgres keeps one.
+fn interval(hold: TimeDelta) -> PgInterval {
+    PgInterval {
+        months: 0,
+        days: 0,
+        microseconds: hold.num_microseconds().unwrap_or(i64::MAX),
     }
 }
 

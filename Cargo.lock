@@ -1339,6 +1339,7 @@ dependencies = [
  "bento-jobs-domain",
  "bento-jobs-infrastructure",
  "bento-kernel",
+ "serde",
  "tokio",
  "tracing",
  "uuid",
