@@ -6,6 +6,14 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Fixed
+
+- **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
+
+  On Windows, `cargo xtask prove` says to leave the proofs to CI, and no longer names a job that a project's CI does not have.
+
+  A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
+
 ### Security
 
 - **A new password must be hard to guess, and have 15 characters** (#532, [ADR 0229](docs/adr/0229-refuse-a-new-password-that-is-easy-to-guess.md), which amends ADRs 0008, 0038 and 0137): any 12 characters were one, so `password1234`, `aaaaaaaaaaaa` and the person's own address passed, which are among the first that anybody tries. Now signing up, resetting a password and changing it refuse one with fewer than 15 characters, one that many people use, one that follows a pattern, and one made of the person's address or name, of the program's name, or of the address of the web app, however it is written there: with a `0` for an `o`, backwards, or with marks between the letters. A few words do, such as `purple monkey dishwasher`. The answer is 422 `identity.weak_password`, as before, and says which of these it is, and how to choose a better one. Whoever has an easy password still signs in with it, until they reset or change it.

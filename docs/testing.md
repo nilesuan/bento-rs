@@ -190,7 +190,7 @@ A pull request into another branch, such as one stacked on another pull request,
 | The scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `checks`, whose architecture test checks them | None | Skipped |
 | The project's switches, `app.toml` | `server`, whose tests read it, and `checks` | None | The image alone |
-| Another Markdown file outside every crate, such as the docs | `checks`, whose architecture test checks its links | None | Skipped |
+| Another Markdown file outside every crate, such as the docs | `checks`, whose tests check its links, and the addresses by which messages lead to it | None | Skipped |
 | Another file outside every crate that a new project takes, such as `.env.example` | `checks` | None | Skipped |
 | Any other file outside every crate, such as a picture in the docs | Nothing | None | Skipped |
 

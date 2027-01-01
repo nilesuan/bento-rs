@@ -568,32 +568,35 @@ async fn run_with(
         check_eviction_policy(identity.cache_server.as_ref()).await;
         check_revocation_script(identity.cache_server.as_ref())
             .await
-            .context(
+            .context(concat!(
                 "the identity module's cache server must run the script that lists revoked \
                  access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
-                 that its URL signs in as (docs/guides/run-the-image.md)",
-            )?;
+                 that its URL signs in as. What else it needs: ",
+                kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
+            ))?;
         // Behind an identity provider, nothing reads the list, and nothing
         // counts attempts, nor where every limit is off.
         if let AuthConfig::Builtin(auth) = &config.auth {
             check_revocation_reads(identity.cache_server.as_ref())
                 .await
-                .context(
+                .context(concat!(
                     "the identity module's cache server must run what reads the list of revoked \
                      access tokens, and say which run of the server answers: use one without \
                      cluster mode, whose INFO has a run_id, and allow INFO, and EVAL, MGET, GET \
-                     and SET on identity:revoked:*, to the user that its URL signs in as \
-                     (docs/guides/run-the-image.md)",
-                )?;
+                     and SET on identity:revoked:*, to the user that its URL signs in as. What \
+                     else it needs: ",
+                    kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
+                ))?;
             if auth.counts_attempts() {
                 check_attempt_script(identity.cache_server.as_ref())
                     .await
-                    .context(
+                    .context(concat!(
                         "the identity module's cache server must run the script that counts \
                          attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
-                         identity:attempts:*, to the user that its URL signs in as \
-                         (docs/guides/run-the-image.md)",
-                    )?;
+                         identity:attempts:*, to the user that its URL signs in as. What else \
+                         it needs: ",
+                        kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
+                    ))?;
             }
         }
     }
@@ -748,7 +751,8 @@ async fn modules(
         EncryptionMode::Off => tracing::warn!(
             "APP_ENCRYPTION is `off`: sensitive values, such as the links in emails that wait \
              to be sent, are stored readable, and nothing is signed, so whoever can change the \
-             database can make themselves an admin. See docs/guides/encrypt-sensitive-data.md"
+             database can make themselves an admin. See {}",
+            kernel::document!("docs/guides/encrypt-sensitive-data.md")
         ),
     }
     if let Some(admins) = &config.admins {
@@ -1157,11 +1161,12 @@ async fn request_limits(
     }
 
     let either = cache_servers.as_ref().map(|(_, addresses)| addresses);
-    check_request_script(either).await.context(
+    check_request_script(either).await.context(concat!(
         "the identity module's cache server must run the script that counts requests: allow \
          EVAL, and GET, INCR, PTTL and PEXPIRE on server:requests:*, to the user that its URL \
-         signs in as (docs/guides/run-the-image.md)",
-    )?;
+         signs in as. What else it needs: ",
+        kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
+    ))?;
     if shared_keys.is_none() {
         // Whether or not they share a cache server.
         tracing::info!(
@@ -1414,8 +1419,9 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
     if user.id != id {
         bail!(
             "the user {} came back where {id} was asked for, so nobody got the role: somebody \
-             may have changed what the database finds (the runbook says how to look)",
-            user.id
+             may have changed what the database finds. {} says how to look",
+            user.id,
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
         );
     }
     let address = spelled_out(&user.email);
