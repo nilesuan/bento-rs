@@ -31,6 +31,10 @@ const BETWEEN_VISITS: Duration = Duration::from_millis(200);
 /// Of how many visits one is that of somebody new.
 const NEW: usize = 8;
 
+/// What they order for, in cents, one after another: from the least to the
+/// most that an order may come to.
+const TOTALS: [i64; 5] = [1, 250, 9_999, 1_234_567, 2_147_483_647];
+
 /// What they ask for between them, all day.
 pub const ASKED: [&str; 17] = [
     "DELETE /api/v1/files/{id}",
@@ -71,8 +75,14 @@ pub struct Person {
     used: usize,
     /// Their orders by id, each as the server last showed it.
     orders: BTreeMap<String, Value>,
-    /// What is in each of their files, by id.
-    pub files: BTreeMap<String, Vec<u8>>,
+    /// Their files, by id.
+    pub files: BTreeMap<String, File>,
+}
+
+#[derive(Debug)]
+pub struct File {
+    name: String,
+    content: Vec<u8>,
 }
 
 type Went = Result<(), Failed>;
@@ -82,7 +92,7 @@ impl Person {
     pub fn sign_up(desk: &Desk, name: &str) -> Result<Self, Failed> {
         let email = format!("{name}@example.com");
         let password = password(name, 0);
-        let account = json!({ "email": email, "name": name, "password": password });
+        let account = json!({ "email": email, "name": in_full(name), "password": password });
         let session = desk.ask(&Request::anyone("/auth/sign-up", &account), 201)?;
         Ok(Self {
             id: session.text("userId"),
@@ -162,7 +172,7 @@ impl Person {
 
     fn see_who_they_are(&mut self, desk: &Desk, _: &MailServer) -> Went {
         let seen = desk.ask(&Request::get("/users/me", &self.token), 200)?;
-        let account = json!({ "id": self.id, "email": self.email, "name": self.name });
+        let account = json!({ "id": self.id, "email": self.email, "name": in_full(&self.name) });
         match lost(&seen.json(), &account) {
             Some(lost) => Err(desk.wrong(&seen, &lost)),
             None => Ok(()),
@@ -178,7 +188,7 @@ impl Person {
     }
 
     pub fn order(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        let total = 100 + self.orders.len();
+        let total = TOTALS[self.orders.len() % TOTALS.len()];
         let request = Request::post("/orders", &self.token, &json!({ "totalCents": total }));
         self.keep(&desk.ask(&request, 201)?.json());
         Ok(())
@@ -259,10 +269,12 @@ impl Person {
     }
 
     pub fn upload(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        let content = format!("file {} of {}", self.files.len(), self.name).into_bytes();
-        let request = format!("/files?name=notes-{}.txt", self.files.len());
+        let number = self.files.len();
+        let content = format!("file {number} of {}", self.name).into_bytes();
+        let request = format!("/files?name=r%C3%A9sum%C3%A9-{number}.txt");
         let kept = desk.ask(&Request::upload(&request, &self.token, &content), 201)?;
-        self.files.insert(kept.text("id"), content);
+        let name = format!("résumé-{number}.txt");
+        self.files.insert(kept.text("id"), File { name, content });
         Ok(())
     }
 
@@ -270,24 +282,25 @@ impl Person {
     fn see_their_files(&mut self, desk: &Desk, _: &MailServer) -> Went {
         let listed = desk.ask(&Request::get("/files?limit=100", &self.token), 200)?;
         let shown = listed.json();
-        let shown = shown["items"].as_array().into_iter().flatten();
-        let mut shown: Vec<_> = shown.filter_map(|file| file["id"].as_str()).collect();
-        shown.sort_unstable();
-        if !shown
+        let kept = self
+            .files
             .iter()
-            .eq(self.files.keys().collect::<Vec<_>>().iter())
-        {
-            let kept = self.files.len();
-            let what = format!(
-                "it shows {} files, not the {kept} that they kept",
-                shown.len()
-            );
-            return Err(desk.wrong(&listed, &what));
+            .map(|(id, file)| json!({ "id": id, "name": file.name }));
+        let known = json!({ "items": kept.collect::<Vec<_>>() });
+        if let Some(lost) = lost(&shown, &known) {
+            return Err(desk.wrong(&listed, &format!("a file is not as it was: {lost}")));
         }
-        for (id, content) in &self.files {
+        let (seen, kept) = (
+            shown["items"].as_array().map_or(0, Vec::len),
+            self.files.len(),
+        );
+        if seen != kept {
+            return Err(desk.wrong(&listed, &format!("it shows {seen} files, not {kept}")));
+        }
+        for (id, file) in &self.files {
             let request = format!("/files/{id}/content");
             let read = desk.ask(&Request::get(&request, &self.token), 200)?;
-            if read.body != *content {
+            if read.body != file.content {
                 return Err(desk.wrong(&read, "it holds something else than they uploaded"));
             }
         }
@@ -379,6 +392,11 @@ impl Person {
         }
         Ok(())
     }
+}
+
+/// What `name` is called in full, in more than ASCII.
+fn in_full(name: &str) -> String {
+    format!("{name} O'Añón 李")
 }
 
 /// What `name` chooses after so many `changes`: nothing that a stricter rule

@@ -78,11 +78,17 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
 
 The first run builds the last release from its tag, which takes some minutes, and keeps it in `target/tmp/releases/`: a clone without tags fetches them first, with `git fetch --tags`. Later runs take about a minute. `--nocapture` prints what people asked in each step, and the slowest answer. To start from another release than the last, name its tag: `UPGRADE_FROM=v0.4.0`.
 
-A failure says in which step it happened, which release answered which request, and what that release logged. Then:
+A failure says in which step it happened, which release answered which request, and what that release logged. This one is of a migration that `cargo xtask migrations` accepts, since it cannot tell what 0.5.0 writes:
 
-- **The last release fails on the new tables.** The migration breaks it, as it would in every deployment: [change it](guides/change-the-database-schema.md#the-rules).
-- **The change breaks the API on purpose.** Change what people ask in `people.rs` too. What they then do is what each client has to do during the upgrade, so it goes in the changelog.
-- **A deployment has to set something while both releases run.** Put it in `SET_BESIDE`, in `releases.rs`, and in the changelog as a Required action.
+```text
+v0.5.0 alone, while this version migrates:
+- POST /api/v1/orders, answered by v0.5.0, 12 times: 500, not 201: {"type":"about:blank","title":"Internal Server Error",…}
+    error returned from database: new row for relation "orders" violates check constraint "orders_total_is_even" …
+```
+
+- **Where the last release fails**, the change breaks it in every deployment too. [Change the migration](guides/change-the-database-schema.md#the-rules), or how this version writes what the last release reads.
+- **Where the change breaks the API on purpose**, change what people ask in `people.rs` too. They then do what each client has to do during the upgrade, so it goes in the changelog.
+- **Where a deployment has to do more than roll out**, such as to set a variable while both releases run, put that in `ASKS`, in `releases.rs`, and in the changelog as a Required action.
 
 ### Checks with other tools
 

@@ -81,6 +81,7 @@ tests/probes.rs        serve drains before it stops; work answers its probes, an
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/runbook.rs       on Postgres, the query that docs/product/runbook.md gives names who holds the migration lock
 tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensitive-data.md has a module copy do what its tests ask for
+tests/upgrade/         a deployment goes from the last release to this version, back, and forward again, while people ask both (ADR 0240). Have them ask for what is new, once it has been released
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 

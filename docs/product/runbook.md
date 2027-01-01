@@ -74,7 +74,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 ### RB-01 Deploy a new version and apply migrations
 
-**Use** for a release, once CI has passed, the image is pushed, and a restore point exists for every database that a migration changes, modules' own included. It adds checks to the [deployment procedure](build-and-deployment.md#deployment-procedure). NOT RUN.
+**Use** for a release, once CI has passed, the image is pushed, and a restore point exists for every database that a migration changes, modules' own included. It adds checks to the [deployment procedure](build-and-deployment.md#deployment-procedure). NOT RUN on a deployment; steps 2 to 5 and the way back were tried on one machine ([exercise record](#exercise-record)), and a test goes through them for each change to what two releases share ([ADR 0240](../adr/0240-go-through-each-upgrade-in-a-test.md)).
 
 1. `git diff --name-status --no-renames <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` shows only `A` lines, or the `D` lines of a module that [went whole](../guides/change-the-database-schema.md#common-changes). On `M`, or any other `D`, do not deploy. A first deployment leaves out steps 1 and 2.
 2. `docker run --rm --env-file <env file> <image> migrations`, with the new release's image, exits 0, and lists as `pending` just the migrations that step 1 showed as `A`. It changes nothing. On exit status 1, `migrate` would refuse those listed as `changed`, `failed` or `not in this build` ([guide](../guides/change-the-database-schema.md#how-migrations-run)): do not deploy. With [two database roles](build-and-deployment.md#two-database-roles), give it the migration role's database URLs, as in step 3: the instances' role may be refused the histories.
