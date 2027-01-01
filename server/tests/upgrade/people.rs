@@ -100,19 +100,20 @@ impl Person {
         })
     }
 
-    /// What they do whenever they come by, in this order.
+    /// What they do whenever they come by, in this order: they look at what
+    /// there is before they change any of it.
     const VISIT: [fn(&mut Self, &Desk, &MailServer) -> Went; 13] = [
         Self::sign_in,
-        Self::verify,
         Self::see_who_they_are,
-        Self::order,
-        Self::refresh,
-        Self::upload,
-        Self::order_again,
-        Self::cancel,
         Self::see_their_orders,
         Self::see_their_files,
+        Self::verify,
+        Self::order,
+        Self::order_again,
+        Self::cancel,
+        Self::upload,
         Self::delete_a_file,
+        Self::refresh,
         Self::change_password,
         Self::reset_password,
     ];

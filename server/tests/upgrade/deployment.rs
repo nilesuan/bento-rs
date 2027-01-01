@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -347,12 +348,12 @@ impl Deployment {
         found
     }
 
-    /// The lines that any process has logged with `text` in them, but for
-    /// those that only inform.
-    pub fn logged(&self, text: &str) -> String {
-        let lines = self.lines();
-        let lines = lines.filter(|line| line.contains(text) && !line.contains(r#""level":"INFO""#));
-        lines.collect::<Vec<_>>().join("\n")
+    /// The errors that a server has logged of the request `id`.
+    pub fn logged(&self, id: &str) -> Vec<String> {
+        let lines = self.lines().filter(|line| line.contains(id));
+        let lines = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok());
+        let errors = lines.map(|line| line["fields"]["error"].as_str().map(ToOwned::to_owned));
+        errors.flatten().collect()
     }
 
     /// The errors that any process has logged, and what one said as it

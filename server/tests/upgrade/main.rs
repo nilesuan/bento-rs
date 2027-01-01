@@ -123,7 +123,7 @@ mod upgrade {
                 "{} alone, on the tables of {}, where {what}",
                 last.name, new.name
             );
-            let request = format!("- {request}, answered by {}: ", last.name);
+            let request = format!("- {request}, answered by {}, ", last.name);
             assert!(
                 failed.starts_with(&step) && failed.contains(&request),
                 "{what}: {failed}"

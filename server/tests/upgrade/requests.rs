@@ -259,7 +259,7 @@ impl Answer {
 pub struct Failed;
 
 /// An answer that was not what it should be, or none.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Failure {
     release: String,
     request: String,
@@ -320,30 +320,37 @@ impl Journal {
         releases.iter().all(all)
     }
 
-    /// What went wrong in this step: how often each request failed and how,
-    /// the most frequent first, and of each kind what `logged` has of the
-    /// first one's id.
-    pub fn failures(&self, logged: impl Fn(&str) -> String) -> String {
+    /// What went wrong in this step: each request that did, by the release
+    /// that answered it, with how often, how the first one went, and what
+    /// `logged` has of that one's id.
+    pub fn failures(&self, logged: impl Fn(&str) -> Vec<String>) -> String {
         let step = self.step();
-        let mut kinds: BTreeMap<(&str, &str, &str), (u32, Option<&str>)> = BTreeMap::new();
+        let mut kinds: Vec<Vec<&Failure>> = Vec::new();
         for failure in &step.failures {
-            let kind = (&*failure.request, &*failure.release, &*failure.what);
-            kinds.entry(kind).or_insert((0, failure.id.as_deref())).0 += 1;
-        }
-        let mut kinds: Vec<_> = kinds.into_iter().collect();
-        kinds.sort_by_key(|(_, (times, _))| std::cmp::Reverse(*times));
-        let mut said = format!("{}: {} requests went wrong", step.name, step.failures.len());
-        for ((request, release, what), (times, id)) in kinds.iter().take(10) {
-            let _ = write!(
-                said,
-                "\n- {request}, answered by {release}: {what} ({times} times)"
-            );
-            for line in id.map(&logged).unwrap_or_default().lines() {
-                let _ = write!(said, "\n    {line}");
+            let same = |kind: &&mut Vec<&Failure>| {
+                kind[0].request == failure.request && kind[0].release == failure.release
+            };
+            match kinds.iter_mut().find(same) {
+                Some(kind) => kind.push(failure),
+                None => kinds.push(vec![failure]),
             }
         }
-        if kinds.len() > 10 {
-            let _ = write!(said, "\n- and {} other kinds", kinds.len() - 10);
+        let mut said = format!("{}:", step.name);
+        for kind in kinds {
+            let Failure {
+                request,
+                release,
+                what,
+                id,
+            } = kind[0];
+            let times = kind.len();
+            let _ = write!(
+                said,
+                "\n- {request}, answered by {release}, {times} times: {what}"
+            );
+            for error in id.as_deref().map(&logged).unwrap_or_default() {
+                let _ = write!(said, "\n    {error}");
+            }
         }
         said
     }
