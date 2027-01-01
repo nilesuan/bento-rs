@@ -68,6 +68,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
 | `testing` | What the end-to-end tests of every program share: the program in memory, its users and requests, and the checks that its whole API follows the rules, such as that each route refuses a caller whom no policy allows it ([ADR 0201](adr/0201-share-the-tests-helpers-as-a-package.md)). |
+| `load-tests` | The load tests: a command that starts the program, sends it requests, and says how many it handles, where it slows down, and whether it stays right with more ([guide](guides/measure-load.md)). |
 | `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
 | `cargo-bento` | The command that starts a project built on Bento, and takes it to a newer release: `cargo bento new` writes it, as the recipe of the release that it takes says ([ADR 0202](adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)), and `cargo bento update` merges what a newer one would write ([ADR 0204](adr/0204-update-a-project-by-a-three-way-merge.md)). |
 
@@ -100,9 +101,10 @@ What each crate may depend on (normal dependencies; a test may use any crate of 
 | `<m>/application` | `kernel`, its own `domain` and `contracts` |
 | `<m>/infrastructure` | `kernel`, `platform`, its own `domain` |
 | `<m>/api` | `kernel`, `web`, its own `application` |
-| `framework` | anything but `server`, `testing`, `xtask` and `cargo-bento` |
-| `server` | anything, but `testing`, `xtask`, `cargo-bento` and a crate of a module that `framework` wires |
-| `testing` | anything but `server`, `xtask` and `cargo-bento` |
+| `framework` | anything but `server`, `testing`, `load-tests`, `xtask` and `cargo-bento` |
+| `server` | anything, but `testing`, `load-tests`, `xtask`, `cargo-bento` and a crate of a module that `framework` wires |
+| `testing` | anything but `server`, `load-tests`, `xtask` and `cargo-bento` |
+| `load-tests` | none, so that it measures the program as it is built for release. Nothing depends on it |
 | `xtask` | none |
 | `cargo-bento` | `xtask`, whose code gives a project its name. Nothing depends on it |
 

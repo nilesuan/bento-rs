@@ -28,6 +28,7 @@
 | [guides/encrypt-sensitive-data.md](guides/encrypt-sensitive-data.md) | keep the root key that opens what the database holds encrypted, bring an older database to encryption, encrypt a column of your own module, and change the keys while the server runs |
 | [guides/decide-who-is-an-admin.md](guides/decide-who-is-an-admin.md) | decide who may write to the database, see who is an admin, and list in the settings who may be one |
 | [guides/run-the-image.md](guides/run-the-image.md) | check a release's image and run it with as few rights as it needs, in Docker or in Kubernetes; count its database connections, put a pooler in front of Postgres, or build the image yourself |
+| [guides/measure-load.md](guides/measure-load.md) | see how many requests a build handles and where it slows down, compare it with the last release, or try a setting such as a larger database pool |
 | [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
 | [product/status.md](product/status.md) | see where the release stands, what blocks it and what comes next |
