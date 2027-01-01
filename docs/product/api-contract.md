@@ -316,7 +316,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 Rate limits: the attempts above, which fixed [KI-02](known-issues.md), and since #213, the limits on requests, off until a project sets them. CORS headers only for the origins that `APP_CORS_ALLOWED_ORIGINS` lists, since #41 ([KI-03](known-issues.md)); unset, none, and browsers refuse calls from web apps on other origins. A listed origin's preflight is answered without a token. Its requests may send `Authorization`, `Content-Type`, `X-Request-Id`, `traceparent`, `tracestate` and `baggage` with `GET`, `HEAD`, `POST`, `PUT` and `DELETE`; it may read `WWW-Authenticate`, `X-Request-Id`, `Content-Disposition`, `Retry-After`, `RateLimit-Policy` and `RateLimit`, besides the headers browsers always show. No credentials: tokens go in `Authorization` ([configuration](../architecture.md#configuration)).
 
-Hosts: the server answers whatever host a request names, until `APP_ALLOWED_HOSTS` lists those that it answers for (#583, [ADR 0242](../adr/0242-answer-only-for-the-hosts-that-a-deployment-lists.md)). Any other is then [refused](#errors-and-recovery), over REST and GraphQL alike, and only the health probes still answer for any.
+Hosts: the server answers whatever host a request names, until `APP_ALLOWED_HOSTS` lists those that it answers for (#583, [ADR 0242](../adr/0242-answer-only-for-the-hosts-that-a-deployment-lists.md)). Any other is then [refused](#errors-and-recovery), over REST and GraphQL alike. The health probes still answer for any, and so do routes that a project adds with `Bento::router`, which are no part of this contract.
 
 ### Idempotency and retries
 

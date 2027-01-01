@@ -36,6 +36,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `App {` in the project's Rust files, where the `App` is `framework`'s.
 - **Do:** add `allowed_hosts: Vec::new(),`. It then answers for any host, as before. What `serve` builds takes the hosts from `APP_ALLOWED_HOSTS`, and answers for any while that is unset.
 
+### Put quotes around a value with a space in `.env`
+
+- **Likely to matter:** to whoever runs the project with a `.env` that has a line which Bento cannot read: a value that holds a space, a quote or a backslash, and is not in quotes. Bento stopped reading at such a line, and said nothing, so that line and all after it counted as unset. Every command now stops there instead, and names the file and the line.
+- **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
+- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.

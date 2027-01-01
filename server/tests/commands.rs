@@ -276,6 +276,53 @@ mod binary {
         stderr.into_owned()
     }
 
+    /// Or what the line sets, and all after it, would count as unset, and
+    /// nothing would say so: the server would answer for any host.
+    #[test]
+    fn a_line_of_the_env_file_that_cannot_be_read_stops_every_command() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // The nearest above the directory that the program starts in: one in
+        // between is a directory, as a virtual environment of Python's may be.
+        let started_in = dir.path().join("server/src");
+        fs::create_dir_all(&started_in).expect("a directory");
+        fs::create_dir(dir.path().join("server/.env")).expect("a directory");
+        let file = dir.path().join(".env");
+        let stops = |text: &[u8], command: &str, env: &[(&str, &str)]| {
+            fs::write(&file, text).expect("write .env");
+            let nowhere = "postgres://nobody@127.0.0.1:1/none";
+            let env = [&[JWT_SECRET], env].concat();
+            let output = run_binary_with(&[command], nowhere, &started_in, dir.path(), &env);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+            stderr
+        };
+
+        let line = format!("line 2 of {} cannot be read", file.display());
+        for command in ["serve", "migrate", "routes"] {
+            let hosts = b"APP_PORT=8080\nAPP_ALLOWED_HOSTS=api.example.com, 10.0.0.7\n";
+            let stderr = stops(hosts, command, &[]);
+
+            assert!(stderr.contains(&line), "{command}: {stderr}");
+            assert!(!stderr.contains("10.0.0.7"), "it repeats the value");
+        }
+        let stderr = stops(b"APP_PORT=\xff\n", "migrate", &[]);
+        let reading = format!("reading {}", file.display());
+        assert!(stderr.contains(&reading), "{stderr}");
+
+        // One that can be read counts, but for what the environment sets.
+        let hosts = b"APP_ALLOWED_HOSTS='api.example.com, *'\nAPP_PORT=none\n";
+        let stderr = stops(hosts, "migrate", &[("APP_PORT", "8080")]);
+        assert!(stderr.contains("for APP_ALLOWED_HOSTS"), "{stderr}");
+        let stderr = stops(hosts, "migrate", &[("APP_ALLOWED_HOSTS", "localhost")]);
+        assert!(stderr.contains("for APP_PORT"), "{stderr}");
+
+        // And one that is nearer keeps another from being read.
+        fs::write(&file, "no name, and no value").expect("write .env");
+        fs::write(started_in.join(".env"), "").expect("write .env");
+        let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
+        assert!(output.status.success(), "{output:?}");
+    }
+
     #[test]
     fn a_command_that_would_migrate_through_a_pooler_stops() {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");

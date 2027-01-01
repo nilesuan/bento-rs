@@ -8,11 +8,17 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Added
 
-- **A deployment can say which hosts it answers for** (#583, [ADR 0242](docs/adr/0242-answer-only-for-the-hosts-that-a-deployment-lists.md)), with `APP_ALLOWED_HOSTS=api.example.com`, or `*.example.com` for every name under `example.com`. A request that names another host gets 421 `request.unknown_host`, and one that names none, several, or what is no host gets 400 `request.invalid_host`, before anything else runs. The health probes answer for any host, since load balancers call each instance by its address. It is off by default: unset, the server answers whatever host a request names, as before.
+- **A deployment can say which hosts it answers for** (#583, [ADR 0242](docs/adr/0242-answer-only-for-the-hosts-that-a-deployment-lists.md)), with `APP_ALLOWED_HOSTS=api.example.com`, or `*.example.com` for every name under `example.com`. A request that names another host gets 421 `request.unknown_host`, and one that names none, several, or what is no host gets 400 `request.invalid_host`, before anything else runs. The health probes answer for any host, since load balancers call each instance by its address, and so does what a program adds with `Bento::router`. It is off by default: unset, the server answers whatever host a request names, as before.
 
   Bento itself uses that host nowhere. Set the list where no proxy in front refuses other hosts, such as for a tool inside an office: otherwise a page that somebody there opens can have their browser call it under the page's own name, and read what needs no token, unless that browser stops it, as Chrome and Firefox now do, and Safari does not. Set it too where a project's own code uses the host that a request names. Before you do, [see what a proxy has to pass on](docs/guides/run-the-image.md#3-run-it-in-kubernetes).
 
   **Breaking** for a project whose own code or tests build an `App`: it has a new field, `allowed_hosts`, and `Vec::new()` there [answers for any host](framework/UPGRADE.md#say-which-hosts-an-app-of-your-own-answers-for). A project that holds a copy of Bento takes the two files named `hosts.rs`, in `shared/platform/src/` and `framework/src/`; in `shared/platform`, `proptest` as a dev-dependency, and what reads the setting in `src/config.rs`; in `framework/src/`, the paths of the probes in `health.rs`, the layer in `app.rs`, and what `serve` logs and hands over in `commands.rs`; `Options::allowed_hosts` in `testing/src/app.rs`; and the setting in `.env.example`.
+
+### Fixed
+
+- **Every command stops at a line of `.env` that it cannot read** (#606), and names the file and the line. Until now Bento stopped reading there and said nothing, so what that line sets, and all that the lines after it set, counted as unset. A space in a value with no quotes is enough: with `APP_ALLOWED_HOSTS=localhost, 127.0.0.1` the server answered for every host, and with such a list in `ACCESS_ADMINS` anyone could be made an admin. A deployment that sets real environment variables, and has no `.env`, is not affected.
+
+  **Breaking** for whoever has a `.env` with such a line: [put its value in quotes](framework/UPGRADE.md#put-quotes-around-a-value-with-a-space-in-env). A project that holds a copy of Bento takes `read_env_file` and `unreadable_line` in `framework/src/commands.rs`, and the call of the first in `run`.
 
 ## [0.5.0] - 2026-12-31
 

@@ -64,9 +64,11 @@
 use std::{
     error::Error as _,
     fmt::{self, Display},
+    fs,
     future::pending,
     io::{self, Write as _},
     net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -371,6 +373,49 @@ impl Command {
     }
 }
 
+/// Sets what a `.env` holds, but for what the environment sets already: the
+/// one in `started_in`, or in the nearest directory above. Having none is
+/// fine: deployments set real environment variables.
+///
+/// A line that cannot be read stops every command. dotenvy reads no further,
+/// so what that line sets, and all after it, would count as unset, and
+/// nothing would say so: after `APP_ALLOWED_HOSTS=localhost, 127.0.0.1`, with
+/// a space and no quotes, the server would answer for any host.
+fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
+    let mut files = started_in.ancestors().map(|dir| dir.join(".env"));
+    let Some(file) = files.find(|file| file.is_file()) else {
+        return Ok(());
+    };
+    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    // Without what dotenvy says of it: that repeats the value, which may be
+    // a secret.
+    if dotenvy::from_read(text.as_bytes()).is_err() {
+        bail!(
+            "line {} of {} cannot be read: it has to be NAME=value, with quotes around a value \
+             that holds a space, a quote or a backslash, as in NAME='a value'",
+            unreadable_line(&text),
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// The number of the line that dotenvy stops at in `text`, which it cannot
+/// read: the first, of a value with several.
+fn unreadable_line(text: &str) -> usize {
+    // What may begin a file, and dotenvy passes over only as it loads one.
+    let text = text.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // All before that line can be read, and nothing that holds it. The last
+    // that can, since a part that ends inside a value with several lines
+    // cannot either.
+    let before = (0..lines.len()).rev().find(|&count| {
+        let part = lines[..count].concat();
+        dotenvy::from_read_iter(part.as_bytes()).all(|entry| entry.is_ok())
+    });
+    before.unwrap_or_default() + 1
+}
+
 /// The user that `text` names, by id. An address is refused, and the user
 /// who has it is never looked up: anyone can sign up with an address before
 /// its owner does, so it does not say whose account it is (ADR 0100). The
@@ -424,8 +469,7 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
     let command = Command::from_args(&started_as, &words)?;
     program.check()?;
-    // A missing .env is fine: deployments set real environment variables.
-    dotenvy::dotenv().ok();
+    read_env_file(&std::env::current_dir().unwrap_or_default())?;
     let reading = "reading configuration";
     let switches = program.switches().context(reading)?;
     // Before the rest of the configuration, which it does not need.
@@ -1263,7 +1307,8 @@ async fn serve(
         let hosts = config.http.allowed_hosts.iter().map(ToString::to_string);
         tracing::info!(
             hosts = %hosts.collect::<Vec<_>>().join(", "),
-            "requests for other hosts are refused, but for the health probes (APP_ALLOWED_HOSTS)"
+            "requests for other hosts are refused, but for the health probes, and for what the \
+             program adds with Bento::router (APP_ALLOWED_HOSTS)"
         );
     }
     if config.http.graphql_introspection {
@@ -1602,7 +1647,7 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
-        path::{Path, PathBuf},
+        path::PathBuf,
         time::{Duration, Instant},
     };
 
@@ -1670,6 +1715,25 @@ mod tests {
         let names = "unknown command \"migrat\"; expected one of serve, work, migrate, ";
         assert!(said.starts_with(names), "{said}");
         assert!(said.ends_with(": `my-api --help`"), "{said}");
+    }
+
+    #[test]
+    fn the_line_of_an_env_file_that_cannot_be_read_is_found() {
+        for (text, line) in [
+            ("HOSTS=localhost, 127.0.0.1", 1),
+            ("A=1\nHOSTS=localhost, 127.0.0.1\nB=2\n", 2),
+            ("\u{feff}A=1\r\n\r\n# About B.\r\nB = a b\r\nC=3\r\n", 4),
+            ("A=1\nFILES_LOCAL_DIR=C:\\Users\n", 2),
+            ("A=1\nno name, and no value\nB=2\n", 2),
+            // The line that opens a quote, and not the last, which ends
+            // without the other.
+            ("A=1\nB=Ada's shop\nC=3\nD=4\n", 2),
+            // Nor the first of a value that can be read.
+            ("A='one\ntwo\nthree'\nB=a b\n", 4),
+        ] {
+            assert!(dotenvy::from_read_iter(text.as_bytes()).any(|entry| entry.is_err()));
+            assert_eq!(unreadable_line(text), line, "{text:?}");
+        }
     }
 
     const SHOP: Service = Service {
