@@ -602,19 +602,29 @@ async fn run_with(
                     ))?;
             }
             if identity.cache_server.is_none() {
-                check_revocation_table(&identity.database).await.context(
-                    "without a cache server, the list of revoked access tokens is in the \
-                     identity module's database: the role that this server connects as must \
-                     have SELECT, INSERT, UPDATE and DELETE on identity.revoked_tokens \
-                     (docs/product/build-and-deployment.md)",
-                )?;
+                check_revocation_table(&identity.database)
+                    .await
+                    .context(concat!(
+                        "without a cache server, the list of revoked access tokens is in the \
+                         identity module's database: the role that this server connects as must \
+                         have SELECT, INSERT, UPDATE and DELETE on identity.revoked_tokens. How \
+                         to give them: ",
+                        kernel::document!(
+                            "docs/product/build-and-deployment.md#two-database-roles"
+                        )
+                    ))?;
                 if auth.counts_attempts() {
-                    check_attempt_table(&identity.database).await.context(
-                        "without a cache server, attempts are counted in the identity module's \
-                         database: the role that this server connects as must have SELECT, \
-                         INSERT, UPDATE and DELETE on identity.attempt_counts \
-                         (docs/product/build-and-deployment.md)",
-                    )?;
+                    check_attempt_table(&identity.database)
+                        .await
+                        .context(concat!(
+                            "without a cache server, attempts are counted in the identity \
+                             module's database: the role that this server connects as must have \
+                             SELECT, INSERT, UPDATE and DELETE on identity.attempt_counts. How \
+                             to give them: ",
+                            kernel::document!(
+                                "docs/product/build-and-deployment.md#two-database-roles"
+                            )
+                        ))?;
                 }
             }
         }
