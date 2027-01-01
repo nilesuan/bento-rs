@@ -57,9 +57,12 @@ impl<'r> Rollout<'r> {
         rollout.step(&migrates, false, |deployment, _| {
             deployment.run(new, &["migrations"])?;
             deployment.run(new, &["migrate"])?;
+            // Of each: its module, its version, where it stands, and what it
+            // is called.
             let listed = deployment.run(new, &["migrations"])?;
-            match listed.lines().find(|line| line.contains("pending")) {
-                Some(pending) => Err(format!("`migrate` left this: {pending}")),
+            let left = |line: &&str| line.split('\t').nth(2) != Some("applied");
+            match listed.lines().find(left) {
+                Some(left) => Err(format!("`migrate` left this: {left}")),
                 None => Ok(()),
             }
         })?;
@@ -130,11 +133,11 @@ impl<'r> Rollout<'r> {
         let crowd = Crowd::ask(&desk, &self.deployment.mail, mem::take(&mut self.people));
         let mut went = does(&mut self.deployment, &self.settings.admin);
         if covers && went.is_ok() {
-            let ready = desk.servers.releases();
+            let releases = desk.servers.releases();
             went = self
                 .deployment
                 .wait_until("each release has answered everything", || {
-                    journal.failed() || journal.answered(&ready, &ASKED)
+                    journal.failed() || journal.answered(&releases, &ASKED)
                 });
         }
         if journal.failed() {

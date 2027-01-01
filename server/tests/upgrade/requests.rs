@@ -2,7 +2,7 @@
 //! passes them on, and an account of how each of them went.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::{self, Write as _},
     io::{self, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -123,13 +123,10 @@ impl Servers {
         self.all.read().expect("no thread panicked").clone()
     }
 
-    /// The builds that those run which are ready.
+    /// The builds that they run, whether or not each is ready just now.
     pub fn releases(&self) -> BTreeSet<String> {
-        let ready = self
-            .all()
-            .into_iter()
-            .filter(|server| server.ready.load(Ordering::SeqCst));
-        ready.map(|server| server.release.clone()).collect()
+        let servers = self.all().into_iter();
+        servers.map(|server| server.release.clone()).collect()
     }
 
     /// The next one's turn, of those that are ready.
@@ -277,8 +274,10 @@ pub struct Journal {
 #[derive(Debug, Default)]
 struct Step {
     name: String,
-    /// How often each release answered each request as it should.
-    served: BTreeMap<(String, String), u32>,
+    /// How many requests were answered as they should be.
+    requests: u32,
+    /// Which release has done what which of them asked.
+    served: BTreeSet<(String, String)>,
     failures: Vec<Failure>,
     began: Option<Instant>,
     /// The longest that anybody waited for an answer.
@@ -308,16 +307,15 @@ impl Journal {
         !self.step().failures.is_empty()
     }
 
-    /// Whether each of `releases` has answered each of `requests` in this
-    /// step.
+    /// Whether each of `releases`, of which there is one at least, has done
+    /// what each of `requests` asks in this step.
     pub fn answered(&self, releases: &BTreeSet<String>, requests: &[&str]) -> bool {
         let step = self.step();
         let answered = |release: &String, request: &str| {
-            step.served
-                .contains_key(&(release.clone(), request.to_owned()))
+            step.served.contains(&(release.clone(), request.to_owned()))
         };
         let all = |release| requests.iter().all(|request| answered(release, request));
-        releases.iter().all(all)
+        !releases.is_empty() && releases.iter().all(all)
     }
 
     /// What went wrong in this step: each request that did, by the release
@@ -363,8 +361,7 @@ impl Step {
             return String::new();
         };
         let (took, longest) = (began.elapsed().as_secs_f32(), self.longest.as_millis());
-        let requests: u32 = self.served.values().sum();
-        let (before, name) = (&self.before, &self.name);
+        let (before, name, requests) = (&self.before, &self.name, self.requests);
         format!("{before}{name}: {requests} requests in {took:.1} s, the slowest {longest} ms\n")
     }
 }
@@ -411,9 +408,14 @@ impl Desk {
         match answer {
             Ok(answer) if answer.status == status => {
                 let mut step = self.journal.step();
-                let served = (server.release.clone(), answer.request.clone());
-                *step.served.entry(served).or_default() += 1;
+                step.requests += 1;
                 step.longest = step.longest.max(took);
+                // One that is refused, as it has to be, shows nothing of what
+                // it asks for.
+                if status < 300 {
+                    let served = (server.release.clone(), answer.request.clone());
+                    step.served.insert(served);
+                }
                 Ok(answer)
             }
             Ok(answer) => {

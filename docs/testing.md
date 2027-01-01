@@ -76,7 +76,7 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
   cargo test -p server --test upgrade -- --include-ignored --nocapture
 ```
 
-The first run builds the last release from its tag, which takes some minutes, and keeps it in `target/tmp/releases/`: a clone without tags fetches them first, with `git fetch --tags`. Later runs take about a minute. `--nocapture` prints what people asked in each step, and the slowest answer. To start from another release than the last, name its tag: `UPGRADE_FROM=v0.4.0`.
+The first run builds the last release from its tag, which takes some minutes, and keeps it in `target/tmp/releases/`. A clone without tags fetches them first, with `git fetch --tags`, and a shallow one with `git fetch --tags --unshallow`. Later runs take about a minute. `--nocapture` prints what people asked in each step, and the slowest answer. To start from another release than the last, name its tag: `UPGRADE_FROM=v0.4.0`.
 
 A failure says in which step it happened, which release answered which request, and what that release logged. This one is of a migration that `cargo xtask migrations` accepts, since it cannot tell what 0.5.0 writes:
 

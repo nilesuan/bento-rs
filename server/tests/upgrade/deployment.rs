@@ -114,8 +114,9 @@ impl Deployment {
             ("CACHE_URL", "redis://localhost:6379"),
             ("APP_HOST", "127.0.0.1"),
             ("APP_RUN_WORKERS", "false"),
-            // More than the balancer takes at most to see that one stops.
-            ("APP_SHUTDOWN_DELAY_SECS", "2"),
+            // More than the balancer takes at most to see that one stops, when
+            // each of two servers answers it at the last moment.
+            ("APP_SHUTDOWN_DELAY_SECS", "3"),
             ("APP_ENCRYPTION_KEY", "upgrade-root-key-0123456789abcdef"),
             ("AUTH_JWT_SECRET", "upgrade-test-only-0123456789abcdef"),
             // Everybody asks from one address.

@@ -82,7 +82,7 @@ fn this_program() -> &'static Path {
 pub fn last_release() -> Option<&'static Release> {
     static LAST: OnceLock<Option<Release>> = OnceLock::new();
     LAST.get_or_init(|| {
-        let tag = env::var(FROM).ok().or_else(last_tag)?;
+        let tag = env::var(FROM).ok().or_else(|| last_tag(repository()))?;
         Some(Release {
             program: build(&tag),
             name: tag,
@@ -98,21 +98,25 @@ fn repository() -> &'static Path {
     package.parent().expect("the workspace's folder")
 }
 
-/// The tag of the last release before what is checked out. A shallow clone
-/// does not know what came before, so there it is the newest that it has.
-fn last_tag() -> Option<String> {
-    let listed = |more: &[&str]| {
-        let tags = git(&[&["tag", "--list", "v*"], more].concat());
-        newest(tags.lines()).map(ToOwned::to_owned)
-    };
-    let last = listed(&["--merged", "HEAD"]).or_else(|| listed(&[]));
+/// The tag of the last release before what is checked out in `repository`,
+/// which may have been released itself since. A shallow clone does not know
+/// what came before, so there it is the newest that it has.
+///
+/// The job that runs these tests finds the same one, to keep what they build
+/// (.github/workflows/pull-request.yml).
+fn last_tag(repository: &Path) -> Option<String> {
+    let shallow = git(repository, &["rev-parse", "--is-shallow-repository"]).trim() == "true";
+    let mut list = vec!["tag", "--list", "v*", "--no-contains", "HEAD"];
+    if !shallow {
+        list.extend(["--merged", "HEAD"]);
+    }
+    let last = newest(git(repository, &list).lines()).map(ToOwned::to_owned);
     if last.is_none() {
-        let shallow = git(&["rev-parse", "--is-shallow-repository"]);
-        assert_eq!(
-            shallow.trim(),
-            "false",
-            "this clone has no tag, so it does not say which release is the last one: fetch them \
-             with `git fetch --tags`, or name one in {FROM}"
+        assert!(
+            !shallow,
+            "this clone has no tag, and does not know what came before, so it does not say which \
+             release is the last one: fetch both with `git fetch --tags --unshallow`, or name a \
+             release in {FROM}"
         );
         println!("nothing has been released yet, so there is nothing to upgrade from");
     }
@@ -147,7 +151,7 @@ fn build(tag: &str) -> PathBuf {
     let [archive, source, target] =
         ["source.tar", "source", "target"].map(|at| work.path().join(at));
     fs::create_dir(&source).expect("a folder for its source");
-    git(&["archive", "--output", utf_8(&archive), tag]);
+    git(repository(), &["archive", "--output", utf_8(&archive), tag]);
     done(Command::new("tar").args(["-xf", utf_8(&archive), "-C", utf_8(&source)]));
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
@@ -184,10 +188,10 @@ fn utf_8(path: &Path) -> &str {
     path.to_str().expect("a path in UTF-8")
 }
 
-/// What git prints for `words`, in this package's repository.
-fn git(words: &[&str]) -> String {
+/// What git prints for `words`, in `repository`.
+fn git(repository: &Path, words: &[&str]) -> String {
     let mut command = Command::new("git");
-    command.current_dir(repository()).args(words);
+    command.current_dir(repository).args(words);
     // A hook's git names the repository that the hook is for.
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         command.env_remove(name);
@@ -202,6 +206,36 @@ fn done(command: &mut Command) -> String {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{command:?}: {said}");
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn the_last_release_is_the_one_before_what_is_checked_out() {
+    let repository = tempfile::tempdir().expect("a folder");
+    let at = repository.path();
+    git(at, &["init", "--quiet"]);
+    let commit = |tag: Option<&str>| {
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+        let unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
+        let one_more = ["commit", "--quiet", "--allow-empty", "--message", "more"];
+        git(at, &[&who[..], &unsigned, &one_more].concat());
+        if let Some(tag) = tag {
+            git(at, &[&unsigned[..], &["tag", tag]].concat());
+        }
+        last_tag(at)
+    };
+
+    assert_eq!(commit(None), None, "nothing has been released");
+    assert_eq!(commit(Some("v0.9.0")), None, "this is the first release");
+    assert_eq!(commit(Some("v0.10.0")).as_deref(), Some("v0.9.0"));
+    assert_eq!(commit(None).as_deref(), Some("v0.10.0"));
+    assert_eq!(commit(Some("v0.11.0-rc.1")).as_deref(), Some("v0.10.0"));
+    assert_eq!(commit(Some("v0.11.0")).as_deref(), Some("v0.10.0"));
+    git(at, &["checkout", "--quiet", "v0.10.0"]);
+    assert_eq!(
+        last_tag(at).as_deref(),
+        Some("v0.9.0"),
+        "v0.11.0 came later"
+    );
 }
 
 #[test]

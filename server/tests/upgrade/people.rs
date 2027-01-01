@@ -371,10 +371,12 @@ impl Person {
         Ok(())
     }
 
-    /// All that they know is still so.
+    /// All that they know is still so, and they get in with what they have,
+    /// whichever release it is from: either token, and the password.
     pub fn find_everything(&mut self, desk: &Desk, mail: &MailServer) -> Went {
-        self.start_session(desk)?;
         self.see_who_they_are(desk, mail)?;
+        self.refresh(desk, mail)?;
+        self.start_session(desk)?;
         self.see_their_orders(desk, mail)?;
         self.see_their_files(desk, mail)
     }

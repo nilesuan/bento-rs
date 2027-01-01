@@ -157,7 +157,7 @@ pub const INTEGRATIONS: &[Integration] = &[
     // An upgrade from the last release, and the way back (ADR 0240). A pull
     // request goes through one when it changes what the servers of two
     // releases share: the tables, how each reads and writes them, and what
-    // they keep in the cache.
+    // they keep in the cache. Or what its tests share with the binary's.
     Integration {
         name: "upgrade",
         services: &["postgres", "valkey"],
@@ -169,6 +169,7 @@ pub const INTEGRATIONS: &[Integration] = &[
             "modules/identity/infrastructure/src/attempts.rs",
             "modules/identity/infrastructure/src/revoked_tokens.rs",
             "modules/identity/infrastructure/src/service_accounts.rs",
+            "server/tests/support/",
             "shared/platform/src/cache.rs",
             "shared/platform/src/crypto.rs",
             "shared/platform/src/crypto/",

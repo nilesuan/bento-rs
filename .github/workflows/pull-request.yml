@@ -153,8 +153,9 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Each release, for the tests that start the last one (ADR 0240).
-          fetch-tags: ${{ contains(needs.changes.outputs.integrations, 'upgrade') }}
+          # Everything that came before, for the tests that start the last
+          # release (ADR 0240).
+          fetch-depth: ${{ contains(needs.changes.outputs.integrations, 'upgrade') && '0' || '1' }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -163,12 +164,15 @@ jobs:
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       # The tests build it from its tag unless it is there, which takes
-      # minutes. The first run on main after a release keeps it.
+      # minutes. The first run on main after a release keeps it. This finds
+      # the one that they do (server/tests/upgrade/releases.rs).
       - name: Find the last release
         id: release
         if: contains(needs.changes.outputs.integrations, 'upgrade')
         run: |
-          tag=$(git tag --list 'v*' --sort=version:refname | tail -n 1)
+          set -euo pipefail
+          tag=$(git tag --list 'v*' --no-contains HEAD --merged HEAD --sort=version:refname \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | tail -n 1)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Restore the last release
         id: built
