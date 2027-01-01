@@ -31,7 +31,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Check new migrations against the rules | `cargo xtask migrations` (`--base <branch>` if releases are built from another) |
 | Write a module, a use case or a migration | `cargo xtask new-module <module>`, `cargo xtask new-use-case <module> <GetThing>` or `cargo xtask new-migration <module> <description>`, as [modules/AGENTS.md](modules/AGENTS.md) says |
 | Update the API's snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
-| Give a built checkout's compiled dependencies to a new worktree | `cargo xtask copy-dependencies <new worktree>` |
+| Give a new worktree a built one's dependencies | `cargo xtask copy-dependencies <new worktree>` |
 | Make `.env`, once | `cp .env.example .env && for key in AUTH_JWT_SECRET APP_ENCRYPTION_KEY; do echo "$key=$(openssl rand -base64 48)" >> .env; done` |
 | Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
@@ -45,18 +45,19 @@ CI runs the same commands, on a branch only for what your change can affect ([wh
 | --- | --- | --- |
 | `server/` | The program: its name, its modules, a file for each, and the end-to-end tests | [AGENTS.md](server/AGENTS.md) |
 | `framework/` | What every program shares: Bento's own modules wired, the router, the workers, the commands ([ADR 0134](docs/adr/0134-plug-modules-in-through-one-trait.md)) | [AGENTS.md](framework/AGENTS.md) |
-| `testing/` | What every program's end-to-end tests share | server/AGENTS.md |
+| `testing/` | What end-to-end tests share | server/AGENTS.md |
+| `load-tests/` | The load tests | [guide](docs/guides/measure-load.md) |
 | `shared/` | `kernel`: what every module needs, such as `Actor`, `AppError` and ports, with no I/O. `platform`: configuration, telemetry, databases, caches. `web`: what every API shares | [AGENTS.md](shared/AGENTS.md) |
 | `modules/` | The modules, each in layers: `contracts`, `domain`, `application`, `infrastructure`, `api` | [AGENTS.md](modules/AGENTS.md) |
 | `modules/identity/` | Authentication: sessions, tokens and their revocation, service accounts, identity providers | [AGENTS.md](modules/identity/AGENTS.md) |
 | `modules/access/` | Authorization: policies, roles, groups, resource names; implements `Authorizer` | [AGENTS.md](modules/access/AGENTS.md) |
 | `modules/notifications/` | Email: an outbox, delivered over SMTP or a provider's API | [AGENTS.md](modules/notifications/AGENTS.md) |
-| `modules/features/`, `files/`, `jobs/`, `audit/` | Feature flags, uploads, background jobs, the audit log | modules/AGENTS.md |
+| `modules/features/`, `files/`, `jobs/`, `audit/` | Feature flags, uploads, jobs, the audit log | modules/AGENTS.md |
 | `modules/users/`, `orders/` | The examples | modules/AGENTS.md |
 | `xtask/` | The checks, and what CI runs for a change | [AGENTS.md](xtask/AGENTS.md) |
 | `cargo-bento/` | What `cargo bento new` makes a project of | [AGENTS.md](cargo-bento/AGENTS.md) |
-| `docs/` | Architecture, conventions, glossary, testing, guides, decision records, product documents | [AGENTS.md](docs/AGENTS.md) |
-| `.github/` | Workflows, Dependabot, issue and pull request templates | [AGENTS.md](.github/AGENTS.md) |
+| `docs/` | Architecture, conventions, glossary, testing, guides, decisions, product documents | [AGENTS.md](docs/AGENTS.md) |
+| `.github/` | Workflows, Dependabot, templates | [AGENTS.md](.github/AGENTS.md) |
 
 ## Rules
 

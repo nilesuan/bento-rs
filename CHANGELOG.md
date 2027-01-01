@@ -12,6 +12,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   A project that holds a copy of Bento takes `server/tests/journeys/`; `xtask/src/journeys.rs`, with its lines in `affected.rs`, `commands.rs`, `documents.rs`, `integrations.rs` and `lib.rs` there, and `dotenvy` in `xtask/Cargo.toml`; and the job `journeys` of `pull-request.yml`, with its output in the job `changes`. Once API journeys has passed on its default branch, it makes that a required check. One that takes Bento as packages has the command from the release on, and [writes journeys of its own](docs/testing.md#journeys).
 
+- **Load tests** (#573, [ADR 0241](docs/adr/0241-measure-load-beside-the-last-release.md)): `cargo run --release -p load-tests` starts the program that `cargo build --release -p server` made, on a database of its own, and says how many requests it handles, where its answers slow down, and what it does with more than it can take. It fails where an answer is wrong, a confirmed order is lost, or the server seems dead while it is busy. `--beside` measures another build in turns with it, and fails if yours is slower by 10% or more, and `--set` tries a setting, such as a larger database pool ([guide](docs/guides/measure-load.md)). A workflow of its own measures `main` beside the last release each week, and gates nothing.
+
+  A project need not take it. One that holds a copy of Bento, and wants it, takes `load-tests/`, its line in the root `Cargo.toml`, `.github/workflows/load.yml` and the role in `xtask/src/architecture.rs`, and changes the requests to those of its own modules.
+
 ### Changed
 
 - **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
