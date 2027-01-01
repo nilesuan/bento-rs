@@ -126,7 +126,7 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
   - SECURITY.md was prepared in #16.
   - It is published once #16 is merged onto `main`, where GitHub shows it in the repository's Security tab.
   - The intake route has not been exercised with a test report: NOT RUN.
-- **security.txt:** N/A, since Bento has no website.
+- **security.txt:** pending. README.md links to a website of Bento's since 2026-12-31 (#569), [bento-rs.dev](https://bento-rs.dev/), which each push to `main` has published since #570 ([how](build-and-deployment.md#build-and-verification)). Whether the site serves such a file was not checked.
 - **Vulnerability register:** the table below, started with five advisories against 0.1.0 ([KI-27](known-issues.md)).
 
 | Advisory | What it allowed | Severity | Found | Fixed on `main` | Published | Release |
