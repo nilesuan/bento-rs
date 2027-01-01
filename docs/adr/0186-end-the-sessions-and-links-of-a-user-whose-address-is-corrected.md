@@ -5,6 +5,7 @@
 - Amends [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): a correction of an address ends the person's sessions, and the links in emails that they were sent, which both stayed
 - Amends [0026](0026-revoke-access-tokens.md) and [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a correction ends sessions, and lists them as a password reset does
 - Amends [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): a change of the password is made only while the session that asked for it goes on, and the use case is told which one that is
+- Amended by [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md): without a cache server, a correction stops the access tokens that somebody already has at once too
 
 ## Context
 

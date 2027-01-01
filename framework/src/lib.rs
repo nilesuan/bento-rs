@@ -63,7 +63,7 @@ mod unread;
 mod users_command;
 
 pub use app::App;
-pub use attempts::check_attempt_script;
+pub use attempts::{check_attempt_script, check_attempt_table};
 pub use auth::ClientIp;
 pub use backlogs::report_backlogs;
 pub use clear_grants::ClearGrants;
@@ -77,7 +77,7 @@ pub use keys::{Keys, Which};
 pub use module::{Host, Manifest, Module, NoFields, Parts, Seed};
 pub use modules::{
     Authentication, InMemory, Modules, Settings, check_eviction_policy, check_revocation_reads,
-    check_revocation_script,
+    check_revocation_script, check_revocation_table,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
 pub use platform::{

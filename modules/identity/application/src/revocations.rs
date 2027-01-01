@@ -335,6 +335,10 @@ mod tests {
         ) -> Result<bool, AppError> {
             self.inner.is_revoked(principal, session, issued_at).await
         }
+
+        async fn delete_expired(&self, _: u32) -> Result<u64, AppError> {
+            unreachable!("a flow deletes no entry")
+        }
     }
 
     /// Revocations on a [`SlowList`] that answers each session `per_session`

@@ -1,6 +1,9 @@
-//! The counts of attempts ([`AttemptLimiter`], ADR 0038): in Redis, which
-//! every instance of the server shares ([`RedisAttemptLimiter`]), or in
-//! this process's memory ([`InMemoryAttemptLimiter`]).
+//! The counts of attempts ([`AttemptLimiter`], ADR 0038): in Redis
+//! ([`RedisAttemptLimiter`]) or in Postgres ([`PgAttemptLimiter`]), either of
+//! which every instance of the server shares, or in this process's memory
+//! ([`InMemoryAttemptLimiter`]).
+
+mod postgres;
 
 use std::{
     collections::HashMap,
@@ -16,6 +19,8 @@ use identity_domain::{
 use kernel::{AppError, TimeDelta};
 use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
+
+pub use postgres::PgAttemptLimiter;
 
 /// A window in whole milliseconds, at least one.
 fn millis(window: TimeDelta) -> u64 {
@@ -34,8 +39,8 @@ fn refused_for(left: Duration) -> Attempt {
     }
 }
 
-/// How long the count that [`RedisAttemptLimiter::check`] makes lasts: a
-/// second. Its script writes it, as it writes any count.
+/// How long the count that [`RedisAttemptLimiter::check`] makes lasts, or
+/// [`PgAttemptLimiter::check`]: a second. It is written as any count is.
 const CHECK_WINDOW: TimeDelta = TimeDelta::seconds(1);
 
 /// A key's count, and when its window ends.
@@ -103,9 +108,9 @@ fn lock(windows: &Mutex<Windows>) -> MutexGuard<'_, Windows> {
     windows.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// [`AttemptLimiter`] in this process's memory, for tests and for a server
-/// that runs as one instance. Each instance counts on its own: with more
-/// than one, a caller gets each limit once per instance.
+/// [`AttemptLimiter`] in this process's memory, for tests, and for limits on
+/// requests where there is no cache server. Each instance counts on its own:
+/// with more than one, a caller gets each limit once per instance.
 ///
 /// A restart forgets every count. Windows that have closed are forgotten
 /// as the map grows. By default, nothing else is, so the counts take as
@@ -175,6 +180,10 @@ impl AttemptLimiter for InMemoryAttemptLimiter {
             );
         }
         Ok(Attempt::Allowed)
+    }
+
+    async fn delete_ended(&self, _limit: u32) -> Result<u64, AppError> {
+        Ok(0)
     }
 }
 
@@ -352,6 +361,10 @@ impl AttemptLimiter for RedisAttemptLimiter {
     ) -> Result<Attempt, AppError> {
         self.attempt_then(flow, limits, Box::new(|_| ())).await
     }
+
+    async fn delete_ended(&self, _limit: u32) -> Result<u64, AppError> {
+        Ok(0)
+    }
 }
 
 /// What is to follow from what became of an attempt.
@@ -484,6 +497,10 @@ impl<L: AttemptThen> AttemptLimiter for RememberingAttemptLimiter<L> {
         self.limiter
             .attempt_then(flow, limits, Box::new(remember))
             .await
+    }
+
+    async fn delete_ended(&self, limit: u32) -> Result<u64, AppError> {
+        self.limiter.delete_ended(limit).await
     }
 }
 
@@ -707,6 +724,10 @@ end }}
             }
             self.counts.attempt(flow, limits).await
         }
+
+        async fn delete_ended(&self, limit: u32) -> Result<u64, AppError> {
+            self.counts.delete_ended(limit).await
+        }
     }
 
     impl AttemptThen for Asked {}
@@ -788,6 +809,10 @@ end }}
             ) -> Result<Attempt, AppError> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(refused_for(Duration::from_millis(50)))
+            }
+
+            async fn delete_ended(&self, _: u32) -> Result<u64, AppError> {
+                unreachable!("it is asked for an attempt alone")
             }
         }
         impl AttemptThen for Late {}

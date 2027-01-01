@@ -243,6 +243,8 @@ impl Sweeper {
                     swept.tokens.link_tokens += batch.link_tokens;
                     swept.tokens.client_secrets += batch.client_secrets;
                     swept.tokens.connected_apps += batch.connected_apps;
+                    swept.tokens.revocations += batch.revocations;
+                    swept.tokens.attempt_counts += batch.attempt_counts;
                 },
             )
             .await;
@@ -279,6 +281,8 @@ impl Sweeper {
                 identity.one_time_tokens = swept.tokens.link_tokens,
                 identity.client_secrets = swept.tokens.client_secrets,
                 identity.connected_apps = swept.tokens.connected_apps,
+                identity.revoked_tokens = swept.tokens.revocations,
+                identity.attempt_counts = swept.tokens.attempt_counts,
                 notifications.notifications = swept.notifications,
                 jobs.dead_jobs = swept.dead_jobs,
                 users.erasures = swept.erasures,

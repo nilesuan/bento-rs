@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    ClientSecretRepository, ConnectedAppRepository, OneTimeTokenRepository, RefreshTokenRepository,
+    AttemptLimiter, ClientSecretRepository, ConnectedAppRepository, OneTimeTokenRepository,
+    RefreshTokenRepository, RevokedTokens,
 };
 use kernel::{AppError, Clock, TimeDelta};
 
@@ -16,6 +17,11 @@ pub struct DeletedTokens {
     pub client_secrets: u64,
     /// What was known of apps whose tokens all stopped working.
     pub connected_apps: u64,
+    /// The entries of the list of revoked access tokens whose tokens have
+    /// all expired by now.
+    pub revocations: u64,
+    /// The counts of attempts whose window has ended.
+    pub attempt_counts: u64,
 }
 
 impl DeletedTokens {
@@ -27,6 +33,8 @@ impl DeletedTokens {
             || self.link_tokens >= full
             || self.client_secrets >= full
             || self.connected_apps >= full
+            || self.revocations >= full
+            || self.attempt_counts >= full
     }
 }
 
@@ -41,6 +49,11 @@ impl DeletedTokens {
 /// The retention period is a day at least, longer than any revocation must
 /// be repeatable (an hour and a minute).
 ///
+/// It also deletes what the list of revoked access tokens and the counts of
+/// attempts hold past their time, which is of no more use: at once, by the
+/// store's own clock, and only where the store does not forget by itself
+/// (ADR 0231, ADR 0232).
+///
 /// Each run deletes at most [`Self::BATCH_SIZE`] rows of each store, so that
 /// no statement holds its locks for long; `framework` runs it again while a
 /// batch is full, and every hour. Only the system runs it, so it takes no
@@ -52,6 +65,8 @@ pub struct DeleteExpiredTokens {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     client_secrets: Arc<dyn ClientSecretRepository>,
     connected_apps: Arc<dyn ConnectedAppRepository>,
+    revoked_tokens: Arc<dyn RevokedTokens>,
+    attempts: Arc<dyn AttemptLimiter>,
     clock: Arc<dyn Clock>,
     retention: TimeDelta,
 }
@@ -66,6 +81,8 @@ impl DeleteExpiredTokens {
             one_time_tokens: ports.one_time_tokens.clone(),
             client_secrets: ports.client_secrets.clone(),
             connected_apps: ports.connected_apps.clone(),
+            revoked_tokens: ports.revoked_tokens.clone(),
+            attempts: ports.attempts.clone(),
             clock: ports.clock.clone(),
             retention: settings.token_retention,
         }
@@ -95,6 +112,8 @@ impl DeleteExpiredTokens {
             .connected_apps
             .delete_expired(before, Self::BATCH_SIZE)
             .await?;
+        deleted.revocations += self.revoked_tokens.delete_expired(Self::BATCH_SIZE).await?;
+        deleted.attempt_counts += self.attempts.delete_ended(Self::BATCH_SIZE).await?;
         Ok(())
     }
 }
@@ -145,23 +164,32 @@ mod tests {
     #[test]
     fn a_whole_batch_of_one_store_is_enough_to_run_again() {
         let batch = u64::from(DeleteExpiredTokens::BATCH_SIZE);
-        let of_each = |refresh_tokens, link_tokens, client_secrets, connected_apps| DeletedTokens {
-            refresh_tokens,
-            link_tokens,
-            client_secrets,
-            connected_apps,
+        let of_each = |rows: [u64; 6]| {
+            let [
+                refresh_tokens,
+                link_tokens,
+                client_secrets,
+                connected_apps,
+                revocations,
+                attempt_counts,
+            ] = rows;
+            DeletedTokens {
+                refresh_tokens,
+                link_tokens,
+                client_secrets,
+                connected_apps,
+                revocations,
+                attempt_counts,
+            }
         };
 
-        for full in [
-            of_each(batch, 0, 0, 0),
-            of_each(0, batch, 0, 0),
-            of_each(0, 0, batch, 0),
-            of_each(0, 0, 0, batch),
-        ] {
+        for store in 0..6 {
+            let mut rows = [0; 6];
+            rows[store] = batch;
+            let full = of_each(rows);
             assert!(full.is_full(), "{full:?}");
         }
-        let less = batch - 1;
-        assert!(!of_each(less, less, less, less).is_full());
+        assert!(!of_each([batch - 1; 6]).is_full());
     }
 
     #[tokio::test]
