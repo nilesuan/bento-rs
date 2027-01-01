@@ -410,7 +410,7 @@ fn unreadable_line(text: &str) -> usize {
     // that can, since a part that ends inside a value with several lines
     // cannot either.
     let before = (0..lines.len()).rev().find(|&count| {
-        let part = lines[..count].concat();
+        let part: String = lines.iter().take(count).copied().collect();
         dotenvy::from_read_iter(part.as_bytes()).all(|entry| entry.is_ok())
     });
     before.unwrap_or_default() + 1
