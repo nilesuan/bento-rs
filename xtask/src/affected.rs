@@ -58,9 +58,9 @@
 //! `framework/`, `testing/` and `xtask/`. A change to one of Bento's modules
 //! alone leaves it to the run on `main`.
 //!
-//! The [journeys](crate::journeys) are run again when code that the program
-//! is built from changes, and when what they run with does. One of them that
-//! changes affects nothing else
+//! The [journeys] are run again when code that the program is built from
+//! changes, and when what they run with does. One of them that changes
+//! affects nothing else
 //! ([ADR 0237](../../docs/adr/0237-walk-through-the-whole-api-with-hurl.md)).
 
 use std::{
