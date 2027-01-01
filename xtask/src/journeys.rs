@@ -16,6 +16,7 @@
 //! goes on beside it, or beside another run.
 
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{self, PipeWriter, Read, Write},
@@ -52,16 +53,27 @@ const PROGRAM: &str = "server";
 /// no longer have.
 const IMAGE: &str = "ghcr.io/orange-opensource/hurl:8.1.0@sha256:f8aed33658ba793ed53c5a5b2e57cadd9ec9322c8b56c550652c1f4cbaa241c5";
 
-/// The services of `docker-compose.yml` that the program works with, each
-/// with the ports that it is reached at.
-const SERVICES: &[(&str, &[u16])] = &[
-    ("postgres", &[5432]),
-    ("valkey", &[6379]),
-    ("rabbitmq", &[5672]),
-    ("s3mock", &[9090]),
+/// A service of `docker-compose.yml`, by its name there, with the ports that it
+/// is reached at.
+type Service = (&'static str, &'static [u16]);
+
+/// The services that the program works with. A project may have taken out those
+/// that it does without, which is any but the first.
+const SERVICES: &[Service] = &[
+    ("postgres", &[DATABASE]),
+    ("valkey", &[CACHE]),
+    ("rabbitmq", &[QUEUE]),
+    ("s3mock", &[STORE]),
     // Takes emails over SMTP, and shows them in an inbox over HTTP.
-    ("mailpit", &[1025, 8025]),
+    ("mailpit", &[MAIL, INBOX]),
 ];
+
+const DATABASE: u16 = 5432;
+const CACHE: u16 = 6379;
+const QUEUE: u16 = 5672;
+const STORE: u16 = 9090;
+const MAIL: u16 = 1025;
+const INBOX: u16 = 8025;
 
 /// The first administrator, whom `seed` makes.
 const ADMIN: &str = "admin@example.com";
@@ -84,6 +96,7 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
     fs::create_dir_all(&logs)
         .map_err(|err| format!("could not create {}: {err}", logs.display()))?;
     let log = logs.join(format!("{project}.log"));
+    let kept = logs.join(format!("{project}.files"));
 
     eprintln!(
         "Building the program, and starting its services: the first run downloads their images"
@@ -111,7 +124,7 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
     let password = random(16)?;
     let server = Server {
         program,
-        settings: settings(root, &name, &services)?,
+        settings: settings(root, &name, &services, &kept)?,
         log,
     };
     server.seed(&password)?;
@@ -120,15 +133,15 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
     server.wait_until_ready(port, &mut serving)?;
 
     let machine = hurl.names_this_machine();
-    let told = [
-        ("HURL_VARIABLE_host", format!("http://{machine}:{port}")),
-        (
-            "HURL_VARIABLE_inbox",
-            format!("http://{machine}:{}", services.inbox),
-        ),
+    let at = |port: u16| format!("http://{machine}:{port}");
+    let mut told = vec![
+        ("HURL_VARIABLE_host", at(port)),
         ("HURL_VARIABLE_admin_email", ADMIN.to_owned()),
         ("HURL_SECRET_admin_password", password),
     ];
+    if let Some(inbox) = services.port(INBOX) {
+        told.push(("HURL_VARIABLE_inbox", at(inbox)));
+    }
     let files = journeys.iter().map(|name| format!("{FOLDER}/{name}.hurl"));
     let status = hurl
         .command(root, &told)
@@ -147,6 +160,7 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
         ));
     }
     let _ = fs::remove_file(&server.log);
+    let _ = fs::remove_dir_all(&kept);
     Ok(journeys.len())
 }
 
@@ -212,6 +226,15 @@ impl Hurl {
     /// Downloads it, unless it is here.
     fn fetch(self) -> Result<(), String> {
         if self == Self::Installed {
+            return Ok(());
+        }
+        // `docker pull` asks for it again even then, which takes a network.
+        let here = Command::new("docker")
+            .args(["image", "inspect", IMAGE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if here.is_ok_and(|status| status.success()) {
             return Ok(());
         }
         let status = Command::new("docker")
@@ -283,69 +306,92 @@ fn release(text: &str) -> Option<Vec<u32>> {
         .collect()
 }
 
-/// The ports of this machine that the services are reached at.
-struct Services {
-    postgres: u16,
-    valkey: u16,
-    rabbitmq: u16,
-    s3: u16,
-    smtp: u16,
-    inbox: u16,
-}
+/// Where the services are: for each port of theirs, the one of this machine
+/// that leads to it.
+struct Services(BTreeMap<u16, u16>);
 
 impl Services {
-    /// Starts them, for the Compose project that the words `compose` name,
-    /// and waits until each is ready. `held` is open until Docker has done
-    /// that, even if this process ends meanwhile.
+    /// Starts those of [`SERVICES`] that the project has, for the Compose
+    /// project that the words `compose` name, and waits until each is ready.
+    /// `held` is open until Docker has done that, even if this process ends
+    /// meanwhile.
     fn start(root: &Path, compose: &[&str], held: Stdio) -> Result<Self, String> {
+        let file = root.join("docker-compose.yml").display().to_string();
+        // What Docker says of the project.
+        let ask = |args: &[&str]| {
+            let output = Command::new("docker")
+                .args(compose)
+                .args(args)
+                .stderr(Stdio::inherit())
+                .output()
+                .map_err(|err| {
+                    format!("could not run `docker`, which runs the program's services: {err}")
+                })?;
+            succeeded(
+                &format!("docker compose {}", args.join(" ")),
+                Ok(output.status),
+            )?;
+            Ok::<_, String>(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let services = of_the_project(&ask(&["--file", &file, "config", "--services"])?)?;
+
         let mut starting = Command::new("docker")
             .args(compose)
-            .arg("--file")
-            .arg(root.join("docker-compose.yml"))
-            .args(["--file", "-", "up", "--detach", "--quiet-pull", "--wait"])
-            .args(SERVICES.iter().map(|(service, _)| service))
+            .args(["--file", &file, "--file", "-"])
+            .args(["up", "--detach", "--quiet-pull", "--wait"])
+            .args(services.iter().map(|(service, _)| service))
             .stdin(Stdio::piped())
             .stdout(held)
             .spawn()
-            .map_err(|err| {
-                format!("could not run `docker`, which runs the program's services: {err}")
-            })?;
+            .map_err(|err| format!("could not run `docker`: {err}"))?;
         if let Some(mut input) = starting.stdin.take() {
             // One that ends without reading says why.
-            let _ = input.write_all(changes_to_the_services().as_bytes());
+            let _ = input.write_all(changes_to(&services).as_bytes());
         }
         succeeded("docker compose up", starting.wait())
             .map_err(|err| format!("could not start the program's services: {err}"))?;
 
-        let port = |service: &str, port: u16| {
-            let output = Command::new("docker")
-                .args(compose)
-                .args(["port", service, &port.to_string()])
-                .stderr(Stdio::inherit())
-                .output()
-                .map_err(|err| format!("could not run `docker`: {err}"))?;
-            let address = String::from_utf8_lossy(&output.stdout);
-            address
-                .trim()
-                .rsplit_once(':')
-                .and_then(|(_, port)| port.parse().ok())
-                .ok_or_else(|| format!("Docker gave {service} no port for its {port}: `{address}`"))
-        };
-        Ok(Self {
-            postgres: port("postgres", 5432)?,
-            valkey: port("valkey", 6379)?,
-            rabbitmq: port("rabbitmq", 5672)?,
-            s3: port("s3mock", 9090)?,
-            smtp: port("mailpit", 1025)?,
-            inbox: port("mailpit", 8025)?,
-        })
+        let mut ports = BTreeMap::new();
+        for (service, theirs) in services {
+            for port in theirs {
+                let address = ask(&["port", service, &port.to_string()])?;
+                let here = address.trim().rsplit_once(':');
+                let here = here
+                    .and_then(|(_, here)| here.parse().ok())
+                    .ok_or_else(|| {
+                        format!("Docker gave {service} no port for its {port}: `{address}`")
+                    })?;
+                ports.insert(*port, here);
+            }
+        }
+        Ok(Self(ports))
+    }
+
+    /// The port of this machine that leads to `port` of a service, if the
+    /// project has that service.
+    fn port(&self, port: u16) -> Option<u16> {
+        self.0.get(&port).copied()
     }
 }
 
-/// What a run has otherwise than `docker-compose.yml` says: ports of this
-/// machine that nothing else has, which Docker picks, for this machine alone.
-fn changes_to_the_services() -> String {
-    let services = SERVICES.iter().map(|(service, ports)| {
+/// Those of [`SERVICES`] that a project has, whose services are `all`, as
+/// `docker compose config --services` prints them.
+fn of_the_project(all: &str) -> Result<Vec<Service>, String> {
+    let (database, _) = SERVICES[0];
+    if !all.lines().any(|name| name == database) {
+        return Err(format!(
+            "docker-compose.yml has no service `{database}`, which holds the program's data"
+        ));
+    }
+    let has = |(service, _): &&Service| all.lines().any(|name| name == *service);
+    Ok(SERVICES.iter().filter(has).copied().collect())
+}
+
+/// What a run has otherwise than `docker-compose.yml` says of `services`: ports
+/// of this machine that nothing else has, which Docker picks, for this machine
+/// alone.
+fn changes_to(services: &[Service]) -> String {
+    let services = services.iter().map(|(service, ports)| {
         let ports: Vec<_> = ports
             .iter()
             .map(|port| format!("\"127.0.0.1::{port}\""))
@@ -388,56 +434,87 @@ fn built(messages: &str) -> Option<PathBuf> {
         .find_map(|message| message.executable)
 }
 
-/// What every run tells the program, unless [`SETTINGS`] says otherwise: to use
-/// each of its services, and to set no limit by address, since the journeys
-/// all come from one, as a deployment's clients do not.
-const CHOICES: &[(&str, &str)] = &[
-    ("NO_COLOR", "1"),
-    ("JOBS_QUEUE", "rabbitmq"),
-    ("FILES_STORAGE", "s3"),
-    ("MAIL_TRANSPORT", "smtp"),
-    ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
-    ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0"),
-    ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0"),
-    ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "0"),
-    ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0"),
-    ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0"),
-];
-
-/// All that the program is told: [`CHOICES`], what [`SETTINGS`] says, where its
-/// services are, and secrets of the run's own. The rest is as a deployment that
-/// sets nothing else has it.
-fn settings(root: &Path, name: &str, services: &Services) -> Result<Vec<(String, String)>, String> {
-    let at = |scheme: &str, port: u16| format!("{scheme}://127.0.0.1:{port}");
-    let mut own = vec![
-        ("APP_ENCRYPTION_KEY", random(32)?),
-        ("AUTH_JWT_SECRET", random(32)?),
-        (
-            // As docker-compose.yml has it, by the project's name.
-            "DATABASE_URL",
-            format!(
-                "postgres://{name}:{name}@127.0.0.1:{}/{name}",
-                services.postgres
-            ),
-        ),
-        ("CACHE_URL", at("redis", services.valkey)),
-        ("JOBS_RABBITMQ_URL", at("amqp", services.rabbitmq)),
-        ("FILES_S3_BUCKET", "testing".to_owned()),
-        ("FILES_S3_ENDPOINT", at("http", services.s3)),
-        ("AWS_ACCESS_KEY_ID", "test".to_owned()),
-        ("AWS_SECRET_ACCESS_KEY", "test".to_owned()),
-        ("AWS_REGION", "us-east-1".to_owned()),
-        ("MAIL_SMTP_URL", at("smtp", services.smtp)),
+/// What the program is told unless [`SETTINGS`] says otherwise: to use each of
+/// the `services`, and to set no limit by address, since the journeys all come
+/// from one, as a deployment's clients do not.
+fn choices(services: &Services) -> Vec<(&'static str, &'static str)> {
+    let has = |port: u16| services.port(port).is_some();
+    let mut choices = vec![
+        ("NO_COLOR", "1"),
+        ("MAIL_TRANSPORT", if has(MAIL) { "smtp" } else { "log" }),
+        ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0"),
     ];
-    let switches = root.join("app.toml");
-    if switches.is_file() {
-        own.push(("APP_CONFIG_FILE", switches.display().to_string()));
+    if has(QUEUE) {
+        choices.push(("JOBS_QUEUE", "rabbitmq"));
     }
+    if has(STORE) {
+        choices.extend([
+            ("FILES_STORAGE", "s3"),
+            // As docker-compose.yml makes it.
+            ("FILES_S3_BUCKET", "testing"),
+            ("AWS_ACCESS_KEY_ID", "test"),
+            ("AWS_SECRET_ACCESS_KEY", "test"),
+            ("AWS_REGION", "us-east-1"),
+        ]);
+    }
+    choices
+}
 
+/// What each run has of its own, whatever [`SETTINGS`] says: its secrets, where
+/// its `services` are, and the folder `files`, for what the program would keep
+/// on disk.
+fn own(
+    root: &Path,
+    name: &str,
+    services: &Services,
+    files: &Path,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let at = |scheme: &str, port: u16| {
+        let port = services.port(port)?;
+        Some(format!("{scheme}127.0.0.1:{port}"))
+    };
+    // As docker-compose.yml has it, by the project's name.
+    let database = at(&format!("postgres://{name}:{name}@"), DATABASE);
+    let switches = root.join("app.toml");
+    let own = [
+        ("APP_ENCRYPTION_KEY", Some(random(32)?)),
+        ("AUTH_JWT_SECRET", Some(random(32)?)),
+        ("DATABASE_URL", database.map(|at| format!("{at}/{name}"))),
+        ("CACHE_URL", at("redis://", CACHE)),
+        ("JOBS_RABBITMQ_URL", at("amqp://", QUEUE)),
+        ("FILES_S3_ENDPOINT", at("http://", STORE)),
+        ("FILES_LOCAL_DIR", Some(files.display().to_string())),
+        ("MAIL_SMTP_URL", at("smtp://", MAIL)),
+        (
+            "APP_CONFIG_FILE",
+            switches.is_file().then(|| switches.display().to_string()),
+        ),
+    ];
+    Ok(own
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect())
+}
+
+/// All that the program is told: the [`choices`], what [`SETTINGS`] says, and
+/// what the run has of its [`own`]. The rest is as a deployment that sets
+/// nothing else has it.
+fn settings(
+    root: &Path,
+    name: &str,
+    services: &Services,
+    files: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    let own = own(root, name, services, files)?;
     // Where a name comes twice, the program is told the last.
-    let mut settings: Vec<(String, String)> = CHOICES
-        .iter()
-        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+    let mut settings: Vec<(String, String)> = choices(services)
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     let file = root.join(SETTINGS);
     if file.is_file() {
@@ -605,10 +682,8 @@ struct CleanUp {
 /// What the shell runs. It reads until nothing can write to it any more, which
 /// is when this process has dropped its [`CleanUp`], or ended, and so has each
 /// program that [`CleanUp::waits`] is for. What one of those prints is not for
-/// it. Ctrl-C, which a terminal sends to every program that runs in it, does
-/// not stop it.
+/// it.
 const AT_THE_END: &str = r#"
-trap '' HUP INT TERM
 programs=
 while read -r word program; do
   [ "$word" != kill ] || programs="$programs $program"
@@ -622,14 +697,14 @@ impl CleanUp {
     fn new(undo: &[&str]) -> Result<Self, String> {
         let wrong = |err| format!("could not run `sh`: {err}");
         let (told, tell) = io::pipe().map_err(wrong)?;
-        let shell = Command::new("sh")
-            .args(["-c", AT_THE_END, "sh"])
-            .args(undo)
-            .stdin(told)
-            .spawn()
-            .map_err(wrong)?;
+        let mut shell = Command::new("sh");
+        shell.args(["-c", AT_THE_END, "sh"]).args(undo).stdin(told);
+        // A terminal sends Ctrl-C to each program of the group that runs in it.
+        // That is to end the run, at any time, and not this.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut shell, 0);
         Ok(Self {
-            shell,
+            shell: shell.spawn().map_err(wrong)?,
             tell: Some(tell),
         })
     }
@@ -666,15 +741,27 @@ mod tests {
     use super::*;
     use crate::{Fixture, workspace_root};
 
-    /// Services that nothing listens at.
-    const NOWHERE: Services = Services {
-        postgres: 1,
-        valkey: 2,
-        rabbitmq: 3,
-        s3: 4,
-        smtp: 5,
-        inbox: 6,
-    };
+    /// What the program of the workspace at `root` is told, where its services
+    /// are those with these ports, each of them at the port 1.
+    fn settings(root: &Path, ports: &[u16]) -> Result<Vec<(String, String)>, String> {
+        let services = Services(ports.iter().map(|port| (*port, 1)).collect());
+        super::settings(root, "shop", &services, Path::new("/kept"))
+    }
+
+    /// What it is told `name` to be.
+    fn told(root: &Path, ports: &[u16], name: &str) -> Option<String> {
+        let settings = settings(root, ports).expect("what it is told");
+        let (_, value) = settings.into_iter().rfind(|(set, _)| set == name)?;
+        Some(value)
+    }
+
+    /// The ports of every service.
+    fn all() -> Vec<u16> {
+        SERVICES
+            .iter()
+            .flat_map(|(_, ports)| ports.iter().copied())
+            .collect()
+    }
 
     #[test]
     fn journeys_are_chosen_by_their_names_or_their_files() {
@@ -750,20 +837,13 @@ mod tests {
                 );
             }
         }
-        let changes = changes_to_the_services();
+        let changes = changes_to(SERVICES);
         assert!(changes.starts_with(
             "services:\n  postgres:\n    ports: !override [\"127.0.0.1::5432\"]\n  valkey:\n"
         ));
         assert!(changes.ends_with(
             "  mailpit:\n    ports: !override [\"127.0.0.1::1025\", \"127.0.0.1::8025\"]\n"
         ));
-    }
-
-    /// What the program of the workspace at `root` is told `name` to be.
-    fn told(root: &Path, name: &str) -> Option<String> {
-        let settings = settings(root, "shop", &NOWHERE).expect("what it is told");
-        let (_, value) = settings.into_iter().rfind(|(set, _)| set == name)?;
-        Some(value)
     }
 
     /// The program ignores one that it does not have, and runs without what it
@@ -775,7 +855,7 @@ mod tests {
         let known = fs::read_to_string(known).expect("its settings");
         let fixture = Fixture::new();
         fixture.write("app.toml", "");
-        for (name, _) in settings(&fixture.0, "shop", &NOWHERE).expect("random secrets") {
+        for (name, _) in settings(&fixture.0, &all()).expect("what it is told") {
             assert!(
                 // Not the program's alone: https://no-color.org.
                 name == "NO_COLOR" || known.contains(&format!("{name}=")),
@@ -784,38 +864,39 @@ mod tests {
         }
         let name = "shop";
         assert_eq!(
-            told(&fixture.0, "DATABASE_URL").expect("a database"),
+            told(&fixture.0, &all(), "DATABASE_URL").expect("a database"),
             format!("postgres://{name}:{name}@127.0.0.1:1/{name}"),
             "as docker-compose.yml has it, by the project's name"
         );
-        let switches = told(&fixture.0, "APP_CONFIG_FILE").expect("its switches");
+        let switches = told(&fixture.0, &all(), "APP_CONFIG_FILE").expect("its switches");
         assert!(Path::new(&switches).is_file(), "{switches}");
     }
 
     #[test]
     fn a_project_says_what_else_its_program_cannot_do_without() {
         let fixture = Fixture::new();
-        assert_eq!(told(&fixture.0, "BILLING_API_KEY"), None);
-        assert_eq!(told(&fixture.0, "JOBS_QUEUE").as_deref(), Some("rabbitmq"));
+        let told = |name: &str| told(&fixture.0, &all(), name);
+        assert_eq!(told("BILLING_API_KEY"), None);
+        assert_eq!(told("JOBS_QUEUE").as_deref(), Some("rabbitmq"));
 
         fixture.write(
             SETTINGS,
             "# What billing needs.\nBILLING_API_KEY=\"for tests\"\n\nJOBS_QUEUE=postgres\n",
         );
         assert_eq!(
-            told(&fixture.0, "BILLING_API_KEY").as_deref(),
+            told("BILLING_API_KEY").as_deref(),
             Some("for tests"),
             "read as a `.env` is"
         );
         assert_eq!(
-            told(&fixture.0, "JOBS_QUEUE").as_deref(),
+            told("JOBS_QUEUE").as_deref(),
             Some("postgres"),
             "the file wins"
         );
 
         let wrong = |text: &str| {
             fixture.write(SETTINGS, text);
-            settings(&fixture.0, "shop", &NOWHERE).expect_err(text)
+            settings(&fixture.0, &all()).expect_err(text)
         };
         let error = wrong("DATABASE_URL=postgres://localhost/mine\n");
         assert!(
@@ -824,6 +905,30 @@ mod tests {
         );
         let error = wrong("BILLING_API_KEY\n");
         assert!(error.contains(SETTINGS), "{error}");
+    }
+
+    /// The program does without a service that the project took out of its
+    /// `docker-compose.yml`, and looks for none of it on the ports that a
+    /// developer's own has.
+    #[test]
+    fn a_project_runs_with_the_services_that_it_has() {
+        let has = |all: &str| {
+            of_the_project(all).map(|has| has.iter().map(|(name, _)| *name).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            has("elasticmq\nmailpit\npostgres\nsearch\n"),
+            Ok(vec!["postgres", "mailpit"])
+        );
+        let error = has("mailpit\nvalkey\n").expect_err("no database");
+        assert!(error.contains("`postgres`"), "{error}");
+
+        let root = Fixture::new();
+        let told = |name: &str| told(&root.0, &[DATABASE], name);
+        for name in ["CACHE_URL", "JOBS_QUEUE", "FILES_STORAGE", "MAIL_SMTP_URL"] {
+            assert_eq!(told(name), None, "as the program has it by default");
+        }
+        assert_eq!(told("MAIL_TRANSPORT").as_deref(), Some("log"));
+        assert_eq!(told("FILES_LOCAL_DIR").as_deref(), Some("/kept"));
     }
 
     #[test]
