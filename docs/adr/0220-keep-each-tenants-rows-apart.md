@@ -53,7 +53,7 @@ tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'
 ```
 
 - **All zeros stand for the deployment itself**, so that there is no null to forget in a comparison or in a unique index. A deployment without tenants holds nothing else.
-- **No statement of an adapter changes.** Once tenants are on, the default is the tenant of the transaction, in place of the zeros. So each `INSERT` gets it, also one of the release before, which knows no such column.
+- **No statement of an adapter changes.** An `INSERT` of the release before, which knows no such column, writes the deployment's zeros. Once tenants are on, the default is the tenant of the transaction instead, so that each `INSERT` gets it.
 - Adding it to two million rows took 2 ms, since Postgres computes the default once and rewrites nothing. So the second release that [#567](https://github.com/nilesuan/bento-rs/issues/567) was filed for, which was to make the column `NOT NULL`, is not needed.
 - It is the one default in the schema besides that of the migration history, which so far left every value to the code.
 - **What is encrypted in a tenant's row is tied to the tenant, and a signature covers it**, so that nobody who can write to the database moves either to another tenant. Where the row names none, both leave it out. So what was written before there were tenants still opens and counts, and an older release reads what this one writes, until the first tenant is made.
