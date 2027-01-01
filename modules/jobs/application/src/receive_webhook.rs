@@ -22,8 +22,10 @@ pub struct ReceiveWebhook {
     counts: Arc<dyn WebhookCounts>,
     clock: Arc<dyn Clock>,
     /// Whoever sends decides how often a request is refused, or cannot be
-    /// read, and must not decide how much is logged.
-    refused: QuietPeriods,
+    /// read, and must not decide how much is logged. Refusals are told apart
+    /// by their reasons too: anybody can be refused, and must not hide why
+    /// the sender is.
+    refused: QuietPeriods<(&'static str, Refusal)>,
     unreadable: QuietPeriods,
 }
 
@@ -86,7 +88,7 @@ impl ReceiveWebhook {
     /// has passed, sends the rest to nobody.
     ///
     /// Fails with `feature.unavailable` where the webhook is off, has no
-    /// secret or does not exist, and never says which; with
+    /// secret or does not exist, each with the same words; with
     /// `jobs.webhook_refused` where nothing shows that the sender sent it;
     /// and with `jobs.webhook_unreadable` where the module cannot read it.
     /// Nothing is queued then. An internal error, as when the queue does not
@@ -151,12 +153,12 @@ impl ReceiveWebhook {
     /// The error for a sender who does not show that they are the one, with
     /// the reason in the log alone.
     fn refuse(&self, webhook: &IncomingWebhook, refusal: Refusal) -> AppError {
-        if self.refused.is_due(webhook.name()) {
+        if self.refused.is_due((webhook.name(), refusal)) {
             tracing::warn!(
                 webhook = webhook.name(),
                 reason = %refusal,
-                "a webhook's request was refused; refusals of this webhook in the next {}s are not \
-                 logged",
+                "a webhook's request was refused; those that this webhook refuses for this reason \
+                 in the next {}s are not logged",
                 LOG_EVERY.num_seconds()
             );
         }
@@ -520,35 +522,45 @@ mod tests {
     }
 
     /// Whoever sends decides how often, and must not decide how much is
-    /// logged.
+    /// logged. Nor does a stranger's request hide why the sender's is refused.
     #[tokio::test]
-    async fn why_a_request_is_refused_is_logged_once_in_a_while_and_nothing_of_it() {
+    async fn each_reason_to_refuse_is_logged_once_in_a_while_and_nothing_of_the_request() {
         let here = Harness::new();
         let use_case = here.use_case(at(0));
-        let sent = Sent {
-            body: r#"["delivered","ada@example.com"]"#,
+        let body = r#"["delivered","ada@example.com"]"#;
+        let strangers = Sent {
+            text: Some(r#"["delivered","eve@example.com"]"#),
+            ..says(body)
+        };
+        let late = Sent {
             at: at(-301),
-            ..Sent::default()
+            ..says(body)
         };
         let log = Log::start();
 
         for _ in 0..3 {
-            let (received, _) = here.send_to(&use_case, &sent).await;
-            assert!(received.is_err());
+            for sent in [&strangers, &late] {
+                let (received, _) = here.send_to(&use_case, sent).await;
+                assert!(received.is_err());
+            }
         }
 
-        let [line] = &log.lines()[..] else {
-            panic!("one line: {:?}", log.lines())
-        };
-        for part in [
-            "WARN",
-            "refusals of this webhook in the next 5s are not logged",
-            "orders:ParcelNews",
+        let lines = log.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, reason) in lines.iter().zip([
+            "no signature is of this request with a secret that is set",
             "signed more than 5 minutes ago",
-        ] {
-            assert!(line.contains(part), "{line}");
+        ]) {
+            for part in [
+                "WARN",
+                "refuses for this reason in the next 5s are not logged",
+                "orders:ParcelNews",
+                reason,
+            ] {
+                assert!(line.contains(part), "{line}");
+            }
+            assert!(!line.contains("@example.com"), "{line}");
         }
-        assert!(!line.contains("ada@"), "{line}");
     }
 
     #[tokio::test]

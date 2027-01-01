@@ -13,13 +13,17 @@ pub const LOG_EVERY: TimeDelta = TimeDelta::seconds(5);
 
 /// When each event of a use case was last logged: see [`LOG_EVERY`]. The
 /// clones of a use case share it.
+///
+/// An `Event` is a name, or several things that the code names, such as what
+/// was refused and why. It is never anything that a request holds: each one
+/// is kept for as long as the process runs.
 #[derive(Clone)]
-pub struct QuietPeriods {
+pub struct QuietPeriods<Event = &'static str> {
     clock: Arc<dyn Clock>,
-    logged: Arc<Mutex<BTreeMap<&'static str, Timestamp>>>,
+    logged: Arc<Mutex<BTreeMap<Event, Timestamp>>>,
 }
 
-impl QuietPeriods {
+impl<Event: Ord + Copy> QuietPeriods<Event> {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -30,11 +34,11 @@ impl QuietPeriods {
     /// Whether to log `event` now: unless it was logged less than
     /// [`LOG_EVERY`] ago. A clock that was set back since does not keep it
     /// quiet until the time comes round again.
-    pub fn is_due(&self, event: &'static str) -> bool {
+    pub fn is_due(&self, event: Event) -> bool {
         let now = self.clock.now();
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         let due = logged
-            .get(event)
+            .get(&event)
             .is_none_or(|last| (now - *last).abs() >= LOG_EVERY);
         if due {
             logged.insert(event, now);

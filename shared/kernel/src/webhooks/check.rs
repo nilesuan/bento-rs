@@ -28,9 +28,11 @@ pub enum Check {
     /// Only its symmetric signatures count, `v1`.
     StandardWebhooks,
     /// GitHub: a signature over the text alone, in `X-Hub-Signature-256`. The
-    /// text names the delivery, since `X-GitHub-Delivery` is not signed. With
-    /// no time in it, a request that somebody has recorded counts again once
-    /// its delivery is forgotten.
+    /// text and `X-GitHub-Delivery` name the delivery together, since two
+    /// pieces of news can have the same text, as when somebody joins a team,
+    /// leaves it and joins it again. GitHub signs neither that header nor a
+    /// time, so whoever has recorded a request can have it taken again, until
+    /// the secret is changed.
     GitHub,
     /// Stripe: a signature over the time and the text, in `Stripe-Signature`,
     /// and the event's `id`, in the text, as the delivery's name.
@@ -113,7 +115,7 @@ impl Check {
                     "sha256=",
                     unhex,
                 )?,
-                name: Name::Text,
+                name: Name::TextAnd(headers.get("x-github-delivery").unwrap_or_default()),
             },
             Self::Stripe => {
                 let given = header(headers, "stripe-signature")?;
@@ -240,7 +242,8 @@ pub trait OwnCheck: Send + Sync {
 
     /// Whether `delivery` is from who has `secret`. Returns what names it:
     /// the same each time that the sender sends it again, another for every
-    /// other delivery, and taken from what is signed.
+    /// other delivery, and taken from what is signed. If that is empty, the
+    /// text names it.
     fn whole(
         &self,
         delivery: &Delivery<'_>,
@@ -275,8 +278,10 @@ enum Name<'r> {
     Is(&'r str),
     /// A field of the text, or the text where it has none.
     Field(Field),
-    /// The text: nothing else is signed.
-    Text,
+    /// The text, and an id beside it that is not signed. The id alone would
+    /// let whoever has recorded a request give it the id of another delivery,
+    /// which would then count as taken.
+    TextAnd(&'r str),
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +314,7 @@ impl Claim<'_> {
                 let mut refused = Refusal::because("no secret is set");
                 for secret in self.secrets {
                     match check.whole(&delivery, secret, *now) {
-                        Ok(name) => return Ok(name),
+                        Ok(name) => return Ok(name_or_hash(name, body)),
                         Err(refusal) => refused = refusal,
                     }
                 }
@@ -330,16 +335,24 @@ impl Name<'_> {
     /// The name of the delivery that `body` is the text of, now that its
     /// signature fits.
     fn of(&self, body: &[u8]) -> String {
-        let named = match self {
-            Self::Is(id) => Some((*id).to_owned()),
-            Self::Field(field) => field.of(body),
-            Self::Text => None,
-        };
-        // The text, not its signature, which is another for each secret.
-        named
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| hex(&Sha256::digest(body)))
+        match self {
+            Self::Is(id) => (*id).to_owned(),
+            Self::Field(field) => name_or_hash(field.of(body).unwrap_or_default(), body),
+            Self::TextAnd(id) => format!("{}:{id}", hash(body)),
+        }
     }
+}
+
+/// `name`, unless it is empty, as it would be for every delivery that has
+/// none: they would all count as one.
+fn name_or_hash(name: String, body: &[u8]) -> String {
+    if name.is_empty() { hash(body) } else { name }
+}
+
+/// Names a text. Its signature would not do, which is another for each
+/// secret.
+fn hash(body: &[u8]) -> String {
+    hex(&Sha256::digest(body))
 }
 
 impl Field {
@@ -364,7 +377,7 @@ impl Field {
 }
 
 /// Why a request is not taken: for the log, never for whoever sent it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Refusal(&'static str);
 
 impl Refusal {

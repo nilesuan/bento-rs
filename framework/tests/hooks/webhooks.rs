@@ -279,6 +279,20 @@ async fn what_a_sender_signs_queues_its_job_once_whichever_way_it_signs() {
     }
 }
 
+/// As when a parcel is delivered, sent back, and delivered again.
+#[tokio::test]
+async fn two_pieces_of_news_from_github_with_the_same_text_queue_two_jobs() {
+    let shop = Shop::open().await;
+    let body = delivered(7);
+
+    for (id, outcome) in [("a", "accepted"), ("b", "accepted"), ("a", "repeated")] {
+        let answer = shop.deliver(&FORGE, id, &body).await;
+
+        assert_eq!(taken(&answer), (StatusCode::OK, &json!(outcome)), "{id}");
+    }
+    assert_eq!(shop.run_jobs().await, [7, 7]);
+}
+
 #[tokio::test]
 async fn news_that_the_module_does_not_need_queues_nothing() {
     let shop = Shop::open().await;
@@ -290,7 +304,7 @@ async fn news_that_the_module_does_not_need_queues_nothing() {
     assert!(shop.run_jobs().await.is_empty());
 }
 
-/// Each answer is the same, so that nobody learns which webhooks there are.
+/// Each answer is the same, whatever keeps the webhook shut.
 #[tokio::test]
 async fn a_webhook_is_there_only_while_it_is_on_and_has_a_secret() {
     let shop = Shop::closed().await;

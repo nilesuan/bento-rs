@@ -223,7 +223,7 @@ Give it the address, `https://api.example.com/api/v1/incoming-webhooks/orders:Pa
 What they do that your function may have to know:
 
 - **GitHub sends a `ping` at once**, and names the event in the header `X-GitHub-Event` alone. Read it with `delivery.header("X-GitHub-Event")`, to tell events apart, and never to decide what somebody may do: it is not signed.
-- **GitHub signs no time.** So whoever recorded a request can have it taken again once its delivery is forgotten. That costs a look at GitHub, and no more.
+- **GitHub signs the text alone**, and neither a time nor its id of the delivery. So whoever recorded a request can have it taken again, under another id. Each time costs a look at GitHub, and no more. To end it, [change the secret](#9-change-the-secret).
 - **Every other counts for 5 minutes** from the time that it was signed. Keep the clock of your servers right.
 
 ## 6. Look regularly too
@@ -243,7 +243,7 @@ The sender's page shows what it got:
 | 200 `accepted` | Its job is queued |
 | 200 `repeated` | The same delivery came before, and its job is queued or done |
 | 200 `ignored` | The function returned `None` |
-| 401 `jobs.webhook_refused` | It is not signed with a secret that is set, or its time is more than 5 minutes off. The answer never says which. The log does, in the `reason` of `a webhook's request was refused`, at most once every 5 seconds for each webhook |
+| 401 `jobs.webhook_refused` | It is not signed with a secret that is set, or its time is more than 5 minutes off. The answer never says which. The log does, in the `reason` of `a webhook's request was refused`, at most once every 5 seconds for each webhook and reason |
 | 401 `authentication.required` | The signature was not even looked at: no policy lets this caller send ([below](#8-decide-who-may-send)) |
 | 404 `feature.unavailable` | The webhook is off, or has no secret, or its module is off, or no module declares one of this name |
 | 413 `request.too_large` | It is larger than the webhook takes |

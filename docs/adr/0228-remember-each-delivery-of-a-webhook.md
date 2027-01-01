@@ -11,6 +11,12 @@ A sender sends the same webhook again where the answer was lost or came too late
 
 **What names a delivery.** A name has to be the same each time, and another for every other delivery. Where it is not signed, whoever has recorded a request can send it under another name.
 
+GitHub signs the text alone. Its id of the delivery, in `X-GitHub-Delivery`, is not signed, and some of its news says neither which event it is nor when it happened, such as that [somebody joined a team](https://docs.github.com/en/webhooks/webhook-events-and-payloads#membership). Somebody who leaves the team and joins it again makes the same text twice.
+
+1. The text names it, as #467 had it. A recorded request then counts again only once its delivery is forgotten. But the second time that somebody joins the team is taken for a repeat of the first, and lost, and nobody hears of it.
+2. The id names it, as [GitHub advises](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks). Whoever recorded one request can then send it under the id of another, which counts as taken from then on.
+3. Both do.
+
 **Where deliveries are remembered.**
 
 1. In a table of their own. It needs all that [ADR 0086](0086-let-a-job-be-unique-by-a-key.md) settled for unique jobs: two that come at once, one whose job is still being queued, and an instance that stops halfway.
@@ -29,13 +35,13 @@ A sender sends the same webhook again where the answer was lost or came too late
   | Sender | The name |
   | --- | --- |
   | Standard Webhooks | The header `webhook-id` |
-  | GitHub | The SHA-256 of the text. `X-GitHub-Delivery` is not signed, and the signature is another for each secret, so a change of the secret would take a delivery twice |
+  | GitHub | The SHA-256 of the text, and `X-GitHub-Delivery` (the third way above). Not the signature, which is another for each secret, so that a change of the secret would take a delivery twice |
   | Stripe | The event's `id`, in the text |
   | Slack | `event_id`, in the text |
   | A secret in a header, such as GitLab's older way | The header that the declaration names, such as `Idempotency-Key`. A request without it is refused |
   | A check of the project's own | What that returns |
 
-  Where Stripe's or Slack's text has no such field, its SHA-256 names it.
+  Where Stripe's or Slack's text has no such field, or a check of the project's own returns nothing, the SHA-256 of the text names it.
 - **It is a unique key whose kind is the webhook**, `incoming-webhook/orders:ParcelNews`, in `jobs.unique_keys`. What is kept of the name is what is kept of any such key: a code that only the jobs module's own key can make ([ADR 0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)).
 - **It is taken for a minute while its job is queued, and then kept for 7 days**, or as many as the webhook says, up to 365. If queuing fails, it is free at once, and the sender gets a 5xx. The same delivery that comes meanwhile waits for up to 5 seconds to hear whether the job is queued, and then gets a 5xx as well, never a `repeated` for a job that may not be there.
 - **No job frees it.** Whoever finds it taken asks whether the job that holds it is dead, and only then takes it over, for a job of its own. So workers know nothing of webhooks, and the queues and their messages stay as they are.
@@ -45,6 +51,7 @@ A sender sends the same webhook again where the answer was lost or came too late
 ## Consequences
 
 - The same delivery queues nothing while its job waits, runs or is tried again, and once it has succeeded.
+- **Whoever recorded a request of GitHub's can have it taken again**, each time under another id, until the secret is changed. To lose what GitHub signed would be worse than to look there once more.
 - **A job may still run twice**, as any may. Where the queue took the job and only its answer was lost, the sender hears a 5xx, and sends again.
 - **Retry a dead job rather than delete it.** A retried job holds its delivery as before. With a dead job deleted, by an admin or after `JOBS_DEAD_RETENTION_DAYS`, nothing says any more that it died, so its delivery counts as taken until its days end. The same holds for a job that a broker loses.
 - While the queue hangs, the sender's next tries get a 5xx for up to a minute after the first.

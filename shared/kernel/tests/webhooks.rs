@@ -139,10 +139,11 @@ fn standard(secret: &str, id: &str, time: i64, body: &str) -> Sent {
 
 /// The text alone, in hexadecimal digits after `sha256=`.
 /// <https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries>
-fn github(secret: &str, body: &str) -> Sent {
+fn github(secret: &str, id: &str, body: &str) -> Sent {
     let signature = hex(&mac(secret.as_bytes(), body));
     Sent::new(
         [
+            ("x-github-delivery", id.to_owned()),
             ("x-github-event", "push".to_owned()),
             ("x-hub-signature-256", format!("sha256={signature}")),
         ],
@@ -253,6 +254,11 @@ fn check_signs_no_time(check: Check) -> bool {
     matches!(check, Check::GitHub | Check::SecretIn { .. })
 }
 
+/// GitHub's others, which it does not sign.
+fn is_signed(header: &str) -> bool {
+    !header.contains("x-github-")
+}
+
 /// A request of each kind of sender, signed at [`NOW`], and what names it.
 fn one_of_each() -> Vec<(Check, String, Sent, Option<&'static str>)> {
     let body = r#"{"id":"evt_1","event_id":"Ev1","type":"parcel.delivered"}"#;
@@ -267,7 +273,7 @@ fn one_of_each() -> Vec<(Check, String, Sent, Option<&'static str>)> {
             &|secret| standard(secret, "msg_1", NOW, body),
             Some("msg_1"),
         ),
-        made(Check::GitHub, &|secret| github(secret, body), None),
+        made(Check::GitHub, &|secret| github(secret, "72d3", body), None),
         made(
             Check::Stripe,
             &|secret| stripe(secret, NOW, body),
@@ -310,7 +316,7 @@ fn no_request_with_a_byte_of_what_is_signed_changed_is_accepted() {
             let signed = match check {
                 // GitLab signs nothing with this one.
                 Check::SecretIn { header, .. } => what.contains(header),
-                _ => !what.contains("x-github-event"),
+                _ => is_signed(&what),
             };
 
             let taken = changed.check(check, &set, NOW).is_ok();
@@ -341,7 +347,7 @@ fn a_header_that_is_missing_or_there_twice_is_none() {
     for (check, secret, sent, _) in one_of_each() {
         let set = secrets(check, &[&secret]);
         for (name, value) in sent.headers.clone() {
-            if name == "x-github-event" {
+            if !is_signed(&name) {
                 continue;
             }
             let without = sent.clone().without(&name);
@@ -445,14 +451,28 @@ fn while_two_secrets_are_set_either_counts_and_the_delivery_keeps_its_name() {
         assert_eq!(sent.check(check, &both, NOW), Ok(name), "{check:?}");
         assert!(sent.check(check, &one, NOW).is_err(), "{check:?}: gone");
     }
+}
 
-    // The same text, signed with each of them, is one delivery.
+/// Somebody joins a team, leaves it, and joins it again: GitHub signs the
+/// text alone, and it is the same both times that they join.
+#[test]
+fn the_same_text_from_github_is_news_again_under_another_id() {
     let (old, new) = (random(Check::GitHub), random(Check::GitHub));
     let both = secrets(Check::GitHub, &[&new, &old]);
-    let named = |secret: &str| github(secret, "{}").check(Check::GitHub, &both, NOW);
-    assert_eq!(named(&old), named(&new));
-    let other = github(&new, "[]").check(Check::GitHub, &both, NOW);
-    assert_ne!(named(&new), other);
+    let named = |sent: Sent| sent.check(Check::GitHub, &both, NOW).expect("its own");
+    let (joined, left) = (r#"{"action":"added"}"#, r#"{"action":"removed"}"#);
+
+    let first = named(github(&old, "72d3", joined));
+
+    let sent_again = named(github(&new, "72d3", joined));
+    assert_eq!(first, sent_again, "signed with the other secret");
+    assert_ne!(first, named(github(&old, "8f3c", joined)), "joined again");
+    // Or a request that somebody recorded could take the place of another.
+    assert_ne!(first, named(github(&old, "72d3", left)), "the id alone");
+
+    let without = |body| named(github(&old, "", body).without("x-github-delivery"));
+    assert_eq!(without(joined), without(joined));
+    assert_ne!(without(joined), without(left), "the text names it");
 }
 
 /// An id is signed with a full stop after it, and the time next: with one in
@@ -515,7 +535,7 @@ fn what_the_headers_alone_tell_is_refused_before_the_text_is_read() {
             assert!(refused(check, &sent, &set, NOW + 301), "{check:?}: late");
         }
         for (name, _) in &sent.headers {
-            if name != "x-github-event" {
+            if is_signed(name) {
                 let without = sent.clone().without(name);
                 assert!(refused(check, &without, &set, NOW), "{check:?}: {name}");
             }
@@ -581,6 +601,11 @@ fn a_project_can_check_a_sender_that_signs_in_a_way_of_its_own() {
         let refusal = refused.check(CARRIER, secrets, NOW).unwrap_err();
         assert_eq!(refusal.to_string(), why);
     }
+
+    // Two that the check has no name for are two deliveries all the same.
+    let unnamed = |body| sent("", body).check(CARRIER, &both, NOW);
+    assert_eq!(unnamed("{}"), unnamed("{}"));
+    assert_ne!(unnamed("{}"), unnamed("[]"));
 }
 
 #[test]
