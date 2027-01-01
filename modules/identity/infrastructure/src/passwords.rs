@@ -5,13 +5,16 @@ use argon2::{
     password_hash::{self, PasswordHasher as _, PasswordVerifier as _, phc},
 };
 use async_trait::async_trait;
-use identity_domain::{Password, PasswordHash, PasswordHasher, SecretToken};
+use identity_domain::{
+    KnownWords, NewPassword, Password, PasswordHash, PasswordHasher, SecretToken,
+};
 use kernel::AppError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The most hashes and checks that run at once in an instance, fewer on
 /// fewer cores. Each takes 19 MiB with the recommended settings, so four
-/// take 76 MiB. An instance with more cores and memory may raise it.
+/// take 76 MiB. An instance with more cores and memory may raise it. Judging
+/// whether a new password is easy to guess takes turns with them.
 pub const MAX_HASHES_AT_ONCE: usize = 4;
 
 /// [`PasswordHasher`] with Argon2id. Each hash costs tens of milliseconds
@@ -132,6 +135,10 @@ fn settings_of(hash: &str) -> Option<impl PartialEq> {
 
 #[async_trait]
 impl PasswordHasher for Argon2PasswordHasher {
+    async fn judge(&self, new: NewPassword, known: KnownWords) -> Result<Password, AppError> {
+        self.run(move |_| Ok(new.judge(&known)?)).await
+    }
+
     async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
         self.run(hashing(password)).await
     }
@@ -194,6 +201,32 @@ mod tests {
             usize::try_from(all).unwrap(),
             "the permit comes back"
         );
+    }
+
+    /// Judging one can take some milliseconds, which would hold up every
+    /// other request of the thread.
+    #[tokio::test]
+    async fn a_new_password_is_judged_in_turn_with_the_hashes() {
+        let hasher = Argon2PasswordHasher::insecure_fast();
+        let judge = |typed: &str| {
+            let new = NewPassword::parse(typed).unwrap();
+            hasher.judge(new, KnownWords::default().with(["bento"]))
+        };
+        let strong = Uuid::now_v7().to_string();
+        let taken = Arc::clone(&hasher.permits)
+            .acquire_many_owned(u32::try_from(hasher.permits.available_permits()).unwrap())
+            .await
+            .unwrap();
+
+        let judged = judge(&strong);
+        tokio::pin!(judged);
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut judged).await;
+        drop(taken);
+
+        assert!(waited.is_err(), "none is judged without a permit");
+        assert!(judged.await.unwrap() == Password::already_set(&strong));
+        let refused = judge(&"bento".repeat(3)).await.unwrap_err();
+        assert_eq!(refused.code(), "identity.weak_password");
     }
 
     #[tokio::test]

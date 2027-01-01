@@ -62,7 +62,9 @@ impl KnownWords {
             .collect();
         let mut taken: Vec<RangeInclusive<usize>> = Vec::new();
         for word in &self.words {
-            let is_word = |here: &[(usize, char)]| here.iter().map(|(_, letter)| letter).eq(word);
+            let is_word = |here: &[(usize, char)]| {
+                iter::zip(here, word).all(|((_, letter), other)| alike(*letter, *other))
+            };
             while let Some(start) = left.windows(word.len()).position(is_word) {
                 let out = left.drain(start..start + word.len());
                 let places: Vec<usize> = out.map(|(place, _)| place).collect();
@@ -85,7 +87,8 @@ impl KnownWords {
 
 /// The letter that `c` is or stands for, as the `4` and the `@` in `4d@` do,
 /// or `None` for another mark. It knows the look-alikes that zxcvbn knows,
-/// and takes an `l` for an `i`, since a `1` may stand for both.
+/// and takes an `l` for an `i`, since a `1` may stand for both. A `7` stays
+/// what it is: [`alike`] knows which letters it stands for.
 fn letter(c: char) -> Option<char> {
     let letter = match c {
         '4' | '@' => 'a',
@@ -96,12 +99,18 @@ fn letter(c: char) -> Option<char> {
         '1' | '!' | '|' | 'l' => 'i',
         '0' => 'o',
         '5' | '$' => 's',
-        '7' | '+' => 't',
+        '+' => 't',
         '%' => 'x',
         '2' => 'z',
         _ => c,
     };
     letter.is_alphanumeric().then_some(letter)
+}
+
+/// Whether two letters that [`letter`] made are the same. A `7` may stand for
+/// a `t`, and for an `l`, which is an `i` here.
+fn alike(one: char, other: char) -> bool {
+    one == other || matches!((one, other), ('7', 't' | 'i') | ('t' | 'i', '7'))
 }
 
 /// `text` in lowercase, and without accents: `Muñoz` and `ＭＵＮＯＺ` are both
@@ -146,6 +155,9 @@ mod tests {
             ("Ada Lovelace", "x ecalevol y", "x  y"),
             ("Ada Lovelace", "L0VEL4CE!", "!"),
             ("Ada Lovelace", "-l.o.v.e.l.a.c.e-", "--"),
+            ("Ada Lovelace", "7ovelace", ""),
+            ("Bo Lindqvist", "7indqvis7.1990", ".1990"),
+            ("agent7@example.com", "agent7 agentt", " "),
             ("ada@example.com", "ada@example.com", ""),
             ("ada@example.com", "my example", "my "),
             ("https://app.acme-widgets.io", "app.acme-widgets.io", ""),

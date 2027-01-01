@@ -28,12 +28,12 @@ Alternatives:
 
 **A new password has 15 to 128 characters, and is refused if it is easy to guess.** Signing up, resetting a password and changing it ask, over REST and GraphQL, and so does `bento seed`, for each of its accounts before it makes the first. Four things make it easy, whatever its capitals and accents ([guessable.rs](../../modules/identity/domain/src/guessable.rs)):
 
-- **It is on a list of 3,000,** the most used passwords of 15 characters or more: as it is, without its marks, with up to four digits after it, or typed more than once.
+- **It is on a list of 3,000,** the most used passwords of 15 characters or more: as it is, without its marks, with up to four digits after it, typed more than once, or with the shift key held for some of its digits.
 - **It is made of what anybody could know:** the person's address and name, what the program is called (`Service::name`), and the address of the web app (`APP_WEB_URL`). These count for nothing, also backwards, with a `0` for an `o`, with marks between the letters, or the last name first ([known_words.rs](../../modules/identity/domain/src/known_words.rs)). The rest has to be hard to guess by itself. So has the whole: `California2026!` without the `ali` of somebody called Ali looks like chance.
-- **Fewer than 100 million guesses reach its parts,** where zxcvbn gives 3 points. Each part that zxcvbn finds counts once, and so does their order, but not what it adds for their number. What it takes for chance beside other parts is read again by itself.
-- **Its letters and digits are easy to guess by themselves,** with ten times as many guesses for each mark that it holds. So `p-a-s-s-w-o-r-d-1` is `password1`.
+- **Fewer than 100 million guesses reach its parts,** where zxcvbn gives 3 points. Each part that zxcvbn finds counts once, and so does their order, but not what it adds for their number. What it takes for chance is read again by itself, and then in its letters, its digits and its marks. The limit can be no higher: `summer holiday 2026`, which #532 wants to pass, takes 140 million.
+- **Its letters and digits are easy to guess by themselves,** with ten times as many guesses for each mark that it holds. So `p-a-s-s-w-o-r-d-1` is `password1`. They must be hard to guess too without what only makes them longer: each character several times in a row, as in `aabbccddeeffgghh`, or digits in turns with the letters, as in `p1a1s1s1w1o1r1d1`.
 
-**The work has a limit, and the limit a proof.** zxcvbn reads at most 32 characters, and fewer where many of them can stand for letters. [judged_part.rs](../../modules/identity/domain/src/judged_part.rs) says how many, in a contract ([ADR 0091](0091-prove-what-tests-cannot-cover-with-verus.md)). The slowest password that searches for slow ones found takes 7 ms.
+**The work has a limit, and the limit a proof.** zxcvbn reads at most 28 characters, and fewer where many of them can stand for letters. [judged_part.rs](../../modules/identity/domain/src/judged_part.rs) says how many, in a contract ([ADR 0091](0091-prove-what-tests-cannot-cover-with-verus.md)). The slowest password that searches for slow ones found takes 7 ms. That would hold up other requests, so it runs where passwords are hashed, in turn with the hashes (`PasswordHasher::judge`).
 
 **The answer says why:** still 422 `identity.weak_password`, with the length, or which of the reasons above it is, and a hint at what to do. It never repeats the password.
 
@@ -46,12 +46,12 @@ Alternatives:
 ## Consequences
 
 - An account that has a weak password keeps it, until a reset or a change. Nobody is told.
-- A password that is easy to guess for another reason gets in: one that the person uses elsewhere and that has leaked, or a saying in a language of which zxcvbn has no words. It knows English ones, and names.
-- A few good passwords are refused, and the person takes another one. Of 21,000 made at random, from three to five words or from 15 or 16 characters, it was one.
+- A password that is easy to guess for another reason gets in: one that the person uses elsewhere and that has leaked, a saying in a language of which zxcvbn has no words, or several easy things in a row that only belong together, such as `MondayTuesdayWednesday`. zxcvbn knows English words, and names.
+- A few good passwords are refused, and the person takes another one. Of 61,000 made at random, from three to five words, from 15 to 24 characters or as UUIDs, it was one.
 - While the counts of attempts cannot be read, a reset fails, as a change does.
 - The domain crate takes in zxcvbn, which does no I/O, but reads the clock for which year it is, since a recent year is an easy guess. It makes the program 1.2 MB larger, most of it lists of words and names. It takes in unicode-normalization too, for the accents.
 - A new release of zxcvbn may judge otherwise, and may take longer for something else. The tests hold passwords that must pass, that must not, and that took long.
-- zxcvbn tries readings that are as good as each other in no fixed order, so a password at the limit may be refused once and taken the next time. None of 8,300 near it was, judged nine times each.
+- zxcvbn may find other parts in the same password from one call to the next. So a part counts for as many guesses however it was found, and the answer stays the same: it did for each of 17,000 passwords that are made to be near the limit, judged nine times each.
 - The list says which passwords were used most in the leaks up to 2015. It holds fingerprints, the first 64 bits of SHA-256, since many of the passwords are obscene, or somebody's name. This made it, from [SecLists](https://github.com/danielmiessler/SecLists) (MIT licence):
 
   ```sh

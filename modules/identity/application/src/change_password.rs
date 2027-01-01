@@ -145,7 +145,8 @@ impl ChangePassword {
             return Err(self.refusal("the user was deleted"));
         };
         let theirs = [account.email.as_str(), account.name.as_str()];
-        let password = password.judge(&self.service.with(theirs))?;
+        let known = self.service.with(theirs);
+        let password = self.passwords.judge(password, known).await?;
         let Some(credential) = self.credentials.find(user_id).await? else {
             return Err(self.refusal("the user has no password"));
         };

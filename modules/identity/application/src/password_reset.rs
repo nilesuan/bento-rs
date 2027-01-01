@@ -224,7 +224,8 @@ impl ResetPassword {
         let theirs = account
             .iter()
             .flat_map(|account| [account.email.as_str(), account.name.as_str()]);
-        let password = password.judge(&self.service.with(theirs))?;
+        let known = self.service.with(theirs);
+        let password = self.passwords.judge(password, known).await?;
         // Spend the link in the store first, before the expensive hash, so
         // that a client who drops the request once the hash starts cannot
         // free the link to start another: one link runs at most one hash,

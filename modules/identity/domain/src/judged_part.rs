@@ -18,7 +18,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The most characters that are judged, whatever they are.
-pub(crate) const MOST_CHARS: usize = 32;
+pub(crate) const MOST_CHARS: usize = 28;
 
 /// The most that the ways to read a text, times the square of its length,
 /// may come to.
@@ -75,14 +75,14 @@ pub(crate) fn judged_chars(text: &[char]) -> (judged: usize)
     {
         let ways = ways_to_read_first(text, chars);
         proof {
-            assert(chars * chars <= 32 * 32) by (nonlinear_arith)
+            assert(chars * chars <= 28 * 28) by (nonlinear_arith)
                 requires
-                    chars <= 32,
+                    chars <= 28,
             ;
-            assert(ways * (chars * chars) <= 576 * 1024) by (nonlinear_arith)
+            assert(ways * (chars * chars) <= 576 * 784) by (nonlinear_arith)
                 requires
                     ways <= 576,
-                    0 <= chars * chars <= 1024,
+                    0 <= chars * chars <= 784,
             ;
         }
         if ways * (chars * chars) <= MOST_WORK {
@@ -205,9 +205,9 @@ mod tests {
     }
 
     #[test]
-    fn a_long_one_is_judged_up_to_32_characters() {
-        assert_eq!(judged(&"a".repeat(33)), 32);
-        assert_eq!(judged(&"abcdefghij".repeat(12)), 32);
+    fn a_long_one_is_judged_up_to_28_characters() {
+        assert_eq!(judged(&"a".repeat(29)), 28);
+        assert_eq!(judged(&"abcdefghij".repeat(12)), 28);
     }
 
     /// Every look-alike there is, over and over: 576 ways to read it.

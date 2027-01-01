@@ -80,16 +80,21 @@ impl SignUp {
     /// for a command that makes several accounts at once, such as `bento
     /// seed`: the same password may do for one person and hold another's
     /// name, and the command must not find that out half way.
-    pub fn check_password(&self, input: &SignUpInput) -> Result<(), AppError> {
-        self.judge(NewPassword::parse(&input.password)?, input)?;
-        Ok(())
+    pub async fn check_password(&self, input: &SignUpInput) -> Result<(), AppError> {
+        let password = NewPassword::parse(&input.password)?;
+        self.judge(password, input).await.map(drop)
     }
 
     /// Refuses a password that is easy to guess, also for somebody who knows
     /// who signs up (ADR 0229).
-    fn judge(&self, password: NewPassword, input: &SignUpInput) -> Result<Password, IdentityError> {
+    async fn judge(
+        &self,
+        password: NewPassword,
+        input: &SignUpInput,
+    ) -> Result<Password, AppError> {
         let theirs = [input.email.as_str(), input.name.as_str()];
-        password.judge(&self.service.with(theirs))
+        let known = self.service.with(theirs);
+        self.passwords.judge(password, known).await
     }
 
     /// `actor` is whoever is calling, signed in or not: only its address
@@ -103,7 +108,7 @@ impl SignUp {
         self.attempts
             .count(AttemptFlow::SignUp, actor, Target::Email(&input.email))
             .await?;
-        let password = self.judge(password, &input)?;
+        let password = self.judge(password, &input).await?;
         let password_hash = self.passwords.hash(&password).await?;
 
         // There is no transaction across modules. If a step below fails, the

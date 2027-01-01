@@ -2,3 +2,6 @@
 # the hash of its bytes (framework/src/graphiql.rs), which a checkout with CRLF
 # line endings would change, leaving the page blank.
 framework/src/graphiql.html text eol=lf
+# The passwords that many people use: the program finds one by the length of a
+# line (modules/identity/domain/src/guessable.rs), which CRLF would change.
+modules/identity/domain/src/common_passwords.txt text eol=lf

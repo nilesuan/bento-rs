@@ -21,10 +21,22 @@ use crate::{KnownWords, NewPassword, judged_part::judged_chars, known_words::fol
 /// passwords are no words to have in a repository. One to a line, in order.
 /// ADR 0229 says where they come from, and how to make them again.
 const COMMON: &str = include_str!("common_passwords.txt");
+/// How long a line of [`COMMON`] is, with the end of the line.
+const LINE: usize = 17;
+// Where Git writes other line ends, as it may on Windows, no password would
+// be found on the list: `.gitattributes` tells it not to.
+const _: () = assert!(
+    COMMON.len() == 3_000 * LINE,
+    "common_passwords.txt must have 3,000 lines that end in LF alone: check it out again"
+);
 
 /// How many guesses a password must take, at the least: as many as zxcvbn
 /// gives 3 of its 4 points for.
 const LEAST_GUESSES: u64 = 100_000_000;
+/// What zxcvbn gives a single character, and the least it gives any other
+/// part of a text. One that it reads by itself may get fewer.
+const GUESSES_FOR_ONE_CHARACTER: u64 = 10;
+const LEAST_GUESSES_FOR_MORE: u64 = 50;
 
 /// Why a new password is refused. Each says how to choose a better one, and
 /// none repeats the password.
@@ -77,20 +89,53 @@ pub(crate) fn weakness(typed: &str, known: &KnownWords) -> Option<Weakness> {
 
 /// Why `text` is easy to guess for anyone, or `None` when it is not.
 ///
-/// It is read twice, and must be hard to guess both ways: as it is, and by
-/// its letters and digits alone, since people put a mark or two after the
-/// words that they choose, or the same one between all their letters.
+/// It must be hard to guess however it is read: by its letters and digits
+/// alone, since people put a mark or two after the words that they choose, or
+/// the same one between all their letters; as it is; and, where it is
+/// [`squeezed`] or its digits stand [`apart`], without that.
 fn easy(text: &str) -> Option<Weakness> {
     let letters: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
     let marks: BTreeSet<char> = text.chars().filter(|c| !c.is_alphanumeric()).collect();
     // Ten guesses for each mark that it holds: which one it is, and where.
-    let for_marks = marks
-        .iter()
-        .fold(1, |guesses: u64, _| guesses.saturating_mul(10));
-    easy_to_read(&letters, for_marks).or_else(|| {
+    let for_marks = marks.iter().fold(1, |guesses: u64, _| {
+        guesses.saturating_mul(GUESSES_FOR_ONE_CHARACTER)
+    });
+    let as_it_is = || {
         // Without a mark, it would be the same again.
         (letters != text).then(|| easy_to_read(text, 1))?
-    })
+    };
+    let without_its_pattern = || {
+        let judged = judged(&letters);
+        let (rest, more) = squeezed(&judged).or_else(|| apart(&judged))?;
+        easy_to_read(&rest, for_marks.saturating_mul(more)).and(Some(Weakness::Pattern))
+    };
+    easy_to_read(&letters, for_marks)
+        .or_else(as_it_is)
+        .or_else(without_its_pattern)
+}
+
+/// `text` with each character once that stands there several times in a row,
+/// and how often at the most: `abc` and 3 of `aaabbbccc`. `None` unless that
+/// halves it.
+fn squeezed(text: &str) -> Option<(String, u64)> {
+    let chars: Vec<char> = text.chars().collect();
+    let rows: Vec<&[char]> = chars.chunk_by(|one, next| one == next).collect();
+    let longest = rows.iter().map(|row| row.len()).max()?;
+    let once = rows.iter().filter_map(|row| row.first()).collect();
+    (rows.len() * 2 <= chars.len()).then(|| (once, u64::try_from(longest).unwrap_or(u64::MAX)))
+}
+
+/// The letters of `text` without its digits, and how many guesses these take:
+/// `abcd` of `a1b2c3d4`. `None` unless they take turns, as many of each at
+/// every turn: where a turn comes would be one more thing to guess.
+fn apart(text: &str) -> Option<(String, u64)> {
+    let lengths: Vec<usize> = pieces(text).iter().map(|row| row.chars().count()).collect();
+    let in_turns = lengths.len() > 3
+        && lengths
+            .iter()
+            .eq(lengths.iter().take(2).cycle().take(lengths.len()));
+    let (digits, letters): (String, String) = text.chars().partition(|c| c.is_numeric());
+    in_turns.then(|| (letters, Reading::of(&digits).guesses))
 }
 
 /// Why `text` is easy to guess, where what is left out of it takes `more`
@@ -124,20 +169,45 @@ fn repeated(text: &str) -> Vec<&str> {
 }
 
 /// Whether many people use `text`, or what is left of it without the marks
-/// that it ends with, and without up to four digits before them.
+/// that it ends with, and without up to four digits before them. The shift
+/// key makes it no other: `1qaz@WSX` is `1qaz2wsx`.
 fn is_common(text: &str) -> bool {
     let unmarked = text.trim_end_matches(|c: char| !c.is_alphanumeric());
     let digits = unmarked.bytes().rev().take_while(u8::is_ascii_digit);
     let most = digits.take(4).count();
     let starts = (0..=most).filter_map(|digits| unmarked.get(..unmarked.len() - digits));
-    starts.chain([text]).any(|text| {
+    let unshifted: String = text.chars().map(unshifted).collect();
+    starts.chain([text, &unshifted]).any(|text| {
         let hash = Sha256::digest(text);
         let hex = hash.iter().take(8).map(|byte| format!("{byte:02x}"));
         let line = hex.collect::<String>() + "\n";
-        let (lines, _) = COMMON.as_bytes().as_chunks::<17>();
+        let (lines, _) = COMMON.as_bytes().as_chunks::<LINE>();
         let found = lines.binary_search_by(|common| common.as_slice().cmp(line.as_bytes()));
         found.is_ok()
     })
+}
+
+/// The digit whose key types `c` with the shift key held, on most keyboards.
+fn unshifted(c: char) -> char {
+    match c {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        _ => c,
+    }
+}
+
+/// As much of `text`, from its start, as can be judged in time.
+fn judged(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().take(judged_chars(&chars)).collect()
 }
 
 /// What a text is made of, as zxcvbn finds it.
@@ -157,15 +227,13 @@ impl Reading {
     /// How often a part is read again by itself.
     const DEPTH: usize = 3;
 
-    /// Reads as much of `text` as can be judged in time.
+    /// Reads what can be [`judged`] of `text`.
     fn of(text: &str) -> Self {
-        let chars: Vec<char> = text.chars().collect();
-        let judged: String = chars.iter().take(judged_chars(&chars)).collect();
         let mut reading = Self {
             guesses: 1,
             parts: Vec::new(),
         };
-        reading.add_all(&judged, Self::DEPTH);
+        reading.add_all(&judged(text), Self::DEPTH);
         reading
     }
 
@@ -176,7 +244,8 @@ impl Reading {
     /// after that, so that `Password`, `2026` and `!!!` would pass together.
     /// To keep that total down, it also takes easy parts that stand side by
     /// side for chance. So whatever it takes for chance, and whatever it says
-    /// is repeated, is read again by itself.
+    /// is repeated, is read again by itself, and then, where it is chance
+    /// still, in [`pieces`].
     fn add_all(&mut self, text: &str, depth: usize) {
         let estimate = zxcvbn(text, &[]);
         let parts = estimate.sequence();
@@ -185,6 +254,14 @@ impl Reading {
                 (MatchPattern::BruteForce, Some(depth)) if parts.len() > 1 => {
                     self.add_all(&part.token, depth);
                 }
+                (MatchPattern::BruteForce, Some(depth)) => match pieces(text) {
+                    pieces if pieces.len() > 1 => {
+                        for piece in pieces {
+                            self.add_all(&piece, depth);
+                        }
+                    }
+                    _ => self.add(part),
+                },
                 (MatchPattern::Repeat(repeat), Some(depth)) => {
                     self.add_all(&repeat.base_token, depth);
                     let times = u64::try_from(repeat.repeat_count).unwrap_or(u64::MAX);
@@ -203,12 +280,14 @@ impl Reading {
             text: part.token.clone(),
             is_word: matches!(part.pattern, MatchPattern::Dictionary(_)),
         });
+        let guesses = part.guesses.unwrap_or(u64::MAX);
+        let guesses = match part.token.chars().count() {
+            1 => GUESSES_FOR_ONE_CHARACTER,
+            _ => guesses.max(LEAST_GUESSES_FOR_MORE),
+        };
         // It may stand before, between or after the others.
         let places = u64::try_from(self.parts.len()).unwrap_or(u64::MAX);
-        self.guesses = self
-            .guesses
-            .saturating_mul(places)
-            .saturating_mul(part.guesses.unwrap_or(u64::MAX));
+        self.guesses = self.guesses.saturating_mul(places).saturating_mul(guesses);
     }
 
     /// Whether the longest part, or the first of them, is a word, a name or a
@@ -221,6 +300,16 @@ impl Reading {
             .max_by_key(|part| part.text.chars().count());
         first_longest.is_some_and(|part| part.is_word)
     }
+}
+
+/// The letters, the digits and the same mark of `text`, in rows: `-`, `2026`,
+/// `-` and `!!` of `-2026-!!`.
+fn pieces(text: &str) -> Vec<String> {
+    let kind = |c: &char| (c.is_alphabetic(), c.is_numeric());
+    let chars: Vec<char> = text.chars().collect();
+    let rows = chars
+        .chunk_by(|one, next| one == next || (one.is_alphanumeric() && kind(one) == kind(next)));
+    rows.map(|row| row.iter().collect()).collect()
 }
 
 #[cfg(test)]
@@ -243,6 +332,8 @@ mod tests {
             // Neither capitals, nor marks, nor a few digits make it another.
             "30SecondsToMars!",
             "30-seconds-to-mars-2026",
+            // Nor does the shift key, held for a part of it.
+            "1qaz@WSX3edc$RFV",
             // This one is there with its marks.
             "changed_due_to_fraud",
             "Changed_Due_To_Fraud1!",
@@ -262,6 +353,9 @@ mod tests {
             "p-a-s-s-w-o-r-d-1",
             // Four easy parts: zxcvbn takes three of them for chance.
             "Password2026abcPassword",
+            // The same, where those three are chance by themselves too.
+            "P@ssw0rd-2026-!",
+            "P@ssword-2026-1",
         ] {
             assert_eq!(weakness(easy, &known()), Some(Weakness::Common), "{easy}");
         }
@@ -277,6 +371,14 @@ mod tests {
             "01/01/2000 01/01/2000",
             // The same mark between all its letters.
             "b.c.d.e.f.g.h.i.j.k",
+            // Each letter several times in a row, or about as often.
+            "aaaaabbbbbcccccddddd",
+            "aabbccddeeffgghh",
+            "ppaasssswwoorrdd",
+            "aaa-bbbb-ccc-dd-e",
+            // A digit after each letter.
+            "p1a1s1s1w1o1r1d1",
+            "1a2b3c4d5e6f7g8h",
         ] {
             assert_eq!(weakness(easy, &known()), Some(Weakness::Pattern), "{easy}");
         }
@@ -328,6 +430,9 @@ mod tests {
             "83920174650192837465",
             // Six letters would be few, but each mark between them counts.
             "x!#q$%z^&k*(w)p",
+            // Letters and digits that take turns as chance has it, here
+            // without a name that it happens to hold.
+            "0708dd5dd3ad42d3",
             "мой дядя самых честных правил",
             "私の秘密の言葉はとても長いです",
             // Twice is no easier than once.

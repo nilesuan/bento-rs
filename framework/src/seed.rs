@@ -53,7 +53,8 @@ pub async fn seed(modules: &Modules, password: &str) -> Result<String, AppError>
         password: password.to_owned(),
     };
     for (email, name) in iter::once(ADMIN).chain(CUSTOMERS) {
-        accounts.sign_up.check_password(&input(email, name))?;
+        let input = input(email, name);
+        accounts.sign_up.check_password(&input).await?;
     }
 
     // Each sign-up begins a session, whose tokens nobody gets: it ends unused.
