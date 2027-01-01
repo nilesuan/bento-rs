@@ -10,13 +10,13 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 - **DAST tests REST too, and holds each answer to the OpenAPI document** (#581, [ADR 0239](docs/adr/0239-test-rest-from-its-document-and-hold-its-answers-to-it.md), which amends [ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)). On a pull request that can change the server, Schemathesis sends about 3,400 requests made from `server/openapi.json`, valid and invalid, as an admin. It fails on a 5xx, on an answer whose status, headers or body are not as the document says, and on a request that the document forbids and the server takes. Until now nothing compared the two, and a handler whose attribute named the wrong body passed every check. The job's summary gives each finding with the request to send again.
 
-  A project that holds a copy takes `.github/dast/rest.toml`, `.github/dast/rest_report.py`, and the step and the lines of "Start the server" in `.github/workflows/dast.yml`. It puts the names that its own operations need in `rest.toml`, and leaves out those of `orders` once that is gone.
+  A project that holds a copy takes `.github/dast/rest.toml`, `.github/dast/rest_report.py`, and the step and the lines of "Start the server" in `.github/workflows/dast.yml`. It puts the names that its own operations need in `rest.toml`. Without `orders`, it also leaves `orders:Reorder` out of the step, which fails on a feature that the server does not have.
 
 ### Fixed
 
-- **REST takes no JSON array in place of an object** (#581). serde reads a struct from an array as well, its values in the order of the fields. So `[4200]` placed an order, `["nightly", "Exports"]` made a service account, and `[]` passed for a body whose fields may all be left out, such as a group's. Now such a body answers 422 `request.invalid_body`, as the OpenAPI document has it, which allows an object alone. GraphQL never took one. **Breaking** only for a client that sent an array.
+- **REST takes no JSON array in place of an object** (#581). serde reads a struct from an array as well, its values in the order of the fields. So `[4200]` placed an order, `["nightly", "Exports"]` made a service account, and `[]` passed for a body whose fields may all be left out, such as a group's. Now such a body answers 422 `request.invalid_body`, as the OpenAPI document has it, which allows an object alone. GraphQL never took one. `bento set-rollout` refuses one too. **Breaking** only for a client, or a script, that sent an array.
 
-  A project that holds a copy takes `shared/web/src/objects.rs`, with its line in `lib.rs`, and `Json`'s use of it in `extract.rs`.
+  A project that holds a copy takes `shared/web/src/objects.rs`, with its lines in `lib.rs` and `serde_json` in `Cargo.toml` there, `Json`'s use of it in `extract.rs`, and `from_json` in `framework/src/set_rollout.rs`.
 
 - **A filter that holds a zero byte finds nothing, where it failed with a 500** (#581). Postgres holds no NUL in a text, and refuses a query that binds one. So `?resource=%00` on the lists of changes and `?kind=%00` on the list of dead jobs answered 500 and logged an error, as their fields did over GraphQL, to those whom a policy allows these lists. Now `platform::database::push_equals` writes the condition, and binds no such text: nothing is equal to it.
 

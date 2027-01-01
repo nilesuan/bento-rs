@@ -28,7 +28,7 @@ ignore = [
 
 ## Unreleased
 
-One deploy takes a project here from 0.5.0 or later.
+One deploy takes a project here from 0.4.0 or later.
 
 ### Narrow a list by a caller's text with `push_equals`
 
@@ -38,7 +38,7 @@ One deploy takes a project here from 0.5.0 or later.
 
 ### Send an object where a route takes one
 
-- **Likely to matter:** hardly. `web::Json` also read a JSON array where the body, or something in it, is an object, with the values in the order of the fields. It refuses one now, with 422 `request.invalid_body`. The OpenAPI document never allowed it.
+- **Likely to matter:** hardly. `web::Json` also read a JSON array where the body, or something in it, is an object, with the values in the order of the fields. It refuses one now, with 422 `request.invalid_body`, but for an enum with `#[serde(tag = "…")]` or `#[serde(untagged)]` and what is flattened, which it reads as before. The OpenAPI document never allowed it.
 - **Search for:** nothing in the project, but a client, or a test, that sends such an array.
 - **Do:** send the object.
 

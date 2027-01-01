@@ -42,7 +42,7 @@ impl SetRollout {
         let (Some(feature), Some(rollout), None) = (args.next(), args.next(), args.next()) else {
             bail!(Self::usage(program));
         };
-        let rollout = serde_json::from_str(&rollout)
+        let rollout = web::from_json(&rollout)
             .map_err(|err| anyhow!(mistake(&err)))
             .with_context(|| Self::usage(program))?;
         Ok(Self { feature, rollout })
@@ -229,6 +229,7 @@ mod tests {
             &["books:Reserve", ""],
             &["books:Reserve", "10"],
             &["books:Reserve", "null"],
+            &["books:Reserve", "[true]"],
             &["books:Reserve", r#"{"everybody": true}"#],
             &["books:Reserve", r#"{"users": ["ada@example.com"]}"#],
             &["books:Reserve", "{}", "{}"],
@@ -258,6 +259,7 @@ mod tests {
             ),
             (r#"{"ada@example.com": true}"#, "expected one of `everyone`"),
             (r#""ada@example.com""#, "expected struct RolloutRequest"),
+            (r#"[["ada@example.com"]]"#, "expected struct RolloutRequest"),
             ("{", "EOF while parsing an object at line 1"),
         ] {
             let refused = read(&["books:Reserve", rollout]).expect_err(rollout);

@@ -24,6 +24,12 @@ use serde::de::{
 /// inside is read the same.
 pub(crate) struct Objects<T>(pub(crate) T);
 
+/// Reads a `T` from JSON as [`Json`](crate::Json) reads one from a body: for
+/// what takes the API's own JSON from elsewhere, such as a command.
+pub fn from_json<'de, T: Deserialize<'de>>(text: &'de str) -> serde_json::Result<T> {
+    serde_json::from_str(text).map(|Objects(value)| value)
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Objects<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         T::deserialize(Objects(deserializer)).map(Self)
@@ -232,25 +238,27 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Objects<A> {
         self.0.tuple_variant(len, Objects(visitor))
     }
 
-    /// A variant with one value is read from any that fits: here, from an
-    /// object.
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _fields: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.0.newtype_variant_seed(FromObject(visitor))
+        self.0.struct_variant(fields, FromObject(visitor))
     }
 }
 
-/// Reads what `visitor` takes from an object.
+/// Takes what a visitor takes from an object, and nothing else.
 struct FromObject<V>(V);
 
-impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for FromObject<V> {
+impl<'de, V: Visitor<'de>> Visitor<'de> for FromObject<V> {
     type Value = V::Value;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
-        deserializer.deserialize_map(Objects(self.0))
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(formatter)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.0.visit_map(Objects(map))
     }
 }
 
@@ -296,14 +304,12 @@ mod tests {
     #[derive(Debug, PartialEq, Deserialize)]
     struct Pair(u8, Line);
 
-    /// What serde reads from `text`, and what it reads through [`Objects`].
+    /// What serde reads from `text`, and what [`from_json`] does.
     fn read<T: Deserialize<'static>>(text: &'static str) -> [Result<T, String>; 2] {
         let said = |err: &dyn Display| err.to_string();
         [
             serde_json::from_str(text).map_err(|err| said(&err)),
-            serde_json::from_str(text)
-                .map(|Objects(value)| value)
-                .map_err(|err| said(&err)),
+            from_json(text).map_err(|err| said(&err)),
         ]
     }
 
@@ -371,6 +377,7 @@ mod tests {
             r#""a\u0062""#,
             r#""Cash""#,
             r#""Card""#,
+            r#""Transfer""#,
             "[]",
             "[1]",
             "[97,98]",
@@ -387,6 +394,8 @@ mod tests {
             r#"{"Cash":null}"#,
             r#"{"Two":[1]}"#,
             r#"{"Transfer":{}}"#,
+            r#"{"Transfer":1}"#,
+            r#"{"Transfer":null}"#,
             r#"{"Other":{}}"#,
         ] {
             let [by_serde, here] = read::<T>(text);

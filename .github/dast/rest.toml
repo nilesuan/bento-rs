@@ -16,8 +16,10 @@ headers = { Authorization = "Bearer ${DAST_ADMIN_TOKEN}" }
 [checks]
 positive_data_acceptance.enabled = false
 
-# An operation or a value below that the document no longer has fails the
-# run, rather than leave the operations it was for without one.
+# An entry below whose operation the document no longer has fails the run,
+# and so do values that it mostly refuses for a parameter in the path. What
+# else goes out of date here shows in the job's summary, which names the
+# operations that no longer succeed.
 [warnings]
 fail-on = ["unmatched_filter", "dictionary_mismatch"]
 
@@ -47,10 +49,10 @@ parameters = { "body.email" = { dictionary = "newcomers", probability = 0.8 } }
 include-operation-id = "create_service_account"
 parameters = { "body.name" = { dictionary = "names", probability = 0.8 } }
 
-# Seldom, since the other operations need the users too.
+# The seeded admin, the one user that no other operation needs.
 [[operations]]
 include-operation-id = "delete_user"
-parameters = { "path.id" = { dictionary = "users", probability = 0.1 } }
+parameters = { "path.id" = { dictionary = "leaver", probability = 0.1 } }
 
 [[operations]]
 include-path-regex = "^/api/v1/(users/\\{id\\}/|groups/\\{group\\}/members/)"
@@ -60,14 +62,19 @@ parameters = { "path.id" = { dictionary = "users", probability = 0.8 } }
 include-path-regex = "^/api/v1/service-accounts/\\{id\\}/"
 parameters = { "path.id" = { dictionary = "service-accounts", probability = 0.8 } }
 
-# A policy's document has a grammar of its own, which the document of the
-# API does not hold. The run on GraphQL tries it with random ones.
+# A policy's document has a grammar of its own, which the API's document does
+# not hold, so that hardly any that is made up would be one. The fuzz target
+# access_policy_document reads those.
 [[operations]]
 include-operation-id = "put_policy"
 parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 }, "body.document" = { Statement = [{ Effect = "Allow", Action = "orders:ListOrders", Resource = "*" }] } }
 
 [[operations]]
-include-operation-id = ["get_policy", "delete_policy"]
+include-operation-id = "get_policy"
+parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 } }
+
+[[operations]]
+include-operation-id = "delete_policy"
 parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 } }
 
 [[operations]]
@@ -98,6 +105,9 @@ values = ["${DAST_PASSWORD}"]
 from-operation = "GET /api/v1/users"
 pointer = "/items/*/id"
 
+[dictionaries.leaver]
+values = ["${DAST_LEAVER}"]
+
 [dictionaries.service-accounts]
 from-operation = "GET /api/v1/service-accounts"
 pointer = "/items/*/id"
@@ -112,8 +122,8 @@ pointer = "/*/id"
 values = ["farah@example.com", "goran@example.com", "hana@example.com", "ivan@example.com", "jo@example.com"]
 
 # The names of what the run makes: groups, roles and service accounts here,
-# and policies below. One of each two is given to users, and the other to
-# none, since only that one can be deleted.
+# and policies below. The run attaches only one of the two policies, since a
+# policy that somebody has cannot be deleted.
 [dictionaries.names]
 values = ["night_shift", "day_shift"]
 

@@ -258,6 +258,7 @@ jobs:
           }
           seeded=$(jq -n '{email: "admin@example.com", password: env.DAST_PASSWORD}' | auth sign-in)
           echo "::add-mask::$seeded"
+          DAST_LEAVER=$(api "$seeded" GET users/me | jq -er .id)
           DAST_ADMIN_TOKEN=$(jq -n --arg password "$(openssl rand -base64 24)" \
             '{email: "scan@example.com", name: "Scan", password: $password}' | auth sign-up)
           echo "::add-mask::$DAST_ADMIN_TOKEN"
@@ -267,23 +268,28 @@ jobs:
           DAST_CLIENT=$(api "$DAST_ADMIN_TOKEN" POST "service-accounts/$account/secrets" -d '{}' |
             jq -er '"\(.clientId):\(.clientSecret)" | @base64')
           echo "::add-mask::$DAST_CLIENT"
+          # A newer secret, for the run to revoke in place of the one it uses.
+          api "$DAST_ADMIN_TOKEN" POST "service-accounts/$account/secrets" -d '{}' > /dev/null
           api "$DAST_ADMIN_TOKEN" PUT features/orders:Reorder -d '{"everyone": true}' > /dev/null
           jq -n --arg user "$user" --arg account "$account" '{document: {Statement: [
             {Effect: "Deny",
              Action: ["users:DeleteUser", "access:RevokeRole", "access:DetachRolePolicy",
-                      "access:DetachUserPolicy", "access:PutPolicy"],
+                      "access:PutPolicy"],
              Resource: ["urn:bento::users:user/\($user)", "urn:bento::access:role/admin",
                         "urn:bento::access:policy/KeepsTheScanAnAdmin"]},
+            {Effect: "Deny", Action: "access:DetachUserPolicy",
+             Resource: "urn:bento::users:user/\($user)",
+             Condition: {StringEquals: {"access:PolicyName": "KeepsTheScanAnAdmin"}}},
             {Effect: "Deny",
              Action: ["identity:DeleteServiceAccount", "features:UpdateFeature"],
              Resource: ["urn:bento::identity:service-account/\($account)",
                         "urn:bento::features:feature/orders:Reorder"]}]}}' |
             api "$DAST_ADMIN_TOKEN" PUT policies/KeepsTheScanAnAdmin -d @- > /dev/null
           api "$DAST_ADMIN_TOKEN" PUT "users/$user/policies/KeepsTheScanAnAdmin"
-          export DAST_ADMIN_TOKEN DAST_CLIENT
+          export DAST_ADMIN_TOKEN DAST_CLIENT DAST_LEAVER
           scan=0
           docker run --rm --network host \
-            -e DAST_ADMIN_TOKEN -e DAST_CLIENT -e DAST_PASSWORD \
+            -e DAST_ADMIN_TOKEN -e DAST_CLIENT -e DAST_LEAVER -e DAST_PASSWORD \
             -v "$PWD/.github/dast/rest.toml:/rest.toml:ro" \
             -v "$PWD/server/openapi.json:/openapi.json:ro" \
             -v "$PWD/dast/rest:/out" \
@@ -292,7 +298,7 @@ jobs:
             --report junit,html,har --report-junit-path /out/junit.xml \
             --report-html-path /out/html --report-har-path /out/requests.har || scan=$?
           python3 -I .github/dast/rest_report.py dast/rest/junit.xml dast/rest/requests.har \
-            server/openapi.json >> "$GITHUB_STEP_SUMMARY"
+            server/openapi.json "$scan" >> "$GITHUB_STEP_SUMMARY"
           # Had it lost its rights after all, it saw only refusals from then on.
           api "$DAST_ADMIN_TOKEN" GET policies > /dev/null
           exit "$scan"

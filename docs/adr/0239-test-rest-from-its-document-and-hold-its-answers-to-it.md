@@ -22,7 +22,7 @@ Three things stood between it and the API. A user who has just signed up is refu
 
 - **Two checks are left out.** That the server takes all that the document allows waits for #518, since the document does not state most limits yet. And a file's content is held to no schema, since it comes back as it was uploaded.
 - **It runs as an admin of its own**, on the data that `bento seed` makes. A policy denies it only what would end its own reach, such as deleting its user. And it never learns that user's password: a run that shared the seeded admin's signed in as that one, then ended that user's other sessions, its own among them.
-- **Dictionaries give it names that the server knows**, such as the seeded users' addresses and the IDs that a list returns, for a part of its requests. It makes up the rest. An entry whose operation or value the document no longer has fails the run.
+- **Dictionaries give it names that the server knows**, such as the seeded users' addresses and the IDs that a list returns, for a part of its requests. It makes up the rest. An entry whose operation the document no longer has fails the run.
 - **The limits on attempts count for a second** in this job's server, so they still refuse, and do not hide the rest.
 
 **The job's summary gives each finding with the request to send again**, and names the operations that never answered with a success. Of those, the run compared only the errors. It fails when they are more than a quarter of all: then something keeps it out, and that it finds nothing says little.

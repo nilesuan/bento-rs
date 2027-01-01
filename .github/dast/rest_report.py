@@ -1,12 +1,13 @@
 """Says what Schemathesis found in the REST API, for dast.yml (ADR 0239).
 
-    python3 rest_report.py <junit.xml> <requests.har> <openapi.json>
+    python3 rest_report.py <junit.xml> <requests.har> <openapi.json> <exit code>
 
-It prints, in Markdown: each finding, with the request to send again; and the
-operations that never answered with a success, whose answers were compared
-with nothing but the document's errors. It fails when more than a quarter of
-the operations are among those: the run's admin has lost a right, or what
-rest.toml sends is out of date, and a run that finds nothing would say little.
+The exit code is Schemathesis' own. It prints, in Markdown: each finding, with
+the request to send again; and the operations that never answered with a
+success, whose answers were compared with nothing but the document's errors.
+It fails when more than a quarter of the operations are among those: the run's
+admin has lost a right, or what rest.toml sends is out of date, and a run that
+finds nothing would say little.
 """
 
 import json
@@ -16,13 +17,15 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+# What begins each finding, such as "- ST108 Response violates schema".
+FINDING = re.compile(r"^- ST\d+ ", re.MULTILINE)
 
 
-def findings(junit):
-    """Each finding: the operation, and the text that says it."""
+def failures(junit):
+    """Each operation that failed, and the text with all that it failed by."""
     for case in ElementTree.parse(junit).getroot().iter("testcase"):
-        for found in (*case.iter("failure"), *case.iter("error")):
-            yield case.attrib["name"], found.text or found.attrib.get("message", "")
+        for failure in (*case.iter("failure"), *case.iter("error")):
+            yield case.attrib["name"], failure.text or failure.attrib.get("message", "")
 
 
 def without_a_success(har, document):
@@ -52,11 +55,15 @@ def without_a_success(har, document):
 
 
 def main():
-    junit, har, document = sys.argv[1:]
+    junit, har, document, exit_code = sys.argv[1:]
     print("## Schemathesis on REST\n")
-    found = list(findings(junit))
-    print(f"Findings: **{len(found)}**.\n")
-    for operation, text in found:
+    failed = list(failures(junit))
+    # An error, such as an answer that never came, has no number.
+    print(f"Findings: **{sum(len(FINDING.findall(text)) or 1 for _, text in failed)}**.\n")
+    if exit_code != "0" and not failed:
+        print("The run failed for another reason, which its log gives: an entry of")
+        print("`.github/dast/rest.toml` may match nothing in the document.\n")
+    for operation, text in failed:
         # Indented, so that no answer quoted here is taken for Markdown.
         print(f"`{operation}`\n")
         print("\n".join("    " + line for line in text.splitlines()) + "\n")
