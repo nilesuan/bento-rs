@@ -154,6 +154,28 @@ pub const INTEGRATIONS: &[Integration] = &[
         ],
         follows_code: false,
     },
+    // An upgrade from the last release, and the way back (ADR 0240). A pull
+    // request goes through one when it changes what the servers of two
+    // releases share: the tables, how each reads and writes them, and what
+    // they keep in the cache.
+    Integration {
+        name: "upgrade",
+        services: &["postgres", "valkey"],
+        reason: "starts the last release",
+        files: &[
+            "modules/*/infrastructure/migrations/",
+            "modules/*/infrastructure/src/postgres.rs",
+            "modules/*/infrastructure/src/postgres/",
+            "modules/identity/infrastructure/src/attempts.rs",
+            "modules/identity/infrastructure/src/revoked_tokens.rs",
+            "modules/identity/infrastructure/src/service_accounts.rs",
+            "shared/platform/src/cache.rs",
+            "shared/platform/src/crypto.rs",
+            "shared/platform/src/crypto/",
+            "shared/platform/src/database.rs",
+        ],
+        follows_code: false,
+    },
 ];
 
 /// Files that every integration's tests depend on, unless an integration
@@ -3339,6 +3361,40 @@ mod tests {
     }
 
     #[test]
+    fn what_two_releases_share_calls_for_an_upgrade() {
+        let mut held = held();
+        held.insert("server".to_owned(), BTreeSet::from(["binary", "upgrade"]));
+        let changing = |path: &str| {
+            let path = [PathBuf::from(path)];
+            select(
+                &workspace(),
+                &path,
+                &held,
+                &built(),
+                |_| Some(String::new()),
+            )
+        };
+        let migration = changing("modules/users/infrastructure/migrations/20261201000000_a.sql");
+        assert_eq!(names(&migration), ["postgres", "upgrade"]);
+        assert_eq!(
+            migration.runs,
+            [run(
+                &["server", "users-infrastructure"],
+                &["postgres", "upgrade"]
+            )]
+        );
+        assert_eq!(
+            migration.services().into_iter().collect::<Vec<_>>(),
+            ["postgres", "valkey"]
+        );
+        let cache = changing("shared/platform/src/cache.rs");
+        assert_eq!(names(&cache), ["redis", "upgrade"]);
+        let domain = changing("modules/users/domain/src/user.rs");
+        assert_eq!(names(&domain), ["postgres"], "it follows no code");
+        assert_eq!(changing("docs/testing.md"), Selection::default());
+    }
+
+    #[test]
     fn outputs_name_the_services_and_each_run() {
         let selection = changing(&[
             "modules/jobs/infrastructure/src/rabbitmq.rs",
@@ -3361,7 +3417,7 @@ mod tests {
         );
         assert_eq!(
             Selection::everywhere().github_output(),
-            "integrations=binary postgres rabbitmq redis s3 sqs\n\
+            "integrations=binary postgres rabbitmq redis s3 sqs upgrade\n\
              services=elasticmq postgres rabbitmq s3mock valkey\n\
              runs<<END_OF_RUNS\n--workspace|\nEND_OF_RUNS\n"
         );

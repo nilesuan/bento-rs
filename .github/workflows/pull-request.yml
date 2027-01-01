@@ -114,7 +114,7 @@ jobs:
           msrv=true
           fuzz=true
           project=true
-          integrations=binary postgres rabbitmq redis s3 sqs
+          integrations=binary postgres rabbitmq redis s3 sqs upgrade
           services=elasticmq postgres rabbitmq s3mock valkey
           runs<<END_OF_RUNS
           --workspace|
@@ -153,6 +153,8 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Each release, for the tests that start the last one (ADR 0240).
+          fetch-tags: ${{ contains(needs.changes.outputs.integrations, 'upgrade') }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -160,6 +162,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # The tests build it from its tag unless it is there, which takes
+      # minutes. The first run on main after a release keeps it.
+      - name: Find the last release
+        id: release
+        if: contains(needs.changes.outputs.integrations, 'upgrade')
+        run: |
+          tag=$(git tag --list 'v*' --sort=version:refname | tail -n 1)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Restore the last release
+        id: built
+        if: steps.release.outputs.tag != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/tmp/releases
+          key: release-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.tag }}
       # The services of docker-compose.yml, as a developer starts them.
       # --wait waits until the health check of each passes.
       - name: Start the services
@@ -182,6 +199,12 @@ jobs:
             cargo test "${packages[@]}" --locked -- --ignored "${tests[@]}" || failed=1
           done
           exit "$failed"
+      - name: Keep the last release
+        if: steps.release.outputs.tag != '' && steps.built.outputs.cache-hit != 'true' && needs.changes.outputs.all == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/tmp/releases
+          key: release-${{ runner.os }}-${{ runner.arch }}-${{ steps.release.outputs.tag }}
 
   # The name leaves the version out, so that raising it does not rename a
   # required check. Code that needs a newer Rust is caught by the run on
