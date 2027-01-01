@@ -374,46 +374,86 @@ impl Command {
 }
 
 /// Sets what a `.env` holds, but for what the environment sets already: the
-/// one in `started_in`, or in the nearest directory above. Having none is
-/// fine: deployments set real environment variables.
+/// one in `started_in`, or in the nearest directory above that has one.
+/// Having none is fine: deployments set real environment variables.
 ///
-/// A line that cannot be read stops every command. dotenvy reads no further,
-/// so what that line sets, and all after it, would count as unset, and
-/// nothing would say so: after `APP_ALLOWED_HOSTS=localhost, 127.0.0.1`, with
-/// a space and no quotes, the server would answer for any host.
+/// One that cannot be read, or not to its end, stops every command. What is
+/// not read counts as unset, and nothing would say so: without its line of
+/// `APP_ALLOWED_HOSTS`, the server would answer for any host.
 fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
-    let mut files = started_in.ancestors().map(|dir| dir.join(".env"));
-    let Some(file) = files.find(|file| file.is_file()) else {
-        return Ok(());
-    };
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    // Without what dotenvy says of it: that repeats the value, which may be
-    // a secret.
-    if dotenvy::from_read(text.as_bytes()).is_err() {
-        bail!(
-            "line {} of {} cannot be read: it has to be NAME=value, with quotes around a value \
-             that holds a space, a quote or a backslash, as in NAME='a value'",
-            unreadable_line(&text),
-            file.display()
-        );
+    for file in started_in.ancestors().map(|dir| dir.join(".env")) {
+        let reading = || format!("reading {}", file.display());
+        match fs::metadata(&file) {
+            Ok(found) if found.is_file() => {
+                let text = fs::read_to_string(&file).with_context(reading)?;
+                return set_from(&text, &file);
+            }
+            // Something else of that name, such as a directory.
+            Ok(_) => {}
+            // None, unless it is a link that leads nowhere.
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !file.is_symlink() => {}
+            Err(err) => return Err(err).with_context(reading),
+        }
     }
     Ok(())
 }
 
-/// The number of the line that dotenvy stops at in `text`, which it cannot
-/// read: the first, of a value with several.
-fn unreadable_line(text: &str) -> usize {
-    // What may begin a file, and dotenvy passes over only as it loads one.
-    let text = text.trim_start_matches('\u{feff}');
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    // All before that line can be read, and nothing that holds it. The last
-    // that can, since a part that ends inside a value with several lines
-    // cannot either.
-    let before = (0..lines.len()).rev().find(|&count| {
-        let part: String = lines.iter().take(count).copied().collect();
-        dotenvy::from_read_iter(part.as_bytes()).all(|entry| entry.is_ok())
-    });
-    before.unwrap_or_default() + 1
+/// Sets what `text`, which `file` holds, says, but for what the environment
+/// sets already.
+fn set_from(text: &str, file: &Path) -> anyhow::Result<()> {
+    for (line, entry) in env_entries(text) {
+        // Without what dotenvy says of it: that repeats the value, which may
+        // be a secret.
+        if dotenvy::from_read(entry.as_bytes()).is_err() {
+            bail!(
+                "line {line} of {} cannot be read: write NAME=value, with quotes around a value \
+                 that holds a space, a quote, a backslash or a dollar sign, as in \
+                 NAME='a value', and a comment on a line of its own",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The entries of `text`, a `.env`, each with the number of the line that it
+/// begins on.
+///
+/// dotenvy gets them one by one. Given them all, it takes what follows a
+/// quote that nothing closes, up to the next quote, for a part of the same
+/// value, and says nothing of what those lines set. An apostrophe can be such
+/// a quote, as in `APP_PORT=8080  # the server's port`.
+fn env_entries(text: &str) -> Vec<(usize, String)> {
+    // dotenvy cannot read a last line that ends in a space.
+    let text = format!("{}\n", text.trim_start_matches('\u{feff}'));
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    for (number, line) in (1..).zip(text.split_inclusive('\n')) {
+        match entries.last_mut() {
+            Some((_, entry)) if goes_on(entry) => entry.push_str(line),
+            _ => entries.push((number, line.to_owned())),
+        }
+    }
+    entries
+}
+
+/// Whether `entry` goes on in the line below: only a value that begins with a
+/// quote does, until that quote is closed.
+fn goes_on(entry: &str) -> bool {
+    let Some((name, value)) = entry.split_once('=') else {
+        return false;
+    };
+    let mut value = value.trim_start().chars();
+    let quote = match value.next() {
+        Some(quote @ ('\'' | '"')) if !name.trim_start().starts_with('#') => quote,
+        _ => return false,
+    };
+    // Between double quotes, a backslash has the next character close nothing.
+    let mut escaped = false;
+    !value.any(|character| {
+        let closes = character == quote && !escaped;
+        escaped = character == '\\' && quote == '"' && !escaped;
+        closes
+    })
 }
 
 /// The user that `text` names, by id. An address is refused, and the user
@@ -1724,21 +1764,39 @@ mod tests {
     }
 
     #[test]
-    fn the_line_of_an_env_file_that_cannot_be_read_is_found() {
-        for (text, line) in [
-            ("HOSTS=localhost, 127.0.0.1", 1),
-            ("A=1\nHOSTS=localhost, 127.0.0.1\nB=2\n", 2),
-            ("\u{feff}A=1\r\n\r\n# About B.\r\nB = a b\r\nC=3\r\n", 4),
-            ("A=1\nFILES_LOCAL_DIR=C:\\Users\n", 2),
-            ("A=1\nno name, and no value\nB=2\n", 2),
-            // The line that opens a quote, and not the last, which ends
-            // without the other.
-            ("A=1\nB=Ada's shop\nC=3\nD=4\n", 2),
-            // Nor the first of a value that can be read.
-            ("A='one\ntwo\nthree'\nB=a b\n", 4),
+    fn an_env_file_is_read_up_to_a_line_that_cannot_be() {
+        for (text, names, stops_at) in [
+            ("", "", None),
+            ("A=1\nB=2", "AB", None),
+            // An editor leaves a space at the end.
+            ("A=1\nB=2 ", "AB", None),
+            ("A=1\n\t", "A", None),
+            ("\u{feff}A=1\r\n\r\n# B\r\nB=2\r\n", "AB", None),
+            ("A=1 # what's first\nB=2\n# what's next\n", "AB", None),
+            ("\u{feff}# A='1\nB=2 3\n", "", Some(2)),
+            // A value in quotes may have several lines.
+            ("export A = '1\nB=2'\nC=3", "AC", None),
+            ("A='1\n# 2\"\n3'\n\nB = 2 3\r\n", "A", Some(5)),
+            ("A=\"1 \\\"\n2 \\\\\"\nB=2 3", "A", Some(3)),
+            ("A=localhost, 127.0.0.1", "", Some(1)),
+            ("A=1\nB=localhost, 127.0.0.1\nC=3", "A", Some(2)),
+            ("A=1\nB=C:\\Users\nC=3", "A", Some(2)),
+            ("A=1\nno name, and no value\nB=2", "A", Some(2)),
+            // A quote that nothing closes, with others in the lines below.
+            ("A=1\nB='2\nC=3\n", "A", Some(2)),
+            ("A=1\nB=Ada's\nC=3\nD='4'", "A", Some(2)),
+            ("A='C:\\'\nB='D:\\'\n", "", Some(1)),
+            ("A=1  # what's first\nB=2\n# what's next\n", "", Some(1)),
+            ("A='1'  # what's first\nB=2\n# what's next\n", "", Some(1)),
         ] {
-            assert!(dotenvy::from_read_iter(text.as_bytes()).any(|entry| entry.is_err()));
-            assert_eq!(unreadable_line(text), line, "{text:?}");
+            let mut read = String::new();
+            let line = env_entries(text).into_iter().find_map(|(line, entry)| {
+                dotenvy::from_read_iter(entry.as_bytes())
+                    .try_for_each(|set| set.map(|(name, _)| read.push_str(&name)))
+                    .is_err()
+                    .then_some(line)
+            });
+            assert_eq!((&*read, line), (names, stops_at), "{text:?}");
         }
     }
 

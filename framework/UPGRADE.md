@@ -38,9 +38,9 @@ One deploy takes a project here from 0.5.0 or later.
 
 ### Put quotes around a value with a space in `.env`
 
-- **Likely to matter:** to whoever runs the project with a `.env` that has a line which Bento cannot read: a value that holds a space, a quote or a backslash, and is not in quotes. Bento stopped reading at such a line, and said nothing, so that line and all after it counted as unset. Every command now stops there instead, and names the file and the line.
+- **Likely to matter:** to whoever runs the project with a `.env` that has a line which Bento cannot read: a value that holds a space, a quote or a backslash, and is not in quotes, or a comment with an apostrophe two spaces behind a value. Bento said nothing of such a line, and it and lines after it, often all of them, counted as unset. Every command now stops there instead, and names the file and the line. It stops too where it may not look for a `.env`, as in root's home directory when another user starts it there: start it somewhere else, such as in `/`.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
-- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it.
+- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, and the comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it.
 
 ## 0.5.0
 

@@ -309,6 +309,11 @@ mod binary {
         let reading = format!("reading {}", file.display());
         assert!(stderr.contains(&reading), "{stderr}");
 
+        // An apostrophe in a comment, which the next one would seem to close.
+        let text = b"APP_PORT=8080  # the server's\nAPP_ALLOWED_HOSTS=*\n# what's next\n";
+        let line = format!("line 1 of {} cannot be read", file.display());
+        assert!(stops(text, "migrate", &[]).contains(&line));
+
         // One that can be read counts, but for what the environment sets.
         let hosts = b"APP_ALLOWED_HOSTS='api.example.com, *'\nAPP_PORT=none\n";
         let stderr = stops(hosts, "migrate", &[("APP_PORT", "8080")]);
@@ -316,9 +321,22 @@ mod binary {
         let stderr = stops(hosts, "migrate", &[("APP_ALLOWED_HOSTS", "localhost")]);
         assert!(stderr.contains("for APP_PORT"), "{stderr}");
 
-        // And one that is nearer keeps another from being read.
+        // And one that is nearer keeps another from being read, a link that
+        // leads to itself or nowhere too.
+        fs::write(&file, "").expect("write .env");
+        let nearer = started_in.join(".env");
+        let reading = format!("reading {}", nearer.display());
+        for leads_to in [".env", "nowhere"] {
+            symlink(leads_to, &nearer).expect("a link");
+            let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{leads_to}: {stderr}");
+            assert!(stderr.contains(&reading), "{leads_to}: {stderr}");
+            fs::remove_file(&nearer).expect("the link goes");
+        }
         fs::write(&file, "no name, and no value").expect("write .env");
-        fs::write(started_in.join(".env"), "").expect("write .env");
+        // An editor may leave a space at the end.
+        fs::write(&nearer, "# Nothing\n ").expect("write .env");
         let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
         assert!(output.status.success(), "{output:?}");
     }
