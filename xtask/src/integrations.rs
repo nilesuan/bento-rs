@@ -3398,7 +3398,10 @@ mod tests {
             INTEGRATIONS.iter().partition(|one| one.name == "upgrade");
         for file in upgrade[0].files {
             let listed = others.iter().any(|other| other.files.contains(file));
-            assert!(listed, "{file}: list it under the integration of its adapter too");
+            assert!(
+                listed,
+                "{file}: list it under the integration of its adapter too"
+            );
         }
     }
 
