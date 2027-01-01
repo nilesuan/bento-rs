@@ -4,6 +4,7 @@
 - Date: 2026-12-05
 - Amends [0009](0009-access-module.md)
 - Amended by [0117](0117-ship-bento-as-packages.md): every project's names start with `urn:bento:`, whatever the project is called, so a policy moves between projects as it is, and no longer says which one it is from
+- Amended by [0221](0221-give-each-tenant-policies-of-its-own.md): the tenant's place in a name is filled for what is a tenant's
 
 ## Context
 
