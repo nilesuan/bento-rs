@@ -300,6 +300,7 @@ mod binary {
 
         for (text, number) in [
             ("APP_PORT=80\nAPP_ALLOWED_HOSTS=localhost, 10.0.0.7\n", 2),
+            ("APP_ALLOWED_HOSTS=10.0.0.7\0", 1),
             // Quotes that nothing closes, before others in the lines below.
             (
                 "APP_PORT=80  # Ada's\nAPP_ALLOWED_HOSTS=*\n# what's next",
@@ -341,9 +342,10 @@ mod binary {
         let stderr = stops("routes", &[]);
         assert!(stderr.contains(&reading), "{stderr}");
 
-        // Nor is it read beside one that can.
+        // Nor is it read beside one that can, which need not be a file.
         fs::write(&file, "no name, and no value").expect("write .env");
-        fs::write(&nearer, "").expect("write .env");
+        fs::remove_file(&nearer).expect("the file goes");
+        symlink("/dev/null", &nearer).expect("a link");
         let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
         assert!(output.status.success(), "{output:?}");
     }

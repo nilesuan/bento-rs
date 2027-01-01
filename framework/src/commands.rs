@@ -392,8 +392,9 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
             _ => {}
         }
         let reading = || format!("reading {}", file.display());
-        // Else it is something else of that name, such as a directory.
-        if fs::metadata(&file).with_context(reading)?.is_file() {
+        // A directory may have that name, as one of Python's environments does.
+        // Anything else is read: a secret manager may put a named pipe there.
+        if !fs::metadata(&file).with_context(reading)?.is_dir() {
             let text = fs::read_to_string(&file).with_context(reading)?;
             return set_line_by_line(&text, &file);
         }
@@ -411,8 +412,8 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
 fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
     for (number, line) in (1..).zip(text.lines()) {
         // Without what dotenvy says of it: that repeats the value, which may
-        // be a secret.
-        if dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
+        // be a secret, as its panic at a NUL does.
+        if line.contains('\0') || dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
             bail!(
                 "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
                  around a value that holds a space, a quote, a backslash or a dollar sign, as in \
