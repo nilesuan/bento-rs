@@ -16,6 +16,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Changed
 
+- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
+
+  Nothing in the binary changes, and a project has nothing to port.
+
 - **`Database::writer()` and `reader()` give `platform::database::Connections`, not sqlx's pool** (#88). They take the calls that `&PgPool` takes, and `pool()` gives it where a function wants one. `acquire()` gives a `Held`, whose `done()` comes after its last statement. `platform::database::list_changes` takes them too. The [upgrade guide](framework/UPGRADE.md#unreleased) says what to look for. A project that holds a copy of Bento takes the whole change with #88's.
 
 ### Fixed

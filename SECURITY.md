@@ -23,7 +23,7 @@ Don't send passwords, tokens, personal data or anyone else's data. If your evide
 |---|---|---|---|
 | bento-rs, the code in this repository | `main`, and the latest release | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects built on Bento, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
 
-This project runs no service of its own, so there is nothing live to test. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
+This project runs no service of its own. Its website is static pages, and this policy authorizes no testing of it either. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
 
 ## Reporting safely
 
