@@ -7,7 +7,7 @@
 //! `JobsReadOnlyAccess` to its support staff. The access module checks
 //! every policy against [`MODULE_ACCESS`].
 
-use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 
 use crate::{DeadJob, JobId};
 
@@ -45,7 +45,7 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         RETRY_DEAD_JOB,
         DELETE_DEAD_JOB,
     ],
-    resource_types: &["dead-job"],
+    resource_types: &[ResourceType::new("dead-job").of_the_deployment()],
     condition_keys: &[KIND],
     policies: &[
         BuiltInPolicy {

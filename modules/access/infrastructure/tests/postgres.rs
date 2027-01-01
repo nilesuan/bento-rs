@@ -10,7 +10,7 @@ use access_domain::{
     Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, Role, RoleId, RoleName,
     RoleRepository,
 };
-use access_infrastructure::{PgAccessStore, SIGNED};
+use access_infrastructure::{PgAccessStore, SIGNED, TABLES};
 use kernel::{Action, Actor, AppError, Change, Clock, SystemClock};
 use platform::{config::EncryptionMode, testing::module_keys};
 use serde_json::json;
@@ -26,6 +26,12 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
         platform::testing::changes_refuse_edits(&pool, "access.changes").await;
+    }
+
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_module_says_whose_rows_each_table_holds(pool: PgPool) {
+        platform::testing::tables_are_listed(&pool, "access", TABLES).await;
     }
 
     /// The store of a server, with its key.

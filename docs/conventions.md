@@ -23,7 +23,7 @@ The [glossary](glossary.md) says what a port, an adapter, a bridge and most of t
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
 | Action | `<module>:<VerbNoun>`, a constant in the module's `domain/src/authorization.rs` | `orders:CancelOrder` (`CANCEL_ORDER`) |
-| Resource | a URN, `urn:bento:<tenant>:<module>:<type>/<id>` with the tenant empty, built with `kernel::urn` by a function in `authorization.rs` | `urn:bento::orders:order/<id>` (`order(id)`) |
+| Resource | a URN, `urn:bento:<tenant>:<module>:<type>/<id>`, built with `kernel::urn` by a function in `authorization.rs`, which leaves the tenant empty: the authorizer fills it in | `urn:bento::orders:order/<id>` (`order(id)`) |
 | Condition key | `<module>:<PascalCase>`, a constant in `authorization.rs` | `orders:CustomerId` (`CUSTOMER_ID`) |
 | Feature | `<module>:<PascalCase>`, a constant in the module's `domain/src/features.rs`; never reused | `orders:Reorder` (`REORDER`) |
 | Built-in policy | `<Module><Purpose>`, PascalCase, unique across modules, a JSON file in `domain/policies/` | `OrdersSelfService`, `OrdersReadOnlyAccess` |

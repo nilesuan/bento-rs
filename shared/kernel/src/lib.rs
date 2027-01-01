@@ -23,7 +23,7 @@ pub use actor::Actor;
 pub use audit::{Author, Change, ChangeFilter, ChangeRecords};
 pub use authorization::{
     AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
-    URN_PREFIX, urn,
+    ResourceType, URN_PREFIX, urn,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use erasure::{ErasedUser, UserEraser};

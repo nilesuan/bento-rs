@@ -21,6 +21,7 @@ use sqlx::{
     SqlStr, Transaction,
     pool::PoolConnection,
     postgres::{PgQueryResult, PgRow, PgStatement, PgTypeInfo},
+    types::Uuid,
 };
 
 use crate::tenants::EVERY_TENANT;
@@ -107,17 +108,34 @@ impl<'a> Connections<'a> {
         self,
         begin: &'static str,
     ) -> Result<Transaction<'static, Postgres>, Error> {
-        let tenant = match self.rows {
-            Rows::Deployments => return self.pool.begin_with(begin).await,
-            Rows::Unsaid => return Err(Error::InvalidArgument(UNSAID.to_owned())),
-            Rows::Tenants(tenant) => tenant.to_string(),
-            Rows::Everyones => EVERY_TENANT.to_owned(),
-        };
-        // In one message, so that it takes no round trip more. `SET LOCAL`
-        // ends with the transaction, so a pooler may give the connection to
-        // somebody else after it. The tenant is a UUID, or `*`.
-        let begin = format!("{begin}; SET LOCAL bento.tenant = '{tenant}'");
+        if self.rows == Rows::Deployments {
+            return self.pool.begin_with(begin).await;
+        }
+        // In one message, so that it takes no round trip more.
+        let begin = format!("{begin}; {}", self.rows.told()?);
         self.pool.begin_with(AssertSqlSafe(begin)).await
+    }
+}
+
+impl Rows {
+    /// The statement that tells Postgres of them. It ends with the
+    /// transaction (`SET LOCAL`), so a pooler may give the connection to
+    /// somebody else after that.
+    fn told(self) -> Result<String, Error> {
+        let tenant = match self {
+            Self::Deployments => Uuid::nil().to_string(),
+            Self::Tenants(tenant) => tenant.to_string(),
+            Self::Everyones => EVERY_TENANT.to_owned(),
+            Self::Unsaid => return Err(Error::InvalidArgument(UNSAID.to_owned())),
+        };
+        // A UUID, or `*`.
+        Ok(format!("SET LOCAL bento.tenant = '{tenant}'"))
+    }
+
+    /// Has the rest of `tx` read and write these.
+    pub(super) async fn go_on(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+        let told = sqlx::raw_sql(AssertSqlSafe(self.told()?));
+        told.execute(&mut **tx).await.map(drop)
     }
 }
 

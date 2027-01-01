@@ -321,6 +321,7 @@ The request may also have no value for a variable, as an anonymous caller's has 
 | `principal:Id` | the caller's id: a user's or a service account's; absent for anonymous callers |
 | `principal:Role` | every role the caller holds, implicit ones and its groups' included |
 | `principal:Group` | every group the caller is in; absent when it is in none |
+| `principal:Tenant` | the id of the [tenant](#tenants) that the caller is in; absent outside of one |
 | `request:CurrentTime` | the time of the request |
 | `request:SourceIp` | the caller's address, when it is known |
 | `orders:CustomerId` | the customer whose order it is, whose orders are listed, or who places one |
@@ -334,7 +335,7 @@ The request may also have no value for a variable, as an anonymous caller's has 
 | `jobs:Kind` | the kind of a dead job, such as `files:DeleteContent`, or of those listed |
 | `identity:OwnerId` | the user whose account an app is let into, whose apps are listed, or whose app is disconnected |
 
-The first five are global: the authorizer sets them, and a use case cannot forge them.
+The first six are global: the authorizer sets them, and a use case cannot forge them.
 
 | Module | Actions | Resources |
 | --- | --- | --- |
@@ -347,8 +348,8 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `identity` | `ChangePassword`, `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret`, `ConnectApp`, `ListConnectedApps`, `DisconnectApp` | `urn:bento::identity:service-account/<id>`; `ChangePassword` acts on `urn:bento::users:user/<id>`, and the last three on `urn:bento::identity:connected-app/<id>` |
 | `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `AssignGroupRole`, `RevokeGroupRole`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `urn:bento::access:policy/<name>`, `urn:bento::access:role/<name>`, `urn:bento::access:group/<name>`; the `User` actions act on `urn:bento::users:user/<id>`, or on `urn:bento::identity:service-account/<id>` for a service account |
 
-- **Resources are named by URNs**: `urn:bento:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/0193…` ([ADR 0029](adr/0029-urn-resource-names.md)). They start with `urn:bento:` in every project (`kernel::URN_PREFIX`), as Bento's own policies do, and `<tenant>` is empty: no resource belongs to a tenant yet. Each module's `authorization.rs` builds its names with `kernel::urn` (`order(id)`, `ALL_ORDERS`). In a policy, `*` and `?` may stand in any part, and a `*` may run across parts: `urn:bento::orders:*` is every resource of orders, and `urn:bento::*` everything. A pattern is checked part by part when it is written, wildcards included, up to its first `*`.
-- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, module, resource type or condition key, or a resource whose name starts otherwise or names a tenant, is a 422 (`access.invalid_policy`) that names the statement.
+- **Resources are named by URNs**: `urn:bento:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/0193…` ([ADR 0029](adr/0029-urn-resource-names.md)). They start with `urn:bento:` in every project (`kernel::URN_PREFIX`), as Bento's own policies do, and `<tenant>` is empty where a deployment has no [tenants](#tenants). Each module's `authorization.rs` builds its names with `kernel::urn` (`order(id)`, `ALL_ORDERS`). In a policy, `*` and `?` may stand in any part, and a `*` may run across parts: `urn:bento::orders:*` is every resource of orders, and `urn:bento::*` everything. A pattern is checked part by part when it is written, wildcards included, up to its first `*`.
+- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, module, resource type or condition key, or a resource whose name starts otherwise, or names a tenant where there are none, is a 422 (`access.invalid_policy`) that names the statement.
 - **Roles** are held by users, service accounts and groups. Every signed-in user also holds `authenticated`, every service account `service`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these three. They do not overlap: a signed-in caller holds `authenticated` and not `anonymous`, and a caller whose token is refused is anonymous. So a policy on `anonymous` alone opens a route to callers without a token, and to those with a stale one, but not to signed-in users: to open it to everyone, attach the policy to `anonymous`, `authenticated` and `service`.
 - **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignGroupRole` on the role, not the `access:AssignRole` that gives it to a user, since the group's members, later ones included, all hold it: a policy that lets someone give a role to users does not reach groups. Adding a member gives them everything the group holds.
 - **A policy attached to a user or a service account** applies to it alone. Roles and groups name what people and programs do, and suit most grants; a policy on one of them suits an exception.
@@ -598,13 +599,21 @@ Two crates put modules together, and nothing else does ([ADR 0134](adr/0134-plug
 
 ## Tenants
 
-One deployment is to serve several organizations, its tenants, each with data of its own ([#88](https://github.com/nilesuan/bento-rs/issues/88)). This is being built, and **nothing turns it on yet**. What is there keeps rows apart ([ADR 0220](adr/0220-keep-each-tenants-rows-apart.md)), and every deployment is as one without tenants:
+One deployment is to serve several organizations, its tenants, each with data of its own ([#88](https://github.com/nilesuan/bento-rs/issues/88)). This is being built, and **nothing turns it on yet**: every deployment is as one without tenants. What is there keeps rows apart ([ADR 0220](adr/0220-keep-each-tenants-rows-apart.md)):
 
 - **A module lists its tables**, as `TABLES` in its `infrastructure` crate, which its manifest names: `Table::of_tenants("orders.orders")`, or `Table::of_the_deployment("jobs.jobs", "<why>")` for what belongs to no tenant. `Table::looked_up_across` says that the code asks for every tenant's rows too, as a change of the module's key does where they are encrypted or signed. A test of each module compares the list with its schema.
 - **A table of tenants' has a column, `tenant_id`, which no query names.** Zeros stand for the deployment itself, and fill every row while there are no tenants. Once there are, each row gets the tenant of the transaction that writes it, and Postgres hides it from every other.
 - **Whose rows a statement sees is settled where a task begins**, by `platform::tenants::working_for`, which `framework` runs each request and each job in. What `Database::writer()` and `reader()` give tells Postgres, at the start of each transaction. With tenants on, a statement in a task where nobody said for whom fails, as in one that a request spawned. What is the deployment's own asks for `of_the_deployment()`, and what goes over every tenant's rows for `across_tenants()`.
 - **A job works for the tenant whose request queued it**, on every queue, and its key is one in that tenant.
 - **What a module caches, or keeps in memory, is its tenant's too**: the framework sees to its cache, and an adapter in memory keeps its state in `platform::tenants::Apart`.
+
+It also decides who may do what in a tenant (ADRs [0221](adr/0221-give-each-tenant-policies-of-its-own.md) and [0223](adr/0223-read-each-layer-within-its-own-rows.md)):
+
+- **Each tenant has roles, groups and policies of its own.** What ships with the code holds in every one of them, and none has a copy: a tenant has a row of a built-in role only once its admin attached something to it there, or took something off.
+- **Each module says whose its things are**, in `MODULE_ACCESS`: `ResourceType::new("order")` is a tenant's, `.of_the_deployment()` is none's, such as a person's account, and `.of_both()` is either's, such as a role. Use cases go on naming things as above. The authorizer fills in the tenant that the caller is in, so that no request names another's.
+- **Two layers of policies decide**, the tenant's and the deployment's. About a tenant's things, and about what its people do with their own accounts, the tenant's policies count, and so does a `Deny` of the deployment's. An `Allow` of the deployment's reaches a tenant's things only where it names them, as `urn:bento:*:orders:order/*` does. About everything else, the deployment's count alone. So `AdministratorAccess`, which allows `*`, gives a tenant's admin all that is the tenant's and nothing more, and has a system admin read no tenant's data. The rule is one function, `domain/src/layers.rs` in `access`, with a contract that is [proved](guides/prove-a-function.md).
+- **A request asks for both at the same moment**, for each within its own rows. What somebody holds in a tenant is signed on a row whose id is made of the tenant's and theirs, so it counts nowhere else.
+- **Operators** name a tenant with `--tenant <id>`, in `bento admins`, `attach-policy` and `detach-policy`. `clear-grants` finds out whose the row is.
 
 ## Databases and caches per module
 

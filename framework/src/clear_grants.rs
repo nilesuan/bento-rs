@@ -11,7 +11,8 @@ use std::{fmt::Write as _, time::Duration};
 use access_application::ClearedGrants;
 use access_domain::{EmptyHolder, GrantKind, GroupId, HolderId, RoleId, TakenAway};
 use anyhow::{Context, bail};
-use kernel::AppError;
+use kernel::{AppError, TenantId};
+use platform::tenants::working_for;
 use uuid::Uuid;
 
 use crate::time_limit::within;
@@ -81,14 +82,22 @@ impl ClearGrants {
         program: &str,
         limit: Duration,
     ) -> Result<String, AppError> {
-        let cleared = within(limit, clear.execute(self.holder)).await?;
-        Ok(said(&cleared, ships_with, program))
+        // The row says whose it is, so nobody has to name the tenant.
+        let (tenant, cleared) = within(limit, async {
+            let tenant = clear.tenant_of(self.holder).await?;
+            let cleared = working_for(tenant, clear.execute(self.holder)).await?;
+            Ok((tenant, cleared))
+        })
+        .await?;
+        Ok(said(self.holder, tenant, &cleared, ships_with, program))
     }
 }
 
 /// What the operator reads. A name is quoted, with whatever does not print
 /// spelt out: whoever broke the row may have chosen it.
 fn said(
+    row: HolderId,
+    tenant: Option<TenantId>,
     cleared: &ClearedGrants,
     ships_with: impl Fn(&str) -> Vec<&'static str>,
     program: &str,
@@ -98,13 +107,16 @@ fn said(
         taken_away,
         held_by,
     } = cleared;
-    let (table, id) = match holder.id() {
+    let (table, id) = match row {
         HolderId::Principal(id) => (PRINCIPALS, id),
         HolderId::Role(id) => (ROLES, id.as_uuid()),
         HolderId::Group(id) => (GROUPS, id.as_uuid()),
     };
     let mut said = String::new();
     // Writing to a string cannot fail.
+    if let Some(tenant) = tenant {
+        let _ = writeln!(said, "{table} {id}: the row is the tenant {tenant}'s");
+    }
     for TakenAway { kind, id: of, name } in taken_away {
         let kind = match kind {
             GrantKind::Role => "role",
@@ -117,11 +129,16 @@ fn said(
         let _ = writeln!(said, "{table} {id}: nothing to take away");
     }
     let _ = match holder {
-        EmptyHolder::Principal(id) => writeln!(
+        EmptyHolder::Principal { who: Some(who), .. } => writeln!(
             said,
             "{table} {id}: counts again, and has nothing, so nothing is denied to it either. What \
-             the server gave and took, GET /api/v1/access/changes?principal={id} says. Give back \
+             the server gave and took, GET /api/v1/access/changes?principal={who} says. Give back \
              what belongs there over the API, what denies something first"
+        ),
+        EmptyHolder::Principal { who: None, .. } => writeln!(
+            said,
+            "{table} {id}: counts again, and has nothing. Nothing says whose it is, so somebody \
+             else added it, and nothing has to be given back"
         ),
         EmptyHolder::Role(role) if role.is_built_in() => {
             let role = role.name();
@@ -131,8 +148,10 @@ fn said(
                  it denies nothing either. No start attaches those that ship with it again. This \
                  does, for each that belongs there:"
             );
+            let there = tenant.map(|tenant| format!(" --tenant {tenant}"));
+            let there = there.unwrap_or_default();
             for policy in ships_with(role.as_str()) {
-                let _ = writeln!(said, "  {program} attach-policy {role} {policy}");
+                let _ = writeln!(said, "  {program} attach-policy{there} {role} {policy}");
             }
             Ok(())
         }
@@ -193,14 +212,25 @@ mod tests {
     /// What is printed once `holder`'s row, which said `row`, is emptied of
     /// `taken_away`.
     fn printed(row: BrokenHolder, taken_away: &[(GrantKind, &str)], held_by: u64) -> String {
+        printed_of(None, row, taken_away, held_by)
+    }
+
+    /// The same of a row of `tenant`'s.
+    fn printed_of(
+        tenant: Option<TenantId>,
+        row: BrokenHolder,
+        taken_away: &[(GrantKind, &str)],
+        held_by: u64,
+    ) -> String {
         let of = Uuid::nil();
         let taken_away = taken_away.iter().map(|(kind, name)| TakenAway {
             kind: *kind,
             id: of,
             name: (*name).to_owned(),
         });
+        let holder = row.emptied().expect("it can be emptied");
         let cleared = ClearedGrants {
-            holder: row.emptied().expect("it can be emptied"),
+            holder: holder.clone(),
             taken_away: taken_away.collect(),
             held_by,
         };
@@ -208,7 +238,11 @@ mod tests {
             "admin" => vec!["AdministratorAccess"],
             _ => Vec::new(),
         };
-        said(&cleared, ships_with, "my-api")
+        said(holder.id(), tenant, &cleared, ships_with, "my-api")
+    }
+
+    fn of(row: Uuid, who: Option<Uuid>) -> BrokenHolder {
+        BrokenHolder::Principal { row, who }
     }
 
     #[test]
@@ -264,7 +298,7 @@ mod tests {
     fn says_what_a_principal_had_and_where_to_read_what_belongs_there() {
         let id = Uuid::parse_str(ID).expect("an id");
         let had = [(GrantKind::Role, "admin"), (GrantKind::Policy, "Mine")];
-        let printed = printed(BrokenHolder::Principal(id), &had, 0);
+        let printed = printed(of(id, Some(id)), &had, 0);
         let lines: Vec<&str> = printed.lines().collect();
         let nil = Uuid::nil();
         assert_eq!(
@@ -276,6 +310,31 @@ mod tests {
         );
         assert_eq!(lines.len(), 3);
         assert!(lines[2].contains(&format!("/api/v1/access/changes?principal={ID}")));
+    }
+
+    /// The row of somebody in a tenant has another id than they do, which the
+    /// API does not know.
+    #[test]
+    fn says_whose_a_row_of_a_tenants_is() {
+        let id = Uuid::parse_str(ID).expect("an id");
+        let (tenant, ada) = (TenantId::generate(), Uuid::now_v7());
+        let printed = printed_of(Some(tenant), of(id, Some(ada)), &[], 0);
+        let first = format!("access.principals {ID}: the row is the tenant {tenant}'s\n");
+        assert!(printed.starts_with(&first), "{printed}");
+        assert!(printed.contains(&format!("/api/v1/access/changes?principal={ada}")));
+        let printed = printed_of(Some(tenant), of(id, None), &[], 0);
+        assert!(printed.contains("Nothing says whose it is"), "{printed}");
+        assert!(!printed.contains("/api/v1"), "{printed}");
+
+        let admin = RoleName::parse("admin").expect("a name");
+        let row = BrokenHolder::Role {
+            id: Role::built_in(admin, "", 1).id(),
+            name: "admin".to_owned(),
+            description: String::new(),
+        };
+        let printed = printed_of(Some(tenant), row, &[], 0);
+        let back = format!("  my-api attach-policy --tenant {tenant} admin AdministratorAccess\n");
+        assert!(printed.contains(&back), "{printed}");
     }
 
     /// Its policies do not come back by themselves: without this, nobody

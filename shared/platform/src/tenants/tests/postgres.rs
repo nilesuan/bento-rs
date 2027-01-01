@@ -236,6 +236,79 @@ async fn only_a_table_that_says_so_is_looked_up_across_tenants(pool: PgPool) {
 
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_transaction_goes_on_with_others_rows_and_back(pool: PgPool) {
+    let database = shop(&pool).await;
+    let [acme, globex] = tenants();
+    for whom in [Some(globex), None] {
+        let named = working_for(whom, role(&database, "admin")).await;
+        named.expect("a name is unique in its tenant alone");
+    }
+    let add = "INSERT INTO shop.roles (name) VALUES ('of whom it goes on with')";
+    let count = "SELECT count(*) FROM shop.roles";
+
+    working_for(acme, async {
+        let mut tx = database.writer().begin().await.unwrap();
+        for (on, before) in [
+            (database.clone(), 0),
+            (database.of_the_deployment(), 1),
+            (database.of_tenant(globex), 1),
+        ] {
+            on.go_on_with(&mut tx).await.unwrap();
+            let found: i64 = sqlx::query_scalar(count).fetch_one(&mut *tx).await.unwrap();
+            assert_eq!(found, before, "{on:?}");
+            sqlx::query(add).execute(&mut *tx).await.unwrap();
+        }
+        let across = database.across_tenants();
+        across.go_on_with(&mut tx).await.unwrap();
+        let found: i64 = sqlx::query_scalar(count).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(found, 5);
+        database.go_on_with(&mut tx).await.unwrap();
+        let found: i64 = sqlx::query_scalar(count).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(found, 1);
+        tx.commit().await.unwrap();
+    })
+    .await;
+
+    let whose: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT tenant_id FROM shop.roles WHERE name <> 'admin' ORDER BY tenant_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut each = [Uuid::nil(), acme.as_uuid(), globex.as_uuid()];
+    each.sort_unstable();
+    assert_eq!(whose, each);
+
+    // Nobody said whom this task works for.
+    let mut tx = database.of_tenant(acme).writer().begin().await.unwrap();
+    let refused = database.go_on_with(&mut tx).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("nobody said whom"),
+        "{refused}"
+    );
+}
+
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn without_tenants_a_transaction_goes_on_as_it_is(pool: PgPool) {
+    let database = Database::from(pool);
+    let mut tx = database.writer().begin().await.unwrap();
+    for on in [
+        database.across_tenants(),
+        database.of_tenant(TenantId::generate()),
+        database.clone(),
+    ] {
+        on.go_on_with(&mut tx).await.unwrap();
+    }
+    let tenant: Option<String> = sqlx::query_scalar("SELECT current_setting('bento.tenant', true)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(tenant.unwrap_or_default(), "");
+}
+
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_connection_keeps_nothing_of_whom_it_worked_for(pool: PgPool) {
     let database = shop(&pool).await;
     let options = (*database.writer().pool().connect_options()).clone();

@@ -20,7 +20,7 @@ use framework::{
 use kernel::{
     Action, Actor, AppError, Authorizer, BuiltInPolicy, Change, ChangeFilter, ChangeRecords, Clock,
     ErasedUser, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, ModuleAccess, NewJob, Page,
-    PageRequest, Sweep, SweptBatch, TimeDelta, Timestamp, UserEraser,
+    PageRequest, ResourceType, Sweep, SweptBatch, TimeDelta, Timestamp, UserEraser,
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -32,7 +32,7 @@ pub const BORROW_BOOK: Action = Action::new("loans:BorrowBook");
 const ACCESS: ModuleAccess = ModuleAccess {
     module: "loans",
     actions: &[BORROW_BOOK],
-    resource_types: &["loan"],
+    resource_types: &[ResourceType::new("loan")],
     condition_keys: &[],
     policies: &[BuiltInPolicy {
         name: "LoansSelfService",

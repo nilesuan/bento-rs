@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet, marker::PhantomData, panic::resume_unwind, pin::Pin, sync::Arc, thread,
 };
 
-use access_domain::Catalog;
+use access_domain::{Catalog, Shipped};
 use anyhow::{Context as _, bail, ensure};
 use axum::Router;
 use features_domain::FeatureCatalog;
@@ -417,7 +417,26 @@ impl Program {
     /// still.
     pub(crate) fn catalog_without(&self, off: &OffModules) -> anyhow::Result<Catalog> {
         let not_built = self.not_built(off).map(|manifest| manifest.name);
-        Ok(self.catalog()?.without_installing(not_built))
+        let catalog = self.catalog()?.without_installing(not_built);
+        Ok(if self.has_tenants(off) {
+            catalog.with_tenants()
+        } else {
+            catalog
+        })
+    }
+
+    /// The built-in policies that hold in each tenant without a row there, if
+    /// the deployment has tenants (ADR 0221).
+    pub(crate) fn shipped_to_tenants(
+        &self,
+        off: &OffModules,
+    ) -> anyhow::Result<Option<Arc<Shipped>>> {
+        if !self.has_tenants(off) {
+            return Ok(None);
+        }
+        let shipped = Shipped::new(&self.catalog_without(off)?);
+        let shipped = shipped.context("a policy that ships with a module is none")?;
+        Ok(Some(Arc::new(shipped)))
     }
 
     /// Every feature that the modules are releasing, each off until an

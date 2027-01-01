@@ -23,7 +23,7 @@ use kernel::{
 };
 use sqlx::{
     AssertSqlSafe, Connection as _, Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder,
-    Type,
+    Transaction, Type,
     encode::IsNull,
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
@@ -189,6 +189,34 @@ impl Database {
     #[must_use]
     pub fn across_tenants(&self) -> Self {
         self.only(Rows::Everyones)
+    }
+
+    /// Has the rest of `tx`, whomever it was begun for, read and write the
+    /// rows that this database gives: for a change to somebody's rows and to
+    /// others' alike, which happens as a whole or not at all. It does nothing
+    /// while tenants are off.
+    ///
+    /// ```
+    /// # async fn example(
+    /// #     db: platform::database::Database,
+    /// #     role: uuid::Uuid,
+    /// # ) -> Result<(), sqlx::Error> {
+    /// let mut tx = db.writer().begin().await?;
+    /// db.across_tenants().go_on_with(&mut tx).await?;
+    /// sqlx::query("DELETE FROM clubs.members_roles WHERE role_id = $1")
+    ///     .bind(role)
+    ///     .execute(&mut *tx)
+    ///     .await?;
+    /// // And back to whom the task works for.
+    /// db.go_on_with(&mut tx).await?;
+    /// tx.commit().await
+    /// # }
+    /// ```
+    pub async fn go_on_with(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        if self.has_tenants() {
+            self.rows().go_on(tx).await?;
+        }
+        Ok(())
     }
 
     fn only(&self, rows: Rows) -> Self {

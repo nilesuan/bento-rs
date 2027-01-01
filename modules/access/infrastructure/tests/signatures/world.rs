@@ -42,12 +42,13 @@ const NAMES: [&str; 15] = [
 ];
 
 /// The tables that hold the world, those that others point to first.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "policies",
     "roles",
     "groups",
     "principals",
     "role_policies",
+    "role_policies_taken_off",
     "group_roles",
     "group_policies",
     "role_assignments",
@@ -58,6 +59,8 @@ const TABLES: [&str; 10] = [
 pub struct World {
     pub pool: PgPool,
     pub store: PgAccessStore,
+    /// What SQL here writes as `$admin`, and its id.
+    pub names: Vec<(String, Uuid)>,
 }
 
 /// The store of a server whose `APP_ENCRYPTION` is `mode`.
@@ -165,14 +168,20 @@ impl World {
             .options([("synchronous_commit", "off")]);
         let pool = PgPoolOptions::new().connect_lazy_with(options);
         let store = store(&pool, EncryptionMode::On).await;
-        let world = Self { pool, store };
+        let names = NAMES.map(|name| (name.to_owned(), id(name))).into();
+        let world = Self { pool, store, names };
         world.make().await.expect("the world");
-        world.run("CREATE SCHEMA world").await;
+        world.keep_a_copy().await;
+        world
+    }
+
+    /// For [`put_back`](Self::put_back).
+    pub async fn keep_a_copy(&self) {
+        self.run("CREATE SCHEMA world").await;
         for table in TABLES {
             let copy = format!("CREATE TABLE world.{table} AS TABLE access.{table}");
-            world.run(&copy).await;
+            self.run(&copy).await;
         }
-        world
     }
 
     async fn make(&self) -> Result<(), AppError> {
@@ -222,8 +231,8 @@ impl World {
     /// several, in one transaction. `$admin` is the id of what is called so.
     pub async fn run(&self, sql: &str) {
         let mut full = sql.to_owned();
-        for name in NAMES {
-            full = full.replace(&format!("${name}"), &format!("'{}'", id(name)));
+        for (name, id) in &self.names {
+            full = full.replace(&format!("${name}"), &format!("'{id}'"));
         }
         sqlx::raw_sql(AssertSqlSafe(full))
             .execute(&self.pool)

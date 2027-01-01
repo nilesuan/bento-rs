@@ -4,7 +4,7 @@
 //! allows listing them but `AdministratorAccess`, which allows every
 //! action. The access module checks every policy against [`MODULE_ACCESS`].
 
-use kernel::{Action, ModuleAccess};
+use kernel::{Action, ModuleAccess, ResourceType};
 
 /// Listing every module's records of changes, as one list.
 pub const LIST_CHANGES: Action = Action::new("audit:ListChanges");
@@ -15,7 +15,7 @@ pub const ALL_CHANGES: &str = kernel::urn!("audit", "change", "*");
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "audit",
     actions: &[LIST_CHANGES],
-    resource_types: &["change"],
+    resource_types: &[ResourceType::new("change").of_both()],
     condition_keys: &[],
     policies: &[],
     revision: 1,
