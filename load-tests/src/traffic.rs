@@ -239,3 +239,30 @@ fn arrivals(a_second: f64, time: Duration) -> impl Iterator<Item = Duration> {
     .take_while(move |after| *after < time.as_secs_f64())
     .map(Duration::from_secs_f64)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_come_at_random_as_many_as_asked_and_the_same_in_each_run() {
+        let came = |a_second| arrivals(a_second, Duration::from_secs(4)).collect::<Vec<_>>();
+
+        let thousand = came(1000.0);
+
+        assert_eq!(thousand, came(1000.0));
+        // Within three times what chance moves the count by, its square root.
+        assert!((3810..4190).contains(&thousand.len()), "{}", thousand.len());
+        let hundred = came(100.0).len();
+        assert!((340..460).contains(&hundred), "{hundred}");
+        assert!(thousand.is_sorted());
+        assert!(thousand.last().unwrap() < &Duration::from_secs(4));
+        // Where the gaps between them are random, 63 in 100 are shorter than
+        // they are on average.
+        let short = thousand
+            .windows(2)
+            .filter(|two| two[1] - two[0] < Duration::from_millis(1))
+            .count();
+        assert!((0.60..0.66).contains(&(short as f64 / thousand.len() as f64)));
+    }
+}

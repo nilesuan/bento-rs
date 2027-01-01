@@ -23,7 +23,12 @@ use std::{
 
 use anyhow::{Context, bail};
 
-use crate::{report::About, run::Plan, server::Server, target::Target};
+use crate::{
+    report::About,
+    run::Plan,
+    server::{Program, Server},
+    target::Target,
+};
 
 const USAGE: &str = "\
 usage: cargo run --release -p load-tests -- [<options>]
@@ -32,8 +37,9 @@ Measures the program that `cargo build --release -p server` made.
 
 options:
   --bento <program>    measure this one instead of target/release/bento
-  --beside <program>   measure this one too, such as the last release's, in
-                       turns with the first, and fail if the first is slower
+  --set <NAME=value>   start it with this setting too; may be given again
+  --beside <program>   measure this one as well, such as the last release's,
+                       in turns with the first, and fail if that is slower
   --quick              measure for a few seconds only, to see that all works
   --report <file>      write the report there too
 
@@ -42,7 +48,7 @@ variables, which .env may hold:
 ";
 
 struct Options {
-    programs: Vec<PathBuf>,
+    programs: Vec<Program>,
     plan: Plan,
     report: Option<PathBuf>,
 }
@@ -66,25 +72,41 @@ async fn main() -> anyhow::Result<ExitCode> {
 /// What the arguments ask for: `None` for how to use it.
 fn options(mut arguments: impl Iterator<Item = String>) -> anyhow::Result<Option<Options>> {
     let mut program = PathBuf::from("target/release/bento");
+    let mut settings = Vec::new();
     let mut beside = None;
     let mut plan = Plan::FULL;
     let mut report = None;
     while let Some(argument) = arguments.next() {
         let mut value = || {
-            let value = arguments.next().map(PathBuf::from);
+            let value = arguments.next();
             value.with_context(|| format!("{argument} needs a value"))
         };
         match argument.as_str() {
-            "--bento" => program = value()?,
-            "--beside" => beside = Some(value()?),
-            "--report" => report = Some(value()?),
+            "--bento" => program = value()?.into(),
+            "--set" => {
+                let setting = value()?;
+                let (name, value) = setting
+                    .split_once('=')
+                    .context("--set takes a setting as NAME=value")?;
+                settings.push((name.to_owned(), value.to_owned()));
+            }
+            "--beside" => beside = Some(value()?.into()),
+            "--report" => report = Some(value()?.into()),
             "--quick" => plan = Plan::QUICK,
             "--help" | "-h" => return Ok(None),
             other => bail!("unknown option {other}\n\n{USAGE}"),
         }
     }
+    let mut programs = vec![Program {
+        path: program,
+        settings,
+    }];
+    programs.extend(beside.map(|path| Program {
+        path,
+        settings: Vec::new(),
+    }));
     Ok(Some(Options {
-        programs: [program].into_iter().chain(beside).collect(),
+        programs,
         plan,
         report,
     }))
@@ -95,8 +117,8 @@ async fn run(options: &Options, database_url: &str) -> anyhow::Result<ExitCode> 
     let mut targets = Vec::new();
     let mut programs = Vec::new();
     for program in &options.programs {
-        let name = server::version(program)?;
-        eprintln!("Starting {name}, {}", program.display());
+        let name = program.name()?;
+        eprintln!("Starting {name}, {}", program.path.display());
         let server = Server::start(program, database_url).await?;
         let target = Target::new(server.address, Some(server.id())).await?;
         server.database.analyze().await?;
@@ -132,14 +154,14 @@ async fn run(options: &Options, database_url: &str) -> anyhow::Result<ExitCode> 
     }
 
     let faults = results.iter().any(|results| !results.faults.is_empty());
-    let slower = report::slower(&results);
+    let worse = report::worse(&results);
     if faults {
         eprintln!("Failed: something went wrong under load, as the report says first.");
     }
-    for slower in &slower {
-        eprintln!("Failed: {slower}.");
+    for worse in &worse {
+        eprintln!("Failed: {worse}.");
     }
-    Ok(if faults || !slower.is_empty() {
+    Ok(if faults || !worse.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

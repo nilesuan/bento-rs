@@ -1,0 +1,88 @@
+name: Load
+
+# Measures this commit under load, beside the last release (ADR 0241): how
+# many requests each answers, where they slow down, and what they do with
+# more than they can take. It fails where an answer is wrong, an order is
+# lost, or this commit is slower than the release.
+#
+# Both are built here, with the same Rust, and measured in turns on the one
+# runner, which other machines' work slows at times: a number of one run says
+# little beside a number of another.
+#
+# It reports and never gates: it is no required check, ci.yml does not call
+# it, and no release waits for it.
+on:
+  schedule:
+    - cron: "23 3 * * 3"
+  workflow_dispatch:
+  # A change to the load tests themselves.
+  pull_request:
+    paths:
+      - load-tests/**
+      - .github/workflows/load.yml
+
+concurrency:
+  group: load-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  load:
+    name: Load
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The releases' tags, and the commits that lead to them.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # As in dast.yml: a pull request's save would serve it alone.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      # By themselves, as the image is built: a build that the load tests
+      # share could turn on features of a dependency that only they use.
+      - name: Build this commit and the last release
+        run: |
+          mkdir "$RUNNER_TEMP/programs"
+          release=$(git describe --tags --abbrev=0 --match 'v*')
+          GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p server
+          mv target/release/bento "$RUNNER_TEMP/programs/this"
+          git worktree add --detach "$RUNNER_TEMP/release" "$release"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cd "$RUNNER_TEMP/release"
+          GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p server
+          mv "$CARGO_TARGET_DIR/release/bento" "$RUNNER_TEMP/programs/release"
+      - name: Build the load tests
+        run: cargo build --release --locked -p load-tests
+      - name: Start Postgres
+        run: docker compose up --detach --wait --wait-timeout 180 postgres
+      - name: Measure
+        env:
+          DATABASE_URL: postgres://bento:bento@localhost:5432/bento
+        run: |
+          target/release/load-tests \
+            --bento "$RUNNER_TEMP/programs/this" \
+            --beside "$RUNNER_TEMP/programs/release" \
+            --report load.md
+      - name: Show the report
+        if: always()
+        run: if [ -f load.md ]; then cat load.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: load
+          path: load.md
+          retention-days: 90

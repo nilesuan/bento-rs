@@ -206,3 +206,22 @@ fn usage(stat: &str, status: &str) -> Option<Usage> {
         memory: peak * 1024,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_process_used_is_read_from_proc() {
+        let stat = "7 (a name) S) S 1 7 7 0 -1 4194560 900 0 3 0 250 30 11 12 20 0 9 0 5 6 7";
+        let status = "Name:\ta name) S\nVmPeak:\t  900 kB\nVmHWM:\t  212 kB\nVmRSS:\t   90 kB\n";
+
+        let used = Usage {
+            cpu: Duration::from_millis(2800),
+            memory: 212 * 1024,
+        };
+        assert_eq!(usage(stat, status), Some(used));
+        assert_eq!(usage("", status), None);
+        assert_eq!(usage(stat, ""), None);
+    }
+}

@@ -45,6 +45,7 @@ CI runs the same commands, on a branch only for what your change can affect ([wh
 | `server/` | The program: its name, its modules, a file for each, and the end-to-end tests | [AGENTS.md](server/AGENTS.md) |
 | `framework/` | What every program shares: Bento's own modules wired, the router, the workers, the commands ([ADR 0134](docs/adr/0134-plug-modules-in-through-one-trait.md)) | [AGENTS.md](framework/AGENTS.md) |
 | `testing/` | What every program's end-to-end tests share | server/AGENTS.md |
+| `load-tests/` | How many requests `bento` handles, and where it slows down | [the guide](docs/guides/measure-load.md) |
 | `shared/` | `kernel`: what every module needs, such as `Actor`, `AppError` and ports, with no I/O. `platform`: configuration, telemetry, databases, caches. `web`: what every API shares | [AGENTS.md](shared/AGENTS.md) |
 | `modules/` | The modules, each in layers: `contracts`, `domain`, `application`, `infrastructure`, `api` | [AGENTS.md](modules/AGENTS.md) |
 | `modules/identity/` | Authentication: sessions, tokens and their revocation, service accounts, identity providers | [AGENTS.md](modules/identity/AGENTS.md) |

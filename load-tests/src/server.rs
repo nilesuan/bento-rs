@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -18,6 +18,35 @@ use crate::{client::Connection, target::random};
 /// How long the program may take to start, its migrations included.
 const STARTS_WITHIN: Duration = Duration::from_secs(60);
 
+/// A program to measure, and the settings that it gets beside those that each
+/// does.
+pub struct Program {
+    pub path: PathBuf,
+    pub settings: Vec<(String, String)>,
+}
+
+impl Program {
+    /// What it says that it is, `bento 0.5.0 (commit …)`, and which settings
+    /// it gets: not their values, one of which may be a secret.
+    pub fn name(&self) -> anyhow::Result<String> {
+        let output = Command::new(&self.path)
+            .arg("--version")
+            .output()
+            .with_context(|| {
+                format!(
+                    "could not run {}: build it with `cargo build --release -p server`, or name \
+                     another with --bento",
+                    self.path.display()
+                )
+            })?;
+        let mut name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        for (setting, _) in &self.settings {
+            name.push_str(&format!(", with {setting}"));
+        }
+        Ok(name)
+    }
+}
+
 /// A `bento serve` of the load tests' own, which ends with it.
 pub struct Server {
     process: Child,
@@ -30,14 +59,14 @@ pub struct Server {
 impl Server {
     /// Starts `program` on a new database next to the one that
     /// `database_url` names, and waits until it is ready.
-    pub async fn start(program: &Path, database_url: &str) -> anyhow::Result<Self> {
+    pub async fn start(program: &Program, database_url: &str) -> anyhow::Result<Self> {
         let database = Database::create(database_url).await?;
         let folder = tempfile::tempdir()?;
         let log = File::create(folder.path().join("log"))?;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
-        let program = fs::canonicalize(program)
-            .with_context(|| format!("no program at {}", program.display()))?;
-        let process = Command::new(&program)
+        let path = fs::canonicalize(&program.path)
+            .with_context(|| format!("no program at {}", program.path.display()))?;
+        let process = Command::new(&path)
             // Nothing of this shell's, nor of a .env or an app.toml near by:
             // the settings are the program's own, but for those below.
             .env_clear()
@@ -58,11 +87,12 @@ impl Server {
             .env("MAIL_TRANSPORT", "log")
             // As the image logs.
             .env("LOG_FORMAT", "json")
+            .envs(program.settings.iter().cloned())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
             .spawn()
-            .with_context(|| format!("could not start {}", program.display()))?;
+            .with_context(|| format!("could not start {}", path.display()))?;
         let mut server = Self {
             process,
             address,
@@ -212,19 +242,4 @@ fn free_port() -> anyhow::Result<u16> {
         .map(|number| 20_000 + (first + number) % 10_000)
         .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
         .context("no port is free")
-}
-
-/// What `program` says that it is: `bento 0.5.0 (commit …)`.
-pub fn version(program: &PathBuf) -> anyhow::Result<String> {
-    let output = Command::new(program)
-        .arg("--version")
-        .output()
-        .with_context(|| {
-            format!(
-                "could not run {}: build it with `cargo build --release -p server`, or name \
-                 another with --bento",
-                program.display()
-            )
-        })?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

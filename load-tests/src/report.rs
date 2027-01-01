@@ -7,8 +7,8 @@ use std::{
 
 use crate::run::{Flood, LOADS, Results, Round};
 
-/// How much slower or faster a build must be to count, as a share: less than
-/// what the same build differs from itself by, from run to run.
+/// How much slower or faster a build must be to count, as a share: more than
+/// the same build differs from itself by, measured twice.
 const COUNTS: f64 = 0.1;
 
 /// With fewer rounds, chance alone puts all of one build's before the other's.
@@ -27,52 +27,60 @@ pub struct About {
 }
 
 /// How a build compares with another, for one kind of request.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Verdict {
-    /// By this share.
-    Slower(f64),
-    Faster(f64),
+    /// It is slower, or costs more, as these words say.
+    Worse(String),
+    Better(String),
     /// No difference that all rounds agree on.
     Alike,
+    TooFewRounds,
 }
 
 /// Compares `these` rounds with `those` of another build: the requests
-/// answered in a second, and the server's CPU time for each. One of the two
-/// is enough, since each misses something. A noisy machine moves the first
-/// more, and the second leaves out the time that Postgres takes.
+/// answered in a second, and the server's CPU time for each. Each of the two
+/// misses something: a noisy machine moves the first more, and the second
+/// leaves out the time that Postgres takes.
 pub fn compare(these: &[Round], those: &[Round]) -> Verdict {
     if these.len().min(those.len()) < ENOUGH_ROUNDS {
-        return Verdict::Alike;
+        return Verdict::TooFewRounds;
     }
-    // Both as a cost: the time for each request.
-    let costs: [fn(&Round) -> Option<f64>; 2] = [
-        |round| Some(1.0 / round.a_second),
-        |round| Some(round.cpu?.as_secs_f64()),
+    type Cost = fn(&Round) -> Option<f64>;
+    let costs: [(Cost, _, _); 2] = [
+        (|round| Some(1.0 / round.a_second), "slower", "faster"),
+        (
+            |round| Some(round.cpu?.as_secs_f64()),
+            "more CPU",
+            "less CPU",
+        ),
     ];
     let mut verdict = Verdict::Alike;
-    for cost in costs {
+    for (cost, more, less) in costs {
         let these: Vec<f64> = these.iter().filter_map(cost).collect();
         let those: Vec<f64> = those.iter().filter_map(cost).collect();
         let (Some(this), Some(that)) = (middle(&these), middle(&those)) else {
             continue;
         };
-        let all_above = |above: &[f64], below: &[f64]| {
-            let least = above.iter().copied().fold(f64::INFINITY, f64::min);
-            below.iter().all(|cost| *cost < least)
-        };
         let change = this / that - 1.0;
+        let percent = (change.abs() * 100.0).round();
         if change >= COUNTS && all_above(&these, &those) {
-            return Verdict::Slower(change);
+            return Verdict::Worse(format!("{percent}% {more}"));
         }
-        if change <= -COUNTS && all_above(&those, &these) {
-            verdict = Verdict::Faster(-change);
+        if change <= -COUNTS && all_above(&those, &these) && verdict == Verdict::Alike {
+            verdict = Verdict::Better(format!("{percent}% {less}"));
         }
     }
     verdict
 }
 
-/// The kinds of requests that the first build answers slower than the second.
-pub fn slower(results: &[Results]) -> Vec<String> {
+/// Whether each of `high` is above each of `low`.
+fn all_above(high: &[f64], low: &[f64]) -> bool {
+    high.iter().all(|high| low.iter().all(|low| high > low))
+}
+
+/// The kinds of requests that the first build answers slower than the second,
+/// or at a higher cost.
+pub fn worse(results: &[Results]) -> Vec<String> {
     let [this, that] = results else {
         return Vec::new();
     };
@@ -80,7 +88,7 @@ pub fn slower(results: &[Results]) -> Vec<String> {
         .iter()
         .zip(this.rounds.iter().zip(&that.rounds))
         .filter_map(|(load, (these, those))| match compare(these, those) {
-            Verdict::Slower(share) => Some(format!("{}: {:.0}% slower", load.name, share * 100.0)),
+            Verdict::Worse(by) => Some(format!("{}: {by}", load.name)),
             _ => None,
         })
         .collect()
@@ -111,6 +119,12 @@ pub fn write(about: &About, results: &[Results], out: &mut String) -> fmt::Resul
         write!(out, ", beside {other}")?;
     }
     writeln!(out, "\n\n{}, on {}.\n", about.when, about.machine)?;
+    if rounds(results) < ENOUGH_ROUNDS {
+        writeln!(
+            out,
+            "A quick look, to see that all works: its numbers say little.\n"
+        )?;
+    }
     let faults: Vec<_> = results
         .iter()
         .zip(&about.programs)
@@ -138,12 +152,11 @@ fn handles(results: &[Results], out: &mut String) -> fmt::Result {
     writeln!(
         out,
         "## What it handles\n\n\
-         Each connection sends its next request once the last is answered. The middle of {} \
-         rounds.\n",
-        results
-            .first()
-            .and_then(|results| results.rounds.first())
-            .map_or(0, Vec::len),
+         Each connection sends its next request once the last is answered.{}\n",
+        match rounds(results) {
+            ..ENOUGH_ROUNDS => String::new(),
+            rounds => format!(" The middle of {rounds} rounds."),
+        }
     )?;
     let comparing = results.len() > 1;
     write!(out, "| Requests | Connections |")?;
@@ -178,9 +191,10 @@ fn handles(results: &[Results], out: &mut String) -> fmt::Result {
         }
         if let (Some(these), Some(those)) = (of_all.next(), of_all.next()) {
             match compare(these, those) {
-                Verdict::Slower(share) => write!(out, " **{:.0}% slower** |", share * 100.0)?,
-                Verdict::Faster(share) => write!(out, " {:.0}% faster |", share * 100.0)?,
+                Verdict::Worse(by) => write!(out, " **{by}** |")?,
+                Verdict::Better(by) => write!(out, " {by} |")?,
                 Verdict::Alike => write!(out, " alike |")?,
+                Verdict::TooFewRounds => write!(out, " too few rounds to say |")?,
             }
         }
         writeln!(out)?;
@@ -293,6 +307,12 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
     Ok(())
 }
 
+/// How often each kind of request was measured.
+fn rounds(results: &[Results]) -> usize {
+    let first = results.first().and_then(|results| results.rounds.first());
+    first.map_or(0, Vec::len)
+}
+
 /// What each build is called in a table's header: nothing if there is one.
 fn builds(results: &[Results]) -> impl Iterator<Item = &'static str> {
     let names: &[_] = if results.len() > 1 {
@@ -349,42 +369,121 @@ mod tests {
     }
 
     #[test]
-    fn a_build_is_slower_when_all_its_rounds_are_and_by_enough() {
-        let before = rounds(&[(1000.0, 500), (1010.0, 505), (990.0, 495)]);
-        let verdict = |of| compare(&rounds(of), &before);
-
-        let slower = verdict(&[(800.0, 500), (810.0, 500), (790.0, 500)]);
-        assert!(matches!(slower, Verdict::Slower(share) if (0.24..0.26).contains(&share)));
-        let costlier = verdict(&[(1000.0, 600), (1000.0, 610), (1000.0, 590)]);
-        assert!(matches!(costlier, Verdict::Slower(share) if (0.19..0.21).contains(&share)));
-        let faster = verdict(&[(1000.0, 400), (1000.0, 410), (1000.0, 390)]);
-        assert!(matches!(faster, Verdict::Faster(share) if (0.19..0.21).contains(&share)));
-
-        assert_eq!(
-            verdict(&[(950.0, 500), (955.0, 500), (945.0, 500)]),
-            Verdict::Alike,
-            "5% is no more than noise"
-        );
-        assert_eq!(
-            verdict(&[(800.0, 500), (1000.0, 500), (790.0, 500)]),
-            Verdict::Alike,
-            "one round says otherwise"
-        );
-        assert_eq!(
-            verdict(&[(500.0, 900), (500.0, 900)]),
-            Verdict::Alike,
-            "too few rounds to say"
-        );
+    fn a_build_is_worse_when_all_its_rounds_are_and_by_enough() {
+        let those = rounds(&[(1000.0, 500), (1010.0, 505), (990.0, 495)]);
+        let worse = |by: &str| Verdict::Worse(by.to_owned());
+        let better = |by: &str| Verdict::Better(by.to_owned());
+        for (these, verdict) in [
+            (
+                vec![(800.0, 500), (810.0, 500), (790.0, 500)],
+                worse("25% slower"),
+            ),
+            (
+                vec![(1000.0, 600), (1000.0, 610), (1000.0, 590)],
+                worse("20% more CPU"),
+            ),
+            (
+                vec![(1250.0, 500), (1260.0, 500), (1240.0, 500)],
+                better("20% faster"),
+            ),
+            (
+                vec![(1000.0, 400), (1000.0, 410), (1000.0, 390)],
+                better("20% less CPU"),
+            ),
+            // As when a change moves work into Postgres.
+            (
+                vec![(800.0, 400), (810.0, 400), (790.0, 400)],
+                worse("25% slower"),
+            ),
+            (
+                vec![(1250.0, 600), (1260.0, 600), (1240.0, 600)],
+                worse("20% more CPU"),
+            ),
+            // No more than noise; a round that says otherwise; too few.
+            (
+                vec![(950.0, 500), (955.0, 500), (945.0, 500)],
+                Verdict::Alike,
+            ),
+            (
+                vec![(800.0, 500), (1000.0, 500), (790.0, 500)],
+                Verdict::Alike,
+            ),
+            (vec![(500.0, 900), (500.0, 900)], Verdict::TooFewRounds),
+        ] {
+            assert_eq!(compare(&rounds(&these), &those), verdict, "{these:?}");
+        }
     }
 
-    /// Slower to answer and cheaper for the server, as when a change moves
-    /// work into Postgres.
-    #[test]
-    fn slower_wins_over_faster() {
-        let before = rounds(&[(1000.0, 500), (1010.0, 505), (990.0, 495)]);
-        let after = rounds(&[(700.0, 300), (710.0, 300), (690.0, 300)]);
+    /// The results of a server that answered `a_second`, and kept up with what
+    /// came in until it was more than that.
+    fn results(a_second: f64, rounds_of_each: usize, faults: &[&str]) -> Results {
+        let round = |p99| Round {
+            p99: Duration::from_millis(p99),
+            ..rounds(&[(a_second, 500)])[0]
+        };
+        Results {
+            rounds: vec![vec![round(20); rounds_of_each]; LOADS.len()],
+            steps: [(500.0, 5), (1000.0, 9), (2000.0, 800), (2500.0, 90)]
+                .map(|(came, p99)| (came, round(p99)))
+                .to_vec(),
+            faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
+            ..Results::default()
+        }
+    }
 
-        assert!(matches!(compare(&after, &before), Verdict::Slower(_)));
+    fn report(results: &[Results]) -> String {
+        let about = About {
+            programs: ["bento 2", "bento 1"][..results.len()]
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            when: "2027-01-01 00:00Z".to_owned(),
+            machine: "a small machine".to_owned(),
+        };
+        let mut text = String::new();
+        write(&about, results, &mut text).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_report_says_what_was_measured_where_and_how_it_compares() {
+        let slow = results(800.0, 5, &[]);
+        let quick = results(1000.0, 5, &[]);
+
+        let alone = report(&[quick]);
+        let beside = report(&[slow, results(1000.0, 5, &[])]);
+
+        assert!(alone.starts_with("# Load test of bento 2\n"));
+        assert!(alone.contains("2027-01-01 00:00Z, on a small machine."));
+        assert!(alone.contains("Every answer was right"));
+        assert!(alone.contains("The middle of 5 rounds."));
+        // More came in than it answers, at 2,000 a second. That 2,500 look
+        // better again is chance.
+        assert!(alone.contains("Up to 1,000 requests a second, 99 in 100 were answered"));
+        assert!(!alone.contains("Verdict"));
+        assert!(beside.starts_with("# Load test of bento 2, beside bento 1\n"));
+        assert_eq!(beside.matches("**25% slower** |").count(), LOADS.len());
+    }
+
+    #[test]
+    fn a_report_begins_with_what_went_wrong() {
+        let wrong = results(1000.0, 5, &["it lost an order"]);
+
+        let report = report(&[results(1000.0, 5, &[]), wrong]);
+
+        let (begins, _) = report.split_once("## What it handles").unwrap();
+        assert!(begins.contains("**Went wrong:**\n\n- bento 1: it lost an order\n"));
+        assert!(!begins.contains("Every answer was right"));
+    }
+
+    /// One short round of each says nothing of how the two compare.
+    #[test]
+    fn a_report_of_a_quick_look_says_that_it_is_one() {
+        let report = report(&[results(100.0, 1, &[]), results(1000.0, 1, &[])]);
+
+        assert!(report.contains("its numbers say little"));
+        assert!(!report.contains("The middle of"));
+        assert_eq!(report.matches("too few rounds to say").count(), LOADS.len());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::{
     net::Ipv4Addr,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -21,6 +22,7 @@ use tokio::net::TcpSocket;
 
 use crate::{
     operations::Operation,
+    options,
     run::{LOADS, Plan, Results, measure},
     target::Target,
     traffic::{Outcome, Pace, Traffic, send},
@@ -197,6 +199,43 @@ impl Fake {
                 (200, theirs.or(users[seen].1.first()).unwrap().clone())
             }
         }
+    }
+}
+
+#[test]
+fn options_say_what_to_measure() {
+    let read = |line: &str| options(line.split_whitespace().map(str::to_owned));
+
+    let none = read("").unwrap().unwrap();
+    let all = read(
+        "--bento a --set APP_ENV=b --beside c --set D=e=f --quick \
+         --report g",
+    );
+    let all = all.unwrap().unwrap();
+
+    assert_eq!(none.programs.len(), 1);
+    assert_eq!(none.programs[0].path, Path::new("target/release/bento"));
+    assert_eq!(none.plan.rounds, Plan::FULL.rounds);
+    assert!(none.report.is_none());
+    // The settings are the first program's alone.
+    let [this, that] = all.programs.as_slice() else {
+        panic!("two programs");
+    };
+    assert_eq!(
+        (this.path.as_path(), that.path.as_path()),
+        (Path::new("a"), Path::new("c"))
+    );
+    let settings = [("APP_ENV", "b"), ("D", "e=f")];
+    assert_eq!(
+        this.settings,
+        settings.map(|(name, value)| (name.to_owned(), value.to_owned()))
+    );
+    assert!(that.settings.is_empty());
+    assert_eq!(all.plan.rounds, Plan::QUICK.rounds);
+    assert_eq!(all.report.as_deref(), Some(Path::new("g")));
+    assert!(read("--quick --help").unwrap().is_none());
+    for wrong in ["--besides c", "--beside", "--set NAME", "c"] {
+        assert!(read(wrong).is_err(), "{wrong}");
     }
 }
 
