@@ -1444,9 +1444,12 @@ mod schedules {
 mod unique {
     use std::sync::{Arc, Mutex};
 
-    use jobs_application::{Claim, JobsUseCases, Outcome};
-    use jobs_domain::{JobCatalog, KEY_HOLD};
-    use kernel::{JobKind, NewJob, testing::FakeAuthorizer};
+    use jobs_application::{Claim, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob};
+    use jobs_domain::{JobCatalog, KEY_HOLD, QUEUING_HOLD};
+    use kernel::{
+        JobKind, NewJob, Schedule, ScheduledRun, When,
+        testing::{FakeAuthorizer, FakeFeatures},
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1463,6 +1466,10 @@ mod unique {
             a_job_put_off_keeps_its_key,
             an_expired_key_is_free,
             dispatches_made_at_once_queue_one_job,
+            a_time_of_a_schedule_gets_one_job_that_says_which_time_it_is_for,
+            a_time_that_comes_before_the_job_of_the_last_is_over_gets_none,
+            servers_that_look_at_once_queue_one_job_for_a_time,
+            a_server_that_stops_halfway_leaves_no_time_without_its_job,
         ];
 
         #[tokio::test]
@@ -1792,6 +1799,174 @@ mod unique {
 
         assert!([b, c, d].iter().all(|id| *id == a), "{:?}", [a, b, c, d]);
         assert_eq!(jobs.claim_one().await.job().id(), a);
+        jobs.nothing_else_due().await;
+    }
+
+    /// A server that looks at a schedule whose times come each minute, by a
+    /// clock that the check moves, whatever time the queue has.
+    struct Server {
+        schedule: Schedule,
+        clock: Arc<Mutex<Timestamp>>,
+        look: QueueScheduledJob,
+        progress: Progress,
+        jobs: JobsUseCases,
+    }
+
+    /// What the clock of a [`Server`] shows `minutes` and half a one after it
+    /// started.
+    fn minute(minutes: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + TimeDelta::minutes(minutes) + TimeDelta::seconds(30)
+    }
+
+    /// The time that has come by then.
+    fn time(minutes: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + TimeDelta::minutes(minutes)
+    }
+
+    impl Server {
+        /// One that has looked once, so that the times of `kind` begin. Its
+        /// clock is `fast`.
+        async fn started(jobs: &Unique, kind: JobKind, fast: TimeDelta) -> Self {
+            let clock = Arc::new(Mutex::new(minute(0)));
+            let mut server = Self {
+                schedule: Schedule::always(kind, When::every_minutes(1)),
+                look: QueueScheduledJob::new(
+                    jobs.schedules.clone(),
+                    Arc::new(FakeFeatures::off()),
+                    Arc::new(Now {
+                        told: Some(clock.clone()),
+                        ahead: fast,
+                    }),
+                ),
+                clock,
+                progress: Progress::default(),
+                jobs: jobs.now(),
+            };
+            assert_eq!(server.looks_at(minute(0)).await, Looked::NothingDue);
+            server
+        }
+
+        async fn looks_at(&mut self, now: Timestamp) -> Looked {
+            *self.clock.lock().expect("the time") = now;
+            let enqueue = |job| self.jobs.enqueue_job.execute_and_tell(job, None);
+            let looked = self
+                .look
+                .execute(self.schedule, &mut self.progress, enqueue);
+            looked.await.expect("everything answers")
+        }
+    }
+
+    /// The time that the job of `claim` is for.
+    fn is_for(claim: &Claim) -> Timestamp {
+        let run: ScheduledRun = claim.job().payload().expect("a run");
+        run.time
+    }
+
+    async fn a_time_of_a_schedule_gets_one_job_that_says_which_time_it_is_for(jobs: &Unique) {
+        let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+
+        for minutes in [1, 2] {
+            assert_eq!(server.looks_at(minute(minutes)).await, Looked::Queued);
+            assert_eq!(server.looks_at(minute(minutes)).await, Looked::NothingDue);
+
+            let run = jobs.claim_one().await;
+            assert_eq!(run.kind(), SWEEP);
+            assert_eq!(is_for(&run), time(minutes));
+            assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+        }
+        // Nobody looked for a day.
+        let days = 24 * 60;
+        assert_eq!(server.looks_at(minute(days)).await, Looked::Queued);
+        assert_eq!(is_for(&jobs.claim_one().await), time(days));
+        jobs.nothing_else_due().await;
+    }
+
+    async fn a_time_that_comes_before_the_job_of_the_last_is_over_gets_none(jobs: &Unique) {
+        let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
+
+        assert_eq!(server.looks_at(minute(2)).await, Looked::LeftOut, "waits");
+        let run = jobs.claim_one().await;
+        assert_eq!(server.looks_at(minute(3)).await, Looked::LeftOut, "runs");
+        let down = AppError::internal("the store did not answer".to_owned());
+        let Outcome::Retried { .. } = jobs.finish(&run, Err(down)).await else {
+            panic!("tried again")
+        };
+        assert_eq!(server.looks_at(minute(4)).await, Looked::LeftOut, "failed");
+        jobs.nothing_else_due().await;
+
+        // One that is over holds up nothing, though it died.
+        let mut server = Server::started(jobs, BUILD, TimeDelta::zero()).await;
+        assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
+        let down = AppError::internal("the store did not answer".to_owned());
+        let run = jobs.claim_one().await;
+        assert_eq!(jobs.finish(&run, Err(down)).await, Outcome::Dead);
+        assert_eq!(server.looks_at(minute(2)).await, Looked::Queued);
+        assert_eq!(is_for(&jobs.claim_one().await), time(2));
+    }
+
+    /// The clocks of the eight are up to 21 seconds apart.
+    async fn servers_that_look_at_once_queue_one_job_for_a_time(jobs: &Unique) {
+        let mut servers = Vec::new();
+        for n in 0..8 {
+            servers.push(Server::started(jobs, SWEEP, TimeDelta::seconds(3 * n)).await);
+        }
+
+        for minutes in 1..=3 {
+            let mut looks = tokio::task::JoinSet::new();
+            for mut server in servers {
+                looks.spawn(async move {
+                    let looked = server.looks_at(minute(minutes)).await;
+                    (server, looked)
+                });
+            }
+            let looked;
+            (servers, looked) = looks.join_all().await.into_iter().unzip();
+            let looked: Vec<Looked> = looked;
+
+            let queued = looked.iter().filter(|looked| **looked == Looked::Queued);
+            assert_eq!(queued.count(), 1, "{looked:?}");
+            let others = [Looked::Queued, Looked::Held, Looked::NothingDue];
+            assert!(looked.iter().all(|looked| others.contains(looked)));
+            let run = jobs.claim_one().await;
+            assert_eq!(is_for(&run), time(minutes));
+            assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+            for server in &mut servers {
+                assert_eq!(server.looks_at(minute(minutes)).await, Looked::NothingDue);
+            }
+        }
+        jobs.nothing_else_due().await;
+    }
+
+    async fn a_server_that_stops_halfway_leaves_no_time_without_its_job(jobs: &Unique) {
+        let mut next = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        let claims = async |minutes: i64| {
+            let (now, stopped) = (minute(minutes), Uuid::now_v7());
+            let until = now + QUEUING_HOLD;
+            let claim = jobs
+                .schedules
+                .claim(SWEEP.name(), time(minutes), stopped, now, until);
+            assert_eq!(claim.await.expect("claim"), TimeClaim::Taken);
+        };
+
+        // Before it queued the job.
+        claims(1).await;
+        assert_eq!(next.looks_at(minute(1)).await, Looked::Held);
+        let freed = minute(1) + QUEUING_HOLD;
+        assert_eq!(next.looks_at(freed).await, Looked::Queued);
+        let run = jobs.claim_one().await;
+        assert_eq!(is_for(&run), time(2), "for the newest of the two");
+        assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+
+        // After it queued the job, and before it noted that.
+        claims(3).await;
+        let job = ScheduledRun { time: time(3) }.job(SWEEP).expect("a job");
+        let queued = jobs.now().enqueue_job.execute(job, None).await;
+        assert_eq!(next.looks_at(minute(3)).await, Looked::Held);
+        let freed = minute(3) + QUEUING_HOLD;
+        assert_eq!(next.looks_at(freed).await, Looked::LeftOut);
+        let run = jobs.claim_one().await;
+        assert_eq!(run.job().id(), queued.expect("enqueue"));
         jobs.nothing_else_due().await;
     }
 }

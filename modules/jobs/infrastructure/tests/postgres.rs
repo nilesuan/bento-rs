@@ -1,8 +1,9 @@
 //! What only Postgres can show: its table of changes refuses to have a
 //! record edited or removed (ADR 0046), a job and its unique key end
 //! together, what becomes of a key when the database does not answer (ADR
-//! 0086), and that a count stays quick (ADR 0112). Ignored by default, like
-//! the contract's Postgres run.
+//! 0086), that a count stays quick (ADR 0112), and what a schedule does
+//! about a wrong clock, a lock and a lost answer (ADR 0225). Ignored by
+//! default, like the contract's Postgres run.
 
 use std::{
     sync::{
@@ -12,8 +13,10 @@ use std::{
     time::Duration,
 };
 
-use jobs_domain::{DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
-use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
+use jobs_domain::{
+    DeadJobRepository, JobId, JobQueue, QueuedJob, Schedules, TimeClaim, UniqueKey, UniqueKeys,
+};
+use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys};
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
 use platform::{
     config::EncryptionMode,
@@ -429,6 +432,98 @@ mod postgres {
             .take(SWEEP, key, second, now, until)
             .await;
         assert_eq!(holder.expect("take"), second);
+        relays.abort();
+        deaf.close().await;
+    }
+
+    /// Else one server whose clock is hours ahead would leave out, for every
+    /// other, the times until then.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_time_far_ahead_of_the_databases_clock_is_refused(pool: PgPool) {
+        let schedules = PgSchedules::new(pool.clone());
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let far = now + TimeDelta::minutes(6);
+        let hold = TimeDelta::minutes(1);
+
+        let claimed = schedules.claim(SWEEP, far, me, far, far + hold).await;
+        let passed = schedules.pass(SWEEP, far).await;
+
+        for refused in [claimed.map(|_| ()), passed] {
+            let why = format!("{:?}", refused.expect_err("the clock is wrong"));
+            assert!(why.contains("this server's clock is wrong"), "{why}");
+            assert!(why.contains(SWEEP), "{why}");
+        }
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs.schedules")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(kept, 0);
+
+        // Clocks that differ by minutes work together. The schedule begins by
+        // the earlier of the two, so the time that is near is its next.
+        let near = now + TimeDelta::minutes(4);
+        let claimed = schedules.claim(SWEEP, near, me, near, near + hold).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+        schedules.pass(SWEEP, near).await.expect("pass");
+        let claimed = schedules.claim(SWEEP, near, me, near, near + hold).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Done(near));
+    }
+
+    /// Else whatever locks the table would hold up the scheduler for as long,
+    /// and take a connection from everything else for each of its looks.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_locked_schedule_fails_within_seconds_and_keeps_no_connection(pool: PgPool) {
+        let two = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let schedules = PgSchedules::new(two.clone());
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let (before, until) = (now - TimeDelta::hours(1), now + TimeDelta::minutes(1));
+        schedules.pass(SWEEP, before).await.expect("pass");
+
+        let lock = hold(&pool, "SELECT id FROM jobs.schedules FOR UPDATE").await;
+        let within = Duration::from_secs(4);
+        let all = tokio::time::timeout(within, async {
+            // At once, in a pool of two: some wait for a connection too.
+            tokio::join!(
+                async { schedules.claim(SWEEP, now, me, now, until).await.is_err() },
+                async { schedules.note(SWEEP, now, me, None).await.is_err() },
+                async { schedules.pass(SWEEP, now).await.is_err() },
+            )
+        });
+        assert_eq!(all.await.expect("they end"), (true, true, true));
+        let back = tokio::try_join!(two.acquire(), two.acquire());
+        drop(back.expect("the pool has both its connections"));
+        // Ended in the database too: they change nothing later.
+        lock.rollback().await.expect("rollback");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let claimed = schedules.claim(SWEEP, now, me, now, until).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+        two.close().await;
+    }
+
+    /// The instance asks again, and is not taken for another that holds it.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_claim_whose_answer_was_lost_is_the_instances_own_when_it_asks_again(pool: PgPool) {
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let (before, until) = (now - TimeDelta::hours(1), now + TimeDelta::minutes(1));
+        let schedules = PgSchedules::new(pool.clone());
+        schedules.pass(SWEEP, before).await.expect("pass");
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
+
+        let lost = PgSchedules::new(deaf.clone());
+        let lost = lost.claim(SWEEP, now, me, now, until).await;
+
+        lost.expect_err("no answer");
+        let another = schedules.claim(SWEEP, now, Uuid::now_v7(), now, until);
+        assert_eq!(another.await.expect("claim"), TimeClaim::Held, "it is made");
+        let again = schedules.claim(SWEEP, now, me, now, until).await;
+        assert_eq!(again.expect("claim"), TimeClaim::Taken);
         relays.abort();
         deaf.close().await;
     }

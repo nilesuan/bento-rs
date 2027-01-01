@@ -430,19 +430,23 @@ impl TestApp {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
     use axum::http::{Method, StatusCode};
-    use framework::{Bento, Off, Service};
+    use framework::{Bento, Host, Manifest, Module, NoFields, Off, Parts, Service};
+    use kernel::{Feature, Job, JobHandler, Schedule, When};
+    use utoipa_axum::router::OpenApiRouter;
 
     use super::*;
 
+    const SERVICE: Service = Service {
+        name: "library",
+        version: "1.2.3",
+        commit: None,
+    };
+
     /// Whether an app started with `options` serves GraphQL, and files.
     async fn served(options: Options) -> [bool; 2] {
-        let service = Service {
-            name: "library",
-            version: "1.2.3",
-            commit: None,
-        };
-        let app = TestApp::with(&Bento::new(service).build(), options).await;
+        let app = TestApp::with(&Bento::new(SERVICE).build(), options).await;
         let mut served = [true; 2];
         for (path, served) in ["/graphql", "/api/v1/files"].iter().zip(&mut served) {
             let answer = app.send(Method::POST, path, None, None).await;
@@ -470,5 +474,58 @@ mod tests {
             };
             assert_eq!(served(without_files).await, [true, false], "{off:?}");
         }
+    }
+
+    const REMINDERS: Feature =
+        Feature::new("loans:Reminders", "Remind whoever has a book for too long.").all_or_nothing();
+    const REMIND: JobKind = JobKind::new("loans:Remind");
+    const COUNT: JobKind = JobKind::new("loans:Count");
+
+    /// A module with something to do each morning, and something each hour.
+    struct Loans;
+
+    impl Module for Loans {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            const SCHEDULES: &[Schedule] = &[
+                Schedule::behind(REMINDERS, REMIND, When::daily_at(6, 30)),
+                Schedule::always(COUNT, When::every_minutes(60)),
+            ];
+            Manifest::new("loans")
+                .features(&[REMINDERS])
+                .jobs(&[REMIND, COUNT])
+                .schedules(SCHEDULES)
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+            let handlers = [REMIND, COUNT].map(|kind| (kind, Arc::new(Loans) as _));
+            Ok(parts.job_handlers(handlers))
+        }
+    }
+
+    #[async_trait]
+    impl JobHandler for Loans {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_runs_what_is_on_a_schedule_as_its_times_come() {
+        let app = TestApp::of(&Bento::new(SERVICE).module(Loans).build()).await;
+        let day = TimeDelta::days(1);
+        app.advance(day);
+        assert_eq!(app.queue_scheduled_jobs().await, [COUNT]);
+        assert_eq!(app.run_jobs().await, 1);
+
+        app.turn_on("loans:Reminders").await;
+        app.advance(day);
+
+        assert_eq!(app.queue_scheduled_jobs().await, [REMIND, COUNT]);
+        assert!(app.queue_scheduled_jobs().await.is_empty());
+        assert_eq!(app.run_jobs().await, 2);
     }
 }

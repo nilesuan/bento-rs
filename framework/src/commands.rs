@@ -1606,6 +1606,7 @@ mod tests {
 
     use files_domain::BlobKey;
     use files_infrastructure::InMemoryBlobStore;
+    use kernel::{AppError, Job, JobHandler, JobKind, Schedule, When};
     use notifications_domain::{Email, EmailAddress, Subject};
     use notifications_infrastructure::InMemoryMailbox;
     use utoipa_axum::router::OpenApiRouter;
@@ -1983,6 +1984,64 @@ mod tests {
         let program = program().module(Blocks).build();
 
         list_routes(&program, &switches(&program, &[])).unwrap();
+    }
+
+    /// A module that does something each minute.
+    struct Clockwork;
+
+    const TICK: JobKind = JobKind::new("clockwork:Tick");
+
+    impl Module for Clockwork {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            const SCHEDULES: &[Schedule] = &[Schedule::always(TICK, When::every_minutes(1))];
+            Manifest::new("clockwork")
+                .jobs(&[TICK])
+                .schedules(SCHEDULES)
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+            Ok(parts.job_handlers([(TICK, Arc::new(Clockwork) as Arc<dyn JobHandler>)]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JobHandler for Clockwork {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    /// Liveness fails when one of them has ended, or is stuck.
+    #[tokio::test]
+    async fn liveness_watches_a_loop_for_each_schedule_beside_the_other_workers() {
+        let others = ["the job worker", "the search for overdue emails"];
+        for (program, schedules) in [
+            (program().build(), &[][..]),
+            (
+                program().module(Clockwork).build(),
+                &["the schedule of clockwork:Tick"],
+            ),
+        ] {
+            let modules = program.in_memory(InMemory::default()).await.unwrap();
+            let (stop, stopped) = watch::channel(false);
+
+            let (workers, heartbeats) = start_workers(&modules, &config(&[]).unwrap(), &stopped);
+
+            assert!(heartbeats.iter().all(|beats| beats.alive().is_ok()));
+            stop.send_replace(true);
+            stop_workers(workers).await.unwrap();
+            let ended: Vec<_> = heartbeats
+                .iter()
+                .map(|beats| beats.alive().unwrap_err())
+                .collect();
+            let all = others.iter().chain(schedules);
+            let all: Vec<_> = all.map(|name| format!("{name} has ended")).collect();
+            assert_eq!(ended, all);
+        }
     }
 
     /// `work`'s jobs are tried again when they fail, and the other commands
