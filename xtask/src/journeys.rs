@@ -126,6 +126,9 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
     let status = hurl
         .command(root, &told)
         .args(["--test", "--error-format", "long"])
+        // Docker's settings may give each container a proxy, which would look
+        // for the program on a machine of its own.
+        .args(["--no-proxy", machine])
         .args(files)
         .status()
         .map_err(|err| format!("could not run Hurl: {err}"))?;
@@ -236,7 +239,7 @@ impl Hurl {
         match self {
             Self::Installed => {
                 command = Command::new("hurl");
-                // The caller's may name a file of options, or a proxy.
+                // The caller's may name a file of options.
                 command.current_dir(root).env_clear();
                 command.envs(env::vars_os().filter(|(name, _)| name == "PATH"));
             }
