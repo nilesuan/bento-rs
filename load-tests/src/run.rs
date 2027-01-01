@@ -116,7 +116,10 @@ const SPREAD: usize = 128;
 /// How many requests a flood keeps waiting at once: some 50 for each
 /// connection to the database, and half of the connections that the server
 /// takes (`APP_MAX_CONNECTIONS`).
-const FLOOD: usize = 512;
+pub const FLOOD: usize = 512;
+
+/// How many connections sign in while the reads beside them are measured.
+pub const SIGN_INS: usize = 64;
 
 /// How long `/health/live` may take: what asks for it, such as Kubernetes by
 /// default, restarts a server that takes longer.
@@ -358,7 +361,7 @@ impl Run {
 
         let sign_ins = Traffic {
             mix: &[SignIn],
-            connections: 64,
+            connections: SIGN_INS,
             pace: Pace::AsAnswered,
             ..light
         };

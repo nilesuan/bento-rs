@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use crate::run::{Flood, LOADS, Results, Round};
+use crate::run::{FLOOD, Flood, LOADS, Results, Round, SIGN_INS};
 
 /// How much slower or faster a build must be to count, as a share: more than
 /// the same build differs from itself by, measured twice.
@@ -42,32 +42,45 @@ pub enum Verdict {
 /// misses something: a noisy machine moves the first more, and the second
 /// leaves out the time that Postgres takes.
 pub fn compare(these: &[Round], those: &[Round]) -> Verdict {
+    type Measure = fn(&Round) -> Option<f64>;
+    type Says = (fn(String) -> Verdict, &'static str);
+    // What more of each means, and what less.
+    const MEASURES: [(Measure, Says, Says); 2] = [
+        (
+            |round| Some(round.a_second),
+            (Verdict::Better, "faster"),
+            (Verdict::Worse, "slower"),
+        ),
+        (
+            |round| Some(round.cpu?.as_secs_f64()),
+            (Verdict::Worse, "more CPU"),
+            (Verdict::Better, "less CPU"),
+        ),
+    ];
     if these.len().min(those.len()) < ENOUGH_ROUNDS {
         return Verdict::TooFewRounds;
     }
-    type Cost = fn(&Round) -> Option<f64>;
-    let costs: [(Cost, _, _); 2] = [
-        (|round| Some(1.0 / round.a_second), "slower", "faster"),
-        (
-            |round| Some(round.cpu?.as_secs_f64()),
-            "more CPU",
-            "less CPU",
-        ),
-    ];
     let mut verdict = Verdict::Alike;
-    for (cost, more, less) in costs {
-        let these: Vec<f64> = these.iter().filter_map(cost).collect();
-        let those: Vec<f64> = those.iter().filter_map(cost).collect();
+    for (measure, more, less) in MEASURES {
+        let these: Vec<f64> = these.iter().filter_map(measure).collect();
+        let those: Vec<f64> = those.iter().filter_map(measure).collect();
         let (Some(this), Some(that)) = (middle(&these), middle(&those)) else {
             continue;
         };
         let change = this / that - 1.0;
-        let percent = (change.abs() * 100.0).round();
-        if change >= COUNTS && all_above(&these, &those) {
-            return Verdict::Worse(format!("{percent}% {more}"));
+        let (verdict_of, what) = if change >= COUNTS && all_above(&these, &those) {
+            more
+        } else if change <= -COUNTS && all_above(&those, &these) {
+            less
+        } else {
+            continue;
+        };
+        let found = verdict_of(format!("{:.0}% {what}", change.abs() * 100.0));
+        if matches!(found, Verdict::Worse(_)) {
+            return found;
         }
-        if change <= -COUNTS && all_above(&those, &these) && verdict == Verdict::Alike {
-            verdict = Verdict::Better(format!("{percent}% {less}"));
+        if verdict == Verdict::Alike {
+            verdict = found;
         }
     }
     verdict
@@ -293,11 +306,11 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
         writeln!(
             out,
             "{program}:\n\n\
-             - With 512 requests waiting at once, it answered {} a second, half of them within {} \
+             - With {FLOOD} requests waiting at once, it answered {} a second, half of them within {} \
              and 99 in 100 within {}. It refused {refused}. `/health/live` answered within {} \
              all the while.\n\
              - A light load took {} at the median before that, and {} right after.\n\
-             - While 64 connections signed in as fast as they could, others read an order in {} \
+             - While {SIGN_INS} connections signed in as fast as they could, others read an order in {} \
              at the median, 99 in 100 within {}.\n\
              - The most memory that it held: {}.\n",
             count(answers.a_second),
@@ -386,7 +399,7 @@ mod tests {
         for (these, verdict) in [
             (
                 vec![(800.0, 500), (810.0, 500), (790.0, 500)],
-                worse("25% slower"),
+                worse("20% slower"),
             ),
             (
                 vec![(1000.0, 600), (1000.0, 610), (1000.0, 590)],
@@ -394,7 +407,7 @@ mod tests {
             ),
             (
                 vec![(1250.0, 500), (1260.0, 500), (1240.0, 500)],
-                better("20% faster"),
+                better("25% faster"),
             ),
             (
                 vec![(1000.0, 400), (1000.0, 410), (1000.0, 390)],
@@ -403,7 +416,7 @@ mod tests {
             // As when a change moves work into Postgres.
             (
                 vec![(800.0, 400), (810.0, 400), (790.0, 400)],
-                worse("25% slower"),
+                worse("20% slower"),
             ),
             (
                 vec![(1250.0, 600), (1260.0, 600), (1240.0, 600)],
@@ -473,7 +486,7 @@ mod tests {
         assert!(!alone.contains("Verdict"));
         assert!(beside.starts_with("# Load test of bento 2, beside bento 1\n"));
         assert!(beside.contains("\nThat: 99 in 100 were answered within 100 ms up to 1,000"));
-        assert_eq!(beside.matches("**25% slower** |").count(), LOADS.len());
+        assert_eq!(beside.matches("**20% slower** |").count(), LOADS.len());
     }
 
     #[test]
