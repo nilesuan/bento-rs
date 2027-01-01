@@ -566,6 +566,20 @@ mod tests {
     }
 
     #[test]
+    fn what_stands_between_marks_is_read_as_one() {
+        for (text, read) in [
+            ("[$ummer]", &["[", "$ummer", "]"] as &[&str]),
+            ("!!ab12-", &["!!", "ab12", "-"]),
+            ("-ab-", &["-", "ab", "-"]),
+            // These have a mark at one end, or at neither.
+            ("-ab12cd", &["-", "ab", "12", "cd"]),
+            ("ab12-cd", &["ab", "12", "-", "cd"]),
+        ] {
+            assert_eq!(pieces(text), read);
+        }
+    }
+
+    #[test]
     fn each_digit_is_known_by_its_mark() {
         let digits: String = "!@#$%^&*()".chars().map(unshifted).collect();
         assert_eq!(digits, "1234567890");
