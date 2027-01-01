@@ -16,6 +16,7 @@ use std::path::Path;
 /// Each file that a message, or what a generator writes, names by its path.
 /// None is one that a project would be told to write, or that it is missing.
 const FILES: &[&str] = &[
+    "docs/adr/0037-what-the-api-promises-its-clients.md",
     "docs/architecture.md",
     "docs/guides/add-a-module.md",
     "docs/guides/add-a-use-case.md",

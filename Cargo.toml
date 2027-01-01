@@ -121,6 +121,9 @@ async-graphql = { version = "7.2.1", default-features = false, features = ["uuid
 # server measures a query before async-graphql checks it, and async-graphql
 # does not export this type. Keep its version with async-graphql's.
 async-graphql-value = "7.2.1"
+# Reads the schema that async-graphql writes, for the check of what a change
+# to it breaks (ADR 0238). Keep its version with async-graphql's.
+async-graphql-parser = "7.2.1"
 async-trait = "0.1.92"
 # Encrypts what must not be readable in the database (ADR 0180): the library
 # that TLS uses already.
