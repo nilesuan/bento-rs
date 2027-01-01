@@ -238,11 +238,11 @@ impl<Modules: List> Bento<Modules> {
     ///
     /// What it adds is outermost, so it gets nothing of what the framework
     /// does for its own routes: the caller, the request id, the time limit,
-    /// the check of the host that a request names (`APP_ALLOWED_HOSTS`), the
-    /// limits on requests and on a body's size, the log and the metrics. A
-    /// layer sees each request before the framework does, the health probes
-    /// included. Neither is in the OpenAPI document. A route that a caller
-    /// of the API uses belongs in a module.
+    /// the check of the host that a request names (`APP_ALLOWED_HOSTS`),
+    /// the limits on requests and on a body's size, the log and the
+    /// metrics. A layer sees each request before the framework does, the
+    /// health probes included. Neither is in the OpenAPI document. A route
+    /// that a caller of the API uses belongs in a module.
     ///
     /// Told to stop, `serve` waits for a request of such a route for as long
     /// as it runs, so a grace period covers the longest. A route that reads a

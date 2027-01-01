@@ -20,13 +20,13 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Changed
 
-- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
-
-  Nothing in the binary changes, and a project has nothing to port.
-
 - **Every command stops at a line of `.env` that it cannot read** (#606), and names the file and the line. Until now Bento stopped reading there and said nothing, so what that line sets, and all that the lines after it set, counted as unset. A space in a value with no quotes is enough: with `APP_ALLOWED_HOSTS=localhost, 127.0.0.1` the server answered for every host, and with such a list in `ACCESS_ADMINS` anyone could be made an admin. A quote that nothing closes did the same to the lines up to the next one, an apostrophe in a comment two spaces behind a value too, as in `APP_PORT=8080  # the server's port`, or in the line that the [guide to telemetry](docs/guides/observability.md#datadog) gave for the Datadog Agent. So each line is now read by itself. A `.env` that is there and cannot be read at all stops every command as well. A deployment that sets real environment variables, and has no `.env`, is not affected.
 
   **Breaking** for whoever has a `.env` with such a line, or with a value of several lines: [put each value in quotes, and on one line](framework/UPGRADE.md#put-each-value-in-env-in-quotes-and-on-one-line). A project that holds a copy of Bento takes `read_env_file` and `set_line_by_line` in `framework/src/commands.rs`, and the call of the first in `run`.
+
+- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
+
+  Nothing in the binary changes, and a project has nothing to port.
 
 ### Fixed
 
