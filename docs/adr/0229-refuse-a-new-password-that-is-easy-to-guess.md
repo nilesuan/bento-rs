@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-31
 - Amends [0008](0008-identity-module.md)
+- Amends [0038](0038-limit-attempts.md): each new password that is tried with a reset link counts, at the link's user: `reset_link`
+- Amends [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): that is one more flow, so at most eight events every 5 seconds in each process
 
 ## Context
 
@@ -12,7 +14,7 @@ NIST SP 800-63B-4 asks for 15 characters where a password is all that protects a
 
 [zxcvbn](https://docs.rs/zxcvbn) estimates how many guesses reach a password, from words, names, dates, rows of keys and repeats. On its own it does not do, as trials on 2026-12-31 showed:
 
-- **It lets in what people make up to please a rule.** Its total adds 10,000 times as many guesses for each part after the second. So `Password2026!!!` gets 3 of 4 points, for being three parts, and so did 2,982 of 3,000 like it: a common word, a year or a row of digits, and marks.
+- **It lets in what people make up to please a rule.** Its total adds 10,000 times as many guesses for each part after the second. So `Password2026!!!` gets 3 of 4 points, for being three parts, and so did 2,982 of 3,000 like it: a common word, a year or a row of digits, and marks. To keep that total down, it also takes easy parts side by side for chance: it finds no word in `Password2026abcPassword`.
 - **It does not know most long passwords that many people use:** it refuses 515 of the 3,000 most used ones of 15 characters or more. `30secondstomars` and `102030405060708090` pass.
 - **It can take over half a second.** It looks up every part of a password once for each way to read it, and `4`, `@`, `1`, `!` and sixteen more characters may each stand for a letter. 100 characters full of them took it 520 to 670 ms, and `correct horse battery staple` 0.3 ms. Anybody could have sent such a password to sign-up.
 
@@ -24,18 +26,18 @@ Alternatives:
 
 ## Decision
 
-**A new password has 15 to 128 characters, and is refused if it is easy to guess.** Signing up, resetting a password and changing it ask, over REST and GraphQL, and so does `bento seed`. Four things make it easy, none of which minds capitals ([guessable.rs](../../modules/identity/domain/src/guessable.rs)):
+**A new password has 15 to 128 characters, and is refused if it is easy to guess.** Signing up, resetting a password and changing it ask, over REST and GraphQL, and so does `bento seed`, for each of its accounts before it makes the first. Four things make it easy, whatever its capitals and accents ([guessable.rs](../../modules/identity/domain/src/guessable.rs)):
 
-- **It is on a list of 3,000,** the most used passwords of 15 characters or more, as it is or without its marks.
-- **It is made of what anybody could know:** the person's address and name, what the program is called (`Service::name`), and the address of the web app (`APP_WEB_URL`). These count for nothing, also backwards or with a `0` for an `o`, so the rest has to be hard to guess by itself.
-- **zxcvbn reaches it in fewer than 100 million guesses,** where it gives 3 points. The guesses for each part and the order of the parts count, and what zxcvbn adds for their number does not.
-- **Its letters and digits are easy to guess by themselves,** with ten times as many guesses for each mark.
+- **It is on a list of 3,000,** the most used passwords of 15 characters or more: as it is, without its marks, with up to four digits after it, or typed more than once.
+- **It is made of what anybody could know:** the person's address and name, what the program is called (`Service::name`), and the address of the web app (`APP_WEB_URL`). These count for nothing, also backwards, with a `0` for an `o`, with marks between the letters, or the last name first ([known_words.rs](../../modules/identity/domain/src/known_words.rs)). The rest has to be hard to guess by itself. So has the whole: `California2026!` without the `ali` of somebody called Ali looks like chance.
+- **Fewer than 100 million guesses reach its parts,** where zxcvbn gives 3 points. Each part that zxcvbn finds counts once, and so does their order, but not what it adds for their number. What it takes for chance beside other parts is read again by itself.
+- **Its letters and digits are easy to guess by themselves,** with ten times as many guesses for each mark that it holds. So `p-a-s-s-w-o-r-d-1` is `password1`.
 
-**The work has a limit, and the limit a proof.** At most the first 40 characters are judged, and fewer where many of them can stand for letters. [judged_part.rs](../../modules/identity/domain/src/judged_part.rs) says how many, in a contract ([ADR 0091](0091-prove-what-tests-cannot-cover-with-verus.md)). The slowest password that a search for slow ones found takes 6 ms.
+**The work has a limit, and the limit a proof.** zxcvbn reads at most 32 characters, and fewer where many of them can stand for letters. [judged_part.rs](../../modules/identity/domain/src/judged_part.rs) says how many, in a contract ([ADR 0091](0091-prove-what-tests-cannot-cover-with-verus.md)). The slowest password that searches for slow ones found takes 7 ms.
 
 **The answer says why:** still 422 `identity.weak_password`, with the length, or which of the reasons above it is, and a hint at what to do. It never repeats the password.
 
-**Nobody pays for a refusal.** The length is checked first. At sign-up and at a change, the attempt is counted before the rest is, so that nobody has passwords judged without end. A reset looks at the link first, without spending it, so the person tries another password with the same link.
+**Nobody has passwords judged without end.** The length is checked first, and then the attempt is counted, at a reset too. That one looks at the link before, without spending it: only who brings a link that works has a password judged, and tries another with the same link. The tries count at the link's user, 10 in a window, as many as changes (`AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`), but apart from them: whoever holds a stolen session cannot use up what the owner needs for a reset.
 
 **Signing in asks nothing.** Whoever has a password that would be refused now signs in with it as before. Its hash is made again when the settings of the hashes change, as for any other password. Until now, one that the rules had come to refuse kept its old hash.
 
@@ -46,8 +48,10 @@ Alternatives:
 - An account that has a weak password keeps it, until a reset or a change. Nobody is told.
 - A password that is easy to guess for another reason gets in: one that the person uses elsewhere and that has leaked, or a saying in a language of which zxcvbn has no words. It knows English ones, and names.
 - A few good passwords are refused, and the person takes another one. Of 21,000 made at random, from three to five words or from 15 or 16 characters, it was one.
-- The domain crate takes in zxcvbn, which does no I/O, but reads the clock for which year it is, since a recent year is an easy guess. It makes the program 1.2 MB larger, most of it lists of words and names.
+- While the counts of attempts cannot be read, a reset fails, as a change does.
+- The domain crate takes in zxcvbn, which does no I/O, but reads the clock for which year it is, since a recent year is an easy guess. It makes the program 1.2 MB larger, most of it lists of words and names. It takes in unicode-normalization too, for the accents.
 - A new release of zxcvbn may judge otherwise, and may take longer for something else. The tests hold passwords that must pass, that must not, and that took long.
+- zxcvbn tries readings that are as good as each other in no fixed order, so a password at the limit may be refused once and taken the next time. None of 8,300 near it was, judged nine times each.
 - The list says which passwords were used most in the leaks up to 2015. It holds fingerprints, the first 64 bits of SHA-256, since many of the passwords are obscene, or somebody's name. This made it, from [SecLists](https://github.com/danielmiessler/SecLists) (MIT licence):
 
   ```sh

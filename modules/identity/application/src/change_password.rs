@@ -677,7 +677,8 @@ mod tests {
             let ada = Actor::user(ada.user_id);
             change.execute(&ada, asking, changed).await.unwrap();
         });
-        let reset = crate::ResetPassword::new(&IdentityPorts { passwords, ..ports });
+        let reset =
+            crate::ResetPassword::new(&IdentityPorts { passwords, ..ports }, &harness.limits());
 
         let refused = reset
             .execute(ResetPasswordInput {

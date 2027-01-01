@@ -25,6 +25,9 @@ pub enum AttemptFlow {
     SignUp,
     /// Asking for a link to reset the password: an email sent.
     PasswordReset,
+    /// Setting a new password with such a link: the new one judged, and
+    /// hashed.
+    ResetLink,
     /// Asking for a new link to confirm the email address: an email sent.
     EmailVerification,
     /// Changing one's password while signed in: the current one checked, and
@@ -42,10 +45,11 @@ pub enum AttemptFlow {
 }
 
 impl AttemptFlow {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SignIn,
         Self::SignUp,
         Self::PasswordReset,
+        Self::ResetLink,
         Self::EmailVerification,
         Self::PasswordChange,
         Self::ClientCredentials,
@@ -54,13 +58,14 @@ impl AttemptFlow {
     ];
 
     /// Its name in logs and metrics: `sign_in`, `sign_up`,
-    /// `password_reset`, `email_verification`, `password_change`,
-    /// `client_credentials`, `connect_app` or `request`.
+    /// `password_reset`, `reset_link`, `email_verification`,
+    /// `password_change`, `client_credentials`, `connect_app` or `request`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
             Self::SignUp => "sign_up",
             Self::PasswordReset => "password_reset",
+            Self::ResetLink => "reset_link",
             Self::EmailVerification => "email_verification",
             Self::PasswordChange => "password_change",
             Self::ClientCredentials => "client_credentials",

@@ -155,8 +155,11 @@ impl fmt::Debug for ResetPasswordInput {
 ///
 /// A new password that is easy to guess is refused, also for somebody who
 /// knows the user's name and address, and the link works on: the user tries
-/// another with it (ADR 0229). Only who brings a link that works is told, so
-/// nobody else has a password judged, which takes a processor some time.
+/// another with it (ADR 0229). Judging one takes a processor some time, so
+/// only who brings a link that works has one judged, and each try is counted
+/// first, at the link's user: those past the limit get
+/// `identity.too_many_attempts`, and the link still works once they are let
+/// on.
 ///
 /// A link works once. It is spent in the store before the new password is
 /// hashed, so of the requests that bring one link at once only the first
@@ -184,10 +187,11 @@ pub struct ResetPassword {
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
     service: KnownWords,
+    attempts: Attempts,
 }
 
 impl ResetPassword {
-    pub fn new(ports: &IdentityPorts) -> Self {
+    pub fn new(ports: &IdentityPorts, limits: &AttemptLimits) -> Self {
         Self {
             accounts: ports.accounts.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
@@ -195,6 +199,7 @@ impl ResetPassword {
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
             service: ports.service.clone(),
+            attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
         }
     }
 
@@ -210,6 +215,11 @@ impl ResetPassword {
             .await?
             .filter(|link| link.is_usable_for(TokenPurpose::ResetPassword, now))
             .ok_or(IdentityError::InvalidLink)?;
+        // By whose link it is alone: nobody has signed in.
+        let (nobody, user) = (Actor::anonymous(), Target::User(link.user_id()));
+        self.attempts
+            .count(AttemptFlow::ResetLink, &nobody, user)
+            .await?;
         let account = find_account(&*self.accounts, link.user_id()).await?;
         let theirs = account
             .iter()
@@ -742,10 +752,13 @@ mod tests {
         // From the change on, no other transaction answers: a reset that
         // asked for the sessions in one would fail there, with the password
         // changed and every access token still working.
-        let reset = ResetPassword::new(&IdentityPorts {
-            refresh_tokens: Arc::new(RefreshTokensDown),
-            ..harness.ports()
-        });
+        let reset = ResetPassword::new(
+            &IdentityPorts {
+                refresh_tokens: Arc::new(RefreshTokensDown),
+                ..harness.ports()
+            },
+            &harness.limits(),
+        );
 
         reset.execute(input(&token, &NEW_PASSWORD)).await.unwrap();
 
@@ -786,10 +799,13 @@ mod tests {
         let before = sign_in_ago(REVOCATION_TTL + TimeDelta::seconds(1)).await;
         let token = reset_link(&harness, "ada@example.com").await;
         let listed = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
-        let reset = ResetPassword::new(&IdentityPorts {
-            revoked_tokens: listed.clone(),
-            ..harness.ports()
-        });
+        let reset = ResetPassword::new(
+            &IdentityPorts {
+                revoked_tokens: listed.clone(),
+                ..harness.ports()
+            },
+            &harness.limits(),
+        );
 
         reset.execute(input(&token, &NEW_PASSWORD)).await.unwrap();
 
@@ -925,12 +941,15 @@ mod tests {
             refresh_token: ada.refresh_token.clone(),
             refreshed: Mutex::default(),
         });
-        let reset = ResetPassword::new(&IdentityPorts {
-            passwords: hashing.clone(),
-            revoked_tokens: harness.refusing_writes(),
-            clock: clock.clone(),
-            ..ports.clone()
-        });
+        let reset = ResetPassword::new(
+            &IdentityPorts {
+                passwords: hashing.clone(),
+                revoked_tokens: harness.refusing_writes(),
+                clock: clock.clone(),
+                ..ports.clone()
+            },
+            &harness.limits(),
+        );
 
         let refused = reset
             .execute(input(&link, &NEW_PASSWORD))
@@ -1015,14 +1034,17 @@ mod tests {
             format!("new password for {second}"),
         );
         let ports = harness.ports();
-        let reset = ResetPassword::new(&IdentityPorts {
-            passwords: Arc::new(ResetAgainWhileHashing {
-                inner: ports.passwords.clone(),
-                reset: harness.accounts.reset_password.clone(),
-                input: input(&second, &second_password),
-            }),
-            ..ports.clone()
-        });
+        let reset = ResetPassword::new(
+            &IdentityPorts {
+                passwords: Arc::new(ResetAgainWhileHashing {
+                    inner: ports.passwords.clone(),
+                    reset: harness.accounts.reset_password.clone(),
+                    input: input(&second, &second_password),
+                }),
+                ..ports.clone()
+            },
+            &harness.limits(),
+        );
 
         // The first link is claimed, then, while its password is hashed, a
         // reset with the second runs to its end.
@@ -1072,7 +1094,7 @@ mod tests {
         // the link.
         let mut ports = harness.ports();
         ports.passwords = Arc::new(FailingHasher);
-        let err = ResetPassword::new(&ports)
+        let err = ResetPassword::new(&ports, &harness.limits())
             .execute(input(&token, &password))
             .await
             .unwrap_err();
@@ -1137,6 +1159,7 @@ mod tests {
         assert_eq!(expired.code(), "identity.invalid_link");
         assert_eq!(weak.code(), "identity.weak_password");
     }
+
     #[tokio::test]
     async fn an_easy_password_leaves_the_link_for_another_try() {
         let harness = Harness::new();
@@ -1158,5 +1181,63 @@ mod tests {
         reset.execute(input(&link, &NEW_PASSWORD)).await.unwrap();
         let email = "ada.lovelace@example.com";
         assert!(harness.sign_in(email, &NEW_PASSWORD).await.is_ok());
+    }
+
+    /// Else whoever holds a link could keep a processor busy for an hour.
+    #[tokio::test]
+    async fn past_its_limit_a_user_tries_no_more_passwords_with_any_link() {
+        let harness = Harness::new();
+        for email in ["ada@example.com", "bob@example.com"] {
+            harness.sign_up(email).await;
+        }
+        let first = reset_link(&harness, "ada@example.com").await;
+        let second = reset_link(&harness, "ada@example.com").await;
+        let bobs = reset_link(&harness, "bob@example.com").await;
+        let limits = AttemptLimits {
+            reset_link: FlowLimits {
+                per_account: limit(2),
+                per_address: limit(1),
+            },
+            ..harness.limits()
+        };
+        let reset = harness.accounts_limited(&limits).reset_password;
+        let code = async |link: &str, typed: &str| {
+            let refused = reset.execute(input(link, typed)).await.unwrap_err();
+            refused.code().to_owned()
+        };
+
+        for (link, typed, refused) in [
+            // These are no tries: nothing is judged.
+            (first.as_str(), "short", "identity.weak_password"),
+            ("no such link", "ada@example.com", "identity.invalid_link"),
+            (&first, "ada@example.com", "identity.weak_password"),
+            (&second, "ada@example.com", "identity.weak_password"),
+            (&first, &NEW_PASSWORD, "identity.too_many_attempts"),
+            (&second, &NEW_PASSWORD, "identity.too_many_attempts"),
+        ] {
+            assert_eq!(code(link, typed).await, refused, "{refused}");
+        }
+
+        let another = reset.execute(input(&bobs, &NEW_PASSWORD)).await;
+        another.expect("another user's link counts apart");
+        let later = &harness.accounts.reset_password;
+        let later = later.execute(input(&first, &NEW_PASSWORD)).await;
+        later.expect("the link is not spent");
+    }
+
+    #[tokio::test]
+    async fn no_password_is_set_while_attempts_cannot_be_counted() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let link = reset_link(&harness, "ada@example.com").await;
+        let unreachable = harness.with_attempts_unreachable();
+        let reset = &unreachable.accounts().unwrap().reset_password;
+
+        let refused = reset.execute(input(&link, &NEW_PASSWORD)).await;
+
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::Internal);
+        let later = &harness.accounts.reset_password;
+        let later = later.execute(input(&link, &NEW_PASSWORD)).await;
+        later.expect("the link is not spent");
     }
 }

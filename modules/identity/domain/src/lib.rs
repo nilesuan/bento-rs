@@ -39,6 +39,7 @@ pub mod features;
 mod guessable;
 pub mod jobs;
 mod judged_part;
+mod known_words;
 mod late_listing;
 mod one_time;
 mod password;
@@ -60,7 +61,8 @@ pub use connected_app::{CodeChallenge, ConnectedApp, Connection, StoredConnected
 pub use credential::Credential;
 pub use error::IdentityError;
 pub use external::{ExternalClaims, ExternalIdentity};
-pub use guessable::{KnownWords, Weakness};
+pub use guessable::Weakness;
+pub use known_words::KnownWords;
 pub use late_listing::late_listing_ms;
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{NewPassword, Password, PasswordHash};

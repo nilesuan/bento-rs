@@ -3,6 +3,8 @@
 //! that a developer can sign in and try the routes at once (ADR 0129), and
 //! has the project's modules add what is theirs ([`Seed`](crate::Seed)).
 
+use std::iter;
+
 use access_application::Principal;
 use identity_application::SignUpInput;
 use kernel::{Actor, AppError, PageRequest};
@@ -29,8 +31,9 @@ const CUSTOMERS: [(&str, &str); 5] = [
 /// print: the addresses to sign in with, a line each, the admin's first.
 ///
 /// It makes nothing where an identity provider keeps the accounts, where
-/// there is a user already, or when `password` breaks the rules. What stops
-/// it later leaves what it has made, which the next call does not add to.
+/// there is a user already, or when `password` is too short, or easy to
+/// guess for any of them, as one that holds their name is. What stops it
+/// later leaves what it has made, which the next call does not add to.
 pub async fn seed(modules: &Modules, password: &str) -> Result<String, AppError> {
     let system = Actor::system();
     let accounts = modules.identity.accounts()?;
@@ -44,15 +47,19 @@ pub async fn seed(modules: &Modules, password: &str) -> Result<String, AppError>
         ));
     }
 
+    let input = |email: &str, name: &str| SignUpInput {
+        email: email.to_owned(),
+        name: name.to_owned(),
+        password: password.to_owned(),
+    };
+    for (email, name) in iter::once(ADMIN).chain(CUSTOMERS) {
+        accounts.sign_up.check_password(&input(email, name))?;
+    }
+
     // Each sign-up begins a session, whose tokens nobody gets: it ends unused.
     let sign_up = async |email: &str, name: &str| {
-        let input = SignUpInput {
-            email: email.to_owned(),
-            name: name.to_owned(),
-            password: password.to_owned(),
-        };
-        let session = accounts.sign_up.execute(&system, input).await?;
-        Ok::<_, AppError>(session.user_id)
+        let sign_up = accounts.sign_up.execute(&system, input(email, name));
+        Ok::<_, AppError>(sign_up.await?.user_id)
     };
 
     let (email, name) = ADMIN;

@@ -166,10 +166,16 @@ mod tests {
 
     use super::*;
 
+    /// Another one each time. It is of no constant: CodeQL takes one that
+    /// is hashed for a secret in the code.
+    fn a_password() -> Password {
+        Password::already_set(&Uuid::now_v7().to_string())
+    }
+
     #[tokio::test]
     async fn a_hash_waits_while_every_permit_is_taken() {
         let hasher = Argon2PasswordHasher::insecure_fast();
-        let password = Password::already_set("correct horse battery staple");
+        let password = a_password();
         let all = u32::try_from(hasher.permits.available_permits()).unwrap();
         let taken = Arc::clone(&hasher.permits)
             .acquire_many_owned(all)
@@ -193,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn a_hash_that_must_not_wait_is_made_only_with_a_permit_free_at_once() {
         let hasher = Argon2PasswordHasher::insecure_fast();
-        let password = Password::already_set(&Uuid::now_v7().to_string());
+        let password = a_password();
         let all = hasher.permits.available_permits();
         let taken = Arc::clone(&hasher.permits)
             .acquire_many_owned(u32::try_from(all).unwrap())
@@ -226,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn hashes_verify_the_right_password_only() {
         let hasher = Argon2PasswordHasher::insecure_fast();
-        let password = Password::already_set("correct horse battery staple");
+        let password = a_password();
 
         let hash = hasher.hash(&password).await.unwrap();
 
@@ -244,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn hashes_made_with_other_settings_still_verify() {
-        let password = Password::already_set("correct horse battery staple");
+        let password = a_password();
         let hash = Argon2PasswordHasher::insecure_fast()
             .hash(&password)
             .await
@@ -260,7 +266,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hash_needs_another_once_the_settings_change_up_or_down() {
-        let password = Password::already_set(&Uuid::now_v7().to_string());
+        let password = a_password();
         let recommended = Argon2PasswordHasher::recommended();
         let fast = Argon2PasswordHasher::insecure_fast();
         let recommended_hash = recommended.hash(&password).await.unwrap();

@@ -440,7 +440,7 @@ impl AccountUseCases {
             verify_email: VerifyEmail::new(ports),
             resend_email_verification: ResendEmailVerification::new(ports, limits),
             request_password_reset: RequestPasswordReset::new(ports, limits),
-            reset_password: ResetPassword::new(ports),
+            reset_password: ResetPassword::new(ports, limits),
             change_password: ChangePassword::new(ports, settings, limits),
         }
     }

@@ -733,7 +733,8 @@ pub struct AttemptLimitsConfig {
     /// Changes of a password by signed-in users from one address:
     /// `AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS`, 50.
     pub password_change_per_address: u32,
-    /// Changes of one user's password, whose current one each must give:
+    /// Changes of one user's password, whose current one each must give, and,
+    /// counted apart, new passwords tried with their reset links:
     /// `AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`, 10.
     pub password_change_per_user: u32,
     /// New verification links asked for from one address:

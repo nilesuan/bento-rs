@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    IdentityError,
-    guessable::{KnownWords, Weakness, weakness},
+    IdentityError, KnownWords,
+    guessable::{Weakness, weakness},
 };
 
 /// A new password as somebody typed it, of an allowed length: 15 to 128

@@ -24,23 +24,24 @@ fuzz_target!(|data: &[u8]| {
     // What passes is kept as it was typed, and what does not is refused for
     // what makes it easy to guess: not for its length, nor for what is known
     // of somebody, since nothing is.
-    let judged = new.judge(&nothing);
-    match &judged {
+    match new.clone().judge(&nothing) {
         Ok(password) => assert_eq!(password.expose(), typed),
         Err(IdentityError::WeakPassword(Weakness::Common | Weakness::Pattern)) => {}
         Err(err) => panic!("refused for {err:?}"),
     }
 
-    // Capitals make no difference.
-    let judge = |typed: &str, known: &KnownWords| {
-        let new = NewPassword::parse(typed).expect("as long as the first");
-        new.judge(known).map(|_| ())
-    };
-    let judged = judged.map(|_| ());
-    assert_eq!(judge(&typed.to_ascii_uppercase(), &nothing), judged);
-    assert_eq!(judge(&typed.to_ascii_lowercase(), &nothing), judged);
-
-    // And nobody takes what is known of them, whatever that is.
+    // And nobody takes their own address, or name, whatever that is: here
+    // what is typed, unless it has too few letters to be one, or marks
+    // around them, which count for themselves.
     let known = nothing.with([typed]);
-    judge(typed, &known).expect_err("a person's own address");
+    let judged = new.judge(&known);
+    let letters = typed.chars().filter(char::is_ascii_alphanumeric).count();
+    let ends = [typed.chars().next(), typed.chars().next_back()];
+    let letter = |end: Option<char>| end.is_some_and(|end| end.is_ascii_alphanumeric());
+    if typed.is_ascii() && letters >= 3 && ends.into_iter().all(letter) {
+        assert_eq!(
+            judged.map(|_| ()),
+            Err(IdentityError::WeakPassword(Weakness::Known))
+        );
+    }
 });

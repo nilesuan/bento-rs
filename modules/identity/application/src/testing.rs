@@ -1396,6 +1396,7 @@ impl Harness {
             sign_in: one,
             sign_up: one,
             password_reset: one,
+            reset_link: one,
             email_verification: one,
             password_change: one,
             client_credentials: one,

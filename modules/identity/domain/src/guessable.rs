@@ -6,84 +6,25 @@
 //! attacker does: as words, names, dates, rows of keys and repeats, each of
 //! which takes so many guesses.
 
-use std::iter;
+use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
 use zxcvbn::{
-    Entropy,
     matching::{Match, patterns::MatchPattern},
     zxcvbn,
 };
 
-use crate::{NewPassword, judged_part::judged_chars};
+use crate::{KnownWords, NewPassword, judged_part::judged_chars, known_words::folded};
 
 /// The first 64 bits of the SHA-256 of each of the 3,000 most used passwords
 /// of 15 characters or more, in lowercase: their fingerprints, since the
-/// passwords are no words to have in a repository. ADR 0229 says where they
-/// come from, and how to make them again.
+/// passwords are no words to have in a repository. One to a line, in order.
+/// ADR 0229 says where they come from, and how to make them again.
 const COMMON: &str = include_str!("common_passwords.txt");
 
 /// How many guesses a password must take, at the least: as many as zxcvbn
 /// gives 3 of its 4 points for.
-const LEAST_GUESSES: u64 = 100_000_005;
-
-/// What somebody who aims at one person tries first: their address, their
-/// name, and what the service is called.
-///
-/// Not `Debug`: they say who somebody is.
-#[derive(Clone, Default)]
-pub struct KnownWords {
-    /// Each text as a whole, and both sides of the `@` in an address.
-    texts: Vec<String>,
-    words: Vec<String>,
-}
-
-impl KnownWords {
-    /// How much of a text counts. Nothing longer is an address or a name,
-    /// and a request may bring anything for one.
-    const MOST_CHARS: usize = 254;
-    /// Anything shorter, such as `of`, says nothing about whose password it
-    /// is.
-    const LEAST_CHARS: usize = 3;
-
-    /// These, and `texts` with every word in them.
-    #[must_use]
-    pub fn with<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut known = self.clone();
-        let long_enough = |text: &&str| text.chars().count() >= Self::LEAST_CHARS;
-        for text in texts {
-            let text = lowercase(text.chars().take(Self::MOST_CHARS));
-            let sides = text.split('@').chain(iter::once(text.as_str()));
-            let words = text.split(|c: char| !c.is_alphanumeric());
-            known
-                .texts
-                .extend(sides.filter(long_enough).map(str::to_owned));
-            known
-                .words
-                .extend(words.filter(long_enough).map(str::to_owned));
-        }
-        known
-    }
-
-    /// `text` without what it holds of the texts, the longest first.
-    fn taken_out_of(&self, text: &str) -> String {
-        let mut texts: Vec<&String> = self.texts.iter().collect();
-        texts.sort_by_key(|known| std::cmp::Reverse(known.len()));
-        texts
-            .into_iter()
-            .fold(text.to_owned(), |left, known| left.replace(known, ""))
-    }
-
-    /// Whether `part` of a password is one of the words, however it is
-    /// written: backwards, or with a `0` for an `o`.
-    fn hold(&self, part: &Match) -> bool {
-        match &part.pattern {
-            MatchPattern::Dictionary(found) => self.words.contains(&found.matched_word),
-            MatchPattern::Repeat(repeat) => repeat.base_matches.iter().any(|part| self.hold(part)),
-            _ => false,
-        }
-    }
-}
+const LEAST_GUESSES: u64 = 100_000_000;
 
 /// Why a new password is refused. Each says how to choose a better one, and
 /// none repeats the password.
@@ -119,90 +60,167 @@ pub enum Weakness {
 /// Why the password that somebody `typed` is easy to guess for who knows
 /// `known`, or `None` when it is not.
 ///
-/// What is known counts for nothing, and the rest is read twice, and must be
-/// hard to guess both ways: as it is, and by its letters and digits alone,
-/// since people put a mark or two between and after the words that they
-/// choose. Capitals count for nothing either.
+/// It must be hard to guess as a whole, and, where it holds any of what is
+/// known, without that too. Neither capitals nor accents count for anything.
 pub(crate) fn weakness(typed: &str, known: &KnownWords) -> Option<Weakness> {
-    let text = lowercase(typed.chars());
-    if is_common(&text) || is_common(&letters_and_digits(&text)) {
-        return Some(Weakness::Common);
-    }
+    // One character may stand for many, such as `ﷺ`.
+    let text: String = folded(typed).take(NewPassword::MAX_CHARS).collect();
     let rest = known.taken_out_of(&text);
-    // Ten guesses for each mark: which one it is, and where.
-    let marks = 10_u64.saturating_pow(marks(&rest));
-    let easy = [(letters_and_digits(&rest), marks), (rest.clone(), 1)]
-        .into_iter()
-        .find_map(|(rest, marks)| {
-            let estimate = estimate(&rest, known);
-            let parts = estimate.sequence();
-            let easy = guesses(parts, known).saturating_mul(marks) < LEAST_GUESSES;
-            easy.then(|| reason(parts, known))
-        })?;
-    Some(if rest == text { easy } else { Weakness::Known })
+    let easy_rest = if rest == text { None } else { easy(&rest) };
+    let mostly_known = rest.chars().count() * 2 < text.chars().count();
+    match easy_rest {
+        Some(_) if mostly_known => Some(Weakness::Known),
+        Some(_) => easy(&text).or(Some(Weakness::Known)),
+        None => easy(&text),
+    }
 }
 
-fn is_common(text: &str) -> bool {
-    let fingerprint: String = Sha256::digest(text)
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    COMMON.lines().any(|common| common == fingerprint)
-}
-
-/// What zxcvbn finds in as much of `text` as it can judge in time.
-fn estimate(text: &str, known: &KnownWords) -> Entropy {
-    let chars: Vec<char> = text.chars().collect();
-    let judged: String = chars.iter().take(judged_chars(&chars)).collect();
-    let words: Vec<&str> = known.words.iter().map(String::as_str).collect();
-    zxcvbn(&judged, &words)
-}
-
-/// How many guesses reach the `parts` of a password, in any order. Words
-/// that are `known` count for nothing.
+/// Why `text` is easy to guess for anyone, or `None` when it is not.
 ///
-/// zxcvbn's own total adds ten thousand times more for each part after the
-/// second, so three easy ones, such as `Password`, `2026` and `!!!`, would
-/// pass.
-fn guesses(parts: &[Match], known: &KnownWords) -> u64 {
-    let unknown = parts.iter().filter(|part| !known.hold(part));
-    (1..).zip(unknown).fold(1, |total: u64, (place, part)| {
-        let guesses = part.guesses.unwrap_or(u64::MAX);
-        total.saturating_mul(place).saturating_mul(guesses)
+/// It is read twice, and must be hard to guess both ways: as it is, and by
+/// its letters and digits alone, since people put a mark or two after the
+/// words that they choose, or the same one between all their letters.
+fn easy(text: &str) -> Option<Weakness> {
+    let letters: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
+    let marks: BTreeSet<char> = text.chars().filter(|c| !c.is_alphanumeric()).collect();
+    // Ten guesses for each mark that it holds: which one it is, and where.
+    let for_marks = marks
+        .iter()
+        .fold(1, |guesses: u64, _| guesses.saturating_mul(10));
+    easy_to_read(&letters, for_marks).or_else(|| {
+        // Without a mark, it would be the same again.
+        (letters != text).then(|| easy_to_read(text, 1))?
     })
 }
 
-/// What makes the `parts` of an easy password easy.
-fn reason(parts: &[Match], known: &KnownWords) -> Weakness {
-    if parts.iter().any(|part| known.hold(part)) {
-        return Weakness::Known;
+/// Why `text` is easy to guess, where what is left out of it takes `more`
+/// guesses, or `None` when it is not.
+fn easy_to_read(text: &str, more: u64) -> Option<Weakness> {
+    let repeated = repeated(text);
+    if repeated.iter().any(|start| is_common(start)) {
+        return Some(Weakness::Common);
     }
-    // The first of the longest.
-    let longest = parts.iter().rev().max_by_key(|part| part.j - part.i);
-    match longest.map(|part| &part.pattern) {
-        Some(MatchPattern::Dictionary(_)) => Weakness::Common,
-        _ => Weakness::Pattern,
+    let once = repeated.first().unwrap_or(&text);
+    let reading = Reading::of(once);
+    if reading.guesses.saturating_mul(more) >= LEAST_GUESSES {
+        None
+    } else if once.len() == text.len() && reading.is_mostly_a_word() {
+        Some(Weakness::Common)
+    } else {
+        Some(Weakness::Pattern)
     }
 }
 
-/// How many characters of `text` are neither letters nor digits. One that
-/// repeats the character before it does not count: `!!!` is one mark.
-fn marks(text: &str) -> u32 {
-    let before = iter::once(None).chain(text.chars().map(Some));
-    let marks = text
-        .chars()
-        .zip(before)
-        .filter(|&(c, before)| !c.is_alphanumeric() && before != Some(c));
-    u32::try_from(marks.count()).unwrap_or(u32::MAX)
+/// Each start of `text` that is all of it when it is said often enough, the
+/// shortest first: `ab`, `abab` and `abababab` of the last of them.
+fn repeated(text: &str) -> Vec<&str> {
+    let starts = text.char_indices().map(|(at, _)| text.split_at(at).0);
+    let starts = starts.filter(|start| {
+        !start.is_empty()
+            && text.len().is_multiple_of(start.len())
+            && start.repeat(text.len() / start.len()) == text
+    });
+    starts.chain([text]).collect()
 }
 
-fn letters_and_digits(text: &str) -> String {
-    text.chars().filter(|c| c.is_alphanumeric()).collect()
+/// Whether many people use `text`, or what is left of it without the marks
+/// that it ends with, and without up to four digits before them.
+fn is_common(text: &str) -> bool {
+    let unmarked = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let digits = unmarked.bytes().rev().take_while(u8::is_ascii_digit);
+    let most = digits.take(4).count();
+    let starts = (0..=most).filter_map(|digits| unmarked.get(..unmarked.len() - digits));
+    starts.chain([text]).any(|text| {
+        let hash = Sha256::digest(text);
+        let hex = hash.iter().take(8).map(|byte| format!("{byte:02x}"));
+        let line = hex.collect::<String>() + "\n";
+        let (lines, _) = COMMON.as_bytes().as_chunks::<17>();
+        let found = lines.binary_search_by(|common| common.as_slice().cmp(line.as_bytes()));
+        found.is_ok()
+    })
 }
 
-fn lowercase(chars: impl Iterator<Item = char>) -> String {
-    chars.flat_map(char::to_lowercase).collect()
+/// What a text is made of, as zxcvbn finds it.
+struct Reading {
+    /// How many guesses reach all the parts, in any order.
+    guesses: u64,
+    /// Each part once: what comes again is no harder to guess.
+    parts: Vec<Part>,
+}
+
+struct Part {
+    text: String,
+    is_word: bool,
+}
+
+impl Reading {
+    /// How often a part is read again by itself.
+    const DEPTH: usize = 3;
+
+    /// Reads as much of `text` as can be judged in time.
+    fn of(text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let judged: String = chars.iter().take(judged_chars(&chars)).collect();
+        let mut reading = Self {
+            guesses: 1,
+            parts: Vec::new(),
+        };
+        reading.add_all(&judged, Self::DEPTH);
+        reading
+    }
+
+    /// Adds the parts of `text`.
+    ///
+    /// zxcvbn has a total of its own, which will not do: it adds ten thousand
+    /// guesses for the third part, and ten thousand times more for each one
+    /// after that, so that `Password`, `2026` and `!!!` would pass together.
+    /// To keep that total down, it also takes easy parts that stand side by
+    /// side for chance. So whatever it takes for chance, and whatever it says
+    /// is repeated, is read again by itself.
+    fn add_all(&mut self, text: &str, depth: usize) {
+        let estimate = zxcvbn(text, &[]);
+        let parts = estimate.sequence();
+        for part in parts {
+            match (&part.pattern, depth.checked_sub(1)) {
+                (MatchPattern::BruteForce, Some(depth)) if parts.len() > 1 => {
+                    self.add_all(&part.token, depth);
+                }
+                (MatchPattern::Repeat(repeat), Some(depth)) => {
+                    self.add_all(&repeat.base_token, depth);
+                    let times = u64::try_from(repeat.repeat_count).unwrap_or(u64::MAX);
+                    self.guesses = self.guesses.saturating_mul(times);
+                }
+                _ => self.add(part),
+            }
+        }
+    }
+
+    fn add(&mut self, part: &Match) {
+        if self.parts.iter().any(|known| known.text == part.token) {
+            return;
+        }
+        self.parts.push(Part {
+            text: part.token.clone(),
+            is_word: matches!(part.pattern, MatchPattern::Dictionary(_)),
+        });
+        // It may stand before, between or after the others.
+        let places = u64::try_from(self.parts.len()).unwrap_or(u64::MAX);
+        self.guesses = self
+            .guesses
+            .saturating_mul(places)
+            .saturating_mul(part.guesses.unwrap_or(u64::MAX));
+    }
+
+    /// Whether the longest part, or the first of them, is a word, a name or a
+    /// password.
+    fn is_mostly_a_word(&self) -> bool {
+        let first_longest = self
+            .parts
+            .iter()
+            .rev()
+            .max_by_key(|part| part.text.chars().count());
+        first_longest.is_some_and(|part| part.is_word)
+    }
 }
 
 #[cfg(test)]
@@ -222,14 +240,28 @@ mod tests {
             // On the list: zxcvbn takes both.
             "30secondstomars",
             "102030405060708090",
-            // Neither capitals nor a mark make it another one.
+            // Neither capitals, nor marks, nor a few digits make it another.
             "30SecondsToMars!",
+            "30-seconds-to-mars-2026",
+            // This one is there with its marks.
+            "changed_due_to_fraud",
+            "Changed_Due_To_Fraud1!",
+            // Nor does typing it again.
+            "30secondstomars30secondstomars",
+            "30secondstomars 30secondstomars",
             // A word that everybody knows, and what people add to it to
             // please a rule that asks for digits and marks.
             "Password2026!!!",
             "P@ssw0rd2026!!!",
             "Company@2026!!!",
             "manchester united",
+            // As who has another keyboard types it.
+            "Pässwörd2026!!!",
+            // The same mark between all its letters, or digits.
+            "1 2 3 4 5 6 7 8 9",
+            "p-a-s-s-w-o-r-d-1",
+            // Four easy parts: zxcvbn takes three of them for chance.
+            "Password2026abcPassword",
         ] {
             assert_eq!(weakness(easy, &known()), Some(Weakness::Common), "{easy}");
         }
@@ -242,6 +274,9 @@ mod tests {
             "zq3zq3zq3zq3zq3zq3",
             "bcdefghijklmnopq",
             "+++++++++++++++++",
+            "01/01/2000 01/01/2000",
+            // The same mark between all its letters.
+            "b.c.d.e.f.g.h.i.j.k",
         ] {
             assert_eq!(weakness(easy, &known()), Some(Weakness::Pattern), "{easy}");
         }
@@ -254,13 +289,17 @@ mod tests {
             "ADA.LOVELACE@EXAMPLE.COM.1",
             "Ada Lovelace 1815!",
             "adalovelaceadalovelace",
+            "l.o.v.e.l.a.c.e-1",
             // Backwards, and with look-alikes.
             "ecalevol.ada2026",
             "l0vel4ce-4d4-ex4mple-2026",
+            // With something else that is easy.
+            "Password2026AdaLovelace",
+            "ada30secondstomars",
             // The service, by its name and by where its web app is.
             "bento-bento-bento",
             "Acme-Widgets-2026!",
-            "https://app.acme-widgets.io",
+            "app.acme-widgets.io",
         ] {
             assert_eq!(weakness(easy, &known()), Some(Weakness::Known), "{easy}");
         }
@@ -268,16 +307,14 @@ mod tests {
         assert_eq!(weakness(hard, &known()), None, "the rest is hard enough");
     }
 
-    /// Each part between two marks is a word that `KnownWords` would hold,
-    /// but for the short ones, and the marks alone would be hard to guess.
+    /// Taking `ali` out of `California` leaves what nobody would guess.
     #[test]
-    fn a_long_address_with_many_marks_is_known_as_a_whole() {
-        let address = "a.b.c.d.e.f.g.h.i.j.k.l.m@o.p.q.r.example";
-        let known = KnownWords::default().with([address]);
+    fn a_short_name_inside_a_word_does_not_make_the_word_hard_to_guess() {
+        let known = KnownWords::default().with(["ali@example.com", "Ali"]);
 
-        for easy in [address, "A.B.C.D.E.F.G.H.I.J.K.L.M", "o.p.q.r.example-1"] {
-            assert_eq!(weakness(easy, &known), Some(Weakness::Known), "{easy}");
-        }
+        let weakness = weakness("California2026!", &known);
+
+        assert_eq!(weakness, Some(Weakness::Common));
     }
 
     #[test]
@@ -293,19 +330,24 @@ mod tests {
             "x!#q$%z^&k*(w)p",
             "мой дядя самых честных правил",
             "私の秘密の言葉はとても長いです",
+            // Twice is no easier than once.
+            "xk9 lovelace vq3 zw8 xk9 lovelace vq3 zw8",
         ] {
             assert_eq!(weakness(hard, &known()), None, "{hard}");
         }
     }
 
     #[test]
-    fn a_name_or_an_address_of_any_length_is_read_so_far() {
-        let endless = "ada ".repeat(100_000);
-        let known = KnownWords::default().with([endless.as_str(), "", "@", "é"]);
-
-        assert!(known.words.len() <= KnownWords::MOST_CHARS);
-        assert_eq!(known.texts.len(), 2, "one text, and its one side");
-        assert_eq!(weakness("correct horse battery staple", &known), None);
+    fn what_repeats_is_found_however_often_it_does() {
+        for (text, starts) in [
+            ("abababab", &["ab", "abab", "abababab"] as &[&str]),
+            ("aaa", &["a", "aaa"]),
+            ("éàéà", &["éà", "éàéà"]),
+            ("abcab", &["abcab"]),
+            ("", &[""]),
+        ] {
+            assert_eq!(repeated(text), starts);
+        }
     }
 
     #[test]
@@ -314,7 +356,8 @@ mod tests {
         let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
 
         assert_eq!(common.len(), 3_000);
-        assert!(common.is_sorted_by(|one, next| one < next), "each once");
+        assert!(common.is_sorted_by(|one, next| one < next), "in order");
+        assert!(COMMON.ends_with('\n'), "the last is a line as well");
         assert!(
             common
                 .iter()
@@ -324,19 +367,22 @@ mod tests {
 
     /// Ten milliseconds on an ordinary processor, the most that #532 allows,
     /// and ten times that here: this build is not optimised, and other tests
-    /// run beside it. Unlimited, the first takes over half a second.
+    /// run beside it. The first three are the slowest that a search of two
+    /// hours found.
     #[test]
     fn no_password_takes_long_to_judge() {
         for slow in [
-            "4@8({[<369!1|70$5+%2abc".repeat(6),
-            "3212p4$$w0rdsword20808080808511511514679952343".repeat(3),
-            "0123456789".repeat(13),
-            "a".repeat(128),
+            "b1a11a1aba11b1bbaa11abba11aa12.1999aa12.12.1999baaaaa11abbab1a12.12",
+            "51515151$15151@15151$1@151@15151$1[1[1@951715aa1[159[1[159[1[1181111",
+            "<qwpassw1rd51a9@77+<a@17<7571a1(b1756$4@9977<b|$956$4@9977<b|45ada4a+",
+            &"4@8({[<369!1|70$5+%2abc".repeat(5),
+            &"0123456789".repeat(12),
+            &"a".repeat(128),
+            &"ﷺ".repeat(128),
         ] {
-            let slow: String = slow.chars().take(NewPassword::MAX_CHARS).collect();
             let quickest = (0..5).map(|_| {
                 let start = Instant::now();
-                weakness(&slow, &known());
+                weakness(slow, &known());
                 start.elapsed()
             });
             let took = quickest.min().unwrap();

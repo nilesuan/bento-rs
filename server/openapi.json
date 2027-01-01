@@ -647,7 +647,7 @@
           "identity"
         ],
         "summary": "Sets a new password.",
-        "description": "With the token that the emailed link carries. Every session of the user\nends, and every app that they connected is disconnected.",
+        "description": "With the token that the emailed link carries. Every session of the user\nends, and every app that they connected is disconnected. A password that\nis too short or easy to guess is 422 `identity.weak_password`, and the\nlink works on. Counts the passwords tried with a user's links, and\nanswers 429 `identity.too_many_attempts` with `Retry-After` past the\nlimit.",
         "operationId": "reset_password",
         "requestBody": {
           "content": {

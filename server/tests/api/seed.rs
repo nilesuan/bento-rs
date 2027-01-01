@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use framework::seed;
 use identity_infrastructure::testing::FakeProvider;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::support::{TestApp, TestUser};
@@ -130,6 +130,31 @@ async fn it_makes_nothing_where_there_is_a_user_or_the_password_is_too_short() {
     assert_eq!(taken.code(), "seed.users_exist");
     assert_eq!(users(&app, &ada).await, ["ada@example.com"]);
     assert_eq!(app.emails().await.len(), 1, "ada's own");
+}
+
+/// Their own name is easy to guess for one of them alone, the last.
+#[tokio::test]
+async fn it_makes_nothing_where_one_of_them_may_not_have_the_password() {
+    let app = TestApp::in_memory().await;
+    let password = new_password();
+    seed(app.modules(), &password).await.expect("it is empty");
+    let admin = signed_in(&app, "admin@example.com", &password).await;
+    let listed = app.get_as(&admin, "/api/v1/users?limit=100").await;
+    let last = each(&listed.body["items"], "name").pop().expect("a name");
+    let named = last.repeat(2);
+
+    let app = TestApp::in_memory().await;
+    let refused = seed(app.modules(), &named).await.expect_err("their name");
+
+    assert_eq!(refused.code(), "identity.weak_password", "{last}");
+    let another = json!({ "email": "bob@example.com", "name": "Bob", "password": named });
+    let signed_up = app.post("/api/v1/auth/sign-up", another).await;
+    assert_eq!(signed_up.status, StatusCode::CREATED, "{signed_up:?}");
+    let ada = app.admin("ada@example.com").await;
+    assert_eq!(
+        users(&app, &ada).await,
+        ["ada@example.com", "bob@example.com"]
+    );
 }
 
 #[tokio::test]

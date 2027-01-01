@@ -18,11 +18,11 @@ use vstd::prelude::*;
 verus! {
 
 /// The most characters that are judged, whatever they are.
-pub(crate) const MOST_CHARS: usize = 40;
+pub(crate) const MOST_CHARS: usize = 32;
 
 /// The most that the ways to read a text, times the square of its length,
 /// may come to.
-pub(crate) const MOST_WORK: usize = 16_384;
+pub(crate) const MOST_WORK: usize = 4096;
 
 /// 1 if `text` holds `symbol`, and otherwise 0.
 pub(crate) open spec fn held(text: Seq<char>, symbol: char) -> int {
@@ -75,14 +75,14 @@ pub(crate) fn judged_chars(text: &[char]) -> (judged: usize)
     {
         let ways = ways_to_read_first(text, chars);
         proof {
-            assert(chars * chars <= 40 * 40) by (nonlinear_arith)
+            assert(chars * chars <= 32 * 32) by (nonlinear_arith)
                 requires
-                    chars <= 40,
+                    chars <= 32,
             ;
-            assert(ways * (chars * chars) <= 576 * 1600) by (nonlinear_arith)
+            assert(ways * (chars * chars) <= 576 * 1024) by (nonlinear_arith)
                 requires
                     ways <= 576,
-                    0 <= chars * chars <= 1600,
+                    0 <= chars * chars <= 1024,
             ;
         }
         if ways * (chars * chars) <= MOST_WORK {
@@ -205,18 +205,35 @@ mod tests {
     }
 
     #[test]
-    fn a_long_one_is_judged_up_to_40_characters() {
-        assert_eq!(judged(&"a".repeat(41)), 40);
-        assert_eq!(judged(&"0123456789".repeat(12)), 40);
+    fn a_long_one_is_judged_up_to_32_characters() {
+        assert_eq!(judged(&"a".repeat(33)), 32);
+        assert_eq!(judged(&"abcdefghij".repeat(12)), 32);
     }
 
     /// Every look-alike there is, over and over: 576 ways to read it.
     #[test]
     fn one_with_many_look_alikes_is_judged_up_to_what_takes_too_long() {
         let hostile = "4@({[<69!1|7$5+".repeat(8);
-        assert_eq!(judged(&hostile), 11);
+        assert_eq!(judged(&hostile), 10);
         let hostile: Vec<char> = hostile.chars().collect();
-        assert_eq!(ways_to_read_first(&hostile, 11), 96);
+        assert_eq!(ways_to_read_first(&hostile, 10), 32);
         assert_eq!(ways_to_read_first(&hostile, 15), 576);
+    }
+
+    /// Eight are as many as it takes for what nobody can read to pass: ten
+    /// guesses for each.
+    #[test]
+    fn eight_characters_are_judged_whatever_they_are() {
+        let look_alikes: Vec<char> = "4@({[<691!|7$5+".chars().collect();
+        // Each set of eight different ones, in the order they stand in: no
+        // other eight can be read in more ways.
+        for set in 0_u32..1 << look_alikes.len() {
+            let held = look_alikes.iter().enumerate();
+            let held = held.filter(|(at, _)| set >> at & 1 == 1);
+            let eight: Vec<char> = held.map(|(_, c)| *c).collect();
+            if eight.len() == 8 {
+                assert_eq!(judged_chars(&eight), 8, "{eight:?}");
+            }
+        }
     }
 }
