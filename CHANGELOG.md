@@ -24,11 +24,11 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Changed
 
+- **The keys that jobs are unique by no longer pile up** (#467, [ADR 0228](docs/adr/0228-remember-each-delivery-of-a-webhook.md)). One that nothing released, as where a broker lost the job, stayed in `jobs.unique_keys` for good. Now the hourly sweep deletes each a day after it expired. A migration adds the index that this reads, without a lock that stops writes. **Breaking** for a project with an adapter of its own for the jobs module: the port `UniqueKeys` has a new method, `delete_expired_before`, and `DeadJobRepository` has `is_dead`.
+
 - **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
 
   Nothing in the binary changes, and a project has nothing to port.
-
-- **The keys that jobs are unique by no longer pile up** (#467, [ADR 0228](docs/adr/0228-remember-each-delivery-of-a-webhook.md)). One that nothing released, as where a broker lost the job, stayed in `jobs.unique_keys` for good. Now the hourly sweep deletes each a day after it expired. A migration adds the index that this reads, without a lock that stops writes. **Breaking** for a project with an adapter of its own for the jobs module: the port `UniqueKeys` has a new method, `delete_expired_before`, and `DeadJobRepository` has `is_dead`.
 
 ### Fixed
 
