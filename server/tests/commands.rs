@@ -29,7 +29,9 @@
 //! as one whose ACL does not let its user run `INFO`, or whose `INFO` names
 //! no `run_id`, does, or the script that counts attempts, as one whose ACL
 //! does not let its user reach the counts' keys does, naming the variable
-//! and never its password. Behind an identity provider, which keeps the
+//! and never its password. Without one, the list and the counts are in the
+//! module's database, and they stop when their role may not read or write
+//! either, naming the table. Behind an identity provider, which keeps the
 //! accounts, nothing reads the list; there, or with every `AUTH_LIMIT_*`
 //! count at 0, nothing counts attempts, and they do not run that script; the
 //! other commands neither ask it nor run either script, and still run where
@@ -2784,20 +2786,115 @@ mod binary {
             }
         }
 
-        // Without a cache server, the list is in the process's memory, and
-        // nothing is asked.
-        let port = free_port();
-        let env = [
-            JWT_SECRET,
-            ("APP_PORT", port.as_str()),
-            ("LOG_FORMAT", "json"),
-        ];
-        let lines = runs_until_told_to_stop(
-            command(&["serve"], &database.url, dir.path(), &files, &env),
-            "listening",
+        // Without a cache server, the list is in the module's database, and
+        // nothing is asked. The first start has it begin there, and it goes
+        // on through each start after that.
+        let env = [JWT_SECRET, ("LOG_FORMAT", "json")];
+        for (args, logged, begins) in [
+            ("work", "running background jobs", 1),
+            ("serve", "listening", 0),
+            ("serve", "listening", 0),
+        ] {
+            let port = free_port();
+            let mut start = command(&[args], &database.url, dir.path(), &files, &env);
+            start.env("APP_PORT", &port);
+            let lines = runs_until_told_to_stop(start, logged);
+            let found = [UNREAD, EVICTS, BEGINS].map(|warning| warnings(&lines, warning));
+            assert_eq!(found, [0, 0, begins], "{args}: {lines:#?}");
+        }
+    }
+
+    /// Without a cache server, each request with a token reads one table, each
+    /// sign-out writes to it, and each sign-in writes to another. A role that
+    /// does not own them may lack a right on either.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_database_refuses_the_revoked_tokens_or_the_attempts() {
+        let database = Database::create(
+            "revoked_tokens_table",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
-        let found = [UNREAD, EVICTS, BEGINS].map(|warning| warnings(&lines, warning));
-        assert_eq!(found, [0, 0, 0], "{lines:#?}");
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary_with(&["migrate"], &database.url, dir.path(), &files, &[]);
+        assert!(migrate.status.success());
+        // A role is every database's: one of its own, taken away in the end.
+        let role = format!("instances_{}", std::process::id());
+        execute(
+            &database,
+            &format!(
+                "DO $$ BEGIN CREATE ROLE {role}; GRANT USAGE ON SCHEMA identity TO {role}; \
+                 GRANT ALL ON ALL TABLES IN SCHEMA identity TO {role}; \
+                 REVOKE ALL ON identity.revoked_tokens, identity.attempt_counts FROM {role}; \
+                 END $$"
+            ),
+        );
+        // On the two, it has the rights that the runbook has the operator
+        // give it, and no more.
+        let runbook = runbook();
+        let gives = runbook
+            .split('`')
+            .find(|code| code.starts_with("GRANT") && code.contains("identity.revoked_tokens"))
+            .expect("RB-07 gives the statement")
+            .replace("<role>", &role);
+        execute(&database, &gives);
+        let separator = if database.url.contains('?') { '&' } else { '?' };
+        let as_role = format!("{}{separator}options[role]={role}", database.url);
+        let start = |args: &str, env: &[(&'static str, &str)]| {
+            let port = free_port();
+            let env: Vec<_> = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+                ("DATABASE_RUN_MIGRATIONS", "false"),
+                ("IDENTITY_DATABASE_URL", as_role.as_str()),
+            ]
+            .into_iter()
+            .chain(env.iter().copied())
+            .collect();
+            command(&[args], &database.url, dir.path(), &files, &env)
+        };
+        let starts = |args: &str, env: &[(&'static str, &str)]| {
+            let logged = match args {
+                "serve" => "listening",
+                _ => "running background jobs",
+            };
+            runs_until_told_to_stop(start(args, env), logged);
+        };
+
+        for table in ["identity.revoked_tokens", "identity.attempt_counts"] {
+            execute(&database, &format!("REVOKE UPDATE ON {table} FROM {role}"));
+            for args in ["serve", "work"] {
+                let (started, stderr) = ended(
+                    start(args, &[])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("the binary runs"),
+                );
+                let why = "permission denied for table";
+                assert!(
+                    !started && stderr.contains(table) && stderr.contains(why),
+                    "{args} without {table}: {stderr}"
+                );
+            }
+            // Nothing reaches the counts while every limit is off.
+            if table == "identity.attempt_counts" {
+                starts("serve", &NO_ATTEMPT_LIMITS);
+            }
+            // Nor either table with a cache server.
+            let cache = FakeCache::new(Some("noeviction"));
+            starts("serve", &[("IDENTITY_CACHE_URL", cache.url.as_str())]);
+            execute(&database, &gives);
+        }
+        for args in ["serve", "work"] {
+            starts(args, &[]);
+        }
+
+        execute(
+            &database,
+            &format!("DO $$ BEGIN DROP OWNED BY {role}; DROP ROLE {role}; END $$"),
+        );
     }
 
     #[test]
