@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Amends [0046](0046-refuse-edits-to-records-of-changes.md)
 - Related: [0041](0041-record-changes-to-who-may-do-what.md)
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): once tenants are on, a server whose login owns the tables does not start
 
 ## Context
 

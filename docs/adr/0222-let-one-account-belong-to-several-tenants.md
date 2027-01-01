@@ -1,12 +1,14 @@
 # 0222. Let one account belong to several tenants, and a session be in one
 
-- Status: proposed
-- Date: 2026-12-31
+- Status: accepted
+- Date: 2027-01-01
 - Amends [0008](0008-identity-module.md): a session is in a tenant or in none, and its tokens say which
 - Amends [0015](0015-identity-providers.md): behind an identity provider, a claim that a setting names says which tenant a caller is in
 - Amends [0025](0025-service-accounts.md): a service account is a tenant's or the deployment's
 - Amends [0026](0026-revoke-access-tokens.md): the list of what is revoked holds tenants too
 - Related: [0220](0220-keep-each-tenants-rows-apart.md) and [0221](0221-give-each-tenant-policies-of-its-own.md)
+
+Nothing here was built when this was accepted.
 
 ## Context
 

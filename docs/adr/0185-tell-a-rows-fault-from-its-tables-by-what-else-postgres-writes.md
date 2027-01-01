@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0181](0181-change-the-keys-while-the-server-runs.md): what no row is to blame for ends the table that it is about, and not the run
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): once tenants are on, keys are changed by a login that Bento's own row policies bind, for every tenant at once, and the start refuses any other policy that could hide rows from it
 
 ## Context
 

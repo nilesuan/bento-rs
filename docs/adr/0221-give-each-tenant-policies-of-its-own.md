@@ -1,13 +1,15 @@
 # 0221. Give each tenant roles and policies of its own, under those of the deployment
 
-- Status: proposed
-- Date: 2026-12-31
+- Status: accepted
+- Date: 2027-01-01
 - Amends [0009](0009-access-module.md): with tenants on, two layers of policies decide, the deployment's and the tenant's
 - Amends [0029](0029-urn-resource-names.md): the tenant's place in a resource's name is filled for what is a tenant's
 - Amends [0013](0013-feature-flags.md): rollouts are the deployment's, and no tenant's admin sees or changes them
 - Amends [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a signature covers whose row it is
 - Amends [0183](0183-list-who-may-be-an-admin-in-the-settings.md): `ACCESS_ADMINS` is about the deployment's layer alone
 - Related: [0220](0220-keep-each-tenants-rows-apart.md), how rows are kept apart, and [0222](0222-let-one-account-belong-to-several-tenants.md), who belongs to a tenant
+
+Nothing here was built when this was accepted.
 
 ## Context
 

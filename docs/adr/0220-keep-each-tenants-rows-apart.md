@@ -1,13 +1,18 @@
 # 0220. Keep each tenant's rows apart in one database, where Postgres hides those of every other tenant
 
-- Status: proposed
-- Date: 2026-12-31
+- Status: accepted
+- Date: 2027-01-01
 - Amends [0005](0005-postgres-schema-per-module.md): a table says whose rows it holds, and Postgres hides a tenant's from the others
 - Amends [0012](0012-module-resources.md): a `Database` gives adapters an executor of its own, in place of sqlx's pool
-- Amends [0019](0019-background-jobs.md): a job holds the tenant that it was queued in, and runs in it
+- Amends [0019](0019-background-jobs.md): a job holds the tenant that it was queued for, and runs for it
 - Amends [0042](0042-erase-a-user-in-every-module.md): a deleted user's data is erased in each tenant that they were ever in
+- Amends [0086](0086-let-a-job-be-unique-by-a-key.md): a job's key is one in its tenant
 - Amends [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md): with tenants on, the server's login must not own the tables
+- Amends [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): what an encrypted value is tied to may gain the tenant of its row later, and nothing else
+- Amends [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md): with tenants on, keys are changed by a login that Bento's own row policies bind, and the start refuses any other that could hide rows from it
 - Related: [0221](0221-give-each-tenant-policies-of-its-own.md), who may do what in a tenant, and [0222](0222-let-one-account-belong-to-several-tenants.md), who belongs to one
+
+Nothing here was built when this was accepted. What it was tried with is not kept in this repository.
 
 ## Context
 
@@ -39,22 +44,29 @@ Everything below was tried on 2026-12-31 (UTC), on PostgreSQL 18.7, straight and
 
 A person's account is the deployment's, since it may belong to several tenants ([ADR 0222](0222-let-one-account-belong-to-several-tenants.md)). Jobs, emails and sessions name their tenant in a column, for the code that takes them up. No tenant's people read those tables, and the server has to find what is due in any of them.
 
+**A table with encrypted or signed rows is looked up across tenants**, since its module's key changes in all of them at once. The program does not start with a list that says otherwise.
+
 **A table of a tenant's has one more column, filled from the first release on:**
 
 ```sql
-tenant_id UUID NOT NULL
-    DEFAULT coalesce(nullif(current_setting('bento.tenant', true), ''), '00000000-0000-0000-0000-000000000000')::uuid
+tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'
 ```
 
 - **All zeros stand for the deployment itself**, so that there is no null to forget in a comparison or in a unique index. A deployment without tenants holds nothing else.
-- **No statement of an adapter changes.** An `INSERT` gets the tenant of its transaction, also one of the release before, which knows no such column.
+- **No statement of an adapter changes.** Once tenants are on, the default is the tenant of the transaction, in place of the zeros. So each `INSERT` gets it, also one of the release before, which knows no such column.
 - Adding it to two million rows took 2 ms, since Postgres computes the default once and rewrites nothing. So the second release that [#567](https://github.com/nilesuan/bento-rs/issues/567) was filed for, which was to make the column `NOT NULL`, is not needed.
 - It is the one default in the schema besides that of the migration history, which so far left every value to the code.
+- **What is encrypted in a tenant's row is tied to the tenant, and a signature covers it**, so that nobody who can write to the database moves either to another tenant. Where the row names none, both leave it out. So what was written before there were tenants still opens and counts, and an older release reads what this one writes, until the first tenant is made.
 - A name that was unique in the deployment is unique in its tenant: a unique index on `(tenant_id, name)`. A list's index begins with `tenant_id`.
 
-**A policy hides the others' rows:** `USING (tenant_id = <the same expression>)`, for reading and writing. A table that is looked up across tenants says `OR current_setting('bento.tenant', true) = '*'` as well. On any other table, asking for `*` is an error, and not an empty answer.
+**A policy hides the others' rows**, for reading and writing. `bento.tenant` is the setting that names the tenant of a transaction, and zeros stand for it where there is none:
 
-The difference matters for speed. With the first form, a list that names no tenant takes the tenant's index by itself: the newest 20 of a small tenant took 0.02 ms, as with the tenant in the query. With the second, Postgres reads the whole table: 339 ms. So on those few tables, which are Bento's own, each list names its tenant too.
+- On a tenant's table, `tenant_id` is equal to it. Asking for every tenant there, with `*`, is an error, and not an empty answer.
+- On one that is looked up across tenants, `tenant_id` is between it and itself, or for `*` between all zeros and the highest id that there is.
+
+Each lets an index that begins with the tenant answer a list that names no tenant, where "equal, or every one" made Postgres read the whole table: the newest 20 of a small tenant took 0.02 ms with the first and 1 ms with the second, where that took 336. But with a range, Postgres does not see that the index has the rows in order. For the newest 20 of the tenant with a million it sorted them all, in 0.7 s. So on those few tables, which are Bento's own, each list names its tenant too, which takes 0.03 ms.
+
+A view reads with the rights of whoever asks (`security_invoker`, from PostgreSQL 15 on), or it would show everybody's rows.
 
 ### How the server says which tenant it is
 
@@ -62,21 +74,26 @@ The difference matters for speed. With the first form, a list that names no tena
 
 **The tenant is that of the task**, set around each request and each job in one place in `framework`, from the same token or job as the `Actor`, which holds it too, for the layers that know no database. That is how a caller's reads go to the writer after they write ([ADR 0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md)).
 
-**With tenants on, a statement without a tenant fails before it is sent.** So does one in a task that a request spawned, since the tenant does not go along. Work that is the deployment's says so, and work across tenants asks for `across_tenants()`, by name, where a reviewer sees it: keys that are renewed, stored contents that no file names any more, and access's look at both of its layers.
+**With tenants on, a statement without a tenant fails before it is sent.** So does one in a task that a request spawned, since the tenant does not go along. Work that is the deployment's says so, and work across tenants asks for `across_tenants()`, by name, where a reviewer sees it: keys that are renewed, rows past their time, stored contents that no file names any more, and access's look at both of its layers.
 
-**What is kept outside Postgres has its tenant too:** a module's cache puts the tenant in front of its keys, unless the module says that what it caches is the deployment's; and an adapter in memory keeps a store for each tenant. So the same contract tests hold for each adapter.
+**A module whose tables are all the deployment's works for the deployment, whoever asks**, by what its list says. Nothing in its code does.
+
+**A job runs for the tenant that it was queued for**, which is that of the request or the job that queued it. A queue keeps it with the job, and a job's unique key is one in its tenant. Work for one tenant cannot queue a job for another. The deployment's may queue one for any.
+
+**What is kept outside Postgres has its tenant too:** a module's cache puts the tenant in front of its keys, unless all the module has is the deployment's; and an adapter in memory keeps a store for each tenant. So the same contract tests hold for each adapter.
 
 ### Turning it on
 
-Tenants are a module with a switch, off by default ([ADR 0170](0170-turn-apis-and-modules-on-with-switches.md)): `tenants` in `app.toml`, or `TENANTS_ENABLED`. Until then a migration has added the column, the index and the policy, and Postgres goes by none of them.
+Tenants are a module with a switch, off by default ([ADR 0170](0170-turn-apis-and-modules-on-with-switches.md)): `tenants` in `app.toml`, or `TENANTS_ENABLED`. Until then each table has the column, with zeros in it, and the index, and Postgres hides nothing.
 
-1. **The server gets a database login that does not own the tables**, as [two database roles](../product/build-and-deployment.md#two-database-roles) has it.
-2. **`bento migrate`, with the switch on, turns row-level security on** for each table on the lists, and drops the names' old unique constraints. It runs as the owner, and does so again for what a later release adds.
-3. **The servers start with the switch on.** Those that still run without it, or a release before this one, go on: no transaction of theirs names a tenant, so that they see the deployment's rows, which are all there are until the first tenant is made.
+1. **Every instance runs this release or a later one.** One before it does not know that a job can be a tenant's, and would run it as the deployment's.
+2. **The server gets a database login that does not own the tables**, as [two database roles](../product/build-and-deployment.md#two-database-roles) has it. The owner's runs `bento migrate`, and the server has `DATABASE_RUN_MIGRATIONS=false`.
+3. **`bento migrate`, with the switch on, does the rest** for each table on the lists, in a transaction that waits five seconds at most for its lock: the default, the policy, row-level security, and the names' old unique constraints, which it drops. It does so again for what a later release adds.
+4. **The servers start with the switch on.** Those that still run without it go on: no transaction of theirs names a tenant, so that they see the deployment's rows, which are all there are until the first tenant is made. They leave a tenant's job to an instance that has tenants, as they leave one of a module that is off.
 
-**`serve`, `work` and every command that reaches these tables ask Postgres, of each, whether it hides rows from them** (`row_security_active`), and stop where it does not, with an error that names the login, the table and the step that is missing. The one question covers a superuser, `BYPASSRLS`, the owner, and a table that was forgotten.
+**`serve`, `work` and every command that reaches these tables ask Postgres, of each, whether it hides rows from them** (`row_security_active`), and stop where it does not, with an error that names the login, the table and the step that is missing. The one question covers a superuser, `BYPASSRLS`, the owner, and a table that was forgotten. They stop as well for a policy that somebody added and that shows their login more, since Postgres shows what any of them allows, and on a table that is looked up across tenants for one that hides anything from it, which a change of keys would miss.
 
-**A database that has a tenant takes no server with tenants off.** Such a server would run a tenant's job as the deployment's, find nothing to do, and call it done.
+**Turning tenants off again deletes nothing, and shows nobody more.** Postgres goes on hiding what tenants have, and the servers find the deployment's rows alone. The jobs of tenants wait for a day, and are then dead jobs, which an admin can retry ([ADR 0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)).
 
 ### Erasing
 
@@ -100,7 +117,8 @@ Tenants are a module with a switch, off by default ([ADR 0170](0170-turn-apis-an
 - **With tenants on, a single statement takes four round trips to Postgres where it took two**, since sqlx first asks whether a connection is alive. Without a network, that was 0.6 ms for 0.3. A transaction takes none more. Without tenants, nothing changes.
 - 6,400 statements for three tenants, 32 at a time over 4 connections, each found their own tenant's rows alone, straight and behind PgBouncer. So did those after a caller who went away in the middle of a statement, after an error, and after a list that was read halfway.
 - **It guards against a mistake in Bento's or a project's code, and not against whoever can run SQL of their own** with the server's login: they can name any tenant. The [threat model](../product/threat-model.md) says so.
-- A project's module needs, for each table, a column, a policy, an index that begins with the tenant, and a line in its manifest. Nothing in its queries changes. A module that says nothing of its tables stops the start once tenants are on. `cargo xtask new-module` writes all of it, and `cargo xtask migrations` refuses a new table that says nothing.
+- A project's module needs, for each table, a column, an index that begins with the tenant, and a line on its list. Nothing in its queries changes. A module that says nothing of its tables stops the start once tenants are on. `cargo xtask new-module` writes all of it, with the test that compares the list with the schema.
+- **What a module deletes after a while, it looks for in every tenant**, with `across_tenants()`. A sweep that forgets it fails, and deletes nothing.
 - A function of a project's that takes a `&PgPool` from `writer()` takes the new type instead: [`UPGRADE.md`](../../framework/UPGRADE.md) says how.
 - **A backup that does not connect as the owner needs `BYPASSRLS`** once tenants are on.
 - A foreign key and a unique index see every row. So an id of another tenant's could be linked to, by code that takes one from a request without looking it up. The contract tests ask for that.
