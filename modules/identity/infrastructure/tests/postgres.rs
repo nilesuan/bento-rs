@@ -306,6 +306,24 @@ mod postgres {
             ("credentials.created_at", "nothing goes by it"),
             ("credentials.updated_at", "nothing goes by it"),
         ];
+        // Whoever can change the database can delete a row too, and nothing
+        // that is signed would show it.
+        let revoked = "a token that was revoked works again until it expires, within the hour, \
+                       for whoever has it and takes it off the list (ADR 0231)";
+        let counted = "each instance counts for itself too, whatever is here (ADR 0232)";
+        let unlogged = [
+            ("revoked_tokens.id", revoked),
+            ("revoked_tokens.expires_at", revoked),
+            ("revoked_tokens.began", revoked),
+            ("revoked_tokens.server_started_at", revoked),
+            ("revoked_tokens.written_in", revoked),
+            ("revoked_tokens.written_by", revoked),
+            ("attempt_counts.id", counted),
+            ("attempt_counts.key", counted),
+            ("attempt_counts.attempts", counted),
+            ("attempt_counts.window_ends_at", counted),
+        ];
+        let readable = [readable.as_slice(), &unlogged].concat();
         every_column_has_its_place(&pool, "identity", PROTECTED, &readable).await;
     }
 

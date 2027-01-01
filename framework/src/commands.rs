@@ -105,8 +105,9 @@ use uuid::Uuid;
 use crate::{
     App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, EmailsCommand, Health, Heartbeat,
     InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout,
-    Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_eviction_policy,
-    check_request_script, check_revocation_reads, check_revocation_script,
+    Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_attempt_table,
+    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
+    check_revocation_table,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
@@ -563,7 +564,9 @@ async fn run_with(
         None
     };
 
-    // Once, as a command that uses the list of revoked tokens starts.
+    // Once, as a command that uses the list of revoked tokens starts. What
+    // asks a cache server asks nothing without one: the list, and the counts
+    // of attempts, are in the module's database then.
     if command.uses_revoked_tokens() {
         let identity = resources.module("identity")?;
         check_eviction_policy(identity.cache_server.as_ref()).await;
@@ -598,6 +601,32 @@ async fn run_with(
                          it needs: ",
                         kernel::document!("docs/guides/run-the-image.md#3-run-it-in-kubernetes")
                     ))?;
+            }
+            if identity.cache_server.is_none() {
+                check_revocation_table(&identity.database)
+                    .await
+                    .context(concat!(
+                        "without a cache server, the list of revoked access tokens is in the \
+                         identity module's database: the role that this server connects as must \
+                         have SELECT, INSERT, UPDATE and DELETE on identity.revoked_tokens. How \
+                         to give them: ",
+                        kernel::document!(
+                            "docs/product/build-and-deployment.md#two-database-roles"
+                        )
+                    ))?;
+                if auth.counts_attempts() {
+                    check_attempt_table(&identity.database)
+                        .await
+                        .context(concat!(
+                            "without a cache server, attempts are counted in the identity \
+                             module's database: the role that this server connects as must have \
+                             SELECT, INSERT, UPDATE and DELETE on identity.attempt_counts. How \
+                             to give them: ",
+                            kernel::document!(
+                                "docs/product/build-and-deployment.md#two-database-roles"
+                            )
+                        ))?;
+                }
             }
         }
     }
