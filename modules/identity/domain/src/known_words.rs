@@ -1,7 +1,7 @@
 //! What is known of somebody, which counts for nothing in their password,
 //! however they write it there (ADR 0229).
 
-use std::{cmp::Reverse, iter, ops::RangeInclusive};
+use std::{cmp::Reverse, collections::BTreeSet, iter, ops::RangeInclusive};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -14,6 +14,8 @@ pub struct KnownWords {
     /// Each forwards and backwards, the longest first, as the letters that
     /// [`letter`] makes of it.
     words: Vec<Vec<char>>,
+    /// Each as it is, for zxcvbn.
+    plain: BTreeSet<String>,
 }
 
 impl KnownWords {
@@ -25,32 +27,57 @@ impl KnownWords {
     const LEAST_BYTES: usize = 3;
 
     /// These, and those of `texts`: each as a whole, by its words from the
-    /// last to the first, on either side of an `@`, `/` or `:`, and word by
-    /// word.
+    /// last to the first, on either side of an `@`, `/` or `:`, word by word,
+    /// and by the letters of a word that has digits, as `ada` of `ada90`.
     #[must_use]
     pub fn with<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut known = self.words.clone();
+        let mut known = self.clone();
         for text in texts {
-            let text: String = folded(text).take(Self::MOST_CHARS).collect();
-            let words = text.split(|c: char| !c.is_alphanumeric());
-            let last_first: String = words.clone().rev().collect();
-            let wholes = [text.as_str(), last_first.as_str()];
-            let sides = text.split(['@', '/', ':']);
-            for piece in wholes.into_iter().chain(sides).chain(words) {
-                let word: Vec<char> = piece.chars().filter_map(letter).collect();
-                let bytes: usize = word.iter().map(|c| c.len_utf8()).sum();
-                if bytes >= Self::LEAST_BYTES {
-                    known.push(word.iter().rev().copied().collect());
-                    known.push(word);
-                }
-            }
+            known.add(&folded(text).take(Self::MOST_CHARS).collect::<String>());
+            let text: String = text.chars().take(Self::MOST_CHARS).collect();
+            known.add(&folded(&written_out(&text)).collect::<String>());
         }
-        known.sort_unstable_by(|one, other| {
+        known.words.sort_unstable_by(|one, other| {
             let longest_first = |word: &Vec<char>| Reverse(word.len());
             (longest_first(one), one).cmp(&(longest_first(other), other))
         });
-        known.dedup();
-        Self { words: known }
+        known.words.dedup();
+        known
+    }
+
+    fn add(&mut self, text: &str) {
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        let last_first: String = words.clone().rev().collect();
+        let wholes = [text, last_first.as_str()];
+        let sides = text.split(['@', '/', ':']);
+        let without_digits = text.split(|c: char| !c.is_alphabetic());
+        for piece in wholes
+            .into_iter()
+            .chain(sides)
+            .chain(words)
+            .chain(without_digits)
+        {
+            let plain: String = piece.chars().filter(|c| c.is_alphanumeric()).collect();
+            if plain.len() >= Self::LEAST_BYTES {
+                self.plain.insert(plain);
+            }
+            let word: Vec<char> = piece.chars().filter_map(letter).collect();
+            let bytes: usize = word.iter().map(|c| c.len_utf8()).sum();
+            if bytes >= Self::LEAST_BYTES {
+                self.words.push(word.iter().rev().copied().collect());
+                self.words.push(word);
+            }
+        }
+    }
+
+    /// Each of them, for zxcvbn to find in a text beside its own words.
+    pub(crate) fn plain(&self) -> Vec<&str> {
+        self.plain.iter().map(String::as_str).collect()
+    }
+
+    /// Whether `word`, which zxcvbn found, is one of them.
+    pub(crate) fn hold(&self, word: &str) -> bool {
+        self.plain.contains(word)
     }
 
     /// `text` without the words that it holds, the longest first, nor the
@@ -138,6 +165,22 @@ pub(crate) fn folded(text: &str) -> impl Iterator<Item = char> {
         })
 }
 
+/// `text` with the letters that have a dot, a ring or a stroke written out,
+/// as people do without a key for them: `Jürgen` is `juergen`.
+fn written_out(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.nfc().flat_map(char::to_lowercase) {
+        match c {
+            'ä' => out.push_str("ae"),
+            'ö' | 'ø' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'å' => out.push_str("aa"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +208,13 @@ mod tests {
             // As who has no such key types it, or as another key does.
             ("Ángel Muñoz", "angel munoz", ""),
             ("Søren Łukasz Strauß", "sorenlukaszstrauss", ""),
+            // Or writes it out.
+            ("Jürgen Weißgärtner", "weissgaertner.juergen", ""),
+            ("Ju\u{308}rgen", "juergen", ""),
+            ("Søren Ångström", "soeren aangstroem", ""),
+            // What people put after a name that somebody else has.
+            ("ada.lovelace90@example.com", "lovelace1815", "1815"),
+            ("4da5lovelace", "lovelace", ""),
             ("Ada", "ＡＤＡ", ""),
             // Short names count together, in either order, or by themselves
             // where that is a whole name.
@@ -195,6 +245,18 @@ mod tests {
 
         assert_eq!(known.taken_out_of("annabel ann annabel"), "  ");
         assert_eq!(known.with(["ann"]).count(), known.count(), "each once");
+    }
+
+    /// Every one that zxcvbn knows.
+    #[test]
+    fn a_word_is_taken_out_with_any_look_alike() {
+        for (known, text) in [
+            ("aabccccegg", "4@8({[<369"),
+            ("iiillostt", "1!|1|05+7"),
+            ("iiisxzil", "1!|$%27l"),
+        ] {
+            assert_eq!(rest(known, text), "", "{known}");
+        }
     }
 
     #[test]

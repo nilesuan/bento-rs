@@ -39,9 +39,6 @@ fuzz_target!(|data: &[u8]| {
     let ends = [typed.chars().next(), typed.chars().next_back()];
     let letter = |end: Option<char>| end.is_some_and(|end| end.is_ascii_alphanumeric());
     if typed.is_ascii() && letters >= 3 && ends.into_iter().all(letter) {
-        assert_eq!(
-            judged.map(|_| ()),
-            Err(IdentityError::WeakPassword(Weakness::Known))
-        );
+        assert!(matches!(judged, Err(IdentityError::WeakPassword(_))));
     }
 });

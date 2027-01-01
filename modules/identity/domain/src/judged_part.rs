@@ -18,7 +18,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The most characters that are judged, whatever they are.
-pub(crate) const MOST_CHARS: usize = 28;
+pub(crate) const MOST_CHARS: usize = 24;
 
 /// The most that the ways to read a text, times the square of its length,
 /// may come to.
@@ -75,14 +75,14 @@ pub(crate) fn judged_chars(text: &[char]) -> (judged: usize)
     {
         let ways = ways_to_read_first(text, chars);
         proof {
-            assert(chars * chars <= 28 * 28) by (nonlinear_arith)
+            assert(chars * chars <= 24 * 24) by (nonlinear_arith)
                 requires
-                    chars <= 28,
+                    chars <= 24,
             ;
-            assert(ways * (chars * chars) <= 576 * 784) by (nonlinear_arith)
+            assert(ways * (chars * chars) <= 576 * 576) by (nonlinear_arith)
                 requires
                     ways <= 576,
-                    0 <= chars * chars <= 784,
+                    0 <= chars * chars <= 576,
             ;
         }
         if ways * (chars * chars) <= MOST_WORK {
@@ -199,15 +199,15 @@ mod tests {
 
     #[test]
     fn an_ordinary_password_is_judged_whole() {
-        assert_eq!(judged("correct horse battery staple"), 28);
+        assert_eq!(judged("correct horse battery"), 21);
         assert_eq!(judged("P@ssw0rd2026!!!"), 15);
         assert_eq!(judged(""), 0);
     }
 
     #[test]
-    fn a_long_one_is_judged_up_to_28_characters() {
-        assert_eq!(judged(&"a".repeat(29)), 28);
-        assert_eq!(judged(&"abcdefghij".repeat(12)), 28);
+    fn a_long_one_is_judged_up_to_24_characters() {
+        assert_eq!(judged(&"a".repeat(25)), 24);
+        assert_eq!(judged(&"abcdefghij".repeat(12)), 24);
     }
 
     /// Every look-alike there is, over and over: 576 ways to read it.
