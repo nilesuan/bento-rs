@@ -10,6 +10,7 @@
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): expired refresh and one-time tokens are deleted once their retention period has passed (`AUTH_TOKEN_RETENTION_DAYS`), so a reused refresh token is caught until then, not forever
 - Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): a new `AUTH_JWT_SECRET` invalidates no access token while the secret it replaced is listed in `AUTH_JWT_PREVIOUS_SECRETS`; each token names its secret in its `kid`
 - Amended by [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md): a request for a password reset queues the same job for every address, and the job, not the request, makes the link and sends it
+- Amended by [0222](0222-let-one-account-belong-to-several-tenants.md): once tenants are on, a session is in one or in none, and its tokens say which
 
 ## Context
 
