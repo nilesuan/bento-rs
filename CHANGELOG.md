@@ -6,14 +6,6 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
-### Fixed
-
-- **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
-
-  On Windows, `cargo xtask prove` says to leave the proofs to CI, and no longer names a job that a project's CI does not have.
-
-  A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
-
 ### Security
 
 - **A sign-out holds on every instance without Redis, and every instance counts wrong passwords together** (#533, [KI-20](docs/product/known-issues.md#known-issues), [ADR 0231](docs/adr/0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) and [ADR 0232](docs/adr/0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md), which amend ADRs [0026](docs/adr/0026-revoke-access-tokens.md), [0038](docs/adr/0038-limit-attempts.md), [0039](docs/adr/0039-delete-rows-past-their-retention-period.md), [0099](docs/adr/0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) and [0186](docs/adr/0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md)). Without `CACHE_URL` or `IDENTITY_CACHE_URL`, each instance kept the list of revoked access tokens, and the counts of attempts at signing in, in its own memory. So a token that was signed out on one worked on every other until it expired, 15 minutes later by default, and ten guesses at a password were ten on each. Now both are in the identity module's database, and nothing has to be set for it. With a cache server, nothing changes, nor behind an identity provider.
@@ -28,6 +20,14 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
   **Breaking for a project's own code:** the ports `RevokedTokens` and `AttemptLimiter` have a new method each, `delete_expired` and `delete_ended`, and `DeletedTokens` has the fields `revocations` and `attempt_counts`.
 
   A project that holds a copy of Bento takes, in `modules/identity/`, the two migrations from 2026-12-31, `infrastructure/src/revoked_tokens/`, `infrastructure/src/attempts/` and `brief_writes.rs`, with the new methods in `domain/src/ports.rs`, `domain/src/attempts.rs` and every implementation of theirs, and `application/src/delete_expired_tokens.rs`; and, in `framework/src/`, `attempts.rs`, `modules.rs`, `retention.rs` and the checks in `commands.rs`.
+
+### Fixed
+
+- **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
+
+  On Windows, `cargo xtask prove` says to leave the proofs to CI, and no longer names a job that a project's CI does not have.
+
+  A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
 
 ## [0.5.0] - 2026-12-31
 
