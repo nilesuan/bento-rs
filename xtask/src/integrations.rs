@@ -3392,6 +3392,14 @@ mod tests {
         let domain = changing("modules/users/domain/src/user.rs");
         assert_eq!(names(&domain), ["postgres"], "it follows no code");
         assert_eq!(changing("docs/testing.md"), Selection::default());
+
+        // A file that it lists alone would call for no adapter's tests.
+        let (upgrade, others): (Vec<&Integration>, Vec<_>) =
+            INTEGRATIONS.iter().partition(|one| one.name == "upgrade");
+        for file in upgrade[0].files {
+            let listed = others.iter().any(|other| other.files.contains(file));
+            assert!(listed, "{file}: list it under the integration of its adapter too");
+        }
     }
 
     #[test]
