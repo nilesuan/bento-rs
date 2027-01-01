@@ -53,18 +53,21 @@ jobs:
           # As in dast.yml: a pull request's save would serve it alone.
           save-if: ${{ github.event_name != 'pull_request' }}
       # By themselves, as the image is built: a build that the load tests
-      # share could turn on features of a dependency that only they use.
+      # share could turn on features of a dependency that only they use. A
+      # project that has made no release yet is measured alone.
       - name: Build this commit and the last release
         run: |
-          mkdir "$RUNNER_TEMP/programs"
-          release=$(git describe --tags --abbrev=0 --match 'v*')
-          GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p server
-          mv target/release/bento "$RUNNER_TEMP/programs/this"
-          git worktree add --detach "$RUNNER_TEMP/release" "$release"
+          build() {
+            GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p server
+            mv "$CARGO_TARGET_DIR/release/bento" "$RUNNER_TEMP/$1"
+          }
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
-          cd "$RUNNER_TEMP/release"
-          GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p server
-          mv "$CARGO_TARGET_DIR/release/bento" "$RUNNER_TEMP/programs/release"
+          build this
+          if release=$(git describe --tags --abbrev=0 --match 'v*'); then
+            git worktree add --detach "$RUNNER_TEMP/source" "$release"
+            cd "$RUNNER_TEMP/source"
+            build release
+          fi
       - name: Build the load tests
         run: cargo build --release --locked -p load-tests
       - name: Start Postgres
@@ -73,10 +76,11 @@ jobs:
         env:
           DATABASE_URL: postgres://bento:bento@localhost:5432/bento
         run: |
-          target/release/load-tests \
-            --bento "$RUNNER_TEMP/programs/this" \
-            --beside "$RUNNER_TEMP/programs/release" \
-            --report load.md
+          beside=()
+          if [ -f "$RUNNER_TEMP/release" ]; then
+            beside=(--beside "$RUNNER_TEMP/release")
+          fi
+          target/release/load-tests --bento "$RUNNER_TEMP/this" "${beside[@]}" --report load.md
       - name: Show the report
         if: always()
         run: if [ -f load.md ]; then cat load.md >> "$GITHUB_STEP_SUMMARY"; fi

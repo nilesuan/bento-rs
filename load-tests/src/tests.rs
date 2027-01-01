@@ -4,7 +4,7 @@ use std::{
     net::Ipv4Addr,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
@@ -24,6 +24,7 @@ use crate::{
     operations::Operation,
     options,
     run::{LOADS, Plan, Results, measure},
+    server::allow_many_connections,
     target::Target,
     traffic::{Outcome, Pace, Traffic, send},
 };
@@ -31,7 +32,6 @@ use crate::{
 /// What is wrong with a server.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fault {
-    Nothing,
     /// It confirms an order that it does not keep.
     LosesAnOrder,
     /// It keeps an order twice.
@@ -53,9 +53,10 @@ enum Fault {
     Queues,
 }
 
-/// A server that answers as Bento does, but for its fault.
+/// A server that answers as Bento does, but for its faults.
 struct Fake {
-    fault: Mutex<Fault>,
+    /// None yet while its users sign up.
+    faults: OnceLock<&'static [Fault]>,
     /// The email of each user, which is their id too, and their orders. An
     /// access token is its user's place here.
     users: Mutex<Vec<(String, Vec<Value>)>>,
@@ -69,10 +70,11 @@ struct Fake {
 const BUSY: usize = 200;
 
 /// Starts a server on threads of its own, as another program would run, until
-/// the tests end. Its users sign up before its fault shows.
-async fn server(fault: Fault) -> Target {
+/// the tests end. Its users sign up before its faults show.
+async fn server(faults: &'static [Fault]) -> Target {
+    allow_many_connections().unwrap();
     let fake = Arc::new(Fake {
-        fault: Mutex::new(Fault::Nothing),
+        faults: OnceLock::new(),
         users: Mutex::default(),
         requests: AtomicUsize::new(0),
         at_once: AtomicUsize::new(0),
@@ -93,7 +95,7 @@ async fn server(fault: Fault) -> Target {
         });
     });
     let target = Target::new(address.recv().unwrap(), None).await.unwrap();
-    *fake.fault.lock().unwrap() = fault;
+    fake.faults.set(faults).unwrap();
     target
 }
 
@@ -104,33 +106,43 @@ async fn answer(
     uri: Uri,
     body: String,
 ) -> (StatusCode, Json<Value>) {
-    let fault = *fake.fault.lock().unwrap();
-    let busy = fake.at_once.fetch_add(1, Relaxed) >= BUSY;
+    let faults = fake.faults.get().copied();
+    let has = |fault| faults.is_some_and(|faults| faults.contains(&fault));
+    let others = fake.at_once.fetch_add(1, Relaxed);
+    let busy = others >= BUSY;
     let was_busy = fake.was_busy.fetch_or(busy, Relaxed) || busy;
     let live = uri.path() == "/health/live";
 
-    if fault == Fault::Queues {
+    if has(Fault::Queues) {
         let _turn = fake.turn.lock().await;
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(match fault {
-        Fault::SeemsDead if live && was_busy => Duration::from_secs(60),
-        Fault::StaysSlow if was_busy => Duration::from_millis(20),
-        _ => Duration::from_millis(1),
-    })
-    .await;
+    if faults.is_some() {
+        let time = if live && was_busy && has(Fault::SeemsDead) {
+            Duration::from_secs(60)
+        } else if was_busy && has(Fault::StaysSlow) {
+            Duration::from_millis(50)
+        } else {
+            // The longer, the more it has to do: so a flood piles up, however
+            // slow the machine is that sends it.
+            Duration::from_micros(1000 + 100 * u64::try_from(others).unwrap())
+        };
+        tokio::time::sleep(time).await;
+    }
     fake.at_once.fetch_sub(1, Relaxed);
 
     let body = serde_json::from_str(&body).unwrap_or_default();
     let (status, answer) = match headers.get("authorization") {
         _ if live => (200, json!({ "status": "ok" })),
-        _ if busy && fault == Fault::RefusesTheRest => (503, json!({ "code": "full" })),
+        _ if busy && has(Fault::RefusesTheRest) => (503, json!({ "code": "full" })),
         None => fake.session(&body),
         Some(token) => {
             let token = token.to_str().unwrap().strip_prefix("Bearer ");
-            // The fault shows now and then.
-            let shows = fake.requests.fetch_add(1, Relaxed).is_multiple_of(20);
-            let fault = if shows { fault } else { Fault::Nothing };
+            // One of the faults shows in each tenth request, in turn.
+            let number = fake.requests.fetch_add(1, Relaxed);
+            let fault = faults
+                .filter(|faults| !faults.is_empty() && number % 10 == 0)
+                .map(|faults| faults[number / 10 % faults.len()]);
             fake.answer_user(token.unwrap().parse().unwrap(), &uri, &body, fault)
         }
     };
@@ -150,17 +162,23 @@ impl Fake {
         (201, session)
     }
 
-    fn answer_user(&self, user: usize, uri: &Uri, body: &Value, fault: Fault) -> (u16, Value) {
+    fn answer_user(
+        &self,
+        user: usize,
+        uri: &Uri,
+        body: &Value,
+        fault: Option<Fault>,
+    ) -> (u16, Value) {
         let mut users = self.users.lock().unwrap();
         // Somebody else, where the fault is to mix up two users.
-        let seen = (user + usize::from(fault == Fault::MixesUp)) % users.len();
+        let seen = (user + usize::from(fault == Some(Fault::MixesUp))) % users.len();
         let newest = |from: usize, count: usize| -> Vec<Value> {
             let orders = users[seen].1.iter().rev();
             orders.skip(from).take(count).cloned().collect()
         };
         match (uri.path(), uri.query()) {
-            _ if fault == Fault::Fails => (500, json!({ "code": "internal" })),
-            _ if fault == Fault::Refuses => (503, json!({ "code": "full" })),
+            _ if fault == Some(Fault::Fails) => (500, json!({ "code": "internal" })),
+            _ if fault == Some(Fault::Refuses) => (503, json!({ "code": "full" })),
             ("/api/v1/users/me", _) => (200, json!({ "id": users[seen].0 })),
             ("/graphql", _) => {
                 let nodes = newest(0, 20);
@@ -183,9 +201,9 @@ impl Fake {
                 let order = |number: usize| json!({ "id": format!("{email}/{number}"), "customerId": email });
                 let placed = order(self.requests.fetch_add(1, Relaxed));
                 let kept = match fault {
-                    Fault::LosesAnOrder => vec![],
-                    Fault::KeepsItTwice => vec![placed.clone(), placed.clone()],
-                    Fault::PlacesTwo => {
+                    Some(Fault::LosesAnOrder) => vec![],
+                    Some(Fault::KeepsItTwice) => vec![placed.clone(), placed.clone()],
+                    Some(Fault::PlacesTwo) => {
                         vec![placed.clone(), order(self.requests.fetch_add(1, Relaxed))]
                     }
                     _ => vec![placed.clone()],
@@ -234,7 +252,13 @@ fn options_say_what_to_measure() {
     assert_eq!(all.plan.rounds, Plan::QUICK.rounds);
     assert_eq!(all.report.as_deref(), Some(Path::new("g")));
     assert!(read("--quick --help").unwrap().is_none());
-    for wrong in ["--besides c", "--beside", "--set NAME", "c"] {
+    for wrong in [
+        "--besides c",
+        "--beside",
+        "--set NAME",
+        "--set DATABASE_URL=postgres://db.example.com/app",
+        "c",
+    ] {
         assert!(read(wrong).is_err(), "{wrong}");
     }
 }
@@ -251,8 +275,8 @@ const SHORT: Plan = Plan {
     flood: Duration::from_millis(100),
 };
 
-async fn results(fault: Fault) -> Results {
-    let targets = vec![server(fault).await];
+async fn results(faults: &'static [Fault]) -> Results {
+    let targets = vec![server(faults).await];
     measure(targets, SHORT).await.unwrap().pop().unwrap()
 }
 
@@ -260,7 +284,7 @@ async fn results(fault: Fault) -> Results {
 async fn a_server_that_does_all_right_is_measured_and_has_no_fault() {
     let _alone = ALONE.lock().await;
 
-    let results = results(Fault::Nothing).await;
+    let results = results(&[]).await;
 
     assert!(results.faults.is_empty());
     assert_eq!(results.rounds.len(), LOADS.len());
@@ -280,36 +304,38 @@ async fn a_server_that_does_all_right_is_measured_and_has_no_fault() {
     assert!(flood.answers.a_second > 100.0);
 }
 
-/// With no more than it can take, that is. A flood is another matter.
+/// Each server here has faults that do not hide each other.
 #[tokio::test]
 async fn each_fault_is_found() {
+    use Fault::*;
     let _alone = ALONE.lock().await;
-    for (fault, said) in [
-        (
-            Fault::LosesAnOrder,
-            "that it confirmed are not in the user's list",
-        ),
-        (Fault::KeepsItTwice, "are in the user's list more than once"),
-        (
-            Fault::PlacesTwo,
-            "are in a user's list, and it confirmed none of them",
-        ),
-        (
-            Fault::MixesUp,
-            "GET /api/v1/orders/{id}: not what this user asked for",
-        ),
-        (Fault::Fails, "POST /api/v1/orders: 500 internal"),
-        (
-            Fault::Refuses,
-            "with no more than it can take: GET /api/v1/orders: 503 full",
-        ),
-        (Fault::SeemsDead, "GET /health/live during a flood"),
-        (Fault::StaysSlow, "a light load took"),
+    for signs in [
+        &[
+            (LosesAnOrder, "that it confirmed are not in the user's list"),
+            (KeepsItTwice, "are in the user's list more than once"),
+            (
+                PlacesTwo,
+                "are in a user's list, and it confirmed none of them",
+            ),
+        ][..],
+        &[
+            (MixesUp, "/{id}: not what this user asked for"),
+            (Fails, "POST /api/v1/orders: 500 internal"),
+            (Refuses, "with no more than it can take: POST /graphql: 503"),
+        ],
+        &[
+            (SeemsDead, "GET /health/live during a flood"),
+            (StaysSlow, "a light load still took"),
+        ],
     ] {
-        let results = results(fault).await;
+        let faults: Vec<_> = signs.iter().map(|(fault, _)| *fault).collect();
 
-        let found = results.faults.iter().any(|fault| fault.contains(said));
-        assert!(found, "{fault:?} is not found");
+        let found = results(faults.leak()).await.faults;
+
+        for (fault, sign) in signs {
+            let is_found = found.iter().any(|found| found.contains(sign));
+            assert!(is_found, "{fault:?} is not in {found:?}");
+        }
     }
 }
 
@@ -317,7 +343,7 @@ async fn each_fault_is_found() {
 async fn a_server_may_refuse_what_it_has_no_room_for() {
     let _alone = ALONE.lock().await;
 
-    let results = results(Fault::RefusesTheRest).await;
+    let results = results(&[Fault::RefusesTheRest]).await;
 
     assert!(results.flood.unwrap().refused > 0);
     assert!(results.faults.is_empty());
@@ -328,25 +354,28 @@ async fn a_server_may_refuse_what_it_has_no_room_for() {
 #[tokio::test]
 async fn an_answers_time_counts_from_when_its_request_came_in() {
     let _alone = ALONE.lock().await;
-    let target = Arc::new(server(Fault::Queues).await);
-    let slowest = async |pace| -> (Outcome, Duration) {
+    let target = Arc::new(server(&[Fault::Queues]).await);
+    let half_within = async |pace| -> (Outcome, Duration) {
         let traffic = Traffic {
             mix: &[Operation::ReadMe],
             connections: 1,
             time: Duration::from_millis(300),
             pace,
         };
-        let outcome = send(&target, traffic).await.unwrap();
-        let slowest = outcome.times.iter().max().copied().unwrap();
-        (outcome, slowest)
+        let mut outcome = send(&target, traffic).await.unwrap();
+        outcome.times.sort_unstable();
+        let median = outcome.times[outcome.times.len() / 2];
+        (outcome, median)
     };
 
     // It answers no more than 170 a second, one after another.
-    let (_, waits_for_none) = slowest(Pace::AsAnswered).await;
-    let (outcome, waits_for_all) = slowest(Pace::Arriving(400.0)).await;
+    let (_, as_answered) = half_within(Pace::AsAnswered).await;
+    let (outcome, arriving) = half_within(Pace::Arriving(400.0)).await;
 
-    assert!(waits_for_all > Duration::from_millis(250));
-    assert!(waits_for_none < waits_for_all / 2);
+    // Half of some 120 requests, at 5 ms each at least, less the time within
+    // which they came.
+    assert!(arriving > Duration::from_millis(100), "{arriving:?}");
+    assert!(as_answered < arriving / 4, "{as_answered:?}");
     assert!(outcome.took > Duration::from_millis(500));
     assert!(
         (90..150).contains(&outcome.times.len()),

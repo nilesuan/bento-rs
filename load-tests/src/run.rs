@@ -113,9 +113,9 @@ const SHARES: [f64; 7] = [0.1, 0.25, 0.5, 0.75, 0.9, 1.0, 1.1];
 /// Over how many connections: more than are in use while the server keeps up.
 const SPREAD: usize = 128;
 
-/// How many requests a flood keeps waiting at once, some 50 for each
-/// connection to the database. More would not fit in the 1,024 files that a
-/// process may open on many systems.
+/// How many requests a flood keeps waiting at once: some 50 for each
+/// connection to the database, and half of the connections that the server
+/// takes (`APP_MAX_CONNECTIONS`).
 const FLOOD: usize = 512;
 
 /// How long `/health/live` may take: what asks for it, such as Kubernetes by
@@ -340,10 +340,19 @@ impl Run {
         }
 
         let after = self.send(light).await?;
-        if after.median > before.median * 2 + Duration::from_millis(5) {
+        // What slows one of them may be another program's work. A server that
+        // does not recover is slow each time.
+        let slow = |round: &Round| round.median > before.median * 2 + Duration::from_millis(5);
+        let mut latest = after;
+        for _ in 0..2 {
+            if slow(&latest) {
+                latest = self.send(light).await?;
+            }
+        }
+        if slow(&latest) {
             self.results.faults.push(format!(
-                "a light load took {:?} at the median after a flood, and {:?} before it",
-                after.median, before.median
+                "a light load still took {:?} at the median after a flood, and {:?} before it",
+                latest.median, before.median
             ));
         }
 

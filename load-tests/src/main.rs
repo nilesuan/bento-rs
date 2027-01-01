@@ -39,7 +39,7 @@ options:
   --bento <program>    measure this one instead of target/release/bento
   --set <NAME=value>   start it with this setting too; may be given again
   --beside <program>   measure this one as well, such as the last release's,
-                       in turns with the first, and fail if that is slower
+                       in turns with the first, and fail if the first is worse
   --quick              measure for a few seconds only, to see that all works
   --report <file>      write the report there too
 
@@ -62,6 +62,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     // As the program reads it.
     dotenvy::dotenv().ok();
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+    server::allow_many_connections()?;
     tokio::select! {
         done = run(&options, &database_url) => done,
         // What it started and made goes as this returns.
@@ -88,6 +89,11 @@ fn options(mut arguments: impl Iterator<Item = String>) -> anyhow::Result<Option
                 let (name, value) = setting
                     .split_once('=')
                     .context("--set takes a setting as NAME=value")?;
+                // Where the server is, and its database, are the load tests'
+                // to choose: never a database that people use.
+                if ["APP_HOST", "APP_PORT", "DATABASE_URL"].contains(&name) {
+                    bail!("the load tests set {name} themselves");
+                }
                 settings.push((name.to_owned(), value.to_owned()));
             }
             "--beside" => beside = Some(value()?.into()),
@@ -153,7 +159,11 @@ async fn run(options: &Options, database_url: &str) -> anyhow::Result<ExitCode> 
         fs::write(file, &text).with_context(|| format!("could not write {}", file.display()))?;
     }
 
-    let faults = results.iter().any(|results| !results.faults.is_empty());
+    // What the other build does wrong is in the report: it is only there to
+    // compare with, and may be a release, which nobody can change any more.
+    let faults = results
+        .first()
+        .is_some_and(|results| !results.faults.is_empty());
     let worse = report::worse(&results);
     if faults {
         eprintln!("Failed: something went wrong under load, as the report says first.");

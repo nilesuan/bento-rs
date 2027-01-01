@@ -240,7 +240,8 @@ redis = { version = "1.8.3", default-features = false, features = [
     "tls-rustls-webpki-roots",
 ] }
 # Asks the kernel whether it has room for more of an answer (`poll`), which
-# neither tokio nor socket2 does.
+# neither tokio nor socket2 does. The load tests raise how many files they may
+# open with it.
 rustix = { version = "1.1.7", features = ["event"] }
 # To choose rustls's crypto provider at startup, in
 # framework/src/commands.rs, and to read what a program asks for as it

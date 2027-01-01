@@ -15,8 +15,38 @@ use tempfile::TempDir;
 
 use crate::{client::Connection, target::random};
 
+/// How many files the load tests and the server may each have open: several
+/// times the connections of a flood.
+#[cfg(unix)]
+const OPEN_FILES: u64 = 4096;
+
 /// How long the program may take to start, its migrations included.
 const STARTS_WITHIN: Duration = Duration::from_secs(60);
+
+/// Lets this program, and the servers that it starts, hold as many connections
+/// as a flood has: a Mac lets a program open 256 files, unless it asks for
+/// more.
+#[cfg(unix)]
+pub fn allow_many_connections() -> anyhow::Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit
+        .maximum
+        .map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
+    if limit.current.is_some_and(|files| files < wanted) {
+        let current = Some(wanted);
+        setrlimit(Resource::Nofile, Rlimit { current, ..limit })
+            .context("could not raise the limit on open files")?;
+    }
+    Ok(())
+}
+
+/// Nothing to ask for where the system has no such limit.
+#[cfg(not(unix))]
+pub fn allow_many_connections() -> anyhow::Result<()> {
+    Ok(())
+}
 
 /// A program to measure, and the settings that it gets beside those that each
 /// does.

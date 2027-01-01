@@ -119,6 +119,12 @@ pub fn write(about: &About, results: &[Results], out: &mut String) -> fmt::Resul
         write!(out, ", beside {other}")?;
     }
     writeln!(out, "\n\n{}, on {}.\n", about.when, about.machine)?;
+    if !others.is_empty() {
+        writeln!(
+            out,
+            "\"This\" is the first of the two, and \"that\" the other.\n"
+        )?;
+    }
     if rounds(results) < ENOUGH_ROUNDS {
         writeln!(
             out,
@@ -160,10 +166,10 @@ fn handles(results: &[Results], out: &mut String) -> fmt::Result {
     )?;
     let comparing = results.len() > 1;
     write!(out, "| Requests | Connections |")?;
-    for which in builds(results) {
+    for of in headers(results) {
         write!(
             out,
-            " A second{which} | Median{which} | 99 in 100 within{which} | CPU a request{which} |"
+            " A second{of} | Median{of} | 99 in 100 within{of} | CPU a request{of} |"
         )?;
     }
     writeln!(out, "{}", if comparing { " Verdict |" } else { "" })?;
@@ -210,10 +216,10 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
          ones are answered. An answer's time counts from when its request came in.\n"
     )?;
     write!(out, "| Come in a second |")?;
-    for which in builds(results) {
+    for of in headers(results) {
         write!(
             out,
-            " Answered a second{which} | Median{which} | 99 in 100 within{which} |"
+            " Answered a second{of} | Median{of} | 99 in 100 within{of} |"
         )?;
     }
     writeln!(
@@ -241,7 +247,11 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
         writeln!(out)?;
     }
     writeln!(out)?;
-    for (which, results) in builds(results).zip(results) {
+    let builds: &[_] = match results {
+        [_] => &[""],
+        _ => &["This: ", "That: "],
+    };
+    for (build, results) in builds.iter().zip(results) {
         let keeps_up = results
             .steps
             .iter()
@@ -250,13 +260,13 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
         match keeps_up {
             Some((a_second, _)) => writeln!(
                 out,
-                "Up to {} requests a second{which}, 99 in 100 were answered within {} ms.\n",
-                count(*a_second),
+                "{build}99 in 100 were answered within {} ms up to {} requests a second.\n",
                 QUICK.as_millis(),
+                count(*a_second),
             )?,
             None => writeln!(
                 out,
-                "At none of these rates{which} were 99 in 100 answered within {} ms.\n",
+                "{build}at none of these rates were 99 in 100 answered within {} ms.\n",
                 QUICK.as_millis(),
             )?,
         }
@@ -313,12 +323,12 @@ fn rounds(results: &[Results]) -> usize {
     first.map_or(0, Vec::len)
 }
 
-/// What each build is called in a table's header: nothing if there is one.
-fn builds(results: &[Results]) -> impl Iterator<Item = &'static str> {
-    let names: &[_] = if results.len() > 1 {
-        &[", this", ", that"]
-    } else {
-        &[""]
+/// What tells the columns of one build from the other's: nothing if there is
+/// one.
+fn headers(results: &[Results]) -> impl Iterator<Item = &'static str> {
+    let names: &[_] = match results {
+        [_] => &[""],
+        _ => &[", this", ", that"],
     };
     names.iter().copied()
 }
@@ -459,9 +469,10 @@ mod tests {
         assert!(alone.contains("The middle of 5 rounds."));
         // More came in than it answers, at 2,000 a second. That 2,500 look
         // better again is chance.
-        assert!(alone.contains("Up to 1,000 requests a second, 99 in 100 were answered"));
+        assert!(alone.contains("\n99 in 100 were answered within 100 ms up to 1,000 requests"));
         assert!(!alone.contains("Verdict"));
         assert!(beside.starts_with("# Load test of bento 2, beside bento 1\n"));
+        assert!(beside.contains("\nThat: 99 in 100 were answered within 100 ms up to 1,000"));
         assert_eq!(beside.matches("**25% slower** |").count(), LOADS.len());
     }
 
