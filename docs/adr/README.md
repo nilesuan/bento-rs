@@ -45,7 +45,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048, 0102 and 0184 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
-| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124 and 0170 |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124, 0170 and 0225 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086, 0112 and 0184 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 and 0184 |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106, 0141, 0191 and 0200 |
@@ -112,7 +112,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
 | [0084](0084-limit-requests-to-every-route.md) | Limit requests to every route, per principal and per address, in a layer of the server | accepted; amended by 0132 and 0134 |
 | [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md) | Rotate the JWT secret without signing anyone out: sign with the current secret, read with the ones it replaced by their `kid`, and keep the attempt counts by a key of their own | accepted |
-| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103 and 0184 |
+| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184 and 0225 |
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 and 0191 |
@@ -155,7 +155,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |
 | [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md) | Check whether a token is revoked over a connection and a thread of its own (amends 0012 and 0084) | accepted |
 | [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137, 0155 and 0165 |
-| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170 and 0200 |
+| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170, 0200 and 0225 |
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
 | [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155 and 0165 |
@@ -208,3 +208,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted; amended by 0212 |
 | [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md) | Keep the dismissed alerts when another scan takes over: leave what default setup uploaded, and keep the names of the workflow's scans (amends 0211) | accepted |
 | [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md) | Ask Postgres first for a post-quantum key exchange, and let no crate of a program take that back: a test and `deny.toml` refuse the library ring (amends 0011, 0012 and 0056) | accepted |
+| [0225](0225-run-jobs-on-a-schedule.md) | Run jobs on a schedule, one for each of its times, and none until an admin turns it on: the scheduler claims a time in a small table of the jobs module, and a job asks at its turn whether another of its schedule runs (amends 0019, 0086 and 0134) | accepted |

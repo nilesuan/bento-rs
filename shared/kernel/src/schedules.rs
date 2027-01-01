@@ -324,7 +324,7 @@ mod tests {
     fn a_time_that_does_not_exist_is_refused() {
         let wrong: [fn() -> When; 9] = [
             || When::every_minutes(0),
-            || When::every_minutes(When::MOST_MINUTES + 1),
+            || When::every_minutes(40_321),
             || When::daily_at(24, 0),
             || When::daily_at(0, 60),
             || When::weekly_on(Weekday::Monday, 24, 0),
@@ -338,7 +338,7 @@ mod tests {
             assert!(catch_unwind(when).is_err(), "the one at {index}");
         }
         // The last of each that does.
-        When::every_minutes(When::MOST_MINUTES);
+        When::every_minutes(40_320);
         When::daily_at(23, 59);
         When::monthly_on(28, 23, 59);
     }

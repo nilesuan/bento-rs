@@ -19,9 +19,11 @@ use crate::Enqueued;
 ///   whether it is on, they wait.
 ///
 /// The instance that claims a time queues the job, then notes that it did. If
-/// it stops in between, another claims the time a minute later. The first job
-/// then holds the unique key if it still waits or runs, so nothing more is
-/// queued. If it is over, it runs a second time, as any job may.
+/// it stops in between, another claims the time a minute later. Where the first
+/// job still waits or runs, it holds the unique key, so nothing more is queued.
+/// Where it is over, it noted its time itself as it began
+/// ([`TakeTurn`](crate::TakeTurn)). Only if that failed too does a second job
+/// run for the same time.
 ///
 /// Only the system looks, so it takes no actor (ADR 0033).
 #[derive(Clone)]
@@ -142,7 +144,7 @@ impl QueueScheduledJob {
                 job.kind = kind,
                 %time,
                 "could not note that a time of a schedule is dealt with; it is tried again. If \
-                 this instance stops before that, the job may run a second time"
+                 this instance stops before that, another may queue a job for the time once more"
             );
         }
         Ok(looked)

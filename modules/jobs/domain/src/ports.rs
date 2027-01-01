@@ -211,6 +211,9 @@ pub trait Schedules: Send + Sync {
     /// Notes that `kind` is done until `time`, and ends the claim that `by`
     /// has on it, if it still has one. `queued_at` is when a job was queued
     /// for that time, or `None` where it was left out.
+    ///
+    /// The instance that claimed the time calls this, and the job too, by its
+    /// own id, as it begins: that instance may have stopped before it did.
     async fn note(
         &self,
         kind: &str,

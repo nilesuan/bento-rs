@@ -12,7 +12,8 @@ modules/<module>/
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
                          features.rs (its feature flags: FEATURES; optional),
-                         jobs.rs (the kinds of background job it runs: JOBS; optional)
+                         jobs.rs (the kinds of background job it runs: JOBS, and those that
+                         run at set times: SCHEDULES; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
@@ -67,6 +68,8 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 ## Run work in the background
 
 Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+
+What begins at a time, and not with a request, runs [on a schedule](../docs/guides/run-work-in-the-background.md#run-a-job-on-a-schedule), a `kernel::Schedule` in `SCHEDULES`, given with `Manifest::schedules` ([ADR 0225](../docs/adr/0225-run-jobs-on-a-schedule.md)). It is behind a feature that is `all_or_nothing()`, and off until an admin turns that on. Say `Schedule::always` only for what the module cannot do without. Never have a job queue its own next run for good.
 
 ## Erase a deleted user
 

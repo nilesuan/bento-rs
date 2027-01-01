@@ -238,10 +238,9 @@ pub(crate) struct Death<'a> {
 
 /// Keeps the job of `death` as a dead job, then takes it out of the queue.
 /// Returns whether it did: the caller then releases the job's unique key
-/// ([`leaves_its_key`]). If
-/// its lease has run out and another claim holds it, the dead job is forgotten
-/// again: the job is not dead, and the other claim's try decides what becomes
-/// of it, and of its key.
+/// ([`leaves_its_key`]). If its lease has run out and another claim holds it,
+/// the dead job is forgotten again: the job is not dead, and the other claim's
+/// try decides what becomes of it, and of its key.
 ///
 /// Of the dead jobs of a schedule, this keeps the newest, as `catalog` says.
 pub(crate) async fn bury(

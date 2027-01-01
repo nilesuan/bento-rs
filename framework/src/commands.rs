@@ -1,12 +1,12 @@
 //! The commands of a program ([`Program::run`]).
 //!
 //! - `serve`, or no command, serves the API, and runs the background
-//!   workers (jobs, emails among them, and the sweep of old rows) unless
-//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
-//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves. Then it stops
-//!   accepting connections, and waits for the requests in flight, and for
-//!   `APP_REQUEST_TIMEOUT_SECS` and 10 seconds at most for their clients to
-//!   take the answers.
+//!   workers (jobs, emails among them, what runs on a schedule, and the sweep
+//!   of old rows) unless `APP_RUN_WORKERS` is `false`. Told to stop, it answers
+//!   readiness with 503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves.
+//!   Then it stops accepting connections, and waits for the requests in
+//!   flight, and for `APP_REQUEST_TIMEOUT_SECS` and 10 seconds at most for
+//!   their clients to take the answers.
 //! - `work` runs only the background workers, for deployments that scale
 //!   them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.

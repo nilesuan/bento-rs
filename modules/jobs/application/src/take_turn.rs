@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jobs_domain::{JobCatalog, QUEUING_HOLD, Schedules, UniqueKeys};
+use jobs_domain::{JobCatalog, Schedules, UniqueKeys};
 use kernel::{AppError, Clock, ScheduledRun, TimeDelta};
 
 use crate::{Claim, LEASE_GRACE, enqueue_job::refresh};
@@ -59,7 +59,10 @@ impl TakeTurn {
             return Ok(true);
         };
         let now = self.clock.now();
-        let until = now + QUEUING_HOLD;
+        let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
+            .map_err(AppError::internal)?;
+        let until = now + lease;
+        // For as long as it may run, also where the store then fails to keep it.
         let holder = self.keys.take(kind, key, job.id(), now, until).await?;
         if holder != job.id() {
             tracing::info!(
@@ -69,9 +72,7 @@ impl TakeTurn {
             );
             return Ok(false);
         }
-        let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
-            .map_err(AppError::internal)?;
-        refresh(&*self.keys, [job], now + lease).await;
+        refresh(&*self.keys, [job], until).await;
         if let Ok(run) = claim.job().payload::<ScheduledRun>() {
             // One that a use case queued may be for a time to come.
             let time = run.time.min(now);
@@ -87,15 +88,52 @@ impl TakeTurn {
 
 #[cfg(test)]
 mod tests {
-    use jobs_domain::{JobId, JobQueue as _, KEY_HOLD, QueuedJob, TimeClaim, UniqueKey};
+    use async_trait::async_trait;
+    use jobs_domain::{
+        JobId, JobQueue as _, KEY_HOLD, QUEUING_HOLD, QueuedJob, TimeClaim, UniqueKey,
+    };
+    use jobs_infrastructure::InMemoryUniqueKeys;
     use kernel::{Actor, ErrorKind, Timestamp};
     use uuid::Uuid;
 
     use super::*;
     use crate::{
         Enqueued, Outcome,
-        testing::{DELETE_CONTENT, Jobs, SEND_SUMMARY, at},
+        testing::{DELETE_CONTENT, Jobs, SEND_SUMMARY, at, internal},
     };
+
+    /// A store of keys that gives a job its key, and then goes down.
+    struct GoesDown(Arc<InMemoryUniqueKeys>);
+
+    #[async_trait]
+    impl UniqueKeys for GoesDown {
+        async fn take(
+            &self,
+            kind: &str,
+            key: UniqueKey,
+            job: JobId,
+            now: Timestamp,
+            until: Timestamp,
+        ) -> Result<JobId, AppError> {
+            self.0.take(kind, key, job, now, until).await
+        }
+
+        async fn refresh(
+            &self,
+            _: &[(&str, UniqueKey, JobId)],
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn release(&self, _: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
+            unreachable!("a job at its turn frees no key")
+        }
+
+        async fn give_up(&self, _: &str, _: UniqueKey, _: JobId) -> Result<(), AppError> {
+            unreachable!("a job at its turn is queued")
+        }
+    }
 
     /// Queues the job for `time` at `now`, as the schedule of
     /// [`SEND_SUMMARY`] does.
@@ -254,6 +292,27 @@ mod tests {
         for claim in &claims {
             assert!(is_to_run(&jobs, at(900), claim).await, "{claim:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_has_its_key_for_as_long_as_it_may_run_though_the_store_then_goes_down() {
+        let jobs = Jobs::new();
+        for _ in 0..2 {
+            push_another(&jobs, at(0), at(0)).await;
+        }
+        let claims = claim(&jobs, at(0)).await;
+        let take_turn = |now| TakeTurn {
+            keys: Arc::new(GoesDown(jobs.keys.clone())),
+            ..jobs.at(now).take_turn
+        };
+        assert!(take_turn(at(0)).execute(&claims[0]).await.unwrap());
+
+        let lease = jobs.at(at(0)).catalog.longest_timeout() + LEASE_GRACE;
+        let over = at(0) + TimeDelta::from_std(lease).unwrap();
+        let before = take_turn(over - TimeDelta::seconds(30));
+        let asked = before.execute(&claims[1]).await;
+        assert_eq!(asked.unwrap_err().kind(), ErrorKind::Internal);
+        assert!(take_turn(over).execute(&claims[1]).await.unwrap());
     }
 
     /// The other is still being queued: it may run, or never.
