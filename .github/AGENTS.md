@@ -1,15 +1,16 @@
 # GitHub
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. What each workflow checks, and why, is in [what CI runs](../docs/testing.md#what-ci-runs); each job's command and gate, in [build and verification](../docs/product/build-and-deployment.md#build-and-verification).
+[Root rules](../AGENTS.md) apply. See [CI checks](../docs/testing.md#what-ci-runs) and [job commands and gates](../docs/product/build-and-deployment.md#build-and-verification).
 
 | File | When it runs | What it does |
 | --- | --- | --- |
-| `workflows/commit.yml` | On each push to a branch other than `main`, and from `ci.yml` and `fork.yml` | Checks, without services, what `cargo xtask affected` says the branch can affect since it left `main`, or everything once it touches what xtask is built from ([ADR 0141](../docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)): format, lint, tests, proofs, migrations, dependencies (with the root's `deny.toml`), workflows, code patterns (with the root's `sgconfig.yml`) and docs |
-| `workflows/secrets.yml` | As `commit.yml` | Scans every commit of the history for secrets, with Betterleaks, in runs that no push stops |
-| `workflows/pull-request.yml` | On each pull request into `main`, and from `ci.yml` | Runs what the change calls for, chosen the same way: its integration tests, with only their services, the minimum Rust version, the image's build and scan, five minutes of fuzzing, and new projects; and REST compatibility, where oasdiff fails a break of the base's `server/openapi.json` that `server/openapi-breaking.md` does not declare ([ADR 0090](../docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)) |
-| `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls the three above, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
-| `workflows/fork.yml` | On each pull request into `main` from a fork | Calls the first two, with no secret, and reports each job under its name, which `main` requires ([ADR 0210](../docs/adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)) |
-| `workflows/codeql.yml` | On each push to `main`, and each pull request into it | Scans the Rust code and the workflows with CodeQL, whose results `main` requires. Never turn on code scanning's default setup, which disables it ([ADR 0211](../docs/adr/0211-run-codeql-from-a-workflow.md)) |
+| `workflows/commit.yml` | Non-`main` push, `ci.yml` or `fork.yml` | Without services, checks `cargo xtask affected` since branching from `main`. Checks everything if xtask inputs changed ([ADR 0141](../docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)): format, lint, tests, proofs, migrations, dependencies (`/deny.toml`), workflows, patterns (`/sgconfig.yml`) and docs |
+| `workflows/secrets.yml` | As `commit.yml` | Betterleaks scans all commits. Pushes never cancel a scan |
+| `workflows/pull-request.yml` | PR to `main` or `ci.yml` | Same selection for integration tests and their services, minimum Rust, image build and scan, five minutes of fuzzing and new projects. oasdiff rejects breaks from the base's `server/openapi.json` unless declared in `server/openapi-breaking.md` ([ADR 0090](../docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)) |
+| `workflows/ci.yml` | Push to `main` or Run workflow | Runs all three above in full ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
+| `workflows/docs-site.yml` | Push or Run workflow on `main` | Checks and publishes docs. Pin `SITE_COMMIT`. Keep the single-Worker token in the site's main-only environment |
+| `workflows/fork.yml` | Fork PR to `main` | Calls the first two without secrets, preserving required job names ([ADR 0210](../docs/adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)) |
+| `workflows/codeql.yml` | Push or PR to `main` | Required CodeQL scans of Rust and workflows. Never enable default setup, which disables them ([ADR 0211](../docs/adr/0211-run-codeql-from-a-workflow.md)) |
 | `actionlint.yaml` | With the Workflow lint job | actionlint's settings: each finding it ignores, with the reason |
 | `zizmor.yml` | With the Workflow security job | zizmor's settings: every action by a full commit ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)) |
 | `betterleaks.toml` | With `secrets.yml`, and the pre-commit hook of [CONTRIBUTING.md](../CONTRIBUTING.md#keep-secrets-out-of-commits) | Betterleaks' settings: its own rules, and the values allowed as no secret, with the reason ([ADR 0061](../docs/adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)) |

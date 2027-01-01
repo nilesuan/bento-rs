@@ -113,6 +113,7 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | --- | --- | --- |
 | [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Proofs; Migrations; Unused dependencies; Dependencies; Workflow lint; Workflow security; Code patterns; Doc warnings |
 | [Pull request](../.github/workflows/pull-request.yml) | Each pull request into `main` | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing; New project; REST compatibility |
+| [Publish documentation](../.github/workflows/docs-site.yml) | Each push to `main` in this repository, or Run workflow on `main` | Builds the site from the pushed revision and checks its links, search, Markdown, examples and schemas before publishing to [bento-rs.dev](https://bento-rs.dev/) |
 | [Fork](../.github/workflows/fork.yml) | Each pull request into `main` from a fork | Those of Commit and Secrets, each twice: as `Commit checks / Format and lint`, where its log is, and as `Format and lint`, which says how that one ended |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Commit, Secrets and Pull request, on everything: every package, every service and every test, the minimum Rust version, the image and the fuzz targets |
 | [Nightly fuzzing](../.github/workflows/fuzz.yml) | Each night, and Run workflow | Batch fuzzing, for an hour, at 03:17Z; Corpus pruning, at 06:17Z ([fuzzing](#fuzzing)) |
