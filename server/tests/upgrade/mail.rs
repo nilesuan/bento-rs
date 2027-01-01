@@ -61,7 +61,10 @@ fn converse(mut client: &TcpStream, taken: &Mutex<Vec<Email>>) -> io::Result<()>
         let verb = line.split([' ', ':']).next().unwrap_or_default();
         let reply = match verb.to_ascii_uppercase().as_str() {
             "RCPT" => {
-                line.split(['<', '>']).nth(1).unwrap_or_default().clone_into(&mut to);
+                line.split(['<', '>'])
+                    .nth(1)
+                    .unwrap_or_default()
+                    .clone_into(&mut to);
                 if to.contains(REFUSED) {
                     "550 5.1.1 Nobody has this address"
                 } else {
@@ -75,7 +78,10 @@ fn converse(mut client: &TcpStream, taken: &Mutex<Vec<Email>>) -> io::Result<()>
                 // As emails break long lines, and write the sign for it.
                 let text = text.join("\n").replace("=\n", "").replace("=3D", "=");
                 let to = to.clone();
-                taken.lock().expect("no thread panicked").push(Email { to, text });
+                taken
+                    .lock()
+                    .expect("no thread panicked")
+                    .push(Email { to, text });
                 "250 2.0.0 Taken"
             }
             "QUIT" => return write!(client, "221 2.0.0 Bye\r\n"),

@@ -80,7 +80,10 @@ impl Balancer {
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        Self { asks, thread: Some(thread) }
+        Self {
+            asks,
+            thread: Some(thread),
+        }
     }
 }
 
@@ -107,13 +110,11 @@ impl Deployment {
             ("DATABASE_URL", &*database.url),
             // The new version's `migrate` does it, once.
             ("DATABASE_RUN_MIGRATIONS", "false"),
-            // Six processes share the 100 of a Postgres as it comes.
-            ("DATABASE_MAX_CONNECTIONS", "5"),
             ("CACHE_URL", "redis://localhost:6379"),
             ("APP_HOST", "127.0.0.1"),
             ("APP_RUN_WORKERS", "false"),
-            // More than the balancer needs to see that a server stops.
-            ("APP_SHUTDOWN_DELAY_SECS", "1"),
+            // More than the balancer takes at most to see that one stops.
+            ("APP_SHUTDOWN_DELAY_SECS", "2"),
             ("APP_ENCRYPTION_KEY", "upgrade-root-key-0123456789abcdef"),
             ("AUTH_JWT_SECRET", "upgrade-test-only-0123456789abcdef"),
             // Everybody asks from one address.
@@ -133,7 +134,9 @@ impl Deployment {
             ("RUST_LOG", "info"),
         ];
         let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
         let runtime = runtime.expect("a runtime");
         let connection = runtime.block_on(PgConnection::connect(&database.url));
         let desk = Desk::new();
@@ -170,20 +173,32 @@ impl Deployment {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let said = String::from_utf8_lossy(&output.stderr);
-        Err(format!("`{}` of {} failed: {said}", args.join(" "), release.name))
+        Err(format!(
+            "`{}` of {} failed: {said}",
+            args.join(" "),
+            release.name
+        ))
     }
 
     /// Starts a server of `release` beside those that run, and sends people
     /// to it once it is ready.
-    pub fn serve(&mut self, release: &Release) -> Result<Arc<Server>, String> {
-        let server = self.start(release, "serve", "APP_PORT")?;
-        self.desk.servers.add(Arc::clone(&server));
-        Ok(server)
+    pub fn serve(&mut self, release: &Release) -> Result<(), String> {
+        let few = [("DATABASE_MAX_CONNECTIONS", "5")];
+        let server = self.start(release, "serve", "APP_PORT", &few)?;
+        self.desk.servers.add(server);
+        Ok(())
     }
 
-    /// Starts a worker of `release` beside those that run.
+    /// Starts a worker of `release` beside those that run: one that sends
+    /// five emails at once, a quarter of either number, and so does not fall
+    /// behind.
     pub fn work(&mut self, release: &Release) -> Result<(), String> {
-        self.start(release, "work", "APP_HEALTH_PORT").map(drop)
+        let many = [
+            ("DATABASE_MAX_CONNECTIONS", "20"),
+            ("JOBS_CONCURRENCY", "20"),
+        ];
+        self.start(release, "work", "APP_HEALTH_PORT", &many)
+            .map(drop)
     }
 
     fn start(
@@ -191,14 +206,21 @@ impl Deployment {
         release: &Release,
         command: &'static str,
         port_name: &str,
+        sizes: &[(&str, &str)],
     ) -> Result<Arc<Server>, String> {
         let port = free_port();
-        let log = self.dir.path().join(format!("{command}-{}.log", self.logs.len()));
+        let log = self
+            .dir
+            .path()
+            .join(format!("{command}-{}.log", self.logs.len()));
         let file = File::create(&log).expect("a file for its log");
         let errors = file.try_clone().expect("the same file");
         let mut start = self.command(release, &[command]);
-        let start = start.env(port_name, port.to_string()).stdin(Stdio::null());
-        let child = start.stdout(file).stderr(errors).spawn();
+        start
+            .env(port_name, port.to_string())
+            .envs(sizes.iter().copied());
+        let start = start.stdin(Stdio::null()).stdout(file).stderr(errors);
+        let child = start.spawn();
         let probes = Arc::new(Server::new(&release.name, port));
         self.logs.push(log.clone());
         self.processes.push(Process {
@@ -213,7 +235,10 @@ impl Deployment {
             let ended = process.child.try_wait().expect("its status");
             if ended.is_some() || Instant::now() > deadline {
                 let logged = fs::read_to_string(&process.log).unwrap_or_default();
-                return Err(format!("`{command}` of {} was never ready: {logged}", release.name));
+                return Err(format!(
+                    "`{command}` of {} was never ready: {logged}",
+                    release.name
+                ));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -228,7 +253,9 @@ impl Deployment {
         };
         let at = self.processes.iter().position(runs).expect("it runs");
         let mut process = self.processes.remove(at);
-        let told = Command::new("kill").args(["-TERM", &process.child.id().to_string()]).status();
+        let told = Command::new("kill")
+            .args(["-TERM", &process.child.id().to_string()])
+            .status();
         assert!(told.expect("kill runs").success(), "SIGTERM was not sent");
         let deadline = Instant::now() + PATIENCE;
         let ended = loop {
@@ -243,7 +270,10 @@ impl Deployment {
             return Ok(());
         }
         let logged = fs::read_to_string(&process.log).unwrap_or_default();
-        Err(format!("`{command}` of {} did not stop well: {logged}", release.name))
+        Err(format!(
+            "`{command}` of {} did not stop well: {logged}",
+            release.name
+        ))
     }
 
     /// The server of `release` that runs.
@@ -258,7 +288,11 @@ impl Deployment {
         let deadline = Instant::now() + PATIENCE;
         while !is_so() {
             if Instant::now() > deadline {
-                return Err(format!("after {} seconds it is still not so that {what}", PATIENCE.as_secs()));
+                let waited = PATIENCE.as_secs();
+                let jobs = self.jobs();
+                return Err(format!(
+                    "not within {waited} seconds: {what}. The jobs:\n{jobs}"
+                ));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -279,6 +313,21 @@ impl Deployment {
         let read = sqlx::query_scalar(AssertSqlSafe(sql.to_owned())).fetch_one(&mut *connection);
         let read = self.runtime.block_on(read);
         read.unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    /// The jobs that are in the queue: how many of each kind, how often the
+    /// one that was tried most was, and when the first is due.
+    fn jobs(&self) -> String {
+        let jobs = "SELECT coalesce(string_agg(line, E'\\n'), 'none') FROM ( \
+                 SELECT format('%s %s, tried %s times, due in %s s', count(*), kind, \
+                               max(attempts), extract(epoch FROM min(run_at) - now())) AS line \
+                 FROM jobs.jobs GROUP BY kind \
+             ) AS kinds";
+        let mut connection = self.connection.borrow_mut();
+        let read = sqlx::query_scalar(jobs).fetch_one(&mut *connection);
+        self.runtime
+            .block_on(read)
+            .unwrap_or_else(|err| panic!("{jobs}: {err}"))
     }
 
     /// The names of the files that hold what people uploaded.
@@ -308,13 +357,17 @@ impl Deployment {
 
     /// The errors that any process has logged, and what one said as it
     /// panicked.
-    pub fn errors(&self) -> Vec<String> {
-        let wrong = |line: &String| line.contains(r#""level":"ERROR""#) || line.contains("panicked");
-        self.lines().filter(wrong).collect()
+    pub fn errors(&self) -> impl Iterator<Item = String> {
+        let wrong =
+            |line: &String| line.contains(r#""level":"ERROR""#) || line.contains("panicked");
+        self.lines().filter(wrong)
     }
 
     fn lines(&self) -> impl Iterator<Item = String> {
-        let logs = self.logs.iter().map(|log| fs::read_to_string(log).expect("a log"));
+        let logs = self
+            .logs
+            .iter()
+            .map(|log| fs::read_to_string(log).expect("a log"));
         let lines = logs.flat_map(|log| log.lines().map(ToOwned::to_owned).collect::<Vec<_>>());
         lines.collect::<Vec<_>>().into_iter()
     }

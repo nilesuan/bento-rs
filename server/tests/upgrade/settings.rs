@@ -36,6 +36,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// How many jobs have died. One did, as this was set up: that of an email
+    /// which was refused.
+    pub const DEAD_JOBS: &str = "SELECT count(*) FROM jobs.dead_jobs";
+
     /// Sets everything up in `deployment`, where only `last` runs.
     pub fn make(deployment: &Deployment, last: &Release) -> Result<Self, String> {
         let desk = &deployment.desk;
@@ -43,9 +47,8 @@ impl Settings {
         let admin = Person::sign_up(desk, "admin").map_err(failed)?;
         deployment.run(last, &["grant-role", &admin.id, "admin"])?;
         let mut made = Self::ask_for_all(deployment, admin).map_err(failed)?;
-        let dead = "SELECT count(*) FROM jobs.dead_jobs";
         deployment.wait_until("the job of an email that is refused is dead", || {
-            deployment.count(dead) == 1
+            deployment.count(Self::DEAD_JOBS) == 1
         })?;
         made.remember(desk).map_err(failed)?;
         Ok(made)
@@ -61,7 +64,8 @@ impl Settings {
 
         let token = &*admin.token;
         let put = |path: String, body: Value, status| {
-            desk.ask(&Request::put(&path, token, &body), status).map(drop)
+            desk.ask(&Request::put(&path, token, &body), status)
+                .map(drop)
         };
         let policy = |effect: &str, actions: &[&str]| {
             let statement = json!({ "Effect": effect, "Action": actions, "Resource": "*" });
@@ -71,14 +75,30 @@ impl Settings {
         let described = json!({ "description": "Made before the upgrade" });
         let sees = policy("Allow", &["orders:GetOrder", "orders:ListOrders"]);
         put(format!("/policies/{SEES}"), sees, 200)?;
-        put(format!("/policies/{STOPS}"), policy("Deny", &["orders:PlaceOrder"]), 200)?;
+        put(
+            format!("/policies/{STOPS}"),
+            policy("Deny", &["orders:PlaceOrder"]),
+            200,
+        )?;
         put(format!("/roles/{ROLE}"), described.clone(), 200)?;
         put(format!("/roles/{ROLE}/policies/{SEES}"), Value::Null, 204)?;
         put(format!("/groups/{GROUP}"), described, 200)?;
         put(format!("/groups/{GROUP}/roles/{ROLE}"), Value::Null, 204)?;
-        put(format!("/groups/{GROUP}/members/{}", helper.id), Value::Null, 204)?;
-        put(format!("/users/{}/policies/{STOPS}", stopped.id), Value::Null, 204)?;
-        put("/features/orders:Reorder".to_owned(), json!({ "everyone": true }), 200)?;
+        put(
+            format!("/groups/{GROUP}/members/{}", helper.id),
+            Value::Null,
+            204,
+        )?;
+        put(
+            format!("/users/{}/policies/{STOPS}", stopped.id),
+            Value::Null,
+            204,
+        )?;
+        put(
+            "/features/orders:Reorder".to_owned(),
+            json!({ "everyone": true }),
+            200,
+        )?;
 
         let account = json!({ "name": "reports", "description": "Made before the upgrade" });
         let account = desk.ask(&Request::post("/service-accounts", token, &account), 201)?;
@@ -156,7 +176,8 @@ impl Settings {
         let order = json!({ "totalCents": 1 });
         desk.ask(&Request::post("/orders", &self.stopped.token, &order), 403)?;
         let others = format!("/orders?customerId={}", self.helper.id);
-        desk.ask(&Request::get(&others, &self.stopped.token), 403).map(drop)
+        desk.ask(&Request::get(&others, &self.stopped.token), 403)
+            .map(drop)
     }
 }
 
@@ -189,7 +210,10 @@ pub fn lost(seen: &Value, known: &Value) -> Option<String> {
         }),
         (Value::Array(seen), Value::Array(known)) => {
             let gone = |known: &&Value| seen.iter().all(|seen| lost(seen, known).is_some());
-            known.iter().find(gone).map(|known| format!("nothing is {known}"))
+            known
+                .iter()
+                .find(gone)
+                .map(|known| format!("nothing is {known}"))
         }
         _ => (seen != known).then(|| format!("{seen} instead of {known}")),
     }
@@ -203,5 +227,8 @@ fn what_is_lost_is_what_was_known_and_is_not_there() {
     let changed = json!({ "items": [{ "id": 1, "total": 6 }] });
     let gone = r#"items: nothing is {"id":1,"total":5}"#;
     assert_eq!(lost(&changed, &known).as_deref(), Some(gone));
-    assert_eq!(lost(&json!({}), &json!({ "id": 1 })).as_deref(), Some("id: null instead of 1"));
+    assert_eq!(
+        lost(&json!({}), &json!({ "id": 1 })).as_deref(),
+        Some("id: null instead of 1")
+    );
 }

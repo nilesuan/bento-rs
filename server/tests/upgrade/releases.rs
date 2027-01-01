@@ -92,7 +92,8 @@ fn last_tag() -> Option<String> {
 /// The highest of the tags that name a release, `v1.2.3`.
 fn newest<'t>(tags: impl Iterator<Item = &'t str>) -> Option<&'t str> {
     let version = |tag: &str| -> Option<[u64; 3]> {
-        let numbers: Result<Vec<_>, _> = tag.strip_prefix('v')?.split('.').map(str::parse).collect();
+        let numbers: Result<Vec<_>, _> =
+            tag.strip_prefix('v')?.split('.').map(str::parse).collect();
         numbers.ok()?.try_into().ok()
     };
     tags.filter_map(|tag| Some((version(tag)?, tag)))
@@ -113,7 +114,8 @@ fn build(tag: &str) -> PathBuf {
     println!("building {tag}, once, into {}", folder.display());
     fs::create_dir_all(&folder).expect("a folder for it");
     let work = tempfile::tempdir_in(&releases).expect("a folder to build it in");
-    let [archive, source, target] = ["source.tar", "source", "target"].map(|at| work.path().join(at));
+    let [archive, source, target] =
+        ["source.tar", "source", "target"].map(|at| work.path().join(at));
     fs::create_dir(&source).expect("a folder for its source");
     git(&["archive", "--output", utf_8(&archive), tag]);
     done(Command::new("tar").args(["-xf", utf_8(&archive), "-C", utf_8(&source)]));
@@ -124,7 +126,9 @@ fn build(tag: &str) -> PathBuf {
     // What Cargo says of this package is not for the build of another.
     let of_this_package = env::vars_os().map(|(name, _)| name).filter(|name| {
         let name = name.to_string_lossy();
-        ["CARGO_MANIFEST_", "CARGO_PKG_"].iter().any(|start| name.starts_with(start))
+        ["CARGO_MANIFEST_", "CARGO_PKG_"]
+            .iter()
+            .any(|start| name.starts_with(start))
     });
     of_this_package.for_each(|name| {
         cargo.env_remove(name);
@@ -137,7 +141,9 @@ fn build(tag: &str) -> PathBuf {
         // Half the size, and nobody steps through it.
         .env("CARGO_PROFILE_DEV_DEBUG", "false");
     done(&mut cargo);
-    let built = target.join("debug").join(program.file_name().expect("its name"));
+    let built = target
+        .join("debug")
+        .join(program.file_name().expect("its name"));
     // In one step, so that a run which was stopped leaves none that is not
     // whole.
     fs::rename(&built, &program).unwrap_or_else(|err| panic!("{}: {err}", built.display()));
@@ -170,7 +176,14 @@ fn done(command: &mut Command) -> String {
 
 #[test]
 fn the_newest_release_is_the_one_with_the_highest_numbers() {
-    let tags = ["v0.9.0", "v0.10.0", "v0.10.0-rc.1", "v0.2", "vault", "v0.9.12"];
+    let tags = [
+        "v0.9.0",
+        "v0.10.0",
+        "v0.10.0-rc.1",
+        "v0.2",
+        "vault",
+        "v0.9.12",
+    ];
     assert_eq!(newest(tags.into_iter()), Some("v0.10.0"));
     assert_eq!(newest(["vault"].into_iter()), None);
 }

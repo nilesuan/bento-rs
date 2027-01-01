@@ -32,48 +32,66 @@ mod settings;
 mod upgrade {
     use super::{
         releases::{last_release, this_version},
-        rollout::roll_out,
+        rollout::Rollout,
     };
 
-    /// What a migration may not do while the last release runs, since that
-    /// one would fail, or lose something: each with the request that shows
-    /// it. The check of migrations refuses some of these by their words
-    /// (`cargo xtask migrations`). Here they run.
-    const BREAKS: [(&str, &str, &str); 4] = [
-        (
-            "takes away a column that the last release reads",
-            "ALTER TABLE orders.orders DROP COLUMN total_cents",
-            "GET /api/v1/orders",
-        ),
-        (
-            "adds a column that has to be filled, which the last release does not know",
-            "ALTER TABLE orders.orders ADD COLUMN region TEXT NOT NULL DEFAULT 'here'; \
-             ALTER TABLE orders.orders ALTER COLUMN region DROP DEFAULT",
-            "POST /api/v1/orders",
-        ),
-        (
-            "writes a value that the last release cannot read",
-            "ALTER TABLE orders.orders DROP CONSTRAINT orders_status_check; \
-             UPDATE orders.orders SET status = 'returned'",
-            "GET /api/v1/orders",
-        ),
-        (
-            "loses some of what people have",
-            "DELETE FROM orders.orders WHERE id IN \
-                 (SELECT id FROM orders.orders ORDER BY placed_at LIMIT 10)",
-            "GET /api/v1/orders",
-        ),
+    /// What a migration may not do while the last release runs: each with how
+    /// to undo it, and with a request that the last release then fails, or
+    /// answers wrongly. `cargo xtask migrations` refuses some of these by
+    /// their words. Here they run.
+    const BREAKS: [Break; 4] = [
+        Break {
+            what: "a column has another name",
+            sql: "ALTER TABLE orders.orders RENAME COLUMN total_cents TO cents",
+            undo: "ALTER TABLE orders.orders RENAME COLUMN cents TO total_cents",
+            request: "GET /api/v1/orders",
+        },
+        Break {
+            what: "a new column has to be filled",
+            sql: "ALTER TABLE orders.orders ADD COLUMN region TEXT NOT NULL DEFAULT 'here'; \
+                  ALTER TABLE orders.orders ALTER COLUMN region DROP DEFAULT",
+            undo: "ALTER TABLE orders.orders DROP COLUMN region",
+            request: "POST /api/v1/orders",
+        },
+        Break {
+            what: "a column has values that are new",
+            sql: "ALTER TABLE orders.orders DROP CONSTRAINT orders_status_check; \
+                  UPDATE orders.orders SET status = 'returned'",
+            undo: "UPDATE orders.orders \
+                   SET status = CASE WHEN cancelled_at IS NULL THEN 'placed' ELSE 'cancelled' END",
+            request: "GET /api/v1/orders",
+        },
+        Break {
+            what: "everybody's first order is gone",
+            sql: "DELETE FROM orders.orders WHERE id IN \
+                      (SELECT DISTINCT ON (customer_id) id FROM orders.orders \
+                       ORDER BY customer_id, placed_at)",
+            undo: "",
+            request: "GET /api/v1/orders",
+        },
     ];
+
+    struct Break {
+        what: &'static str,
+        sql: &'static str,
+        undo: &'static str,
+        request: &'static str,
+    }
 
     #[test]
     #[ignore = "starts the last release, which needs DATABASE_URL and Valkey; run with --include-ignored"]
     fn an_upgrade_and_the_way_back_fail_no_request_and_lose_nothing() {
         let Some(last) = last_release() else { return };
+        let new = this_version();
 
-        let done = roll_out("whole", last, &this_version(), None);
+        let migrated = Rollout::migrated("whole", last, &new);
+        let went = migrated.and_then(|mut rollout| {
+            rollout.goes_on("", "")?;
+            rollout.there_and_back()
+        });
 
-        match done {
-            Ok(summary) => println!("{summary}"),
+        match went {
+            Ok(how) => println!("{how}"),
             Err(failed) => panic!("{failed}"),
         }
     }
@@ -83,15 +101,34 @@ mod upgrade {
     #[ignore = "starts the last release, which needs DATABASE_URL and Valkey; run with --include-ignored"]
     fn a_migration_that_breaks_the_last_release_is_noticed() {
         let Some(last) = last_release() else { return };
+        let new = this_version();
+        let migrated = Rollout::migrated("broken", last, &new);
+        let mut rollout = migrated.unwrap_or_else(|failed| panic!("{failed}"));
 
-        for (at, (what, sql, request)) in BREAKS.iter().enumerate() {
-            let done = roll_out(&format!("break_{at}"), last, &this_version(), Some(sql));
+        for Break {
+            what,
+            sql,
+            undo,
+            request,
+        } in BREAKS
+        {
+            let before = rollout.goes_on("", "");
+            before.unwrap_or_else(|failed| panic!("before {what}: {failed}"));
 
-            let failed = done.expect_err(what);
-            let step = format!("{} alone, on the tables of this version", last.name);
-            assert!(failed.contains(&step), "{what}: {failed}");
-            let which = format!("{request}, answered by {}", last.name);
-            assert!(failed.contains(&which), "{what}: {failed}");
+            let failed = rollout
+                .goes_on(&format!(", where {what}"), sql)
+                .expect_err(what);
+
+            let step = format!(
+                "{} alone, on the tables of {}, where {what}",
+                last.name, new.name
+            );
+            let request = format!("- {request}, answered by {}: ", last.name);
+            assert!(
+                failed.starts_with(&step) && failed.contains(&request),
+                "{what}: {failed}"
+            );
+            rollout.sql(undo);
         }
     }
 }

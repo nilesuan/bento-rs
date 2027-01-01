@@ -20,6 +20,9 @@ use serde_json::Value;
 /// one that held a table for longer would show here.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long a load balancer waits for a server to say that it is ready.
+const PROBED_WITHIN: Duration = Duration::from_secs(1);
+
 /// A server that people may be sent to.
 #[derive(Debug)]
 pub struct Server {
@@ -41,7 +44,7 @@ impl Server {
 
     /// Asks it whether it is ready, as a load balancer does all the time.
     pub fn probe(&self) -> bool {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + PROBED_WITHIN;
         let ready = crate::http::get(self.port, "/health/ready", deadline) == Some(200);
         self.ready.store(ready, Ordering::SeqCst);
         ready
@@ -54,7 +57,9 @@ impl Server {
         let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
-        let token = request.token.map(|token| format!("authorization: Bearer {token}\r\n"));
+        let token = request
+            .token
+            .map(|token| format!("authorization: Bearer {token}\r\n"));
         write!(
             stream,
             "{} {} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
@@ -79,7 +84,10 @@ impl Server {
             named.next().map(|(_, value)| value.trim().to_owned())
         };
         let whole = header("content-length").is_none_or(|length| length == body.len().to_string());
-        let status = head.split(' ').nth(1).and_then(|status| status.parse().ok());
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|status| status.parse().ok());
         match status {
             Some(status) if whole => Ok(Answer {
                 status,
@@ -117,7 +125,10 @@ impl Servers {
 
     /// The builds that those run which are ready.
     pub fn releases(&self) -> BTreeSet<String> {
-        let ready = self.all().into_iter().filter(|server| server.ready.load(Ordering::SeqCst));
+        let ready = self
+            .all()
+            .into_iter()
+            .filter(|server| server.ready.load(Ordering::SeqCst));
         ready.map(|server| server.release.clone()).collect()
     }
 
@@ -196,7 +207,11 @@ impl<'a> Request<'a> {
     }
 
     fn with(self, body: &Value) -> Self {
-        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
         Self {
             body: body.into_bytes(),
             ..self
@@ -207,10 +222,12 @@ impl<'a> Request<'a> {
     /// is not there.
     fn name(&self) -> String {
         let path = self.path.split('?').next().unwrap_or_default();
-        let segments = path.split('/').map(|segment| match uuid::Uuid::parse_str(segment) {
-            Ok(_) => "{id}",
-            Err(_) => segment,
-        });
+        let segments = path
+            .split('/')
+            .map(|segment| match uuid::Uuid::parse_str(segment) {
+                Ok(_) => "{id}",
+                Err(_) => segment,
+            });
         format!("{} {}", self.method, segments.collect::<Vec<_>>().join("/"))
     }
 }
@@ -263,6 +280,7 @@ struct Step {
     /// How often each release answered each request as it should.
     served: BTreeMap<(String, String), u32>,
     failures: Vec<Failure>,
+    began: Option<Instant>,
     /// The longest that anybody waited for an answer.
     longest: Duration,
     /// What was said of the steps before.
@@ -280,6 +298,7 @@ impl Journal {
         let before = step.told();
         *step = Step {
             name: name.to_owned(),
+            began: Some(Instant::now()),
             before,
             ..Step::default()
         };
@@ -289,15 +308,16 @@ impl Journal {
         !self.step().failures.is_empty()
     }
 
-    /// Which of `requests` some of `releases` has not answered in this step.
-    pub fn missing(&self, releases: &BTreeSet<String>, requests: &[&str]) -> Vec<String> {
+    /// Whether each of `releases` has answered each of `requests` in this
+    /// step.
+    pub fn answered(&self, releases: &BTreeSet<String>, requests: &[&str]) -> bool {
         let step = self.step();
-        let each = releases
-            .iter()
-            .flat_map(|release| requests.iter().map(move |request| (release.clone(), (*request).to_owned())));
-        each.filter(|each| !step.served.contains_key(each))
-            .map(|(release, request)| format!("{request}, by {release}"))
-            .collect()
+        let answered = |release: &String, request: &str| {
+            step.served
+                .contains_key(&(release.clone(), request.to_owned()))
+        };
+        let all = |release| requests.iter().all(|request| answered(release, request));
+        releases.iter().all(all)
     }
 
     /// What went wrong in this step: how often each request failed and how,
@@ -314,7 +334,10 @@ impl Journal {
         kinds.sort_by_key(|(_, (times, _))| std::cmp::Reverse(*times));
         let mut said = format!("{}: {} requests went wrong", step.name, step.failures.len());
         for ((request, release, what), (times, id)) in kinds.iter().take(10) {
-            let _ = write!(said, "\n- {request}, answered by {release}: {what} ({times} times)");
+            let _ = write!(
+                said,
+                "\n- {request}, answered by {release}: {what} ({times} times)"
+            );
             for line in id.map(&logged).unwrap_or_default().lines() {
                 let _ = write!(said, "\n    {line}");
             }
@@ -327,17 +350,15 @@ impl Journal {
 }
 
 impl Step {
+    /// How this step went, and those before.
     fn told(&self) -> String {
-        if self.name.is_empty() {
+        let Some(began) = self.began else {
             return String::new();
-        }
+        };
+        let (took, longest) = (began.elapsed().as_secs_f32(), self.longest.as_millis());
         let requests: u32 = self.served.values().sum();
-        format!(
-            "{}{}: {requests} requests, the slowest {} ms\n",
-            self.before,
-            self.name,
-            self.longest.as_millis()
-        )
+        let (before, name) = (&self.before, &self.name);
+        format!("{before}{name}: {requests} requests in {took:.1} s, the slowest {longest} ms\n")
     }
 }
 

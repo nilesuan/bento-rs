@@ -21,7 +21,15 @@ use crate::{
 };
 
 /// How many of them ask at the same time.
-const AT_ONCE: usize = 6;
+const AT_ONCE: usize = 4;
+
+/// How long there is between two visits to one of these, so that the worker
+/// keeps up with the emails that they lead to: this is no test of how much a
+/// release can take.
+const BETWEEN_VISITS: Duration = Duration::from_millis(200);
+
+/// Of how many visits one is that of somebody new.
+const NEW: usize = 8;
 
 /// What they ask for between them, all day.
 pub const ASKED: [&str; 17] = [
@@ -142,7 +150,10 @@ impl Person {
             return Ok(());
         }
         if let Some(link) = mail.links(&self.email, "verify-email").first() {
-            desk.ask(&Request::anyone("/auth/verify-email", &json!({ "token": link })), 204)?;
+            desk.ask(
+                &Request::anyone("/auth/verify-email", &json!({ "token": link })),
+                204,
+            )?;
             self.verified = true;
         }
         Ok(())
@@ -175,15 +186,28 @@ impl Person {
     /// Remembers what every release shows of an order: a new one may show
     /// more.
     fn keep(&mut self, order: &Value) {
-        let shown = ["id", "customerId", "totalCents", "status", "placedAt", "cancelledAt"];
-        let known: Value = shown.iter().map(|name| (*name, order[*name].clone())).collect();
+        let shown = [
+            "id",
+            "customerId",
+            "totalCents",
+            "status",
+            "placedAt",
+            "cancelledAt",
+        ];
+        let known: Value = shown
+            .iter()
+            .map(|name| (*name, order[*name].clone()))
+            .collect();
         let id = order["id"].as_str().unwrap_or_default().to_owned();
         self.orders.insert(id, known);
     }
 
     /// The id of an order that they have not cancelled.
     fn placed(&self) -> Option<&String> {
-        let mut placed = self.orders.iter().filter(|(_, order)| order["status"] == "PLACED");
+        let mut placed = self
+            .orders
+            .iter()
+            .filter(|(_, order)| order["status"] == "PLACED");
         placed.next().map(|(id, _)| id)
     }
 
@@ -248,9 +272,15 @@ impl Person {
         let shown = shown["items"].as_array().into_iter().flatten();
         let mut shown: Vec<_> = shown.filter_map(|file| file["id"].as_str()).collect();
         shown.sort_unstable();
-        if !shown.iter().eq(self.files.keys().collect::<Vec<_>>().iter()) {
+        if !shown
+            .iter()
+            .eq(self.files.keys().collect::<Vec<_>>().iter())
+        {
             let kept = self.files.len();
-            let what = format!("it shows {} files, not the {kept} that they kept", shown.len());
+            let what = format!(
+                "it shows {} files, not the {kept} that they kept",
+                shown.len()
+            );
             return Err(desk.wrong(&listed, &what));
         }
         for (id, content) in &self.files {
@@ -265,7 +295,11 @@ impl Person {
 
     /// Not before they have three.
     fn delete_a_file(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        if self.files.len() < 3 { Ok(()) } else { self.delete_file(desk) }
+        if self.files.len() < 3 {
+            Ok(())
+        } else {
+            self.delete_file(desk)
+        }
     }
 
     /// Deletes the first of their files.
@@ -283,9 +317,10 @@ impl Person {
         format!("{}-correct-horse-{}", self.name, self.changes)
     }
 
-    /// Not while a link is under way, which would work no more.
+    /// At every other visit, and not while a link is under way, which would
+    /// work no more.
     fn change_password(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        if self.resets > self.used {
+        if self.resets > self.used || self.orders.len() % 4 != 0 {
             return Ok(());
         }
         let next = self.next_password();
@@ -373,7 +408,9 @@ impl Crowd {
     pub fn rest(self) -> Vec<Person> {
         self.goes_on.store(false, Ordering::SeqCst);
         let people = self.threads.into_iter().map(|thread| thread.join());
-        people.flat_map(|people| people.expect("no thread panicked")).collect()
+        people
+            .flat_map(|people| people.expect("no thread panicked"))
+            .collect()
     }
 }
 
@@ -392,7 +429,7 @@ fn ask_on(
         if !goes_on.load(Ordering::SeqCst) {
             break;
         }
-        if visit % 4 == 0 {
+        if visit % NEW == 0 {
             let name = format!("person-{}", JOINED.fetch_add(1, Ordering::SeqCst));
             known.extend(Person::sign_up(desk, &name).ok());
         }
@@ -401,8 +438,11 @@ fn ask_on(
             continue;
         }
         let mut person = known.remove(0);
-        let went = Person::VISIT.iter().try_for_each(|does| does(&mut person, desk, mail));
+        let went = Person::VISIT
+            .iter()
+            .try_for_each(|does| does(&mut person, desk, mail));
         known.extend(went.ok().map(|()| person));
+        thread::sleep(BETWEEN_VISITS);
     }
     known
 }
