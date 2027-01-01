@@ -65,7 +65,7 @@ fn parcel_news(delivery: &Delivery<'_>) -> Result<Option<NewJob>, AppError> {
 }
 ```
 
-- **The feature names the webhook**, and turns it on. It is listed here, and not in `FEATURES`. It is [lasting, and all or nothing](../architecture.md#feature-flags), whatever its declaration says.
+- **The feature names the webhook**, and turns it on. It is listed here, and not in `FEATURES`. It is [lasting, all or nothing, and unlisted](../architecture.md#feature-flags), whatever its declaration says.
 - **The check** says how the sender signs: [which one to take](#5-set-it-up-at-the-sender).
 - **The function only reads**, once the request is known to be the sender's. Whatever takes longer is the job's.
 - **Return `Ok(None)` for news that the module does not need**, as `Other` does here, and never an error. Senders count an error against the webhook, and GitLab stops sending for a while after four in a row.
