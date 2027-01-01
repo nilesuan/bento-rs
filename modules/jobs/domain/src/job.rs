@@ -519,6 +519,8 @@ fn spread(id: JobId, attempts: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use kernel::ScheduledRun;
+
     use super::*;
 
     fn at(seconds: i64) -> Timestamp {
@@ -636,6 +638,31 @@ mod tests {
             None,
             "all its waits ahead of it too"
         );
+    }
+
+    #[test]
+    fn a_job_carries_what_its_try_leaves_it_and_is_the_same_job_otherwise() {
+        const DIGEST: JobKind = JobKind::new("reports:SendDigest");
+        let run = |time| ScheduledRun { time };
+        let first = run(at(0)).job(DIGEST).unwrap();
+        let newer = run(at(60)).job(DIGEST).unwrap();
+        let job = QueuedJob::new(
+            JobId::generate(),
+            DIGEST.name(),
+            first.payload(),
+            at(0),
+            at(0),
+            Some("trace".to_owned()),
+        );
+        let mut claimed = ClaimedJob::new(job.clone(), Lease::new("token"));
+
+        claimed.carry(newer.payload());
+
+        assert_eq!(claimed.job().payload(), newer.payload());
+        let told: ScheduledRun = claimed.to_job(DIGEST).payload().unwrap();
+        assert_eq!(told, run(at(60)), "this try is told it too");
+        claimed.carry(first.payload());
+        assert_eq!(claimed, ClaimedJob::new(job, Lease::new("token")));
     }
 
     #[test]

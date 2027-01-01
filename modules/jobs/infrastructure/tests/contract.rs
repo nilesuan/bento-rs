@@ -1677,16 +1677,18 @@ mod schedules {
     async fn a_job_that_begins_late_says_nothing_of_when_the_last_was_queued(
         schedules: &dyn Schedules,
     ) {
-        let by = Uuid::now_v7();
-        begin(schedules, SUMMARY).await;
-        note(schedules, 10, by, Some(10)).await;
-        // Turned off, its times pass.
-        schedules.pass(SUMMARY, at(20)).await.expect("pass");
+        // Turned off, its times pass: also one that an instance which still
+        // found it on had just queued a job for.
+        for (kind, time) in [(SUMMARY, 10), (CLEANUP, 20)] {
+            begin(schedules, kind).await;
+            schedules.pass(kind, at(20)).await.expect("pass");
 
-        let late = begin_run(schedules, own(JobId::generate(), 10)).await;
+            let late = own(JobId::generate(), time);
+            let late = schedules.begin_run(kind, late, SystemClock.now(), MINUTE);
 
-        assert_eq!(late, Turn::Begun(at(20)));
-        assert_eq!(last_queued(schedules, &[SUMMARY]).await, BTreeMap::new());
+            assert_eq!(late.await.expect("begin"), Turn::Begun(at(20)));
+            assert_eq!(last_queued(schedules, &[kind]).await, BTreeMap::new());
+        }
     }
 }
 
