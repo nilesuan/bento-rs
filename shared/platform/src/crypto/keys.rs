@@ -173,7 +173,8 @@ pub enum KeysError {
     #[error(
         "the {module} module has no table {module}.changes, which holds a record of each new \
          version of its key: apply the migrations first, with the `migrate` command. If none \
-         makes that table, docs/guides/encrypt-sensitive-data.md has the one to add"
+         makes that table, {} has the one to add",
+        kernel::document!("docs/guides/add-a-module.md#7-record-who-changes-what")
     )]
     NoChanges { module: &'static str },
     #[error(
@@ -192,37 +193,47 @@ pub enum KeysError {
         "{column} has values that are not encrypted, which do not count while APP_ENCRYPTION is \
          on. If an earlier release or another APP_ENCRYPTION wrote them, set it to `both`: it \
          encrypts what is written, and still reads the others. Then encrypt what is there, with \
-         `keys rotate --all`, and set it back: docs/guides/encrypt-sensitive-data.md has the \
-         steps. If neither did, something else put them into the database. Do not set `both` \
-         then, for no command either, since it would count them: docs/product/runbook.md says \
-         how to start again"
+         `keys rotate --all`, and set it back: {} has the steps. If neither did, something else \
+         put them into the database. Do not set `both` then, for no command either, since it \
+         would count them: {} says how to start again",
+        kernel::document!(
+            "docs/guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption"
+        ),
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     )]
     ReadableValues { column: ColumnName },
     #[error(
         "{table} has rows that are not signed, which do not count while APP_ENCRYPTION is on. If \
          an earlier release or another APP_ENCRYPTION wrote them, set it to `both`: it signs \
          what is written, and still counts the others. Then look at who is an admin, sign what \
-         is there, with `keys rotate --all`, and set it back: \
-         docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
-         them into the database. Do not set `both` then, for no command either, since it would \
-         count them: docs/product/runbook.md has the SQL with which this starts again"
+         is there, with `keys rotate --all`, and set it back: {} has the steps. If neither did, \
+         something else put them into the database. Do not set `both` then, for no command \
+         either, since it would count them: {} has the SQL with which this starts again",
+        kernel::document!(
+            "docs/guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption"
+        ),
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     )]
     UnsignedRows { table: &'static str },
     #[error(
         "{column} has values without a fingerprint, so nothing would find their rows. Give them \
          one with `keys rotate --all`, once no process runs any more of a release that writes \
-         none: docs/guides/encrypt-sensitive-data.md has the steps"
+         none: {} has the steps",
+        kernel::document!("docs/guides/encrypt-sensitive-data.md#find-a-row-by-an-encrypted-value")
     )]
     NoFingerprint { column: ColumnName },
     #[error(
         "{list} has something for who has no row in {table}, which would sign it, so it does not \
          count while APP_ENCRYPTION is on. If an earlier release or another APP_ENCRYPTION wrote \
          it, set it to `both`: that signs what is written, and still counts the rest. Then look \
-         at who is an admin, sign what is there, with `keys rotate --all`, and set it back: \
-         docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
-         it into the database, or deleted the row. Do not set `both` then, for no command either, \
-         since it would count what is there: docs/product/runbook.md has the SQL with which this \
-         starts again"
+         at who is an admin, sign what is there, with `keys rotate --all`, and set it back: {} \
+         has the steps. If neither did, something else put it into the database, or deleted the \
+         row. Do not set `both` then, for no command either, since it would count what is there: \
+         {} has the SQL with which this starts again",
+        kernel::document!(
+            "docs/guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption"
+        ),
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     )]
     UnsignedList {
         list: &'static str,
@@ -231,8 +242,9 @@ pub enum KeysError {
     #[error(
         "{table} has rows that name a version of the {module} module's key which \
          {module}.data_keys does not hold. `keys check` names them. Somebody may have taken the \
-         version out, or changed the rows' key_version: docs/product/runbook.md says what to do, \
-         and when to put the version back from a backup"
+         version out, or changed the rows' key_version: {} says what to do, and when to put the \
+         version back from a backup",
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     )]
     LostKey {
         module: &'static str,
@@ -1822,6 +1834,31 @@ pub(super) mod tests {
 
     fn why<T>(opened: Result<T, Unopened>) -> Option<Why> {
         opened.err().map(|unopened| unopened.why)
+    }
+
+    /// A start stops on each of these, and whoever reads why may have the
+    /// server's image and nothing else (ADR 0236).
+    #[test]
+    fn what_stops_a_start_says_where_to_read_what_to_do() {
+        let steps = kernel::document!(
+            "docs/guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption"
+        );
+        let start_again =
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection");
+        let (list, table) = ("access.role_assignments", "access.principals");
+        for stopped in [
+            KeysError::ReadableValues {
+                column: NOTE.full_name(),
+            },
+            KeysError::UnsignedRows { table },
+            KeysError::UnsignedList { list, table },
+        ] {
+            let said = stopped.to_string();
+            // With a space on either side, a terminal opens all of it, and no
+            // more.
+            assert!(said.contains(&format!(" {steps} ")), "{said}");
+            assert!(said.contains(&format!(" {start_again} ")), "{said}");
+        }
     }
 
     #[test]
