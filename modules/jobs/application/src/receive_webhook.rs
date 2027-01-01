@@ -60,6 +60,14 @@ impl ReceiveWebhook {
             })
     }
 
+    /// Whether the sender of the webhook `name` is answered without a text:
+    /// see [`Check`](kernel::webhooks::Check::acts_on_the_answer).
+    pub fn answers_without_a_text(&self, name: &str) -> bool {
+        self.webhooks
+            .find(name)
+            .is_some_and(|webhook| webhook.declared().check().acts_on_the_answer())
+    }
+
     /// The webhooks that are on, and take nothing for want of a secret: the
     /// server names them as it starts.
     pub async fn on_without_a_secret(&self) -> Vec<IncomingWebhook> {
@@ -82,7 +90,8 @@ impl ReceiveWebhook {
     /// `jobs.webhook_refused` where nothing shows that the sender sent it;
     /// and with `jobs.webhook_unreadable` where the module cannot read it.
     /// Nothing is queued then. An internal error, as when the queue does not
-    /// answer, asks the sender to send it again.
+    /// answer, or nothing can tell whether the webhook is on, asks the sender
+    /// to send it again.
     pub async fn execute<B: AsRef<[u8]> + Send>(
         &self,
         actor: &Actor,
@@ -107,8 +116,10 @@ impl ReceiveWebhook {
         body: impl Future<Output = Result<B, AppError>> + Send,
     ) -> Result<Received, AppError> {
         let declared = webhook.declared();
-        self.features.require(actor, declared.feature()).await?;
-        if webhook.secrets().is_empty() {
+        // Not `require`, which takes it for off where nothing can tell: the
+        // sender would get a 404, and not send its news again.
+        let is_on = self.features.check(actor, declared.feature()).await?;
+        if !is_on || webhook.secrets().is_empty() {
             return Err(Feature::unavailable());
         }
         let request = RECEIVE_WEBHOOK.on(incoming_webhook(declared.name()));
@@ -446,6 +457,19 @@ mod tests {
             assert!(here.jobs.authorizer.asked().is_empty());
             assert_eq!(here.counted(), counted);
         }
+    }
+
+    /// A sender that gets a 404 may never send its news again.
+    #[tokio::test]
+    async fn while_nobody_can_tell_whether_it_is_on_the_sender_is_asked_to_send_again() {
+        let here = Harness::with(FakeAuthorizer::allow_all(), FakeFeatures::unreadable());
+
+        let (received, asked) = here.send(Sent::default()).await;
+
+        assert_eq!(received.unwrap_err().kind(), ErrorKind::Internal);
+        assert!(!asked, "its text is not read");
+        assert!(here.queued().await.is_empty());
+        assert_eq!(here.counted(), [(NAME, "failed")]);
     }
 
     #[tokio::test]

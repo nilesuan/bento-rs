@@ -261,12 +261,21 @@ async fn what_a_sender_signs_queues_its_job_once_whichever_way_it_signs() {
         let refreshed = shop.run_jobs().await;
         let done = shop.deliver(webhook, "msg_1", &body).await;
 
-        let ok = StatusCode::OK;
-        assert_eq!(taken(&first), (ok, &json!("accepted")), "{name}");
-        assert_eq!(taken(&waiting), (ok, &json!("repeated")), "{name}");
+        // Slack would show a text to whoever gave the command.
+        let says = |outcome: &str| match webhook.check() {
+            Check::Slack => json!(""),
+            _ => json!({ "outcome": outcome }),
+        };
         assert_eq!(refreshed, [parcel], "{name}");
-        assert_eq!(taken(&done), (ok, &json!("repeated")), "{name}");
         assert!(shop.run_jobs().await.is_empty(), "{name}");
+        for (answer, outcome) in [
+            (first, "accepted"),
+            (waiting, "repeated"),
+            (done, "repeated"),
+        ] {
+            assert_eq!(answer.status, StatusCode::OK, "{name}");
+            assert_eq!(answer.body, says(outcome), "{name}");
+        }
     }
 }
 
@@ -290,11 +299,13 @@ async fn a_webhook_is_there_only_while_it_is_on_and_has_a_secret() {
     let off = shop.deliver(&CARRIER, "msg_1", &body).await;
     turn(&shop.app, &shop.admin, &CARRIER, true).await;
     let on = shop.deliver(&CARRIER, "msg_1", &body).await;
+    let told = shop.app.get("/api/v1/features/enabled", None).await;
     turn(&shop.app, &shop.admin, &CARRIER, false).await;
     let off_again = shop.deliver(&CARRIER, "msg_2", &body).await;
 
     assert_eq!(taken(&on), (StatusCode::OK, &json!("accepted")));
     assert_eq!(shop.run_jobs().await, [7], "of the one while it was on");
+    assert_eq!((told.status, told.body), (StatusCode::OK, json!([])));
 
     let program = a_program().module(Parcels::default()).build();
     let app = start(&program).await;

@@ -82,7 +82,8 @@ pub type Read = fn(&Delivery<'_>) -> Result<Option<NewJob>, AppError>;
 /// A webhook that a module takes from another system, named as the feature
 /// that turns it on: `orders:ParcelNews`. Its module lists it in `WEBHOOKS`,
 /// in `domain/src/webhooks.rs`, and its feature nowhere else: the feature is
-/// lasting, and on for everyone or for no one, whatever its declaration says.
+/// lasting, on for everyone or for no one, and unlisted, whatever its
+/// declaration says.
 ///
 /// It takes requests of 64 KiB at most, and remembers each delivery for 7
 /// days, in which the same one queues nothing again:
@@ -118,7 +119,7 @@ impl IncomingWebhook {
 
     pub const fn new(feature: Feature, check: Check, read: Read) -> Self {
         Self {
-            feature: feature.lasting().all_or_nothing(),
+            feature: feature.lasting().all_or_nothing().unlisted(),
             check,
             read,
             max_body: Self::DEFAULT_MAX_BODY,
@@ -158,7 +159,7 @@ impl IncomingWebhook {
         self.feature.name()
     }
 
-    /// The feature that turns it on, which is lasting, and all or nothing.
+    /// The feature that turns it on: lasting, all or nothing, and unlisted.
     pub const fn feature(&self) -> Feature {
         self.feature
     }
@@ -317,11 +318,12 @@ mod tests {
         IncomingWebhook::new(PARCEL_NEWS, Check::StandardWebhooks, parcel_news);
 
     #[test]
-    fn a_webhook_has_the_name_of_its_feature_which_lasts_and_is_on_for_all_or_none() {
+    fn a_webhook_has_the_name_of_its_feature_which_lasts_is_on_for_all_or_none_and_is_unlisted() {
+        let feature = WEBHOOK.feature();
+
         assert_eq!(WEBHOOK.name(), "orders:ParcelNews");
-        assert_eq!(WEBHOOK.feature().description(), PARCEL_NEWS.description());
-        assert!(!PARCEL_NEWS.is_lasting() && !PARCEL_NEWS.is_all_or_nothing());
-        assert!(WEBHOOK.feature().is_lasting() && WEBHOOK.feature().is_all_or_nothing());
+        assert_eq!(feature.description(), PARCEL_NEWS.description());
+        assert_eq!(feature, PARCEL_NEWS.lasting().all_or_nothing().unlisted());
     }
 
     #[test]

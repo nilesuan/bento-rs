@@ -39,6 +39,7 @@ pub struct Feature {
     description: &'static str,
     lasting: bool,
     all_or_nothing: bool,
+    unlisted: bool,
 }
 
 impl Feature {
@@ -50,6 +51,7 @@ impl Feature {
             description,
             lasting: false,
             all_or_nothing: false,
+            unlisted: false,
         }
     }
 
@@ -75,6 +77,18 @@ impl Feature {
         }
     }
 
+    /// The same, which no caller is told is on for them: the list of those,
+    /// `GET /api/v1/features/enabled`, leaves it out. Who may list every
+    /// feature still sees it. For what no client shows or hides, and no
+    /// stranger needs to know, such as which webhooks there are (ADR 0227).
+    #[must_use]
+    pub const fn unlisted(self) -> Self {
+        Self {
+            unlisted: true,
+            ..self
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         self.name
     }
@@ -93,6 +107,12 @@ impl Feature {
     /// [`all_or_nothing`](Self::all_or_nothing).
     pub const fn is_all_or_nothing(self) -> bool {
         self.all_or_nothing
+    }
+
+    /// Whether callers are not told that it is on for them: see
+    /// [`unlisted`](Self::unlisted).
+    pub const fn is_unlisted(self) -> bool {
+        self.unlisted
     }
 
     /// What a caller is told of any feature that is off for them, as of one
@@ -121,7 +141,8 @@ impl fmt::Display for Feature {
 /// Work that waits in a queue asks twice: [`may_be_on`](Self::may_be_on) says
 /// whether to queue it, and [`still_on`](Self::still_on), at its turn,
 /// whether to do it. Both tell off from a rollout that cannot be read, since
-/// a job can be tried again.
+/// a job can be tried again. So does [`check`](Self::check), for a request
+/// whose sender tries again when it gets an error.
 #[async_trait]
 pub trait FeatureFlags: Send + Sync {
     /// Whether `feature` is on for `actor`.
@@ -239,18 +260,25 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_goes_and_may_be_on_for_some_unless_its_declaration_says_otherwise() {
+    fn a_feature_goes_may_be_on_for_some_and_is_listed_unless_its_declaration_says_otherwise() {
         const LASTING: Feature = REORDER.lasting();
-        const BOTH: Feature = REORDER.all_or_nothing().lasting();
+        const ALL: Feature = REORDER.all_or_nothing().unlisted().lasting();
 
-        let says = |feature: Feature| (feature.is_lasting(), feature.is_all_or_nothing());
+        let says = |feature: Feature| {
+            (
+                feature.is_lasting(),
+                feature.is_all_or_nothing(),
+                feature.is_unlisted(),
+            )
+        };
 
-        assert_eq!(says(REORDER), (false, false));
-        assert_eq!(says(LASTING), (true, false));
-        assert_eq!(says(REORDER.all_or_nothing()), (false, true));
-        assert_eq!(says(BOTH), (true, true));
-        assert_eq!(BOTH.name(), REORDER.name());
-        assert_eq!(BOTH.description(), REORDER.description());
+        assert_eq!(says(REORDER), (false, false, false));
+        assert_eq!(says(LASTING), (true, false, false));
+        assert_eq!(says(REORDER.all_or_nothing()), (false, true, false));
+        assert_eq!(says(REORDER.unlisted()), (false, false, true));
+        assert_eq!(says(ALL), (true, true, true));
+        assert_eq!(ALL.name(), REORDER.name());
+        assert_eq!(ALL.description(), REORDER.description());
     }
 
     #[tokio::test]

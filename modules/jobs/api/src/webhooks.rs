@@ -5,6 +5,8 @@ use std::{num::NonZeroUsize, time::Duration};
 use axum::{
     body::HttpBody as _,
     extract::{DefaultBodyLimit, FromRequest as _, Request, State},
+    http::StatusCode,
+    response::{IntoResponse as _, Response},
 };
 use jobs_application::ReceiveWebhook;
 use kernel::{
@@ -68,7 +70,8 @@ pub(crate) fn router(receive: ReceiveWebhook, request_timeout: Duration) -> Open
 /// same the next time: 401 `jobs.webhook_refused` for a request that is not
 /// signed as it should be, or was signed more than 5 minutes ago, and 422
 /// `jobs.webhook_unreadable` for one that this server cannot read. A webhook
-/// takes 64 KiB, or up to 1 MiB where it says so.
+/// takes 64 KiB, or up to 1 MiB where it says so. Slack's 200 is empty, since
+/// Slack acts on the text of an answer.
 #[utoipa::path(
     post,
     path = "/api/v1/incoming-webhooks/{name}",
@@ -86,7 +89,7 @@ async fn receive_webhook(
     CurrentActor(actor): CurrentActor,
     Path(name): Path<String>,
     request: Request,
-) -> axum::response::Result<Json<WebhookAnswerDto>> {
+) -> axum::response::Result<Response> {
     let (sent, body) = request.into_parts();
     let headers = sent.headers.iter();
     let headers = Headers::new(headers.map(|(name, value)| (name.as_str(), value.as_bytes())));
@@ -127,7 +130,11 @@ async fn receive_webhook(
     if let Some(why) = turned_away {
         return Err(why.into());
     }
-    Ok(Json(received.map_err(ApiError)?.into()))
+    let answer = WebhookAnswerDto::from(received.map_err(ApiError)?);
+    if webhooks.receive.answers_without_a_text(&name) {
+        return Ok(StatusCode::OK.into_response());
+    }
+    Ok(Json(answer).into_response())
 }
 
 /// A request's text, with the place of a large one for as long as it is in

@@ -7,9 +7,10 @@ use features_domain::{
 use kernel::{Actor, AppError, Authorizer};
 
 /// The names of the features that are on for the caller, by name: what a
-/// client shows or hides. Needs `features:ListEnabledFeatures` on
-/// `urn:bento::features:feature/*`, which every caller has through
-/// `FeaturesSelfService`.
+/// client shows or hides, so without those that are
+/// [unlisted](kernel::Feature::unlisted). Needs
+/// `features:ListEnabledFeatures` on `urn:bento::features:feature/*`, which
+/// every caller has through `FeaturesSelfService`.
 ///
 /// Unlike `FeatureFlags`, a store that fails is an error here: a client
 /// that gets one can keep what it had, instead of hiding everything.
@@ -42,6 +43,7 @@ impl ListEnabledFeatures {
             .catalog
             .features()
             .iter()
+            .filter(|feature| !feature.is_unlisted())
             .filter(|feature| {
                 states.iter().any(|state| {
                     state.name == feature.name() && state.rollout.includes(**feature, actor)
@@ -56,7 +58,7 @@ impl ListEnabledFeatures {
 mod tests {
     use features_domain::Rollout;
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::testing::FakeAuthorizer;
+    use kernel::{Feature, testing::FakeAuthorizer};
     use uuid::Uuid;
 
     use super::*;
@@ -97,6 +99,26 @@ mod tests {
             authorizer.asked()[0],
             LIST_ENABLED_FEATURES.on(ALL_FEATURES)
         );
+    }
+
+    #[tokio::test]
+    async fn no_caller_is_told_of_a_feature_that_is_unlisted() {
+        const PARCEL_NEWS: Feature =
+            Feature::new("orders:ParcelNews", "Hears from the carrier.").unlisted();
+        let store = InMemoryFeatureStore::default();
+        for feature in [PARCEL_NEWS, THUMBNAILS] {
+            set(&store, feature.name(), Rollout::new(true, 0, []).unwrap()).await;
+        }
+        let list = ListEnabledFeatures::new(
+            Arc::new(FakeAuthorizer::allow_all()),
+            Arc::new(store),
+            Arc::new(FeatureCatalog::new([PARCEL_NEWS, THUMBNAILS]).unwrap()),
+        );
+
+        for caller in [Actor::anonymous(), Actor::user(Uuid::now_v7())] {
+            let enabled = list.execute(&caller).await.unwrap();
+            assert_eq!(enabled, ["files:Thumbnails"]);
+        }
     }
 
     #[tokio::test]

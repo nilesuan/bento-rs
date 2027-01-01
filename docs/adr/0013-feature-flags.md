@@ -5,6 +5,7 @@
 - Amended by [0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md): `bento set-rollout` sets a rollout too, as the system
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): the port also says whether a feature is on for anyone, and `identity:ConnectedApps` is meant to stay
 - Amended by [0171](0171-keep-the-flag-of-an-optional-part.md): the flag of an optional part stays, and its declaration says so, or that it is on for everyone or for no one; and work that waits in a queue asks again at its turn, with a question of the port that fails when it cannot tell
+- Amended by [0227](0227-take-webhooks-from-other-systems.md): a declaration can also keep a feature out of the list of what is on for a caller, as each webhook's does; and a webhook asks with that question too, since its sender can send again
 
 ## Context
 

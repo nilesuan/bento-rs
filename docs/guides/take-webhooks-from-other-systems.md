@@ -215,7 +215,7 @@ Give it the address, `https://api.example.com/api/v1/incoming-webhooks/orders:Pa
 | GitLab, from 17.4 on | `GITLAB_TOKEN` | The same page, with a **Secret token** that you make: `openssl rand -base64 32`. It signs nothing, and whoever reads one request on its way can write others, so move to a signing token once you can |
 | [GitHub](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks) | `GitHub` | **Settings > Webhooks > Add webhook**, with the **Content type** `application/json`, and a **Secret** that you make: `openssl rand -base64 32` |
 | [Stripe](https://docs.stripe.com/webhooks) | `Stripe` | **Create an event destination**, in the **Webhooks** tab of Workbench, of the type **Webhook endpoint**. **Reveal secret** shows the secret, with its `whsec_`. Thin events fit best: each is little more than an id |
-| [Slack](https://docs.slack.dev/authentication/verifying-requests-from-slack) | `Slack` | The request URL of a slash command, or of **Interactivity**. The secret is the **Signing Secret**, under **Basic Information**. These requests are forms, not JSON: read `delivery.text()`. Slack's events do not work yet: as you save their address, Slack sends a question (`url_verification`) that Bento does not answer |
+| [Slack](https://docs.slack.dev/authentication/verifying-requests-from-slack) | `Slack` | The request URL of a slash command, or of **Interactivity**. The secret is the **Signing Secret**, under **Basic Information**. These requests are forms, not JSON: read `delivery.text()`. Slack's 200 has no text, since Slack would show one to whoever gave the command. What they are to see, your job posts with Slack's API, to the channel whose id the request holds. Slack's events do not work yet: as you save their address, Slack sends a question (`url_verification`) that Bento does not answer |
 | Any other that follows [Standard Webhooks](https://www.standardwebhooks.com) | `StandardWebhooks` | Its secret begins with `whsec_` |
 | One that puts a secret in a header | `SecretIn { header, delivery }` | Both names in lower case. `delivery` is the header that names the delivery, and that stays the same when it is sent again |
 | One that signs in another way | `Own(&…)` | Write the check: [`OwnCheck`](../../shared/kernel/src/webhooks/check.rs) has an example |
@@ -249,7 +249,7 @@ The sender's page shows what it got:
 | 413 `request.too_large` | It is larger than the webhook takes |
 | 422 `jobs.webhook_unreadable` | The function could not read it. The log has the error's code, and nothing of what was sent |
 | 429 | Too many requests from this address ([limits](../architecture.md#configuration)), or with `jobs.too_many_large_webhooks`, more than four at once that are larger than 64 KiB |
-| 500, 503 | The queue did not answer, or with `jobs.webhooks_at_capacity`, this process already reads 16 large requests. The sender should try again |
+| 500, 503 | The database or the queue did not answer, or with `jobs.webhooks_at_capacity`, this process already reads 16 large requests. The sender should try again |
 
 The counter `jobs.webhook.requests` has each by `webhook.name` and `webhook.outcome` ([observability](observability.md#what-is-recorded)). Worth an alert: `refused` that goes on, which is a secret that was changed on one side alone, or somebody guessing.
 

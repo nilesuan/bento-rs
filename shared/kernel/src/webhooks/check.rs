@@ -36,7 +36,8 @@ pub enum Check {
     /// and the event's `id`, in the text, as the delivery's name.
     Stripe,
     /// Slack: a signature over the time and the text, in `X-Slack-Signature`,
-    /// and `event_id`, in the text, as the delivery's name.
+    /// and `event_id`, in the text, as the delivery's name. It
+    /// [acts on the answer](Self::acts_on_the_answer).
     Slack,
     /// The secret itself, in the header `header`, and nothing signed: whoever
     /// reads one request can write others. The header `delivery` names the
@@ -58,6 +59,13 @@ impl Check {
         header: "x-gitlab-token",
         delivery: "idempotency-key",
     };
+
+    /// Whether this sender acts on the text of an answer, and so is answered
+    /// without one. Slack does: it shows the text to whoever gave a command,
+    /// and has a window that somebody filled in do what the text says.
+    pub const fn acts_on_the_answer(&self) -> bool {
+        matches!(self, Self::Slack)
+    }
 
     /// The secret that `text`, a setting, is for this sender.
     pub fn secret(&self, text: &str) -> Result<Secret, SecretError> {
