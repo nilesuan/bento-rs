@@ -1407,7 +1407,11 @@ mod schedules {
         note(schedules, 10, by, Some(10)).await;
 
         note(schedules, 5, by, Some(5)).await;
-        schedules.pass(SUMMARY, at(5)).await.expect("pass");
+        // By one that finds the schedule off, which was on as the job of the
+        // same time was queued.
+        for time in [5, 10] {
+            schedules.pass(SUMMARY, at(time)).await.expect("pass");
+        }
 
         assert_eq!(
             claim(schedules, SUMMARY, 9, by).await,
