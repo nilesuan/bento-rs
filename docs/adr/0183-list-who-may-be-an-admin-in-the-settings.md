@@ -5,6 +5,7 @@
 - Amends [0009](0009-access-module.md): where `ACCESS_ADMINS` is set, policies alone no longer make an admin
 - Amends [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md): there, `bento grant-role` refuses an id that is not on the list, if the role gives an admin's power
 - Related: [0025](0025-service-accounts.md), [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)
+- Amended by [0221](0221-give-each-tenant-policies-of-its-own.md): `ACCESS_ADMINS` is about the deployment's policies alone, and no tenant's
 
 ## Context
 
