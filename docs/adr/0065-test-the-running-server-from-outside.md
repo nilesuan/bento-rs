@@ -5,6 +5,7 @@
 - Amended by [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md): the server runs as a deployment that turns neither GraphiQL nor introspection on, and graphql-cop's Introspection, Field Suggestions and GraphQL IDE are accepted no more
 - Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): DAST scans each pull request that touches what `xtask` is built from, without asking it
 - Amended by [0154](0154-limit-what-large-answers-take.md): a GraphQL error that the server marks `SERVICE_UNAVAILABLE`, or `ANSWER_LEFT_OUT` where it had no room, is a server error too
+- Amended by [0239](0239-test-rest-from-its-document-and-hold-its-answers-to-it.md): Schemathesis tests REST too, from `server/openapi.json`, as an admin, and fails on an answer that is not as the document says
 
 ## Context
 

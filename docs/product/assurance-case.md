@@ -140,7 +140,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 | Betterleaks | A secret in any commit | Each push |
 | cargo-deny and Grype | A known vulnerability in a crate or in the image | When dependencies or the image change, and each Monday |
 | Fuzzing | Text that crashes a parser of the domain | Each pull request that can affect one, and each night |
-| Schemathesis and graphql-cop; ZAP and Nuclei | What a running server does with requests made to break it | Each pull request that can change the server; each push to `main`, and each week |
+| Schemathesis and graphql-cop; ZAP and Nuclei | What a running server does with requests made to break it, and whether REST answers as its OpenAPI document says | Each pull request that can change the server; each push to `main`, and each week |
 | A reviewer that did not write the change, a coding agent since 2026-12-23 | What no check looks for | Each pull request, as a rule that nothing enforces |
 
 ## What this does not claim

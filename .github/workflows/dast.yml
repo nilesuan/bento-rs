@@ -6,19 +6,21 @@ name: DAST
 #
 # - on a pull request that can change the server, Schemathesis sends the
 #   GraphQL API queries and mutations made from its schema, and fails on a
-#   server error; graphql-cop checks GraphQL's own risks, and reports;
+#   server error; then it sends the REST API requests made from its
+#   document, and fails on a server error too, and on an answer that is not
+#   what the document says (ADR 0239); graphql-cop checks GraphQL's own
+#   risks, and reports;
 # - on each push to main, weekly, and from Run workflow, ZAP scans the
 #   GraphQL API, and Nuclei runs its templates against the server; both
 #   report.
 #
-# The server has no OpenAPI document: GraphQL reaches the same use cases as
-# REST (AGENTS.md, rule 9). Schemathesis and ZAP read its schema from
-# server/schema.graphql, which the schema test keeps equal to the server's:
-# the server runs with introspection off, as a deployment that does not turn
-# it on (ADR 0076), and the usual introspection query is deeper than the
-# server allows anyway. Each tool runs from its image, pinned by digest, and
-# Nuclei's templates are pinned by commit. Neither job is a required check
-# yet.
+# The tools read the APIs from server/schema.graphql and
+# server/openapi.json, which the schema and OpenAPI tests keep equal to the
+# server's: the server runs with introspection and its OpenAPI document off,
+# as a deployment that does not turn them on (ADRs 0076 and 0078), and the
+# usual introspection query is deeper than the server allows anyway. Each
+# tool runs from its image, pinned by digest, and Nuclei's templates are
+# pinned by commit. Neither job is a required check yet.
 on:
   pull_request:
   push:
@@ -144,13 +146,25 @@ jobs:
         run: cargo build -p server --locked
       # It migrates as it starts. The reports, and its log, go to dast/,
       # which the tools' containers write to as users of their own.
+      #
+      # For Schemathesis, it holds the seeded users and orders, and its
+      # limits on attempts to sign in, and the like, count for a second in
+      # place of 15 minutes: they still refuse what goes over them, but not
+      # all that the runs send next, from one address.
       - name: Start the server
         run: |
-          mkdir -p dast/schemathesis dast/zap dast/nuclei
+          mkdir -p dast/schemathesis dast/rest dast/zap dast/nuclei
           chmod -R a+w dast
           AUTH_JWT_SECRET=$(openssl rand -base64 48)
           APP_ENCRYPTION_KEY=$(openssl rand -base64 48)
           export AUTH_JWT_SECRET APP_ENCRYPTION_KEY
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            SEED_PASSWORD=$(openssl rand -base64 24)
+            echo "::add-mask::$SEED_PASSWORD"
+            echo "DAST_PASSWORD=$SEED_PASSWORD" >> "$GITHUB_ENV"
+            SEED_PASSWORD=$SEED_PASSWORD target/debug/bento seed
+            export AUTH_LIMIT_WINDOW_SECS=1
+          fi
           nohup target/debug/bento > dast/server.log 2>&1 &
           for _ in $(seq 1 90); do
             if curl -fsS "$SERVER/health/ready" > /dev/null 2>&1; then
@@ -220,6 +234,68 @@ jobs:
                   print(f"Tests: {tests} · Failures: {failures} · Errors: {errors} · Skipped: {skipped}.\n")
                   print("See the `dast` artifact for the full reports.")
           PY
+
+      # Fails on a server error, on an answer whose status, headers or body
+      # are not as server/openapi.json says, and on a request that the
+      # document forbids and the server takes: on all that Schemathesis
+      # checks, but for what .github/dast/rest.toml leaves out, and why.
+      #
+      # It runs as an admin of its own, and may do all that one may, but for
+      # what would end its reach: a policy keeps it from deleting its user,
+      # from taking that user's rights, and from deleting the service account
+      # or turning off the feature that it uses. Nor does it learn its user's
+      # password, or it could sign in as that user and end its own session.
+      - name: Schemathesis on REST
+        if: github.event_name == 'pull_request' && !cancelled()
+        run: |
+          auth() {
+            curl -fsS "$SERVER/api/v1/auth/$1" -H 'Content-Type: application/json' -d @- |
+              jq -er .accessToken
+          }
+          api() {
+            curl -fsS -X "$2" "$SERVER/api/v1/$3" -H "Authorization: Bearer $1" \
+              -H 'Content-Type: application/json' "${@:4}"
+          }
+          seeded=$(jq -n '{email: "admin@example.com", password: env.DAST_PASSWORD}' | auth sign-in)
+          echo "::add-mask::$seeded"
+          DAST_ADMIN_TOKEN=$(jq -n --arg password "$(openssl rand -base64 24)" \
+            '{email: "scan@example.com", name: "Scan", password: $password}' | auth sign-up)
+          echo "::add-mask::$DAST_ADMIN_TOKEN"
+          user=$(api "$DAST_ADMIN_TOKEN" GET users/me | jq -er .id)
+          api "$seeded" PUT "users/$user/roles/admin"
+          account=$(api "$DAST_ADMIN_TOKEN" POST service-accounts -d '{"name": "scanned"}' | jq -er .id)
+          DAST_CLIENT=$(api "$DAST_ADMIN_TOKEN" POST "service-accounts/$account/secrets" -d '{}' |
+            jq -er '"\(.clientId):\(.clientSecret)" | @base64')
+          echo "::add-mask::$DAST_CLIENT"
+          api "$DAST_ADMIN_TOKEN" PUT features/orders:Reorder -d '{"everyone": true}' > /dev/null
+          jq -n --arg user "$user" --arg account "$account" '{document: {Statement: [
+            {Effect: "Deny",
+             Action: ["users:DeleteUser", "access:RevokeRole", "access:DetachRolePolicy",
+                      "access:DetachUserPolicy", "access:PutPolicy"],
+             Resource: ["urn:bento::users:user/\($user)", "urn:bento::access:role/admin",
+                        "urn:bento::access:policy/KeepsTheScanAnAdmin"]},
+            {Effect: "Deny",
+             Action: ["identity:DeleteServiceAccount", "features:UpdateFeature"],
+             Resource: ["urn:bento::identity:service-account/\($account)",
+                        "urn:bento::features:feature/orders:Reorder"]}]}}' |
+            api "$DAST_ADMIN_TOKEN" PUT policies/KeepsTheScanAnAdmin -d @- > /dev/null
+          api "$DAST_ADMIN_TOKEN" PUT "users/$user/policies/KeepsTheScanAnAdmin"
+          export DAST_ADMIN_TOKEN DAST_CLIENT
+          scan=0
+          docker run --rm --network host \
+            -e DAST_ADMIN_TOKEN -e DAST_CLIENT -e DAST_PASSWORD \
+            -v "$PWD/.github/dast/rest.toml:/rest.toml:ro" \
+            -v "$PWD/server/openapi.json:/openapi.json:ro" \
+            -v "$PWD/dast/rest:/out" \
+            "$SCHEMATHESIS" --config-file /rest.toml run /openapi.json --url "$SERVER" \
+            --max-examples 25 \
+            --report junit,html,har --report-junit-path /out/junit.xml \
+            --report-html-path /out/html --report-har-path /out/requests.har || scan=$?
+          python3 -I .github/dast/rest_report.py dast/rest/junit.xml dast/rest/requests.har \
+            server/openapi.json >> "$GITHUB_STEP_SUMMARY"
+          # Had it lost its rights after all, it saw only refusals from then on.
+          api "$DAST_ADMIN_TOKEN" GET policies > /dev/null
+          exit "$scan"
 
       # Reports what it finds. What the threat model accepts is marked so, by
       # its title, beside the record that accepts it:

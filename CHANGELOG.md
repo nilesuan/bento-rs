@@ -6,6 +6,22 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Added
+
+- **DAST tests REST too, and holds each answer to the OpenAPI document** (#581, [ADR 0239](docs/adr/0239-test-rest-from-its-document-and-hold-its-answers-to-it.md), which amends [ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)). On a pull request that can change the server, Schemathesis sends about 3,400 requests made from `server/openapi.json`, valid and invalid, as an admin. It fails on a 5xx, on an answer whose status, headers or body are not as the document says, and on a request that the document forbids and the server takes. Until now nothing compared the two, and a handler whose attribute named the wrong body passed every check. The job's summary gives each finding with the request to send again.
+
+  A project that holds a copy takes `.github/dast/rest.toml`, `.github/dast/rest_report.py`, and the step and the lines of "Start the server" in `.github/workflows/dast.yml`. It puts the names that its own operations need in `rest.toml`, and leaves out those of `orders` once that is gone.
+
+### Fixed
+
+- **REST takes no JSON array in place of an object** (#581). serde reads a struct from an array as well, its values in the order of the fields. So `[4200]` placed an order, `["nightly", "Exports"]` made a service account, and `[]` passed for a body whose fields may all be left out, such as a group's. Now such a body answers 422 `request.invalid_body`, as the OpenAPI document has it, which allows an object alone. GraphQL never took one. **Breaking** only for a client that sent an array.
+
+  A project that holds a copy takes `shared/web/src/objects.rs`, with its line in `lib.rs`, and `Json`'s use of it in `extract.rs`.
+
+- **A filter that holds a zero byte finds nothing, where it failed with a 500** (#581). Postgres holds no NUL in a text, and refuses a query that binds one. So `?resource=%00` on the lists of changes and `?kind=%00` on the list of dead jobs answered 500 and logged an error, as their fields did over GraphQL, to those whom a policy allows these lists. Now `platform::database::push_equals` writes the condition, and binds no such text: nothing is equal to it.
+
+  A project that holds a copy takes `push_equals` and its use in `list_changes_in`, in `shared/platform/src/database.rs`, and in `list` of `modules/jobs/infrastructure/src/postgres.rs`. A list of its own that a caller narrows by a text uses it too ([upgrade guide](framework/UPGRADE.md)).
+
 ## [0.5.0] - 2026-12-31
 
 The first release that a project can take as packages: `cargo bento new` makes one, and `cargo bento update` takes it to a later release and shows what each asks of it, from the [upgrade guide](framework/UPGRADE.md#050) (#242). What the database holds that must not be read from a copy of it is encrypted there, with a key for each module locked by a root key in the settings, and what gives access is signed, so that whoever can write to the database neither reads it nor gives themselves more (#211, #461, #462): the emails that wait, with whom they are to and what about, everyone's address and name, the names of files, what jobs carry, and the sessions, links, password hashes, policies and roles. GraphQL and uploads are off until a project turns them on (#439). A daily sweep removes the contents that no file names, once an admin turns it on (#58, [KI-07](docs/product/known-issues.md#known-issues)). An upload of nine types must begin as files of its type do (#464), the connection to Postgres asks first for a key exchange that no quantum computer is known to undo (#531), a pull request from a fork gets every check that `main` requires, though no fork's has run them yet (#408, KI-85), and `bento serve --help` says how to use it, where it started the server (#525). With every change merged since 0.4.0. The maintainer asked on 2026-12-29 for all of it to be built for 0.5.0.

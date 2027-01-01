@@ -26,6 +26,22 @@ ignore = [
 
 **While Bento is not on crates.io,** Cargo takes it from its repository, by the tag of a release. It never moves a tag, so `cargo update` brings no release of Bento, not even a fix. And no advisory reaches a project: `cargo deny` and Dependabot match one only to packages from crates.io. Watch the [releases](https://github.com/nilesuan/bento-rs/releases) and the [security advisories](https://github.com/nilesuan/bento-rs/security/advisories) of the repository instead.
 
+## Unreleased
+
+One deploy takes a project here from 0.5.0 or later.
+
+### Narrow a list by a caller's text with `push_equals`
+
+- **Likely to matter:** to a project whose own list takes a filter that is any text, as `GET /api/v1/jobs/dead?kind=…` does. Postgres holds no NUL in a text, and refuses a query that binds one, so `%00` in such a filter answers 500. A text that a type of the domain has checked, such as a name, holds none.
+- **Search for:** `push_bind(` and `.bind(` in `modules/*/infrastructure/src/`, where what is bound is a text as the request had it.
+- **Do:** write `push_equals(&mut query, "status", status)`, from `platform::database`, in place of `query.push("status = ").push_bind(status)`. A test for the port's contract: the list is empty for a filter of `"\0"`.
+
+### Send an object where a route takes one
+
+- **Likely to matter:** hardly. `web::Json` also read a JSON array where the body, or something in it, is an object, with the values in the order of the fields. It refuses one now, with 422 `request.invalid_body`. The OpenAPI document never allowed it.
+- **Search for:** nothing in the project, but a client, or a test, that sends such an array.
+- **Do:** send the object.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.
