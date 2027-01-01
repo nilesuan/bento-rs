@@ -30,7 +30,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0001](0001-modular-monolith.md) | Ship a modular monolith | accepted; amended by 0014 and 0134 |
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
-| [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 |
+| [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 and 0227 |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 and 0045 |
@@ -65,7 +65,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
 | [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 and 0090 |
 | [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085, 0096, 0131, 0137, 0155 and 0165 |
-| [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094, 0103, 0164 and 0165 |
+| [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094, 0103, 0164, 0165 and 0228 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103, 0122, 0134 and 0182 |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047, 0049 and 0165 |
 | [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144, 0146, 0164, 0170 and 0184 |
@@ -112,7 +112,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
 | [0084](0084-limit-requests-to-every-route.md) | Limit requests to every route, per principal and per address, in a layer of the server | accepted; amended by 0132 and 0134 |
 | [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md) | Rotate the JWT secret without signing anyone out: sign with the current secret, read with the ones it replaced by their `kid`, and keep the attempt counts by a key of their own | accepted |
-| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103 and 0184 |
+| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184 and 0228 |
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 and 0191 |
@@ -155,7 +155,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |
 | [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md) | Check whether a token is revoked over a connection and a thread of its own (amends 0012 and 0084) | accepted |
 | [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137, 0155 and 0165 |
-| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170 and 0200 |
+| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170, 0200 and 0227 |
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
 | [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155 and 0165 |
@@ -171,7 +171,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and limit how long a stop waits for clients (amends 0044 and 0098) | accepted; amended by 0152 |
 | [0148](0148-take-and-give-a-files-content-in-pieces.md) | Take and give a file's content in pieces, through the port that stores it, and send a large one to S3 in parts (amends 0011) | accepted; amended by 0151 |
 | [0149](0149-hear-out-a-client-that-is-answered-early.md) | Hear out a client that is answered while it still sends, so that it gets the answer (amends 0097 and 0098) | accepted; amended by 0152 and 0153 |
-| [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted; amended by 0162 |
+| [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted; amended by 0162 and 0227 |
 | [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md) | Send downloads as the store gives them, a limited number at once, and ask S3 for a range at a time (amends 0011 and 0148) | accepted |
 | [0152](0152-count-a-connection-until-its-client-has-its-answers.md) | Count a connection until its client has taken its answers, and have the kernel hold 256 KiB of them at most, so that what it holds for clients that do not take them has a limit (amends 0098, 0147 and 0149) | accepted; amended by 0153 |
 | [0153](0153-hold-little-of-what-the-server-has-not-read.md) | Hold 256 KiB at most of what a client has sent and the server has not read, and some 64 KiB in each of hyper's buffers, so that what a connection takes has a limit both ways (amends 0098, 0149 and 0152) | accepted; amended by 0154 and 0163 |
@@ -208,3 +208,5 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted; amended by 0212 |
 | [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md) | Keep the dismissed alerts when another scan takes over: leave what default setup uploaded, and keep the names of the workflow's scans (amends 0211) | accepted |
 | [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md) | Ask Postgres first for a post-quantum key exchange, and let no crate of a program take that back: a test and `deny.toml` refuse the library ring (amends 0011, 0012 and 0056) | accepted |
+| [0227](0227-take-webhooks-from-other-systems.md) | Take the webhooks of other systems at one route, from a module's declaration, and only queue a job for each; check who sent it in the kernel; off until an admin turns on its feature and its secret is set (amends 0004, 0134 and 0150) | accepted |
+| [0228](0228-remember-each-delivery-of-a-webhook.md) | Remember each delivery of a webhook as a unique key that outlives its job, for 7 days, until that job is dead; and sweep the keys that expired (amends 0039 and 0086) | accepted |

@@ -303,7 +303,7 @@
     ]
   },
   "jobs": {
-    "revision": 1,
+    "revision": 2,
     "policies": [
       {
         "name": "JobsFullAccess",
@@ -336,6 +336,26 @@
                 "jobs:GetDeadJob"
               ],
               "Resource": "urn:bento::jobs:dead-job/*"
+            }
+          ]
+        }
+      },
+      {
+        "name": "JobsReceiveWebhooks",
+        "description": "Send to any webhook that is on and has a secret. Everyone may, since only a request that the webhook's sender signed is taken.",
+        "attachTo": [
+          "anonymous",
+          "authenticated",
+          "service"
+        ],
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "SendToAnyWebhook",
+              "Effect": "Allow",
+              "Action": "jobs:ReceiveWebhook",
+              "Resource": "urn:bento::jobs:incoming-webhook/*"
             }
           ]
         }

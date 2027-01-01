@@ -611,10 +611,17 @@ const ASKS: &[Ask] = &[
 
 /// The actions that no request asks for, such as those that only the system
 /// or a bridge asks for, each with the reason (ADR 0033).
-const NO_REQUEST_ASKS: &[(&str, &str)] = &[(
-    "users:CorrectUser",
-    "an operator corrects a user, with the `users correct` command",
-)];
+const NO_REQUEST_ASKS: &[(&str, &str)] = &[
+    (
+        "jobs:ReceiveWebhook",
+        "no module of this server's declares a webhook: framework/tests/hooks/webhooks.rs has one \
+         that does",
+    ),
+    (
+        "users:CorrectUser",
+        "an operator corrects a user, with the `users correct` command",
+    ),
+];
 
 /// The routes that ask for no action, and their GraphQL fields, each with
 /// the reason: identity's flows that prove who the caller is (ADR 0033).
@@ -674,6 +681,11 @@ const ASK_FOR_NOTHING: &[(&str, Option<&str>, &str)] = &[
         "GET /api/v1/auth/authorize",
         None,
         "says which app asks a person for their account, before they sign in",
+    ),
+    (
+        "POST /api/v1/incoming-webhooks/{name}",
+        None,
+        "answers 404 for each name, as long as no module declares a webhook",
     ),
 ];
 

@@ -7,9 +7,12 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest as _, Request, State},
 };
 use jobs_application::ReceiveWebhook;
-use kernel::webhooks::{Headers, IncomingWebhook};
+use kernel::{
+    AppError,
+    webhooks::{Headers, IncomingWebhook},
+};
 use utoipa_axum::{router::OpenApiRouter, routes};
-use web::{ApiError, Bytes, CurrentActor, Json, Path, Places, PlacesFor};
+use web::{ApiError, Bytes, CurrentActor, Json, Path, Place, Places, PlacesFor};
 
 use crate::dto::WebhookAnswerDto;
 
@@ -93,21 +96,49 @@ async fn receive_webhook(
     // One that does not say how large it is may be as large as it may be.
     let size = body.size_hint().upper().unwrap_or(u64::MAX);
     let is_large = limit > usual && size > usual as u64;
-    let _place = match is_large {
-        true => Some(webhooks.large.take(&actor).await?),
-        false => None,
-    };
 
+    // Why there was no place for it: a full process is no error that a use
+    // case has.
+    let mut turned_away = None;
+    // Runs once the headers are found right, so that whoever has no secret to
+    // put in one takes no place from the sender who has.
     let body = async {
+        let place = match is_large {
+            true => match webhooks.large.take(&actor).await {
+                Ok(place) => Some(place),
+                Err(why) => {
+                    turned_away = Some(why);
+                    return Err(AppError::internal("no place for a large request"));
+                }
+            },
+            false => None,
+        };
         let mut unread = Request::new(body);
         DefaultBodyLimit::max(limit).apply(&mut unread);
         let read = Bytes::from_request(unread, &()).await;
-        read.map(|Bytes(body)| body).map_err(|ApiError(err)| err)
+        let Bytes(text) = read.map_err(|ApiError(err)| err)?;
+        Ok(Held {
+            text,
+            _place: place,
+        })
     };
-    let received = webhooks
-        .receive
-        .execute(&actor, &name, &headers, body)
-        .await
-        .map_err(ApiError)?;
-    Ok(Json(received.into()))
+    let receiving = webhooks.receive.execute(&actor, &name, &headers, body);
+    let received = receiving.await;
+    if let Some(why) = turned_away {
+        return Err(why.into());
+    }
+    Ok(Json(received.map_err(ApiError)?.into()))
+}
+
+/// A request's text, with the place of a large one for as long as it is in
+/// memory.
+struct Held {
+    text: axum::body::Bytes,
+    _place: Option<Place>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.text
+    }
 }

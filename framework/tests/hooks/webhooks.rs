@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
 
-use crate::app::{Answer, Running, User, a_program, start, try_start, try_start_without};
+use crate::app::{Answer, Running, User, a_program, start, start_on, try_start, try_start_without};
 
 /// Reads a parcel from the system that has news of it.
 const REFRESH: JobKind = JobKind::new("parcels:Refresh");
@@ -574,6 +574,9 @@ async fn one_caller_may_send_only_so_many_large_requests_at_once() {
 
     let (_open, one_more) = never_ends();
     let one_more = send(&shop.app, &GITLAB, &headers, one_more).await;
+    let (_open, without) = never_ends();
+    let wrong = webhook_headers(GITLAB.check(), &a_secret(&GITLAB), "msg_1", now, "");
+    let without = send(&shop.app, &GITLAB, &wrong, without).await;
     let small = shop.deliver(&CARRIER, "msg_2", &body).await;
 
     assert_eq!(
@@ -584,6 +587,9 @@ async fn one_caller_may_send_only_so_many_large_requests_at_once() {
         )
     );
     assert!(one_more.headers.contains_key("retry-after"));
+    // Whoever does not have the secret waits for no place, and takes none.
+    let expected = (StatusCode::UNAUTHORIZED, &json!("jobs.webhook_refused"));
+    assert_eq!(refused(&without), expected);
     assert_eq!(taken(&small), (StatusCode::OK, &json!("accepted")));
     for (sender, sends) in open {
         sends.abort();
@@ -676,5 +682,75 @@ async fn the_route_is_in_the_document_whether_or_not_a_module_declares_a_webhook
         let document = app.get("/api/openapi.json", None).await.body;
         let route = &document["paths"]["/api/v1/incoming-webhooks/{name}"]["post"];
         assert!(route.is_object(), "{document}");
+    }
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod postgres {
+    use platform::testing::is_readable_in;
+    use sqlx::PgPool;
+
+    use super::*;
+
+    /// A sender that got no answer in time sends again, and a load balancer
+    /// gives the two to two servers. Of what was sent, the database keeps the
+    /// job.
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn two_servers_that_get_a_delivery_at_once_queue_its_job_once(pool: PgPool) {
+        const PARCELS: std::ops::Range<u32> = 100..120;
+        let secret = a_secret(&CARRIER);
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let parcels = Parcels::default();
+            let refreshed = parcels.0.clone();
+            let program = a_program().module(parcels).build();
+            let app = start_on(&pool, &program, &[(setting(&CARRIER), &secret)]).await;
+            servers.push((app.expect("it starts"), refreshed));
+        }
+        let [(one, by_one), (other, by_other)] = &servers[..] else {
+            unreachable!("there are two");
+        };
+        turn(one, &one.admin().await, &CARRIER, true).await;
+
+        for parcel in PARCELS {
+            let name = format!("msg_of_{parcel}");
+            let body = json!({ "event": "delivered", "parcel": parcel, "to": "Grace Hopper" });
+            let body = body.to_string();
+            let (first, second) = tokio::join!(
+                deliver(one, &CARRIER, &secret, &name, &body),
+                deliver(other, &CARRIER, &secret, &name, &body),
+            );
+            let outcomes = [&first, &second].map(|answer| answer.body["outcome"].as_str());
+            let once = [
+                [Some("accepted"), Some("repeated")],
+                [Some("repeated"), Some("accepted")],
+            ];
+            assert!(once.contains(&outcomes), "{} {}", first.body, second.body);
+        }
+
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables \
+             WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the tables");
+        for table in tables.into_iter().map(String::leak) {
+            let (_, encoded) = secret.split_once('_').expect("whsec_");
+            for (text, what) in [
+                ("Grace Hopper", "the text of a request"),
+                ("msg_of_", "the id of a delivery"),
+                (encoded, "a secret"),
+            ] {
+                assert!(!is_readable_in(&pool, table, text).await, "{what}: {table}");
+            }
+        }
+        one.run_jobs().await;
+        other.run_jobs().await;
+        let mut refreshed = [by_one.take(), by_other.take()].concat();
+        refreshed.sort_unstable();
+        assert_eq!(refreshed, PARCELS.collect::<Vec<_>>());
     }
 }

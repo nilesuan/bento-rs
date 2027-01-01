@@ -12,16 +12,25 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
+use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Bento, ClientIp, Health, InMemory, Modules, Off, OffModules, Program, RequestCounters,
     RequestLimits, Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
 };
 use http_body_util::BodyExt;
+use jobs_infrastructure::PgJobQueue;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
-use platform::{config::RequestLimitsConfig, environment::Environment};
+use platform::{
+    config::{Config, RequestLimitsConfig},
+    crypto::ModuleKeys,
+    database,
+    environment::Environment,
+    resources::{Opening, Resources},
+};
 use serde_json::{Value, json};
+use sqlx::{ConnectOptions as _, PgPool};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -83,16 +92,63 @@ pub async fn try_start_without(
         off,
         ..Settings::for_tests()
     };
-    let keys = settings.attempt_keys().expect("the tests' keys").clone();
-    let request_timeout = settings.request_timeout;
     let modules = program
         .in_memory(InMemory {
-            settings,
+            settings: settings.clone(),
             email: Arc::new(mailbox.clone()),
             clock: clock.clone(),
             ..InMemory::default()
         })
         .await?;
+    serve(program, modules, &settings, mailbox, clock)
+}
+
+/// Starts `program` on `pool`'s database, where its jobs wait too, as one of
+/// the servers that share it.
+pub async fn start_on(
+    pool: &PgPool,
+    program: &Program,
+    variables: &[(&str, &str)],
+) -> anyhow::Result<Running> {
+    let url = pool.connect_options().to_url_lossy().to_string();
+    let config = Config::from_lookup("tests", &program.module_names(), |name| {
+        (name == "DATABASE_URL").then(|| url.clone())
+    })?;
+    let resources = Resources::connect(&config, true, Opening::OnFirstUse).await?;
+    let migrations = program.migrations().into_iter();
+    let migrators: Vec<_> = migrations.map(|(_, migrator)| migrator).collect();
+    database::migrate(pool, &migrators).await?;
+    let settings = Settings {
+        environment: Environment::of(variables.iter().copied()),
+        ..Settings::for_tests()
+    };
+    let database = resources.module("jobs")?.database;
+    let encrypted = jobs_infrastructure::ENCRYPTED;
+    let keys = ModuleKeys::start("jobs", database.clone(), encrypted, &settings.encryption);
+    let queue = PgJobQueue::new(database, keys.await?);
+    let mailbox = InMemoryMailbox::default();
+    let clock = Arc::new(TestClock::default());
+    let modules = program
+        .postgres(
+            &resources,
+            Arc::new(mailbox.clone()),
+            Some(Arc::new(InMemoryBlobStore::default())),
+            Arc::new(queue),
+            &settings,
+            clock.clone(),
+        )
+        .await?;
+    serve(program, modules, &settings, mailbox, clock)
+}
+
+fn serve(
+    program: &Program,
+    modules: Modules,
+    settings: &Settings,
+    mailbox: InMemoryMailbox,
+    clock: Arc<TestClock>,
+) -> anyhow::Result<Running> {
+    let keys = settings.attempt_keys().expect("the tests' keys").clone();
     let request_limits = RequestLimits::new(
         &RequestLimitsConfig::default(),
         keys,
@@ -102,7 +158,7 @@ pub async fn try_start_without(
     let router = App {
         modules: modules.clone(),
         health: Health::default(),
-        request_timeout,
+        request_timeout: settings.request_timeout,
         client_ip: ClientIp::Header(HeaderName::from_static("x-forwarded-for")),
         files: Some(FileLimits {
             max_bytes: 1024,

@@ -65,6 +65,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `jobs.dead.count` | gauge, `{job}` | | how many dead jobs are kept, by each process, as `jobs.due.count`, and up to 100,000 | None | [backlogs.rs] |
 | `notifications.pending.count` | gauge, `{email}` | | how many emails in the outbox are neither sent nor given up on, whatever each waits for, by each process, as `jobs.due.count`, and up to 100,000 | None | [backlogs.rs] |
 | `notifications.pending.longest_wait` | gauge, `s` | | for how long the one of them that was queued first has waited, by each process; 0 when none waits. With more than 100,000, among those due the longest | None | [backlogs.rs] |
+| `jobs.webhook.requests` | counter, `{request}` | `webhook.name`, `webhook.outcome` | each request to a webhook that a module declares, once it is answered, whether or not the webhook is on ([ADR 0227](../adr/0227-take-webhooks-from-other-systems.md)). Not one for a name that no module declares, one past a limit on requests, nor one cut short, by its timeout or by a sender that leaves | None | [webhooks.rs] |
 | `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case or a job asks whether a feature is on, for its caller or, before anyone has signed in, for anyone at all, and gets an answer; not one of work that waits in a queue while the rollout cannot be read, which has none; nor a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 | `access.denials` | counter, `{denial}` | `access.action`, `access.caller` | each time a use case asks for an action that no policy allows, or that one denies, once, whatever the caller is told: a 401, a 403, or the 404 of what someone else owns, or of what does not exist, about which it asks the same. Not while the policies cannot be read, which is a 500, nor what is refused without asking them, such as to a service account or an anonymous caller where a person is needed | None | [authorizer.rs] |
@@ -94,6 +95,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `job.attempt` | which try this is, a whole number from 1 | | None |
 | `job.outcome` | how the try ended; `put_off` when the job could not run yet, which is no failure and counts no try | `done`, `retried`, `dead`, `put_off` | None |
 | `outcome` | the same, on `jobs.try.duration` | `done`, `retried`, `dead`, `put_off` | None |
+| `webhook.name` | the webhook, such as `orders:ParcelNews` | | None |
+| `webhook.outcome` | what became of the request. `accepted`: its job is queued. `repeated`: the same delivery came before. `ignored`: the module needs nothing of it. `unavailable`: the webhook is off, or has no secret. `refused`: nothing shows that the sender sent it. `denied`: no policy lets its caller send. `too_large`: it is over the webhook's limit. `unreadable`: the sender signed it, and the module cannot read it. `failed`: the server could not take it, as while the queue does not answer, so that the sender sends it again | `accepted`, `repeated`, `ignored`, `unavailable`, `refused`, `denied`, `too_large`, `unreadable`, `failed` | None |
 | `flow` | the flow whose limit refused the attempt | `sign_in`, `sign_up`, `password_reset`, `password_change`, `email_verification`, `client_credentials`, `connect_app` | None |
 | `access.action` | the action denied, such as `orders:CancelOrder` | | None |
 | `access.caller` | the kind of caller that it was denied to, never which one. An access token that has expired makes its caller `anonymous`, so each client is denied now and then, until it refreshes | `anonymous`, `user`, `service_account` | None |
@@ -133,6 +136,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | ERROR | `a request could not be counted against its limit, so it failed; …`, once a limit on requests is on, while the cache server does not answer or refuses the script: once every 5 s at most for each kind of caller, in place of an `internal error` for each such request ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `callers` (`signed-in` or `anonymous`), `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [rate_limits.rs] |
 | WARN | `an anonymous request came without its caller's address, so no limit on requests holds it: …`, while a limit per address is on: once every 5 s at most. `APP_CLIENT_IP_HEADER` names a header that the proxy does not set, or that held no address ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | none | [rate_limits.rs] |
 | WARN | `a transfer was refused with 503, since this process carries as many as it may, …`, which names `FILES_MAX_UPLOADS` or `FILES_MAX_DOWNLOADS`: once every 5 s at most for each, so it says that there were some, never how many; `http.server.request.duration` counts each ([ADR 0150](../adr/0150-store-uploads-as-they-arrive-a-limited-number-at-once.md), [ADR 0151](../adr/0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md)) | none; never the caller | [places.rs] |
+| WARN | `a large request to a webhook was refused with 503, since this process carries as many as it may, …`: once every 5 s at most, so it says that there were some, never how many; `jobs.webhook.requests` counts each as `failed` ([ADR 0227](../adr/0227-take-webhooks-from-other-systems.md)) | none; never the caller | [places.rs] |
 | WARN | `an answer was refused, since it found no room: …`, which says how many bytes its caller's large answers, or all, would have taken with it, and of how many, and whether these are those that GraphQL puts together or those that wait for their clients: once every 5 s at most for each of the four, so it says that there were some, never how many. `http.server.request.duration` counts each as a 429 of its route if its caller had too many, and otherwise, or where the request may have written something, as a 503. `api.graphql.operation.duration` counts each that was refused while GraphQL put it together, with `error.type` `request.too_many_large_answers` or `request.at_capacity`, a mutation that ran among them. A request with mutations that is refused before it runs is in the first only, and an operation that is left out of a batch only once that is to be sent, beside a mutation that ran, in neither ([ADR 0154](../adr/0154-limit-what-large-answers-take.md)) | none; never the caller | [large_answers.rs] |
 | WARN | `the counts kept in memory are full, so each starts again: …`, once a limit on requests is on, where they are counted in memory: an instance had over 100,000 signed-in callers, or as many anonymous ones' addresses, in one window ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `open`, `most` | [identity counts] |
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
@@ -168,6 +172,12 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
+| WARN | `a webhook is on, and has no secret, so every request to it is answered with 404: …`, for each such webhook, at each start of `serve` ([ADR 0227](../adr/0227-take-webhooks-from-other-systems.md)) | `webhook`, `variable` (the setting that is to hold the secret) | [webhooks.rs] |
+| WARN | `a webhook's request was refused; refusals of this webhook in the next 5s are not logged`: once every 5 s at most for each webhook, so it says that there were some, never how many; `jobs.webhook.requests` counts each. The sender is told only that the server's log says why | `webhook`, `reason`: a header is missing or cannot be read, the signature is not what any of the webhook's secrets gives, or it was signed more than 5 minutes ago or ahead. Never what was sent | [receive_webhook.rs] |
+| WARN | `a webhook's sender signed a request that its module cannot read; those of this webhook in the next 5s are not logged`: likewise | `webhook`, `code` (of the module's error, whose message may quote the request) | [receive_webhook.rs] |
+| DEBUG | `the delivery was taken before; nothing queued`, when a webhook's sender sends one again | `job.id` (of the job that it queued then), `delivery` (the webhook, never the id) | [enqueue_once.rs] |
+| WARN | `could not free a delivery whose job was not queued; …`, while the database of the jobs module does not answer: the sender's next tries get a 5xx for up to a minute | `error`, `delivery` (as above) | [enqueue_once.rs] |
+| WARN | `could not remember a delivery whose job is queued; …`: the same one, a minute later, may queue its job again | `error`, `job.id`, `delivery` (as above) | [enqueue_once.rs] |
 | DEBUG | `a job with the same key waits or runs; nothing queued`, when a module dispatches a [unique job](../guides/run-work-in-the-background.md#a-job-unique-by-a-key) again | `job.id` (of the job that holds the key), `job.kind` | [enqueue_job.rs] |
 | WARN | `could not keep a job's unique key; …`, for each job whose key was to be kept | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
@@ -216,8 +226,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not note the erasure of a deleted user, so the account stays until a try notes it; …`, for a first pass that the earlier release queued | `user.id`, `error` | [erase_user_data.rs] |
 | INFO | `a last pass of a deleted user's erasure is queued, though a step failed; …`, once the account is gone, on the first pass's first try, or on a later one while the erasure's record names no last pass | `user.id`, `last_pass_at` | [erase_user_data.rs] |
 | WARN | `could not queue the last pass of a deleted user's erasure; …`, on a try of the first pass that queues one though a step failed, when queuing it failed too | `user.id`, `error` | [erase_user_data.rs] |
-| INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `identity.connected_apps`, `notifications.notifications`, `jobs.dead_jobs`, `users.erasures`; for a project's module, an event for each kind of row, with `module`, `rows` and `deleted` | [retention.rs] |
-| ERROR | `deleting rows past their retention period failed` | `module`, for a project's also `rows`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
+| INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `identity.connected_apps`, `notifications.notifications`, `jobs.dead_jobs`, `jobs.unique_keys`, `users.erasures`; for a project's module, an event for each kind of row, with `module`, `rows` and `deleted` | [retention.rs] |
+| ERROR | `deleting rows past their retention period failed` | `module`, for a project's and for `jobs` also `rows`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | ERROR | `a row was left out: nothing shows that Bento wrote what it holds`, each time that a signed row is read which does not check out while `APP_ENCRYPTION` is `on`, and is taken for missing ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)): something other than the server changed or added it. The runbook says [what to do](runbook.md#cybersecurity-procedure-selection) | `table`, `row` (its id), `error` (why, and nothing of what it holds) | [crypto signed] |
 | INFO | `made a new version of the module's key`, at the first start of a module that encrypts or signs, and at each `bento keys rotate` ([ADR 0181](../adr/0181-change-the-keys-while-the-server-runs.md)) | `module`, `version` | [crypto keys] |
 | WARN | `could not read the versions of the module's key again; going on with those at hand`, while the database does not answer: for 10 minutes at most, and then what needs a key fails | `module`, `error` | [crypto keys] |
@@ -428,6 +438,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [jobs.rs]: ../../framework/src/jobs.rs
 [backlogs.rs]: ../../framework/src/backlogs.rs
 [pools.rs]: ../../framework/src/pools.rs
+[webhooks.rs]: ../../framework/src/webhooks.rs
 [health.rs]: ../../framework/src/health.rs
 [attempts.rs]: ../../framework/src/attempts.rs
 [authorizer.rs]: ../../framework/src/authorizer.rs
@@ -451,6 +462,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [queue_email.rs]: ../../modules/notifications/application/src/queue_email.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
+[enqueue_once.rs]: ../../modules/jobs/application/src/enqueue_once.rs
+[receive_webhook.rs]: ../../modules/jobs/application/src/receive_webhook.rs
 [finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
 [claim_jobs.rs]: ../../modules/jobs/application/src/claim_jobs.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
@@ -459,7 +472,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [jobs keys.rs]: ../../modules/jobs/infrastructure/src/keys.rs
 [jobs postgres.rs]: ../../modules/jobs/infrastructure/src/postgres.rs
 [files postgres.rs]: ../../modules/files/infrastructure/src/postgres.rs
-[places.rs]: ../../modules/files/api/src/places.rs
+[places.rs]: ../../shared/web/src/places.rs
 [large_answers.rs]: ../../framework/src/large_answers.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [s3.rs]: ../../modules/files/infrastructure/src/s3.rs

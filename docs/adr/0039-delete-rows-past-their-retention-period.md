@@ -8,6 +8,7 @@
 - Amended by [0103](0103-send-email-through-jobs.md): beside its hourly sweep, the sweeper has a job queued, every minute, for each email that is overdue
 - Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): the content that a dead `files:DeleteContent` job leaves in the store no longer stays for good once its job is deleted: the daily sweep of the contents that no record names removes it, once an admin turns it on. The sweeper also queues that sweep's daily pass
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): what is known of a connected app is deleted once the last of its tokens expired `AUTH_TOKEN_RETENTION_DAYS` ago
+- Amended by [0228](0228-remember-each-delivery-of-a-webhook.md): the hourly sweep deletes the unique keys that expired more than a day ago, those of webhooks' deliveries among them
 
 ## Context
 
