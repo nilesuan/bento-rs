@@ -222,6 +222,20 @@ fn each_address_leads_somewhere() {
     }
 }
 
+/// The kernel's `document!` makes an address of the repository and the version
+/// of the package that calls it. In code that a project copies, those would be
+/// the project's, which has none of Bento's documents (ADR 0236).
+#[test]
+fn no_code_of_a_project_gives_the_address_of_a_document() {
+    for (path, text) in Project::new(WITH).files() {
+        assert!(
+            !path.ends_with(".rs") || !text.contains("document!("),
+            "{path}, whose code a project copies, calls `kernel::document!`, which would lead \
+             into the project's repository there: say in the message what to do instead"
+        );
+    }
+}
+
 /// Where Bento's name stands in lower case, it names what is Bento's in every
 /// project: its packages, its command, its resources or its repository.
 #[test]

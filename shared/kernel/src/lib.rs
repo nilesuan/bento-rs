@@ -7,6 +7,7 @@ mod actor;
 mod audit;
 mod authorization;
 mod clock;
+mod document;
 mod erasure;
 mod error;
 mod features;
