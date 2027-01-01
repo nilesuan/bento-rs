@@ -12,6 +12,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   A project that holds a copy takes `.github/dast/rest.toml`, `.github/dast/rest_report.py`, and the step and the lines of "Start the server" in `.github/workflows/dast.yml`. It puts the names that its own operations need in `rest.toml`. Without `orders`, it also leaves `orders:Reorder` out of the step, which fails on a feature that the server does not have.
 
+### Changed
+
+- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
+
+  Nothing in the binary changes, and a project has nothing to port.
+
 ### Fixed
 
 - **REST takes no JSON array in place of an object** (#581). serde reads a struct from an array as well, its values in the order of the fields. So `[4200]` placed an order, `["nightly", "Exports"]` made a service account, and `[]` passed for a body whose fields may all be left out, such as a group's. Now such a body answers 422 `request.invalid_body`, as the OpenAPI document has it, which allows an object alone. GraphQL's inputs never took one. `bento set-rollout` refuses one too. **Breaking** only for a client, or a script, that sent an array.

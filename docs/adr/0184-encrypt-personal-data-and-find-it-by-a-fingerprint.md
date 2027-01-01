@@ -8,6 +8,7 @@
 - Amends [0020](0020-jobs-on-sqs.md), [0021](0021-jobs-on-rabbitmq.md) and [0086](0086-let-a-job-be-unique-by-a-key.md): what a job carries, and why it failed, are encrypted in a broker's messages too, and what a job is unique by is kept as a code that only the jobs module's key can make, not as a hash
 - Amended by [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): a correction of an address ends the person's sessions, and the links in emails that they were sent
 - Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): what an encrypted value is tied to may gain the tenant of its row later, and nothing else
 
 ## Context
 
