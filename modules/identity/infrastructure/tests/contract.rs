@@ -3107,6 +3107,7 @@ mod attempts {
         checks: [
             allows_the_most_attempts_then_refuses_until_the_window_ends,
             a_window_ends_and_its_count_starts_again,
+            a_window_lasts_from_its_first_attempt,
             a_refused_attempt_counts_against_no_key,
             keys_count_apart,
             the_wait_is_the_longest_of_the_full_keys,
@@ -3212,6 +3213,20 @@ mod attempts {
 
         assert_eq!(attempt(limiter, &[once]).await, Attempt::Allowed);
         assert!(refused(limiter, &[once]).await.is_some());
+    }
+
+    async fn a_window_lasts_from_its_first_attempt(limiter: &dyn AttemptLimiter) {
+        let twice = limit(key(), 2, TimeDelta::milliseconds(1_500));
+        assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        for _ in 0..2 {
+            assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        }
+
+        assert!(refused(limiter, &[twice]).await.is_some());
     }
 
     async fn a_refused_attempt_counts_against_no_key(limiter: &dyn AttemptLimiter) {
