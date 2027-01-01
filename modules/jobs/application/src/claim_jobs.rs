@@ -245,14 +245,15 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use jobs_domain::{DeadJob, JobId, KEY_HOLD, QueuedJob, UniqueKey};
-    use kernel::{Change, FixedClock, NewJob, Page, PageRequest, testing::TracedErrors};
+    use jobs_domain::{JobId, KEY_HOLD, QueuedJob, UniqueKey};
+    use kernel::{FixedClock, NewJob, testing::TracedErrors};
 
     use super::*;
     use crate::{
         Enqueued,
         testing::{
-            DELETE_CONTENT, Jobs, LosesAnswers, SEND_RECEIPT, SEND_SUMMARY, at, enqueue, internal,
+            DELETE_CONTENT, DeadJobsDown, Jobs, LosesAnswers, SEND_RECEIPT, SEND_SUMMARY, at,
+            enqueue, internal,
         },
     };
 
@@ -288,53 +289,6 @@ mod tests {
                 later,
             }),
         )
-    }
-
-    /// A store of dead jobs that does not answer.
-    struct Down;
-
-    #[async_trait]
-    impl DeadJobRepository for Down {
-        async fn insert(&self, _: &DeadJob) -> Result<(), AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn find(&self, _: JobId) -> Result<Option<DeadJob>, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn count(&self) -> Result<u64, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn delete(&self, _: JobId, _: &Change) -> Result<(), AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn forget(&self, _: &DeadJob) -> Result<bool, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn forget_retried(&self, _: &DeadJob, _: &Change) -> Result<bool, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
-        async fn delete_died_before(
-            &self,
-            _: Timestamp,
-            _: &[&str],
-            _: u32,
-        ) -> Result<u64, AppError> {
-            Err(internal("the store did not answer"))
-        }
     }
 
     /// A store of unique keys that does not answer, and how many keys each
@@ -488,7 +442,7 @@ mod tests {
         jobs.at(at(lease)).claim_jobs.execute(10).await.unwrap();
         let claim = ClaimJobs::new(
             jobs.queue.clone(),
-            Arc::new(Down),
+            Arc::new(DeadJobsDown::default()),
             jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
             Arc::new(FixedClock(at(2 * lease + 1))),

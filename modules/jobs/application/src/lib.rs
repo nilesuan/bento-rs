@@ -165,15 +165,15 @@ mod testing {
     };
 
     use jobs_domain::{
-        Backlog, ChangeLog, ClaimedJob, JobCatalog, JobQueue, QueuedJob, Run, Schedules, TimeClaim,
-        Turn,
+        Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobCatalog, JobId, JobQueue,
+        QueuedJob, Run, Schedules, TimeClaim, Turn,
     };
     use jobs_infrastructure::{
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
     use kernel::{
-        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, Schedule,
-        TimeDelta, Timestamp, When, testing::FakeAuthorizer,
+        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, Page, PageRequest,
+        Schedule, TimeDelta, Timestamp, When, testing::FakeAuthorizer,
     };
     use uuid::Uuid;
 
@@ -325,6 +325,60 @@ mod testing {
 
         async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
             self.0.backlog(now).await
+        }
+    }
+
+    /// A store of dead jobs that does not answer, but for the jobs that it is
+    /// to keep, where it is given one to keep them in.
+    #[derive(Default)]
+    pub struct DeadJobsDown {
+        pub keeps: Option<Arc<InMemoryDeadJobRepository>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeadJobRepository for DeadJobsDown {
+        async fn insert(&self, job: &DeadJob) -> Result<(), AppError> {
+            match &self.keeps {
+                Some(dead) => dead.insert(job).await,
+                None => Err(internal("the store did not answer")),
+            }
+        }
+
+        async fn find(&self, _: JobId) -> Result<Option<DeadJob>, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn count(&self) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn delete(&self, _: JobId, _: &Change) -> Result<(), AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget(&self, _: &DeadJob) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget_retried(&self, _: &DeadJob, _: &Change) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn delete_died_before(
+            &self,
+            _: Timestamp,
+            _: &[&str],
+            _: u32,
+        ) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
         }
     }
 

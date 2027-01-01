@@ -318,8 +318,8 @@ mod tests {
     use crate::{
         Enqueued,
         testing::{
-            DELETE_CONTENT, Jobs, LosesAnswers, SEND_SUMMARY, at, enqueue, internal, kill,
-            kill_one_of,
+            DELETE_CONTENT, DeadJobsDown, Jobs, LosesAnswers, SEND_SUMMARY, at, enqueue, internal,
+            kill, kill_one_of,
         },
     };
 
@@ -464,6 +464,49 @@ mod tests {
                 let next = now.enqueue_job.execute_and_tell(job(), None).await;
                 let queued = matches!(next.unwrap(), Enqueued::New(_));
                 assert_eq!(queued, frees_it, "{kind}");
+            }
+        }
+    }
+
+    /// The queue still has the job, here or with another claim, so it runs
+    /// again: freed, its key would let a second one in beside it.
+    #[tokio::test]
+    async fn a_job_that_dies_while_the_store_of_dead_jobs_is_away_keeps_its_key() {
+        for kind in [SEND_SUMMARY, DELETE_CONTENT] {
+            for claimed_again in [false, true] {
+                let jobs = Jobs::new();
+                let job = || NewJob::new(kind, &()).unwrap().unique_by("schedule");
+                let dispatch = async |now| {
+                    let enqueue = jobs.at(now).enqueue_job;
+                    enqueue.execute_and_tell(job(), None).await.unwrap()
+                };
+                let first = dispatch(at(0)).await.id();
+                let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+                let mut now = at(1);
+                if claimed_again {
+                    // Its lease ran out. The store takes the dead job, and
+                    // does not answer when it is to forget it.
+                    now = at(600);
+                    let again = jobs.at(now).claim_jobs.execute(10).await.unwrap();
+                    assert_eq!(again.len(), 1);
+                }
+                let use_cases = jobs.at(now);
+                let finish = FinishJob::new(
+                    jobs.queue.clone(),
+                    Arc::new(DeadJobsDown {
+                        keeps: claimed_again.then(|| jobs.dead.clone()),
+                    }),
+                    jobs.keys.clone(),
+                    use_cases.catalog.clone(),
+                    use_cases.clock.clone(),
+                );
+
+                let gone = AppError::not_found("orders.not_found", "no such order");
+                let ended = finish.execute(&claims[0], Err(gone)).await;
+
+                assert_eq!(ended.unwrap_err().kind(), ErrorKind::Internal);
+                let held = Enqueued::Held(first);
+                assert_eq!(dispatch(now).await, held, "{kind}, {claimed_again}");
             }
         }
     }
