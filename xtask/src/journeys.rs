@@ -9,7 +9,7 @@
 //!   project of the run's own, on ports that Docker picks;
 //! - **the program**, built from the workspace as it is, with a database that
 //!   it seeds, and secrets that nobody else knows. It reads neither the
-//!   caller's environment nor their `.env`.
+//!   caller's environment nor their `.env`, but what [`SETTINGS`] says.
 //!
 //! So a run finds nothing that an earlier one left. It leaves alone the data,
 //! the queue, the files and the inbox of a server that a developer runs, and
@@ -18,7 +18,7 @@
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, PipeWriter, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{self, Child, Command, ExitStatus, Stdio},
@@ -32,6 +32,12 @@ use crate::{metadata::cargo_metadata, rename};
 
 /// Where the journeys are, in the repository.
 pub const FOLDER: &str = "server/tests/journeys";
+
+/// What the program is told besides what a run tells it, written as in a
+/// `.env`: here, to turn on what is off unless a setting or `app.toml` turns it
+/// on; in a project, also what its own modules cannot do without. It may be
+/// missing.
+pub const SETTINGS: &str = "server/tests/journeys/settings.env";
 
 /// The package of the program that a project ships.
 const PROGRAM: &str = "server";
@@ -88,10 +94,11 @@ pub fn run(root: &Path, names: &[&str]) -> Result<usize, String> {
     undo.extend(["down", "--volumes", "--timeout", "1"]);
     // Dropped last, whichever step fails.
     let mut clean_up = CleanUp::new(&undo)?;
+    let until_started = clean_up.waits()?;
     let (services, program) = thread::scope(|scope| {
         let services = scope.spawn(|| {
             hurl.fetch()?;
-            Services::start(root, &compose)
+            Services::start(root, &compose, until_started)
         });
         let program = build(root);
         let services = services
@@ -288,8 +295,9 @@ struct Services {
 
 impl Services {
     /// Starts them, for the Compose project that the words `compose` name,
-    /// and waits until each is ready.
-    fn start(root: &Path, compose: &[&str]) -> Result<Self, String> {
+    /// and waits until each is ready. `held` is open until Docker has done
+    /// that, even if this process ends meanwhile.
+    fn start(root: &Path, compose: &[&str], held: Stdio) -> Result<Self, String> {
         let mut starting = Command::new("docker")
             .args(compose)
             .arg("--file")
@@ -297,7 +305,7 @@ impl Services {
             .args(["--file", "-", "up", "--detach", "--quiet-pull", "--wait"])
             .args(SERVICES.iter().map(|(service, _)| service))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(held)
             .spawn()
             .map_err(|err| {
                 format!("could not run `docker`, which runs the program's services: {err}")
@@ -380,21 +388,28 @@ fn built(messages: &str) -> Option<PathBuf> {
         .find_map(|message| message.executable)
 }
 
-/// All that the program is told: where its services are, and to use each of
-/// them, what is off unless a setting turns it on, and secrets of the run's
-/// own. The rest is as a deployment that sets nothing else has it, but for
-/// the limits that count by address: the journeys all come from one, as a
-/// deployment's clients do not.
-fn settings(
-    root: &Path,
-    name: &str,
-    services: &Services,
-) -> Result<Vec<(&'static str, String)>, String> {
+/// What every run tells the program, unless [`SETTINGS`] says otherwise: to use
+/// each of its services, and to set no limit by address, since the journeys
+/// all come from one, as a deployment's clients do not.
+const CHOICES: &[(&str, &str)] = &[
+    ("NO_COLOR", "1"),
+    ("JOBS_QUEUE", "rabbitmq"),
+    ("FILES_STORAGE", "s3"),
+    ("MAIL_TRANSPORT", "smtp"),
+    ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
+    ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0"),
+    ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0"),
+    ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "0"),
+    ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0"),
+    ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0"),
+];
+
+/// All that the program is told: [`CHOICES`], what [`SETTINGS`] says, where its
+/// services are, and secrets of the run's own. The rest is as a deployment that
+/// sets nothing else has it.
+fn settings(root: &Path, name: &str, services: &Services) -> Result<Vec<(String, String)>, String> {
     let at = |scheme: &str, port: u16| format!("{scheme}://127.0.0.1:{port}");
-    let mut settings = vec![
-        ("NO_COLOR", "1".to_owned()),
-        ("APP_GRAPHQL", "true".to_owned()),
-        ("FILES_ENABLED", "true".to_owned()),
+    let mut own = vec![
         ("APP_ENCRYPTION_KEY", random(32)?),
         ("AUTH_JWT_SECRET", random(32)?),
         (
@@ -406,34 +421,48 @@ fn settings(
             ),
         ),
         ("CACHE_URL", at("redis", services.valkey)),
-        ("JOBS_QUEUE", "rabbitmq".to_owned()),
         ("JOBS_RABBITMQ_URL", at("amqp", services.rabbitmq)),
-        ("FILES_STORAGE", "s3".to_owned()),
         ("FILES_S3_BUCKET", "testing".to_owned()),
         ("FILES_S3_ENDPOINT", at("http", services.s3)),
         ("AWS_ACCESS_KEY_ID", "test".to_owned()),
         ("AWS_SECRET_ACCESS_KEY", "test".to_owned()),
         ("AWS_REGION", "us-east-1".to_owned()),
-        ("MAIL_TRANSPORT", "smtp".to_owned()),
         ("MAIL_SMTP_URL", at("smtp", services.smtp)),
-        ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0".to_owned()),
-        ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0".to_owned()),
-        ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0".to_owned()),
-        ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "0".to_owned()),
-        ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0".to_owned()),
-        ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0".to_owned()),
     ];
     let switches = root.join("app.toml");
     if switches.is_file() {
-        settings.push(("APP_CONFIG_FILE", switches.display().to_string()));
+        own.push(("APP_CONFIG_FILE", switches.display().to_string()));
     }
+
+    // Where a name comes twice, the program is told the last.
+    let mut settings: Vec<(String, String)> = CHOICES
+        .iter()
+        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let file = root.join(SETTINGS);
+    if file.is_file() {
+        let wrong = |err: dotenvy::Error| format!("could not read {SETTINGS}: {err}");
+        for setting in dotenvy::from_path_iter(&file).map_err(wrong)? {
+            let (name, value) = setting.map_err(wrong)?;
+            if own.iter().any(|(own, _)| *own == name) {
+                return Err(format!(
+                    "{SETTINGS} sets {name}, of which every run has its own: take that line out"
+                ));
+            }
+            settings.push((name, value));
+        }
+    }
+    settings.extend(
+        own.into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
     Ok(settings)
 }
 
 /// The program, as one run has it.
 struct Server {
     program: PathBuf,
-    settings: Vec<(&'static str, String)>,
+    settings: Vec<(String, String)>,
     /// What it writes, which stays when the run fails.
     log: PathBuf,
 }
@@ -466,8 +495,7 @@ impl Server {
             .arg("seed")
             .env("SEED_PASSWORD", password)
             .status();
-        succeeded("seed", status)
-            .map_err(|err| self.failed(&format!("the program: {err}"), |_| true))
+        succeeded("seed", status).map_err(|err| self.did_not_start(&format!("the program: {err}")))
     }
 
     /// Starts to serve, on the port that it returns.
@@ -487,8 +515,9 @@ impl Server {
         let started = Instant::now();
         while !is_ready(port) {
             if let Ok(Some(status)) = serving.try_wait() {
-                let why = format!("the program stopped as it started: {status}");
-                return Err(self.failed(&why, |_| true));
+                return Err(
+                    self.did_not_start(&format!("the program stopped as it started: {status}"))
+                );
             }
             if started.elapsed() > START {
                 let why = format!(
@@ -500,6 +529,12 @@ impl Server {
             thread::sleep(Duration::from_millis(100));
         }
         Ok(())
+    }
+
+    /// `why` the program did not start, with what it says itself.
+    fn did_not_start(&self, why: &str) -> String {
+        let said = self.failed(why, |_| true);
+        format!("{said}\nA setting that it cannot do without goes in {SETTINGS}")
     }
 
     /// `why` the run failed, with the last lines of the program's log that
@@ -563,15 +598,21 @@ fn succeeded(command: &str, status: io::Result<ExitStatus>) -> Result<(), String
 /// as after Ctrl-C, or be killed at any time.
 struct CleanUp {
     shell: Child,
+    /// What the shell reads, until it is closed.
+    tell: Option<PipeWriter>,
 }
 
 /// What the shell runs. It reads until nothing can write to it any more, which
-/// is when this process has dropped its [`CleanUp`], or ended. Ctrl-C, which a
-/// terminal sends to every program that runs in it, does not stop it.
+/// is when this process has dropped its [`CleanUp`], or ended, and so has each
+/// program that [`CleanUp::waits`] is for. What one of those prints is not for
+/// it. Ctrl-C, which a terminal sends to every program that runs in it, does
+/// not stop it.
 const AT_THE_END: &str = r#"
 trap '' HUP INT TERM
 programs=
-while read -r program; do programs="$programs $program"; done
+while read -r word program; do
+  [ "$word" != kill ] || programs="$programs $program"
+done
 [ -z "$programs" ] || kill -KILL $programs 2> /dev/null
 exec "$@" < /dev/null
 "#;
@@ -579,25 +620,41 @@ exec "$@" < /dev/null
 impl CleanUp {
     /// Runs the command `undo` at the end.
     fn new(undo: &[&str]) -> Result<Self, String> {
+        let wrong = |err| format!("could not run `sh`: {err}");
+        let (told, tell) = io::pipe().map_err(wrong)?;
         let shell = Command::new("sh")
             .args(["-c", AT_THE_END, "sh"])
             .args(undo)
-            .stdin(Stdio::piped())
+            .stdin(told)
             .spawn()
-            .map_err(|err| format!("could not run `sh`: {err}"))?;
-        Ok(Self { shell })
+            .map_err(wrong)?;
+        Ok(Self {
+            shell,
+            tell: Some(tell),
+        })
     }
 
     /// Kills `program` too, before that.
     fn kills(&mut self, program: &Child) -> Result<(), String> {
-        let mut input = self.shell.stdin.as_ref().ok_or("nothing to tell `sh` by")?;
-        writeln!(input, "{}", program.id()).map_err(|err| format!("could not tell `sh`: {err}"))
+        let mut tell = self.tell.as_ref().ok_or("nothing to tell `sh` by")?;
+        writeln!(tell, "kill {}", program.id()).map_err(|err| format!("could not tell `sh`: {err}"))
+    }
+
+    /// Waits for a program too, before any of that: the one that has what this
+    /// returns as its output. One that starts what is to be taken away goes on
+    /// doing so when this process alone is killed.
+    fn waits(&self) -> Result<Stdio, String> {
+        let tell = self.tell.as_ref().ok_or("nothing to hold `sh` by")?;
+        let held = tell
+            .try_clone()
+            .map_err(|err| format!("could not hold `sh`: {err}"))?;
+        Ok(held.into())
     }
 }
 
 impl Drop for CleanUp {
     fn drop(&mut self) {
-        // It closes the shell's input first.
+        drop(self.tell.take());
         let _ = self.shell.wait();
     }
 }
@@ -702,29 +759,71 @@ mod tests {
         ));
     }
 
+    /// What the program of the workspace at `root` is told `name` to be.
+    fn told(root: &Path, name: &str) -> Option<String> {
+        let settings = settings(root, "shop", &NOWHERE).expect("what it is told");
+        let (_, value) = settings.into_iter().rfind(|(set, _)| set == name)?;
+        Some(value)
+    }
+
     /// The program ignores one that it does not have, and runs without what it
-    /// was to turn on.
+    /// was to turn on. [`SETTINGS`] is the project's own, as `.env.example` is,
+    /// so this looks at what every run says alone.
     #[test]
     fn every_setting_is_one_of_the_programs() {
-        let root = workspace_root();
-        let known = fs::read_to_string(root.join(".env.example")).expect("its settings");
-        let name = "shop";
-        let settings = settings(&root, name, &NOWHERE).expect("random secrets");
-        for (name, _) in &settings {
+        let known = workspace_root().join(".env.example");
+        let known = fs::read_to_string(known).expect("its settings");
+        let fixture = Fixture::new();
+        fixture.write("app.toml", "");
+        for (name, _) in settings(&fixture.0, "shop", &NOWHERE).expect("random secrets") {
             assert!(
                 // Not the program's alone: https://no-color.org.
-                *name == "NO_COLOR" || known.contains(&format!("{name}=")),
+                name == "NO_COLOR" || known.contains(&format!("{name}=")),
                 "{name}"
             );
         }
-        let told = |name: &str| settings.iter().find(|(set, _)| *set == name);
-        let (_, database) = told("DATABASE_URL").expect("a database");
+        let name = "shop";
         assert_eq!(
-            *database,
+            told(&fixture.0, "DATABASE_URL").expect("a database"),
             format!("postgres://{name}:{name}@127.0.0.1:1/{name}"),
-            "as docker-compose.yml has it"
+            "as docker-compose.yml has it, by the project's name"
         );
-        assert!(told("APP_CONFIG_FILE").is_some(), "its switches");
+        let switches = told(&fixture.0, "APP_CONFIG_FILE").expect("its switches");
+        assert!(Path::new(&switches).is_file(), "{switches}");
+    }
+
+    #[test]
+    fn a_project_says_what_else_its_program_cannot_do_without() {
+        let fixture = Fixture::new();
+        assert_eq!(told(&fixture.0, "BILLING_API_KEY"), None);
+        assert_eq!(told(&fixture.0, "JOBS_QUEUE").as_deref(), Some("rabbitmq"));
+
+        fixture.write(
+            SETTINGS,
+            "# What billing needs.\nBILLING_API_KEY=\"for tests\"\n\nJOBS_QUEUE=postgres\n",
+        );
+        assert_eq!(
+            told(&fixture.0, "BILLING_API_KEY").as_deref(),
+            Some("for tests"),
+            "read as a `.env` is"
+        );
+        assert_eq!(
+            told(&fixture.0, "JOBS_QUEUE").as_deref(),
+            Some("postgres"),
+            "the file wins"
+        );
+
+        let wrong = |text: &str| {
+            fixture.write(SETTINGS, text);
+            settings(&fixture.0, "shop", &NOWHERE).expect_err(text)
+        };
+        let error = wrong("DATABASE_URL=postgres://localhost/mine\n");
+        assert!(
+            error.contains(SETTINGS) && error.contains("DATABASE_URL"),
+            "{error}"
+        );
+        let error = wrong("BILLING_API_KEY\n");
+        assert!(error.contains(SETTINGS), "{error}");
     }
 
     #[test]
@@ -769,6 +868,27 @@ mod tests {
         drop(clean_up);
         assert!(gone.exists(), "the run waits until all of it is gone");
         assert!(!program.wait().expect("its end").success());
+    }
+
+    /// As when the run is killed while Docker still downloads the services:
+    /// it starts them all the same.
+    #[test]
+    fn what_a_program_goes_on_starting_goes_once_it_has_started() {
+        let fixture = Fixture::new();
+        let [started, gone] = ["started", "gone"].map(|file| fixture.0.join(file));
+        let path = |file: &Path| file.to_str().expect("a path").to_owned();
+        // It fails if nothing is there yet.
+        let undo = ["mv", &path(&started), &path(&gone)];
+        let clean_up = CleanUp::new(&undo).expect("a shell");
+        let mut starting = Command::new("sh")
+            .args(["-c", "echo it starts; sleep 0.3; touch \"$1\"", "sh"])
+            .arg(&started)
+            .stdout(clean_up.waits().expect("its output"))
+            .spawn()
+            .expect("sh");
+        drop(clean_up);
+        assert!(gone.exists() && !started.exists());
+        assert!(starting.wait().expect("its end").success());
     }
 
     #[test]

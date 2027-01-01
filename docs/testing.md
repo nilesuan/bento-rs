@@ -192,7 +192,7 @@ A pull request into another branch, such as one stacked on another pull request,
 | `framework`'s code, but its bridges, or `server`'s | `framework` if it is its own, `server` and `checks` | The binary | Skipped |
 | `docker-compose.yml`, or a file of `docker/` that no integration lists | `checks` | Every integration, in every crate | Skipped |
 | `clippy.toml`, `rustfmt.toml`, `deny.toml` or a workflow | Everything | Every integration | Checked |
-| A journey, in `server/tests/journeys/` | Nothing | None, but the journeys run | Skipped |
+| A journey, in `server/tests/journeys/`, or its `settings.env` | Nothing | None, but the journeys run | Skipped |
 | The `Dockerfile` or `.dockerignore` | `checks` | None | The image alone |
 | The scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `checks`, whose architecture test checks them | None | Skipped |
@@ -234,6 +234,8 @@ cargo xtask journeys sign-up place-orders   # some, by name
 The command starts Postgres, Valkey, RabbitMQ, S3Mock and Mailpit in Docker, builds the program, fills a new database, starts the program, and runs the journeys on it. Then it takes all of that away, also after Ctrl-C. It has ports, data and secrets of its own, so it leaves the server that you develop with alone, and can run beside it. When a journey fails, it prints the request, as a `curl` command, with the answer and what was expected of it, then the warnings and the errors that the program logged. The program's whole log stays in `target/journeys/`.
 
 It needs Docker, with Compose 2.24.4 or later. It runs Hurl from its image, or yours, from your `PATH`, if that is as new. On Windows, run it in WSL. With Docker Desktop on Linux or in WSL, install Hurl, or [turn on host networking](https://docs.docker.com/engine/network/drivers/host/) there: without it, the image does not reach the program.
+
+**What the program is told.** The command tells it where its services are and to use each of them, gives it secrets, and turns off the limits that count by address, since the journeys all come from one. What else it needs is in [`settings.env`](../server/tests/journeys/settings.env), beside the journeys, which is read as a `.env` is: there, GraphQL and uploads, which [`app.toml`](architecture.md#switches) leaves off. Add what a module of yours cannot do without, with a value for tests alone, since everybody can read the file. Without that file, `app.toml` alone says what is on.
 
 **Write one** for something that people do with the API and that no journey does yet, such as what your first module is for. Every other case belongs in a [faster test](#levels). A project that `cargo bento new` made has the command, and no journey until it writes one, in `server/tests/journeys/`.
 

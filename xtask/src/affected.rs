@@ -355,10 +355,12 @@ fn is_only_checked(path: &Path) -> bool {
         || path == Path::new(upgrade::HERE)
 }
 
-/// Whether the file at `path` is a journey. It is among the tests of the
-/// program's package, and no test there reads it.
+/// Whether the file at `path` is a journey, or says what the program is told
+/// for them. It is among the tests of the program's package, and no test there
+/// reads it.
 fn is_journey(path: &Path) -> bool {
     path.starts_with(journeys::FOLDER) && path.extension().is_some_and(|it| it == "hurl")
+        || path == Path::new(journeys::SETTINGS)
 }
 
 /// What `path`, relative to the workspace root, belongs to.
@@ -1001,13 +1003,18 @@ mod tests {
     /// Nothing is compiled from one, and no other test reads it.
     #[test]
     fn a_journey_that_changes_affects_nothing_else() {
-        let journey = PathBuf::from("server/tests/journeys/sign-up.hurl");
-        let affected = affected(&with_the_maker(), &[journey]);
-        assert_eq!(
-            affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n\
-             project=false\njourneys=true\n"
-        );
+        for journey in [
+            "server/tests/journeys/sign-up.hurl",
+            "server/tests/journeys/settings.env",
+        ] {
+            let affected = affected(&with_the_maker(), &[PathBuf::from(journey)]);
+            assert_eq!(
+                affected.github_output(),
+                "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n\
+                 project=false\njourneys=true\n",
+                "{journey}"
+            );
+        }
         // Another file there is one of the package's, as in any folder.
         let other = changing(&["server/tests/journeys/README.md"]);
         assert_eq!(names(&other), ["server", "xtask"]);
