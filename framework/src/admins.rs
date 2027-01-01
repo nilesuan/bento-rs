@@ -64,7 +64,8 @@ pub(crate) fn left_open(view: &AdminsView) -> Option<String> {
         open.push(format!(
             "how many of these ids a user has, and a service account has or had: {both}. No two \
              get the same id from Bento, so somebody else added one of the two to the database, \
-             and may do as that one what the other may. docs/product/runbook.md says what to do"
+             and may do as that one what the other may. {} says what to do",
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
         ));
     }
     (!open.is_empty()).then(|| open.join("; "))
@@ -214,6 +215,7 @@ mod tests {
         for said in [
             "nobody: 1. The log says why; how many",
             "a service account has or had: 1. No two",
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection"),
         ] {
             assert!(open.contains(said), "{open}");
         }

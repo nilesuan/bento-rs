@@ -23,7 +23,10 @@ pub enum UserError {
     /// whoever can write there can add about a person, too.
     #[error(
         "the database says that a service account had this id, and whoever can write there can \
-         have it say so of a person. RB-12 of docs/product/runbook.md says what to do first"
+         have it say so of a person. {} says what to do first",
+        kernel::document!(
+            "docs/product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name"
+        )
     )]
     SaidToBeServiceAccount,
 }
