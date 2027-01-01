@@ -77,11 +77,12 @@ mod postgres {
         assert_eq!(unlogged, ["attempt_counts", "revoked_tokens"]);
     }
 
-    /// `serve` and `work` stop as they start, rather than fail each request
-    /// or each sign-out.
+    /// `serve` and `work` stop as they start, rather than fail each request,
+    /// each sign-out or each sweep.
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_role_that_may_only_read_is_found_out(pool: PgPool) {
+    async fn a_role_that_lacks_a_right_is_found_out(pool: PgPool) {
+        const TABLES: &str = "identity.revoked_tokens, identity.attempt_counts";
         // A role is every database's: one of its own, taken away in the end.
         let login = format!("instances_{}", Uuid::new_v4().simple());
         let as_admin = async |statement: String| {
@@ -90,7 +91,7 @@ mod postgres {
         };
         as_admin(format!(
             "CREATE ROLE {login}; GRANT USAGE ON SCHEMA identity TO {login}; \
-             GRANT SELECT ON identity.revoked_tokens, identity.attempt_counts TO {login}"
+             GRANT SELECT, INSERT, UPDATE, DELETE ON {TABLES} TO {login}"
         ))
         .await;
         let options = (*pool.connect_options()).clone();
@@ -100,18 +101,23 @@ mod postgres {
         let list = PgRevokedTokens::new(theirs.clone());
         let limiter = PgAttemptLimiter::new(theirs.clone(), 10);
 
-        let refused = [why(list.check().await), why(limiter.check().await)];
-        as_admin(format!(
-            "GRANT INSERT, UPDATE ON identity.revoked_tokens, identity.attempt_counts TO {login}"
-        ))
-        .await;
-        let allowed = [list.check().await, limiter.check().await];
+        let with_all = [list.check().await, limiter.check().await];
+        let mut without = Vec::new();
+        for right in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+            as_admin(format!("REVOKE {right} ON {TABLES} FROM {login}")).await;
+            without.push((right, list.check().await, "revoked_tokens"));
+            without.push((right, limiter.check().await, "attempt_counts"));
+            as_admin(format!("GRANT {right} ON {TABLES} TO {login}")).await;
+        }
 
         theirs.close().await;
         as_admin(format!("DROP OWNED BY {login}; DROP ROLE {login}")).await;
-        assert!(refused[0].contains("permission denied for table revoked_tokens"));
-        assert!(refused[1].contains("permission denied for table attempt_counts"));
-        assert!(allowed.iter().all(Result::is_ok), "{allowed:?}");
+        assert!(with_all.iter().all(Result::is_ok), "{with_all:?}");
+        for (right, checked, table) in without {
+            let why = why(checked);
+            let denied = format!("permission denied for table {table}");
+            assert!(why.contains(&denied), "without {right}: {why}");
+        }
     }
 
     mod revoked_tokens {
@@ -126,6 +132,12 @@ mod postgres {
         /// that it names, as every start that counts.
         const BEGAN_AN_HOUR_AGO: &str = "UPDATE identity.revoked_tokens \
              SET began = began - 3600, written_by = pg_current_xact_id()::xid \
+             WHERE began IS NOT NULL";
+
+        /// As one that nobody was given a token by for half a day.
+        const ENDS_SOON: &str = "UPDATE identity.revoked_tokens \
+             SET expires_at = now() + interval '11 hours', \
+                 written_by = pg_current_xact_id()::xid \
              WHERE began IS NOT NULL";
 
         /// Holds up every write to the list, and no read.
@@ -156,6 +168,11 @@ mod postgres {
             let user = Uuid::now_v7();
             let refused = list.is_revoked(user, Some(session), issued_at).await;
             refused.expect("ask")
+        }
+
+        /// The second that it is in so many hours.
+        fn in_hours(hours: i64) -> i64 {
+            (Timestamp::now() + TimeDelta::hours(hours)).timestamp()
         }
 
         /// The second that the list began, the one until when that counts, and
@@ -215,12 +232,46 @@ mod postgres {
                 assert!(refuses(&list, other, half_an_hour_ago()).await, "{way}");
                 let again = start(&pool).await;
                 assert!(again.0 >= began + 3600, "{way}");
+                assert!(again.1 > in_hours(23) && again.1 < in_hours(25), "{way}");
                 // Once: it goes on from there, and keeps what it has.
                 assert!(!refuses(&list, other, later()).await, "{way}");
                 assert_eq!(start(&pool).await, again, "{way}");
                 let kept = !happens.starts_with("DELETE");
                 assert_eq!(refuses(&list, listed, later()).await, kept, "{way}");
             }
+        }
+
+        /// Somebody copied the database on its server before a change that they
+        /// were unsure of, and puts the copy in its place: whatever was listed
+        /// meanwhile is missing there, and every row is as it was.
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn in_a_copy_of_its_database_the_list_begins_again(pool: PgPool) {
+            an_hour_old(&pool).await;
+            let options = (*pool.connect_options()).clone();
+            let copied = options.get_database().expect("its name").to_owned();
+            let copy = format!("copy_{}", Uuid::new_v4().simple());
+            // Postgres copies no database that somebody is connected to.
+            pool.close().await;
+            let elsewhere = PgPool::connect_lazy_with(options.clone().database("postgres"));
+            let as_admin = async |statement: String| {
+                let done = sqlx::query(AssertSqlSafe(statement))
+                    .execute(&elsewhere)
+                    .await;
+                done.expect("an admin may");
+            };
+            as_admin(format!("CREATE DATABASE {copy} TEMPLATE \"{copied}\"")).await;
+            let there = PgPool::connect_lazy_with(options.database(&copy));
+            let list = PgRevokedTokens::new(there.clone());
+            let (before, ..) = start(&there).await;
+
+            let refused = refuses(&list, SessionId::new(), half_an_hour_ago()).await;
+            let (began, ..) = start(&there).await;
+
+            there.close().await;
+            as_admin(format!("DROP DATABASE {copy}")).await;
+            assert!(refused);
+            assert!(began >= before + 3600, "{began}");
         }
 
         /// The instance that began it had a clock ahead of the one that
@@ -260,7 +311,9 @@ mod postgres {
                     "INSERT INTO identity.revoked_tokens \
                      SELECT $1, now() + interval '1 day', $2, \
                          CASE WHEN $2 > 0 THEN pg_postmaster_start_time() END, \
-                         CASE WHEN $2 > 0 THEN pg_current_xact_id()::xid END",
+                         CASE WHEN $2 > 0 THEN oid END, \
+                         CASE WHEN $2 > 0 THEN pg_current_xact_id()::xid END \
+                     FROM pg_database WHERE datname = current_database()",
                 )
                 .bind(id)
                 .bind(began)
@@ -282,7 +335,6 @@ mod postgres {
         async fn a_list_in_use_goes_on_for_another_day(pool: PgPool) {
             let list = an_hour_old(&pool).await;
             let (began, ..) = start(&pool).await;
-            let in_hours = |hours| (Timestamp::now() + TimeDelta::hours(hours)).timestamp();
 
             run(
                 &pool,
@@ -296,19 +348,48 @@ mod postgres {
             list.begin().await.expect("begin");
             assert_eq!(start(&pool).await, before, "it is asked for each token");
 
-            run(
-                &pool,
-                "UPDATE identity.revoked_tokens \
-                 SET expires_at = now() + interval '11 hours', \
-                     written_by = pg_current_xact_id()::xid \
-                 WHERE began IS NOT NULL",
-            )
-            .await;
+            run(&pool, ENDS_SOON).await;
             list.begin().await.expect("begin");
             let (still, until, _) = start(&pool).await;
             assert_eq!(still, began);
             assert!(until > in_hours(23) && until < in_hours(25), "{until}");
             assert!(!refuses(&list, SessionId::new(), half_an_hour_ago()).await);
+        }
+
+        /// Its start counted as it was read, and no longer does as it is
+        /// written for another day.
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_list_that_may_lack_entries_does_not_go_on(pool: PgPool) {
+            let ways = [
+                (
+                    "its rows were put back, as from a dump",
+                    "UPDATE identity.revoked_tokens SET began = began WHERE began IS NOT NULL",
+                ),
+                (
+                    "it lapsed",
+                    "UPDATE identity.revoked_tokens \
+                     SET expires_at = now(), written_by = pg_current_xact_id()::xid \
+                     WHERE began IS NOT NULL",
+                ),
+            ];
+            for (way, happens) in ways {
+                run(&pool, "DELETE FROM identity.revoked_tokens").await;
+                let list = an_hour_old(&pool).await;
+                run(&pool, ENDS_SOON).await;
+                let meanwhile = hold(&pool, happens).await;
+                let begins = tokio::spawn({
+                    let list = list.clone();
+                    async move { list.begin().await }
+                });
+                wait_for_a_lock(&pool, 1).await;
+
+                meanwhile.commit().await.expect("commit");
+
+                begins.await.expect("it answers").expect("begin");
+                let refused = refuses(&list, SessionId::new(), half_an_hour_ago()).await;
+                assert!(refused, "{way}");
+            }
         }
 
         /// The client of a sign-out hangs up before it is answered, and its

@@ -316,6 +316,7 @@ mod postgres {
             ("revoked_tokens.expires_at", revoked),
             ("revoked_tokens.began", revoked),
             ("revoked_tokens.server_started_at", revoked),
+            ("revoked_tokens.written_in", revoked),
             ("revoked_tokens.written_by", revoked),
             ("attempt_counts.id", counted),
             ("attempt_counts.key", counted),

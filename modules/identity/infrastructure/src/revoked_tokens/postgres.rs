@@ -22,6 +22,7 @@ const START: Uuid = Uuid::nil();
 const READ: &str = "SELECT \
          COALESCE(bool_or(began IS NULL), false), \
          max(began) FILTER (WHERE server_started_at = pg_postmaster_start_time() \
+             AND written_in = (SELECT oid FROM pg_database WHERE datname = current_database()) \
              AND xmin = written_by), \
          COALESCE(bool_or(began IS NOT NULL \
              AND expires_at < now() + interval '12 hours'), false) \
@@ -34,23 +35,27 @@ const READ: &str = "SELECT \
 /// one of the instances that find at once that the list must begin begins
 /// it.
 const BEGIN: &str = "INSERT INTO identity.revoked_tokens AS kept \
-         (id, expires_at, began, server_started_at, written_by) \
-     VALUES ($1, now() + interval '1 day', $2, pg_postmaster_start_time(), \
-         pg_current_xact_id()::xid) \
+         (id, expires_at, began, server_started_at, written_in, written_by) \
+     SELECT $1, now() + interval '1 day', $2, pg_postmaster_start_time(), oid, \
+         pg_current_xact_id()::xid \
+     FROM pg_database WHERE datname = current_database() \
      ON CONFLICT (id) DO UPDATE SET \
          began = GREATEST(kept.began, excluded.began), \
          expires_at = excluded.expires_at, \
          server_started_at = excluded.server_started_at, \
+         written_in = excluded.written_in, \
          written_by = excluded.written_by \
      WHERE NOT (kept.expires_at > now() \
          AND kept.server_started_at = excluded.server_started_at \
+         AND kept.written_in = excluded.written_in \
          AND kept.xmin = kept.written_by)";
 
-/// Has a start that counts, and ends soon, count for another day.
+/// Has a start that counts do so for another day. One that does not, by now,
+/// stays one that does not: it leaves the server and the database as the row
+/// has them.
 const GO_ON: &str = "UPDATE identity.revoked_tokens \
      SET expires_at = now() + interval '1 day', written_by = pg_current_xact_id()::xid \
-     WHERE id = $1 AND expires_at > now() AND expires_at < now() + interval '12 hours' \
-         AND server_started_at = pg_postmaster_start_time() AND xmin = written_by";
+     WHERE id = $1 AND expires_at > now() AND xmin = written_by";
 
 /// Lists `$1` for `$2` milliseconds, unless one is listed for longer
 /// already. In one order, so that two that list the same ones at once do
@@ -82,6 +87,8 @@ const DELETE_EXPIRED: &str = "DELETE FROM identity.revoked_tokens WHERE id IN ( 
 ///   table, a hand included;
 /// - on the Postgres server that wrote it, until that restarts: the files
 ///   that one starts on may be a backup's;
+/// - in the database that it was written in: a copy of that one on the same
+///   server, made with `CREATE DATABASE … TEMPLATE`, has the row as it was;
 /// - where the transaction that wrote it is the one that it names: a dump
 ///   that is restored to the same server writes it in another;
 /// - for a day from when the list was last asked to
@@ -127,14 +134,17 @@ impl PgRevokedTokens {
         }
     }
 
-    /// Reads the list as for a token, has it begin where it has not, and
-    /// lists a fresh id, which no token carries, for a second. `serve` and
-    /// `work` call it as they start, so that a role that may not read the
-    /// table, or write to it, stops them there, rather than fails every
-    /// signed-in request, or every sign-out.
+    /// Reads the list as for a token, has it begin where it has not, lists a
+    /// fresh id, which no token carries, for a second, and sweeps nothing.
+    /// `serve` and `work` call it as they start, so that a role that may not
+    /// read the table, or write to it, stops them there, rather than fails
+    /// every signed-in request, every sign-out or every sweep.
     pub async fn check(&self) -> Result<(), AppError> {
         self.begun(&[]).await?;
-        self.list(vec![Uuid::now_v7()], TimeDelta::seconds(1)).await
+        self.list(vec![Uuid::now_v7()], TimeDelta::seconds(1))
+            .await?;
+        self.delete_expired(0).await?;
+        Ok(())
     }
 
     async fn reading(&self, entries: &[Uuid]) -> Result<Reading, AppError> {

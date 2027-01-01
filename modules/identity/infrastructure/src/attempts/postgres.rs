@@ -92,10 +92,11 @@ impl PgAttemptLimiter {
     }
 
     /// Counts an attempt against a key of its own, which no caller's attempts
-    /// are counted by, in a window of a second. `serve` and `work` call it as
-    /// they start, where a limit on attempts is on, so that a role that may
-    /// not read the table, or write to it, stops them there, rather than
-    /// fails each sign-in, sign-up, and request for a link or a token.
+    /// are counted by, in a window of a second, and sweeps nothing. `serve` and
+    /// `work` call it as they start, where a limit on attempts is on, so that
+    /// a role that may not read the table, or write to it, stops them there,
+    /// rather than fails each sign-in, sign-up, and request for a link or a
+    /// token, or every sweep.
     pub async fn check(&self) -> Result<(), AppError> {
         let key = AttemptKeys::random().principal(AttemptFlow::SignIn, Uuid::now_v7());
         let limit = Limit {
@@ -104,6 +105,7 @@ impl PgAttemptLimiter {
         };
         self.attempt(AttemptFlow::SignIn, &[AttemptLimit { key, limit }])
             .await?;
+        self.delete_ended(0).await?;
         Ok(())
     }
 }
