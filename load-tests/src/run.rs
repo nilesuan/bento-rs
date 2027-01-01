@@ -1,6 +1,7 @@
 //! What a run measures, and what it checks.
 
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     mem,
     net::{SocketAddr, TcpStream},
@@ -127,12 +128,19 @@ pub const SIGN_INS: usize = 64;
 /// default, restarts a server that takes longer.
 const ALIVE_WITHIN: Duration = Duration::from_secs(1);
 
+/// A quick answer: what comes in is answered so for 99 requests in 100, for
+/// as long as the server keeps up.
+pub const QUICK: Duration = Duration::from_millis(100);
+
 /// One kind of request, measured once.
 #[derive(Debug, Clone, Copy)]
 pub struct Round {
     pub a_second: f64,
     pub median: Duration,
     pub p99: Duration,
+    /// The share of all the requests, those it refused too, that it answered
+    /// within [`QUICK`], and right.
+    pub quick: f64,
     /// The server's own CPU time for each request, if the system says.
     pub cpu: Option<Duration>,
 }
@@ -179,10 +187,13 @@ impl Round {
     fn of(outcome: &mut Outcome, cpu: Option<Duration>) -> Self {
         outcome.times.sort_unstable();
         let answers = u32::try_from(outcome.times.len()).unwrap_or(u32::MAX);
+        let quick = outcome.times.partition_point(|time| *time <= QUICK);
+        let others: u64 = outcome.refused.values().chain(outcome.wrong.values()).sum();
         Self {
             a_second: outcome.a_second(),
             median: share(&outcome.times, 0.5),
             p99: share(&outcome.times, 0.99),
+            quick: quick as f64 / (outcome.times.len() as f64 + others as f64).max(1.0),
             cpu: cpu.and_then(|cpu| cpu.checked_div(answers)),
         }
     }
@@ -254,7 +265,8 @@ pub async fn measure(targets: Vec<Target>, plan: Plan) -> anyhow::Result<Vec<Res
             let (answers, refused) = if share < 1.0 {
                 (run.send(traffic).await?, 0)
             } else {
-                run.send_more(traffic).await?
+                let (answers, refused) = run.send_more(traffic).await?;
+                (answers, refused.values().sum())
             };
             run.results.steps.push(Step {
                 came,
@@ -301,30 +313,33 @@ impl Run {
     /// The answers to `traffic`, no more than the server can take: it must
     /// answer each request, and right.
     async fn send(&mut self, traffic: Traffic) -> anyhow::Result<Round> {
+        let (round, refused) = self.send_more(traffic).await?;
+        self.all.add(Outcome {
+            refused,
+            ..Outcome::default()
+        });
+        Ok(round)
+    }
+
+    /// The answers to `traffic`, more than the server can take, and how many
+    /// requests it refused, as it may, for each thing that it said. What it
+    /// does answer must be right.
+    async fn send_more(
+        &mut self,
+        traffic: Traffic,
+    ) -> anyhow::Result<(Round, BTreeMap<String, u64>)> {
         let before = self.target.usage();
-        let outcome = send(&self.target, traffic).await?;
+        let mut outcome = send(&self.target, traffic).await?;
         let cpu = self
             .target
             .usage()
             .zip(before)
             .map(|(after, before)| after.cpu.saturating_sub(before.cpu));
-        Ok(self.note(outcome, cpu))
-    }
-
-    /// The answers to `traffic`, more than the server can take, and how many
-    /// requests it refused, as it may. What it does answer must be right.
-    async fn send_more(&mut self, traffic: Traffic) -> anyhow::Result<(Round, u64)> {
-        let mut outcome = send(&self.target, traffic).await?;
-        let refused = mem::take(&mut outcome.refused).values().sum();
-        Ok((self.note(outcome, None), refused))
-    }
-
-    /// Keeps what came of some traffic, for the end, but for the times.
-    fn note(&mut self, mut outcome: Outcome, cpu: Option<Duration>) -> Round {
         let round = Round::of(&mut outcome, cpu);
         outcome.times = Vec::new();
+        let refused = mem::take(&mut outcome.refused);
         self.all.add(outcome);
-        round
+        Ok((round, refused))
     }
 
     /// What the server answered of [`MIX`], in a second.
@@ -393,12 +408,16 @@ impl Run {
         };
         let (sign_ins, reads) =
             tokio::join!(send(&self.target, sign_ins), send(&self.target, reads));
-        self.note(sign_ins?, None);
-        let beside_sign_ins = self.note(reads?, None);
+        let mut reads = reads?;
+        let beside_sign_ins = Round::of(&mut reads, None);
+        for mut outcome in [sign_ins?, reads] {
+            outcome.times = Vec::new();
+            self.all.add(outcome);
+        }
 
         self.results.flood = Some(Flood {
             answers,
-            refused,
+            refused: refused.values().sum(),
             alive: alive.ok(),
             before,
             after,

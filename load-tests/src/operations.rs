@@ -140,7 +140,13 @@ impl Operation {
             Self::SignIn => holds("userId", &user.id),
         };
         if !right {
-            return Answer::Wrong(format!("{}: not what this user asked for", self.name()));
+            return match graphql_code(body).as_deref() {
+                Some(code @ ("SERVICE_UNAVAILABLE" | "TOO_MANY_REQUESTS")) => {
+                    Answer::Refused(format!("{}: {code}", self.name()))
+                }
+                Some(code) => Answer::Wrong(format!("{}: {code}", self.name())),
+                None => Answer::Wrong(format!("{}: not what this user asked for", self.name())),
+            };
         }
         if self != Self::PlaceOrder {
             return Answer::Right(None);
@@ -153,6 +159,14 @@ impl Operation {
             None => Answer::Wrong(format!("{}: an order without an id", self.name())),
         }
     }
+}
+
+/// What GraphQL says went wrong, if anything, which comes with 200 all the
+/// same: the code of its first error.
+fn graphql_code(body: &[u8]) -> Option<String> {
+    let answer: Value = serde_json::from_slice(body).ok()?;
+    let code = answer.pointer("/errors/0/extensions/code")?;
+    Some(code.as_str()?.to_owned())
 }
 
 /// A request for `path`, with `token` and `body` if there are any.
@@ -292,6 +306,20 @@ mod tests {
         assert_eq!(
             judge(read, 404, &Value::Null),
             Answer::Wrong("GET /api/v1/orders/{id}: 404".to_owned())
+        );
+
+        let query = Operation::QueryOrders;
+        let error =
+            |code: &str| json!({ "data": null, "errors": [{ "extensions": { "code": code } }] });
+        for refusal in ["SERVICE_UNAVAILABLE", "TOO_MANY_REQUESTS"] {
+            assert_eq!(
+                judge(query, 200, &error(refusal)),
+                Answer::Refused(format!("POST /graphql: {refusal}"))
+            );
+        }
+        assert_eq!(
+            judge(query, 200, &error("INTERNAL_SERVER_ERROR")),
+            Answer::Wrong("POST /graphql: INTERNAL_SERVER_ERROR".to_owned())
         );
 
         assert!(timeout.leaves_in_doubt());

@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use hyper::Method;
-use sqlx::{AssertSqlSafe, Connection as _, Executor, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, Executor, PgConnection, postgres::PgConnectOptions};
 use tempfile::TempDir;
 
 use crate::{client::Connection, target::random};
@@ -207,14 +207,7 @@ pub struct Database {
 impl Database {
     async fn create(next_to: &str) -> anyhow::Result<Self> {
         let name = format!("load_test_{}", random()?);
-        let (base, query) = next_to.split_once('?').unwrap_or((next_to, ""));
-        let (server, _) = base
-            .rsplit_once('/')
-            .context("DATABASE_URL does not end in a database's name")?;
-        let url = match query {
-            "" => format!("{server}/{name}"),
-            query => format!("{server}/{name}?{query}"),
-        };
+        let url = sibling(next_to, &name)?;
         execute(next_to, format!("CREATE DATABASE {name}"))
             .await
             .context("could not make a database next to DATABASE_URL's")?;
@@ -258,6 +251,25 @@ impl Drop for Database {
     }
 }
 
+/// The URL of the database `name`, on the server that `url` names.
+fn sibling(url: &str, name: &str) -> anyhow::Result<String> {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let (server, _) = base.rsplit_once('/').unwrap_or_default();
+    let sibling = match query {
+        "" => format!("{server}/{name}"),
+        query => format!("{server}/{name}?{query}"),
+    };
+    // One of `query`, `dbname`, names a database too, and would come before
+    // this one: that of people's that the load must never reach.
+    let options: PgConnectOptions = sibling.parse().context("DATABASE_URL is not one")?;
+    ensure!(
+        options.get_database() == Some(name),
+        "DATABASE_URL must name its database once, after the server's address: \
+         postgres://localhost/app"
+    );
+    Ok(sibling)
+}
+
 /// Runs `statement`, made of names of the load tests' own, at `url`.
 async fn execute(url: &str, statement: String) -> anyhow::Result<()> {
     let mut connection = PgConnection::connect(url).await?;
@@ -275,4 +287,32 @@ fn free_port() -> anyhow::Result<u16> {
         .map(|number| 20_000 + (first + number) % 10_000)
         .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
         .context("no port is free")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_load_never_goes_to_the_database_that_the_url_names() {
+        let own = |url| sibling(url, "own").ok();
+
+        assert_eq!(
+            own("postgres://localhost:5433/app").as_deref(),
+            Some("postgres://localhost:5433/own")
+        );
+        assert_eq!(
+            own("postgres://localhost/app?sslmode=require").as_deref(),
+            Some("postgres://localhost/own?sslmode=require")
+        );
+        for url in [
+            "postgres://localhost/app?dbname=app",
+            "postgres://localhost/app?sslmode=require&db%6Eame=app",
+            "postgres://localhost",
+            "localhost",
+            "",
+        ] {
+            assert_eq!(own(url), None, "{url}");
+        }
+    }
 }

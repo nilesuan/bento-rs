@@ -15,7 +15,7 @@ mod tests;
 mod traffic;
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -67,8 +67,27 @@ async fn main() -> anyhow::Result<ExitCode> {
     tokio::select! {
         done = run(&options, &database_url) => done,
         // What it started and made goes as this returns.
-        _ = tokio::signal::ctrl_c() => bail!("stopped"),
+        told = told_to_stop() => {
+            told?;
+            bail!("stopped")
+        }
     }
+}
+
+/// Waits for Ctrl-C, or for SIGTERM, which `timeout` sends.
+async fn told_to_stop() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            told = tokio::signal::ctrl_c() => told,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// What the arguments ask for: `None` for how to use it.

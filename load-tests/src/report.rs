@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use crate::run::{FLOOD, Flood, LOADS, Results, Round, SIGN_INS};
+use crate::run::{FLOOD, Flood, LOADS, QUICK, Results, Round, SIGN_INS};
 
 /// How much slower or faster a build must be to count, as a share: more than
 /// the same build differs from itself by, measured twice.
@@ -13,10 +13,6 @@ const COUNTS: f64 = 0.1;
 
 /// With fewer rounds, chance alone puts all of one build's before the other's.
 const ENOUGH_ROUNDS: usize = 3;
-
-/// A quick answer: what comes in is answered so for 99 requests in 100, for
-/// as long as the server keeps up.
-const QUICK: Duration = Duration::from_millis(100);
 
 /// What the report says of the run as a whole.
 pub struct About {
@@ -271,7 +267,7 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
         let keeps_up = results
             .steps
             .iter()
-            .take_while(|step| step.answers.p99 <= QUICK)
+            .take_while(|step| step.answers.quick >= 0.99)
             .last();
         match keeps_up {
             Some(step) => writeln!(
@@ -395,6 +391,7 @@ mod tests {
                 a_second: *a_second,
                 median: Duration::ZERO,
                 p99: Duration::ZERO,
+                quick: 1.0,
                 cpu: Some(Duration::from_micros(*cpu)),
             })
             .collect()
@@ -449,19 +446,27 @@ mod tests {
     /// The results of a server that answered `a_second`, and kept up with what
     /// came in until it was more than that.
     fn results(a_second: f64, rounds_of_each: usize, faults: &[&str]) -> Results {
-        let round = |p99| Round {
+        let round = |p99, quick| Round {
             p99: Duration::from_millis(p99),
+            quick,
             ..rounds(&[(a_second, 500)])[0]
         };
         Results {
-            rounds: vec![vec![round(20); rounds_of_each]; LOADS.len()],
-            steps: [(500.0, 5), (1000.0, 9), (2000.0, 800), (2500.0, 90)]
-                .map(|(came, p99)| Step {
-                    came,
-                    answers: round(p99),
-                    refused: u64::from(came > 2000.0) * 7,
-                })
-                .to_vec(),
+            rounds: vec![vec![round(20, 1.0); rounds_of_each]; LOADS.len()],
+            steps: [
+                (500.0, 5, 1.0, 0),
+                (1000.0, 9, 0.995, 0),
+                // What it does answer is quick, and it refuses some.
+                (2000.0, 90, 0.9, 7),
+                (2500.0, 800, 0.1, 0),
+                (3000.0, 80, 1.0, 0),
+            ]
+            .map(|(came, p99, quick, refused)| Step {
+                came,
+                answers: round(p99, quick),
+                refused,
+            })
+            .to_vec(),
             faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
             ..Results::default()
         }
@@ -493,11 +498,11 @@ mod tests {
         assert!(alone.contains("2027-01-01 00:00Z, on a small machine."));
         assert!(alone.contains("Every answer was right"));
         assert!(alone.contains("The middle of 5 rounds."));
-        // More came in than it answers, at 2,000 a second. That 2,500 look
+        // More came in than it answers, at 2,000 a second. That 3,000 look
         // better again is chance.
         assert!(alone.contains("\n99 in 100 were answered within 100 ms up to 1,000 requests"));
-        assert!(alone.contains("\n| 2,000 | 1,000 | "));
-        assert!(alone.contains("\n| 2,500 | 1,000, 7 refused | "));
+        assert!(alone.contains("\n| 2,000 | 1,000, 7 refused | "));
+        assert!(alone.contains("\n| 2,500 | 1,000 | "));
         assert!(!alone.contains("Verdict"));
         assert!(beside.starts_with("# Load test of bento 2, beside bento 1\n"));
         assert!(beside.contains("\nThat: 99 in 100 were answered within 100 ms up to 1,000"));

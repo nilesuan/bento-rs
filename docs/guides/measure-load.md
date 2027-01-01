@@ -20,14 +20,14 @@ It measures only a server that it has started itself, and takes no address. So i
 
 **What it handles.** Each connection sends its next request once the last is answered, so this is the most that the server answers in a second, one kind of request at a time. The CPU is the server's own, for each request: of these numbers, it depends least on what else the machine does. It leaves out the time that Postgres takes. Only Linux tells it of another program, and how much memory one holds: elsewhere the report says "not measured".
 
-**Where it slows down.** Requests come in at a steady rate, whether or not the earlier ones are answered, as those of many people do. Each row has more of them. While the server keeps up, an answer takes a few milliseconds. Once more come in than it answers, they queue, and each waits longer than the last: that is the row where the times jump.
+**Where it slows down.** Requests come in at a steady rate, whether or not the earlier ones are answered, as those of many people do. Each row has more of them. From where more come in than it answers, the server may refuse some, and the row says how many. While it keeps up, an answer takes a few milliseconds. Once more come in than it answers, they queue, and each waits longer than the last: that is the row where the times jump.
 
 **With more than it can take.** What it does with 512 requests waiting at once, how quick it is afterwards, and how long others wait while many people sign in, which is the dearest thing that a stranger can ask for.
 
 The run fails, whatever the machine, where:
 
 - an answer is wrong, or is about another user;
-- the server refuses a request that it has room for, or answers one that it has no room for with anything but 503 or 429;
+- the server refuses a request that it has room for, or answers one that it has no room for with anything but 503 or 429, or their codes over GraphQL;
 - an order that it confirmed is not in the user's list, or is there twice, or one is there that it neither confirmed nor gave up on half way;
 - `/health/live` takes over a second while the server is busy, after which Kubernetes, say, would take it for dead;
 - a light load stays slower after the flood than it was before;
