@@ -382,78 +382,46 @@ impl Command {
 /// `APP_ALLOWED_HOSTS`, the server would answer for any host.
 fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
     for file in started_in.ancestors().map(|dir| dir.join(".env")) {
+        match fs::symlink_metadata(&file).map_err(|err| err.kind()) {
+            Err(io::ErrorKind::NotFound) => continue,
+            // Nobody can tell whether there is one in a directory that is
+            // closed to this user, as the one that the image starts in is to
+            // every user but the image's own.
+            Err(io::ErrorKind::PermissionDenied) => break,
+            // Any other error comes again below.
+            _ => {}
+        }
         let reading = || format!("reading {}", file.display());
-        match fs::metadata(&file) {
-            Ok(found) if found.is_file() => {
-                let text = fs::read_to_string(&file).with_context(reading)?;
-                return set_from(&text, &file);
-            }
-            // Something else of that name, such as a directory.
-            Ok(_) => {}
-            // None, unless it is a link that leads nowhere.
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !file.is_symlink() => {}
-            Err(err) => return Err(err).with_context(reading),
+        // Else it is something else of that name, such as a directory.
+        if fs::metadata(&file).with_context(reading)?.is_file() {
+            let text = fs::read_to_string(&file).with_context(reading)?;
+            return set_line_by_line(&text, &file);
         }
     }
     Ok(())
 }
 
-/// Sets what `text`, which `file` holds, says, but for what the environment
-/// sets already.
-fn set_from(text: &str, file: &Path) -> anyhow::Result<()> {
-    for (line, entry) in env_entries(text) {
+/// Sets what each line of `text`, which `file` holds, sets, but for what the
+/// environment sets already.
+///
+/// dotenvy gets one line at a time. Given them all, it takes what follows a
+/// quote that nothing closes, up to the next quote, for a part of the same
+/// value, and says nothing of what those lines set. An apostrophe can be such
+/// a quote, as in `APP_PORT=8080  # the server's port`.
+fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
+    for (number, line) in (1..).zip(text.lines()) {
         // Without what dotenvy says of it: that repeats the value, which may
         // be a secret.
-        if dotenvy::from_read(entry.as_bytes()).is_err() {
+        if dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
             bail!(
-                "line {line} of {} cannot be read: write NAME=value, with quotes around a value \
-                 that holds a space, a quote, a backslash or a dollar sign, as in \
+                "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
+                 around a value that holds a space, a quote, a backslash or a dollar sign, as in \
                  NAME='a value', and a comment on a line of its own",
                 file.display()
             );
         }
     }
     Ok(())
-}
-
-/// The entries of `text`, a `.env`, each with the number of the line that it
-/// begins on.
-///
-/// dotenvy gets them one by one. Given them all, it takes what follows a
-/// quote that nothing closes, up to the next quote, for a part of the same
-/// value, and says nothing of what those lines set. An apostrophe can be such
-/// a quote, as in `APP_PORT=8080  # the server's port`.
-fn env_entries(text: &str) -> Vec<(usize, String)> {
-    // dotenvy cannot read a last line that ends in a space.
-    let text = format!("{}\n", text.trim_start_matches('\u{feff}'));
-    let mut entries: Vec<(usize, String)> = Vec::new();
-    for (number, line) in (1..).zip(text.split_inclusive('\n')) {
-        match entries.last_mut() {
-            Some((_, entry)) if goes_on(entry) => entry.push_str(line),
-            _ => entries.push((number, line.to_owned())),
-        }
-    }
-    entries
-}
-
-/// Whether `entry` goes on in the line below: only a value that begins with a
-/// quote does, until that quote is closed.
-fn goes_on(entry: &str) -> bool {
-    let Some((name, value)) = entry.split_once('=') else {
-        return false;
-    };
-    let mut value = value.trim_start().chars();
-    let quote = match value.next() {
-        Some(quote @ ('\'' | '"')) if !name.trim_start().starts_with('#') => quote,
-        _ => return false,
-    };
-    // Between double quotes, a backslash has the next character close nothing.
-    let mut escaped = false;
-    !value.any(|character| {
-        let closes = character == quote && !escaped;
-        escaped = character == '\\' && quote == '"' && !escaped;
-        closes
-    })
 }
 
 /// The user that `text` names, by id. An address is refused, and the user
@@ -1761,43 +1729,6 @@ mod tests {
         let names = "unknown command \"migrat\"; expected one of serve, work, migrate, ";
         assert!(said.starts_with(names), "{said}");
         assert!(said.ends_with(": `my-api --help`"), "{said}");
-    }
-
-    #[test]
-    fn an_env_file_is_read_up_to_a_line_that_cannot_be() {
-        for (text, names, stops_at) in [
-            ("", "", None),
-            ("A=1\nB=2", "AB", None),
-            // An editor leaves a space at the end.
-            ("A=1\nB=2 ", "AB", None),
-            ("A=1\n\t", "A", None),
-            ("\u{feff}A=1\r\n\r\n# B\r\nB=2\r\n", "AB", None),
-            ("A=1 # what's first\nB=2\n# what's next\n", "AB", None),
-            ("\u{feff}# A='1\nB=2 3\n", "", Some(2)),
-            // A value in quotes may have several lines.
-            ("export A = '1\nB=2'\nC=3", "AC", None),
-            ("A='1\n# 2\"\n3'\n\nB = 2 3\r\n", "A", Some(5)),
-            ("A=\"1 \\\"\n2 \\\\\"\nB=2 3", "A", Some(3)),
-            ("A=localhost, 127.0.0.1", "", Some(1)),
-            ("A=1\nB=localhost, 127.0.0.1\nC=3", "A", Some(2)),
-            ("A=1\nB=C:\\Users\nC=3", "A", Some(2)),
-            ("A=1\nno name, and no value\nB=2", "A", Some(2)),
-            // A quote that nothing closes, with others in the lines below.
-            ("A=1\nB='2\nC=3\n", "A", Some(2)),
-            ("A=1\nB=Ada's\nC=3\nD='4'", "A", Some(2)),
-            ("A='C:\\'\nB='D:\\'\n", "", Some(1)),
-            ("A=1  # what's first\nB=2\n# what's next\n", "", Some(1)),
-            ("A='1'  # what's first\nB=2\n# what's next\n", "", Some(1)),
-        ] {
-            let mut read = String::new();
-            let line = env_entries(text).into_iter().find_map(|(line, entry)| {
-                dotenvy::from_read_iter(entry.as_bytes())
-                    .try_for_each(|set| set.map(|(name, _)| read.push_str(&name)))
-                    .is_err()
-                    .then_some(line)
-            });
-            assert_eq!((&*read, line), (names, stops_at), "{text:?}");
-        }
     }
 
     const SHOP: Service = Service {

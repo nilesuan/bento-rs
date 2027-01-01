@@ -281,14 +281,15 @@ mod binary {
     #[test]
     fn a_line_of_the_env_file_that_cannot_be_read_stops_every_command() {
         let dir = tempfile::tempdir().expect("a new directory");
+        // As the program names it: macOS has this one behind a link.
+        let dir_path = dir.path().canonicalize().expect("its path");
         // The nearest above the directory that the program starts in: one in
         // between is a directory, as a virtual environment of Python's may be.
-        let started_in = dir.path().join("server/src");
+        let started_in = dir_path.join("server/src");
         fs::create_dir_all(&started_in).expect("a directory");
-        fs::create_dir(dir.path().join("server/.env")).expect("a directory");
-        let file = dir.path().join(".env");
-        let stops = |text: &[u8], command: &str, env: &[(&str, &str)]| {
-            fs::write(&file, text).expect("write .env");
+        fs::create_dir(dir_path.join("server/.env")).expect("a directory");
+        let file = dir_path.join(".env");
+        let stops = |command: &str, env: &[(&str, &str)]| {
             let nowhere = "postgres://nobody@127.0.0.1:1/none";
             let env = [&[JWT_SECRET], env].concat();
             let output = run_binary_with(&[command], nowhere, &started_in, dir.path(), &env);
@@ -297,47 +298,72 @@ mod binary {
             stderr
         };
 
-        let line = format!("line 2 of {} cannot be read", file.display());
-        for command in ["serve", "migrate", "routes"] {
-            let hosts = b"APP_PORT=8080\nAPP_ALLOWED_HOSTS=api.example.com, 10.0.0.7\n";
-            let stderr = stops(hosts, command, &[]);
+        for (text, number) in [
+            ("APP_PORT=80\nAPP_ALLOWED_HOSTS=localhost, 10.0.0.7\n", 2),
+            // Quotes that nothing closes, before others in the lines below.
+            (
+                "APP_PORT=80  # Ada's\nAPP_ALLOWED_HOSTS=*\n# what's next",
+                1,
+            ),
+            ("\nAPP_HOST='::1\nAPP_ALLOWED_HOSTS=*\n# the hosts'", 2),
+        ] {
+            fs::write(&file, text).expect("write .env");
+            let line = format!("line {number} of {} cannot be read", file.display());
+            for command in ["serve", "migrate", "routes"] {
+                let stderr = stops(command, &[]);
 
-            assert!(stderr.contains(&line), "{command}: {stderr}");
-            assert!(!stderr.contains("10.0.0.7"), "it repeats the value");
+                assert!(stderr.contains(&line), "{command}, {text:?}: {stderr}");
+                assert!(!stderr.contains("10.0.0.7"), "it repeats the value");
+            }
         }
-        let stderr = stops(b"APP_PORT=\xff\n", "migrate", &[]);
-        let reading = format!("reading {}", file.display());
-        assert!(stderr.contains(&reading), "{stderr}");
 
-        // An apostrophe in a comment, which the next one would seem to close.
-        let text = b"APP_PORT=8080  # the server's\nAPP_ALLOWED_HOSTS=*\n# what's next\n";
-        let line = format!("line 1 of {} cannot be read", file.display());
-        assert!(stops(text, "migrate", &[]).contains(&line));
-
-        // One that can be read counts, but for what the environment sets.
-        let hosts = b"APP_ALLOWED_HOSTS='api.example.com, *'\nAPP_PORT=none\n";
-        let stderr = stops(hosts, "migrate", &[("APP_PORT", "8080")]);
+        // One that can be read counts to its end, but for what the
+        // environment sets.
+        let text = "\u{feff}# What's first\r\nAPP_PORT=none # it's open\r\n\
+                    APP_ALLOWED_HOSTS='localhost, *' ";
+        fs::write(&file, text).expect("write .env");
+        let stderr = stops("migrate", &[("APP_PORT", "80")]);
         assert!(stderr.contains("for APP_ALLOWED_HOSTS"), "{stderr}");
-        let stderr = stops(hosts, "migrate", &[("APP_ALLOWED_HOSTS", "localhost")]);
+        let stderr = stops("migrate", &[("APP_ALLOWED_HOSTS", "localhost")]);
         assert!(stderr.contains("for APP_PORT"), "{stderr}");
 
-        // And one that is nearer keeps another from being read, a link that
-        // leads to itself or nowhere too.
+        // No file above takes the place of one that cannot be read.
         fs::write(&file, "").expect("write .env");
         let nearer = started_in.join(".env");
         let reading = format!("reading {}", nearer.display());
         for leads_to in [".env", "nowhere"] {
             symlink(leads_to, &nearer).expect("a link");
-            let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{leads_to}: {stderr}");
+            let stderr = stops("routes", &[]);
             assert!(stderr.contains(&reading), "{leads_to}: {stderr}");
             fs::remove_file(&nearer).expect("the link goes");
         }
+        fs::write(&nearer, b"APP_PORT=\xff").expect("write .env");
+        let stderr = stops("routes", &[]);
+        assert!(stderr.contains(&reading), "{stderr}");
+
+        // Nor is it read beside one that can.
         fs::write(&file, "no name, and no value").expect("write .env");
-        // An editor may leave a space at the end.
-        fs::write(&nearer, "# Nothing\n ").expect("write .env");
+        fs::write(&nearer, "").expect("write .env");
         let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// As the directory that the image starts in is to every user but the
+    /// image's own. To root none is closed, so that this shows nothing there.
+    #[test]
+    fn a_command_runs_in_a_directory_that_is_closed_to_it() {
+        let dir = tempfile::tempdir().expect("a new directory");
+
+        let output = Command::new("/bin/sh")
+            .args(["-c", r#"chmod 600 . && exec "$0" routes"#])
+            .arg(env!("CARGO_BIN_EXE_bento"))
+            .current_dir(dir.path())
+            .env_clear()
+            // Or it looks for an app.toml there. The image names its own.
+            .env("APP_CONFIG_FILE", "/dev/null")
+            .output()
+            .expect("the shell runs");
+
         assert!(output.status.success(), "{output:?}");
     }
 

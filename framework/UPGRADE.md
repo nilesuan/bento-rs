@@ -36,11 +36,11 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `App {` in the project's Rust files, where the `App` is `framework`'s.
 - **Do:** add `allowed_hosts: Vec::new(),`. It then answers for any host, as before. What `serve` builds takes the hosts from `APP_ALLOWED_HOSTS`, and answers for any while that is unset.
 
-### Put quotes around a value with a space in `.env`
+### Put each value in `.env` in quotes, and on one line
 
-- **Likely to matter:** to whoever runs the project with a `.env` that has a line which Bento cannot read: a value that holds a space, a quote or a backslash, and is not in quotes, or a comment with an apostrophe two spaces behind a value. Bento said nothing of such a line, and it and lines after it, often all of them, counted as unset. Every command now stops there instead, and names the file and the line. It stops too where it may not look for a `.env`, as in root's home directory when another user starts it there: start it somewhere else, such as in `/`.
+- **Likely to matter:** to whoever runs the project with a `.env` in which a value holds a space, a quote or a backslash and is not in quotes, or has several lines, or is followed by two spaces and a comment with an apostrophe. Bento could not read such a line, or took the lines after it for a part of the value, and said nothing, so that those lines, often all of them, counted as unset. Now it reads each line by itself, and every command stops at one that it cannot read, and names the file and the line. It stops too at a `.env` that is there and that it may not read, such as one of root's that systemd reads as its `EnvironmentFile`.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
-- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, and the comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it.
+- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
 
 ## 0.5.0
 

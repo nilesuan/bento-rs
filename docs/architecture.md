@@ -802,7 +802,7 @@ Middleware, outermost first: a request ID (`x-request-id`, generated when absent
 
 ## Configuration
 
-Environment variables, read once at startup by `platform::config` (in development, a `.env` sets those that the environment does not: the one in the directory that the program starts in, or in the nearest above it. Every command stops at a line of it that cannot be read, and names that line). A project's own modules read theirs from the same environment, with `host.settings("ORDERS")`: `required`, `optional`, or `or` with a default. A value that is missing or does not parse stops the start with an error that names the variable, never its value. Which APIs and modules run may be in a file too, `app.toml` ([Switches](#switches)). The rest is Bento's:
+Environment variables, read once at startup by `platform::config` (in development, a `.env` sets those that the environment does not: the one in the directory that the program starts in, or in the nearest above it. Each line is read by itself, and every command stops at one that cannot be read, and names it). A project's own modules read theirs from the same environment, with `host.settings("ORDERS")`: `required`, `optional`, or `or` with a default. A value that is missing or does not parse stops the start with an error that names the variable, never its value. Which APIs and modules run may be in a file too, `app.toml` ([Switches](#switches)). The rest is Bento's:
 
 | Variable | Default | |
 | --- | --- | --- |
