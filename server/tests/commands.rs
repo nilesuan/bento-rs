@@ -342,10 +342,9 @@ mod binary {
         let stderr = stops("routes", &[]);
         assert!(stderr.contains(&reading), "{stderr}");
 
-        // Nor is it read beside one that can, which need not be a file.
+        // Nor is it read beside one that can.
         fs::write(&file, "no name, and no value").expect("write .env");
-        fs::remove_file(&nearer).expect("the file goes");
-        symlink("/dev/null", &nearer).expect("a link");
+        fs::write(&nearer, "").expect("write .env");
         let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
         assert!(output.status.success(), "{output:?}");
     }

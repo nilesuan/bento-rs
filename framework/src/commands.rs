@@ -392,9 +392,8 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
             _ => {}
         }
         let reading = || format!("reading {}", file.display());
-        // A directory may have that name, as one of Python's environments does.
-        // Anything else is read: a secret manager may put a named pipe there.
-        if !fs::metadata(&file).with_context(reading)?.is_dir() {
+        // Else it is something else of that name, such as a directory.
+        if fs::metadata(&file).with_context(reading)?.is_file() {
             let text = fs::read_to_string(&file).with_context(reading)?;
             return set_line_by_line(&text, &file);
         }
