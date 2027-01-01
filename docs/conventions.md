@@ -94,6 +94,7 @@ The [glossary](glossary.md) says what a port, an adapter, a bridge and most of t
 - A payload is a small `Serialize` struct of ids and values, never a whole record and never a secret: the job reads what is current when it runs, and admins read the payloads of the jobs that die.
 - Queue a job once the change it follows is saved. A handler is idempotent, acts as `Actor::system()`, and returns `Internal` for what may pass (it is tried again), `AppError::too_many_requests` to run later with no try counted, and any other kind for what never will (it dies at once).
 - A dead job is deleted `JOBS_DEAD_RETENTION_DAYS` (90) after it died, unless an admin retried or deleted it first ([Retention](#retention)). Declare a kind `.never_swept()` only when its dead job is all that is left to finish what must be finished, as an erasure's is: it then waits for an admin however long that takes.
+- What another system sends, a webhook, becomes a job ([ADR 0227](adr/0227-take-webhooks-from-other-systems.md), [guide](guides/take-webhooks-from-other-systems.md)). It is a `kernel::webhooks::IncomingWebhook` in `domain/src/webhooks.rs`, listed in the module's `WEBHOOKS`, and never a route of its own. Its feature is a constant beside it, which `FEATURES` does not list: the declaration brings it. Its function only reads the delivery, and returns a job that holds ids alone, or `Ok(None)` for news that the module does not need. The job asks the other system for what is current, at an address made from those ids, never one that the request named.
 
 ## Retention
 
