@@ -7,12 +7,14 @@
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`; service
 //!   accounts and their client secrets in one store,
 //!   [`PgServiceAccountStore`] or [`InMemoryServiceAccountStore`].
-//! - Revoked access tokens: [`RedisRevokedTokens`], shared by every
-//!   instance, or [`InMemoryRevokedTokens`].
+//! - Revoked access tokens: [`RedisRevokedTokens`] or, without a cache
+//!   server, [`PgRevokedTokens`], each shared by every instance, or
+//!   [`InMemoryRevokedTokens`].
 //! - The counts of attempts that the account flows and the token endpoint
-//!   are limited by: [`RedisAttemptLimiter`], shared by every instance, or
-//!   [`InMemoryAttemptLimiter`]. [`RememberingAttemptLimiter`] asks one of
-//!   them no more about a key that it refused.
+//!   are limited by: [`RedisAttemptLimiter`] or [`PgAttemptLimiter`], each
+//!   shared by every instance, or [`InMemoryAttemptLimiter`].
+//!   [`RememberingAttemptLimiter`] asks one of them no more about a key that
+//!   it refused.
 //! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
 //!   `EmailOutbox` port.
 //!
@@ -22,6 +24,7 @@
 
 mod app_documents;
 mod attempts;
+mod brief_writes;
 mod connected_apps;
 mod jwt;
 mod mailer;
@@ -36,7 +39,8 @@ pub mod testing;
 
 pub use app_documents::{HttpAppDocuments, InMemoryAppDocuments};
 pub use attempts::{
-    AttemptThen, InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+    AttemptThen, InMemoryAttemptLimiter, PgAttemptLimiter, RedisAttemptLimiter,
+    RememberingAttemptLimiter,
 };
 pub use connected_apps::{InMemoryConnectedAppRepository, PgConnectedAppRepository};
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
@@ -51,7 +55,7 @@ pub use postgres::{
     ENCRYPTED, PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository, SIGNED,
 };
-pub use revoked_tokens::{InMemoryRevokedTokens, RedisRevokedTokens};
+pub use revoked_tokens::{InMemoryRevokedTokens, PgRevokedTokens, RedisRevokedTokens};
 pub use service_accounts::{InMemoryServiceAccountStore, PgServiceAccountStore};
 
 use sqlx::migrate::Migrator;

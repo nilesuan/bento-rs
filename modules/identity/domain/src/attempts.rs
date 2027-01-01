@@ -88,6 +88,10 @@ impl fmt::Display for AttemptFlow {
 pub struct AttemptKey([u8; 32]);
 
 impl AttemptKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// The key in lowercase hex: 64 characters.
     pub fn to_hex(&self) -> String {
         use fmt::Write as _;
@@ -249,10 +253,10 @@ pub enum Attempt {
     Refused { retry_after: TimeDelta },
 }
 
-/// Counts attempts, each key in a window of its own (ADR 0038). In memory
-/// (`InMemoryAttemptLimiter`), for one instance and tests, or on the
-/// identity module's cache server (`RedisAttemptLimiter`), which every
-/// instance shares.
+/// Counts attempts, each key in a window of its own (ADR 0038). On the
+/// identity module's cache server (`RedisAttemptLimiter`), or in its database
+/// (`PgAttemptLimiter`, ADR 0232), either of which every instance shares, or
+/// in memory (`InMemoryAttemptLimiter`), for one instance and tests.
 ///
 /// A key's window starts with the first attempt counted after its last
 /// window ended, and lasts its limit's `window`: then its count starts
@@ -276,6 +280,12 @@ pub trait AttemptLimiter: Send + Sync {
         flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError>;
+
+    /// Deletes up to `limit` counts whose window has ended, and returns how
+    /// many it did, for the sweep of what is kept no longer (ADR 0039). A
+    /// store whose counts go by themselves, as in Redis and in memory, has
+    /// none to delete.
+    async fn delete_ended(&self, limit: u32) -> Result<u64, AppError>;
 }
 
 #[cfg(test)]

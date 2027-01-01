@@ -289,10 +289,16 @@ pub struct UnreachableAttempts;
 #[async_trait]
 impl AttemptLimiter for UnreachableAttempts {
     async fn attempt(&self, _: AttemptFlow, _: &[AttemptLimit]) -> Result<Attempt, AppError> {
-        Err(AppError::internal(
-            "the counts of attempts cannot be reached",
-        ))
+        Err(uncounted())
     }
+
+    async fn delete_ended(&self, _: u32) -> Result<u64, AppError> {
+        Err(uncounted())
+    }
+}
+
+fn uncounted() -> AppError {
+    AppError::internal("the counts of attempts cannot be reached")
 }
 
 /// A [`RefreshTokenRepository`] that remembers the tokens it is given, so a
@@ -560,6 +566,10 @@ impl RevokedTokens for UnreachableRevokedTokens {
     ) -> Result<bool, AppError> {
         Err(unreachable())
     }
+
+    async fn delete_expired(&self, _: u32) -> Result<u64, AppError> {
+        Err(unreachable())
+    }
 }
 
 /// A list of revoked tokens that has yet to begin, as Redis's after its
@@ -611,6 +621,10 @@ impl RevokedTokens for RestartedRevocations {
     ) -> Result<bool, AppError> {
         Ok(issued_at.timestamp() <= self.began())
     }
+
+    async fn delete_expired(&self, _: u32) -> Result<u64, AppError> {
+        Ok(0)
+    }
 }
 
 /// What a flow logs when the list of revoked tokens cannot list what it
@@ -648,6 +662,10 @@ impl RevokedTokens for RefusingWrites {
         issued_at: Timestamp,
     ) -> Result<bool, AppError> {
         self.0.is_revoked(principal, session, issued_at).await
+    }
+
+    async fn delete_expired(&self, limit: u32) -> Result<u64, AppError> {
+        self.0.delete_expired(limit).await
     }
 }
 
@@ -849,6 +867,10 @@ impl RevokedTokens for NotedRevocations {
         issued_at: Timestamp,
     ) -> Result<bool, AppError> {
         self.inner.is_revoked(principal, session, issued_at).await
+    }
+
+    async fn delete_expired(&self, limit: u32) -> Result<u64, AppError> {
+        self.inner.delete_expired(limit).await
     }
 }
 

@@ -6,6 +6,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Added
+
+- **Load tests** (#573, [ADR 0241](docs/adr/0241-measure-load-beside-the-last-release.md)): `cargo run --release -p load-tests` starts the program that `cargo build --release -p server` made, on a database of its own, and says how many requests it handles, where its answers slow down, and what it does with more than it can take. It fails where an answer is wrong, a confirmed order is lost, or the server seems dead while it is busy. `--beside` measures another build in turns with it, and fails if yours is slower by 10% or more, and `--set` tries a setting, such as a larger database pool ([guide](docs/guides/measure-load.md)). A workflow of its own measures `main` beside the last release each week, and gates nothing.
+
+  A project need not take it. One that holds a copy of Bento, and wants it, takes `load-tests/`, its line in the root `Cargo.toml`, `.github/workflows/load.yml` and the role in `xtask/src/architecture.rs`, and changes the requests to those of its own modules.
+
 ### Changed
 
 - **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
@@ -13,6 +19,19 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
   Nothing in the binary changes, and a project has nothing to port.
 
 ### Fixed
+
+- **A sign-out holds on every instance without Redis, and every instance counts wrong passwords together** (#533, [KI-20](docs/product/known-issues.md#known-issues), [ADR 0231](docs/adr/0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) and [ADR 0232](docs/adr/0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md), which amend ADRs [0026](docs/adr/0026-revoke-access-tokens.md), [0038](docs/adr/0038-limit-attempts.md), [0039](docs/adr/0039-delete-rows-past-their-retention-period.md), [0099](docs/adr/0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) and [0186](docs/adr/0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md)). Without `CACHE_URL` or `IDENTITY_CACHE_URL`, each instance kept the list of revoked access tokens, and the counts of attempts at signing in, in its own memory. So a token that was signed out on one worked on every other until it expired, 15 minutes later by default, and ten guesses at a password were ten on each. Now both are in the identity module's database, and nothing has to be set for it. With a cache server, nothing changes, nor behind an identity provider.
+
+  A restart of Bento costs its clients no refresh any more. A restart, a crash, a failover or a restore of Postgres costs each of them one, and lets no revoked token back in. Each request with an access token asks the database whether it was revoked, which takes as long as asking Redis does, about a quarter of a millisecond on one machine. While the database does not answer, no such request gets in. Limits on requests, `APP_RATE_LIMIT_*`, are still counted by each instance alone without a cache server ([KI-96](docs/product/known-issues.md#known-issues)).
+
+  **For a deployment without a cache server:**
+  - `migrate` makes two tables, `identity.revoked_tokens` and `identity.attempt_counts`. Where the instances connect as [a role that does not own the tables](docs/product/build-and-deployment.md#two-database-roles), that role needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on both, which the default privileges there give. Otherwise `serve` and `work` stop as they start, and say so.
+  - While instances of 0.5.0 still run beside new ones, a sign-out on an old one does not reach the new ones, nor the other way round. Where that matters, stop the old ones first.
+  - To take a cache server away later, follow "Moving the list" in [run the image](docs/guides/run-the-image.md#3-run-it-in-kubernetes): it stops every instance first.
+
+  **Breaking for a project's own code:** the ports `RevokedTokens` and `AttemptLimiter` have a new method each, `delete_expired` and `delete_ended`, and `DeletedTokens` has the fields `revocations` and `attempt_counts`.
+
+  A project that holds a copy of Bento takes, in `modules/identity/`, the two migrations from 2026-12-31, `infrastructure/src/revoked_tokens/`, `infrastructure/src/attempts/` and `brief_writes.rs`, with the new methods in `domain/src/ports.rs`, `domain/src/attempts.rs` and every implementation of theirs, and `application/src/delete_expired_tokens.rs`; and, in `framework/src/`, `attempts.rs`, `modules.rs`, `retention.rs` and the checks in `commands.rs`.
 
 - **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
 

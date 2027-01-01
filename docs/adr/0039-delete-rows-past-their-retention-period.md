@@ -8,6 +8,7 @@
 - Amended by [0103](0103-send-email-through-jobs.md): beside its hourly sweep, the sweeper has a job queued, every minute, for each email that is overdue
 - Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): the content that a dead `files:DeleteContent` job leaves in the store no longer stays for good once its job is deleted: the daily sweep of the contents that no record names removes it, once an admin turns it on. The sweeper also queues that sweep's daily pass
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): what is known of a connected app is deleted once the last of its tokens expired `AUTH_TOKEN_RETENTION_DAYS` ago
+- Amended by [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) and [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md): without a cache server, the hourly sweep also deletes the entries of the list of revoked tokens whose tokens have all expired, and the counts of attempts whose window has ended
 
 ## Context
 

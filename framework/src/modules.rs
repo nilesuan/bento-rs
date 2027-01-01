@@ -40,7 +40,7 @@ use identity_infrastructure::{
     InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
     JwtAccessTokens, OidcSettings, OidcTokens, PgConnectedAppRepository, PgCredentialRepository,
     PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
-    PgServiceAccountStore, RedisRevokedTokens,
+    PgRevokedTokens, PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
 use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
@@ -630,8 +630,8 @@ pub(crate) fn clear_grants(database: Database, keys: ModuleKeys) -> ClearGrants 
 impl Program {
     /// Production wiring: each module's Postgres stores on its database,
     /// and its cache, from `resources`; revoked access tokens, and the
-    /// counts of attempts, on the identity module's cache server, or in
-    /// memory without one; Argon2
+    /// counts of attempts, on the identity module's cache server, or in its
+    /// database without one; Argon2
     /// with the recommended settings, `email` to send email, `blobs` to
     /// keep file contents, which it may lack only where the files module is
     /// off and never ran, and `job_queue` for jobs to wait in (dead jobs
@@ -681,6 +681,13 @@ impl Program {
         let attempt_counts = resources.cache_server_apart("identity")?;
         let list_begins = resources.cache_server_apart("identity")?;
         let service_accounts = PgServiceAccountStore::new(identity.clone(), identity_keys.clone());
+        let revoked_tokens = revoked_tokens(
+            identity_cache.zip(list_begins),
+            identity.clone(),
+            &settings.authentication,
+            &*clock,
+        );
+        let attempts = attempt_limiter(attempt_counts, identity.clone(), &settings.authentication);
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users.clone()),
@@ -727,8 +734,8 @@ impl Program {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            attempts: attempt_limiter(attempt_counts),
-            revoked_tokens: revoked_tokens(identity_cache.zip(list_begins), &*clock),
+            attempts,
+            revoked_tokens,
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
@@ -1332,26 +1339,34 @@ async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The list of revoked access tokens (ADR 0026): on the identity module's
-/// cache server, which every instance shares, or in this process's memory
-/// when there is none, which begins as the process starts. Whether that
-/// server may evict the list's entries, [`check_eviction_policy`] asks, and
-/// whether it runs the list's script, [`check_revocation_script`], and what
-/// reads the list, [`check_revocation_reads`]. `cache_server` is that server
-/// over two connections: the module's own, and one apart for what anyone who
-/// tries to sign in has the server ask the list.
+/// The list of revoked access tokens (ADR 0026), which every instance
+/// shares: on the identity module's cache server, or in its `database` when
+/// there is none (ADR 0231). Whether that server may evict the list's
+/// entries, [`check_eviction_policy`] asks, and whether it runs the list's
+/// script, [`check_revocation_script`], and what reads the list,
+/// [`check_revocation_reads`]; whether the database lets the list be read and
+/// written, [`check_revocation_table`]. `cache_server` is that server over
+/// two connections: the module's own, and one apart for what anyone who tries
+/// to sign in has the server ask the list.
+///
+/// Behind an identity provider without a cache server, it is in this
+/// process's memory: nothing reads it there, since the provider revokes its
+/// own tokens, and nothing would delete what it holds from the database.
 fn revoked_tokens(
     cache_server: Option<(RedisCache, RedisCache)>,
+    database: Database,
+    authentication: &Authentication,
     clock: &dyn Clock,
 ) -> Arc<dyn RevokedTokens> {
-    let Some((server, apart)) = cache_server else {
-        tracing::info!(
-            "revoked access tokens are kept in this process: with more than one instance, \
-             set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
-        );
-        return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
-    };
-    Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart))
+    if let Some((server, apart)) = cache_server {
+        return Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart));
+    }
+    match authentication {
+        Authentication::Builtin { .. } => Arc::new(PgRevokedTokens::new(database)),
+        Authentication::Provider { .. } => {
+            Arc::new(InMemoryRevokedTokens::starting_at(clock.now()))
+        }
+    }
 }
 
 /// What apps say of themselves, read where they are, over HTTPS, if the
@@ -1372,7 +1387,7 @@ fn app_documents(settings: &Settings) -> anyhow::Result<Option<HttpAppDocuments>
 /// refuses back in until it expires: when the server says that its
 /// `maxmemory-policy` is not `noeviction`, and when it does not say, as
 /// ElastiCache and MemoryDB, which refuse `CONFIG`, do not. Without a
-/// cache server, the list is in this process's memory, and nothing is
+/// cache server, the list is in the module's database, and nothing is
 /// asked. `serve` and `work`, which use the list, call it once as they
 /// start; the other commands send the server no `CONFIG`. Neither warning
 /// names the server's URL, which may hold a password.
@@ -1416,7 +1431,7 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
 /// answered. It checks nothing else: what reads the list,
 /// [`check_revocation_reads`] runs. A server that does not answer is no
 /// refusal: it warns, and the command starts. Without a cache server, the
-/// list is in this process's memory, and nothing is run.
+/// list is in the module's database, and nothing is run.
 pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
@@ -1455,7 +1470,8 @@ pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Resul
 /// accounts: behind an identity provider, which revokes its own tokens,
 /// nothing reads the list. A server that does not answer, or is a replica,
 /// is no refusal: it warns, and the command starts. Without a cache server,
-/// the list is in this process's memory, and nothing is run.
+/// the list is in the module's database, and nothing is run:
+/// [`check_revocation_table`] reads it there.
 pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
@@ -1473,6 +1489,20 @@ pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result
         }
         outcome => outcome,
     }
+}
+
+/// Reads the list of revoked access tokens in the identity module's
+/// `database` as the check of a token does, has it begin where it has not,
+/// and lists a fresh id that no token carries, for a second, through
+/// [`PgRevokedTokens::check`]. A role that may not read the table, or write
+/// to it, would fail every request with an access token, or each sign-out:
+/// `serve` and `work` call it once as they start, where this server keeps
+/// the accounts and the module has no cache server (ADR 0231), and stop on
+/// the error it returns. `work` reads no token, but lists those that a
+/// sign-out could not. They have just used the database, so that it does not
+/// answer is an error too.
+pub async fn check_revocation_table(database: &Database) -> Result<(), kernel::AppError> {
+    PgRevokedTokens::new(database.clone()).check().await
 }
 
 #[cfg(test)]

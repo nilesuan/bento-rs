@@ -419,14 +419,16 @@ pub trait AccessTokens: Send + Sync {
 /// Unlike a cache, it must never forget an entry early, and must fail
 /// rather than answer when it cannot tell: a forgotten entry lets a
 /// revoked token back in. Every instance of the server must share it:
-/// `RedisRevokedTokens` does; `InMemoryRevokedTokens` is for one instance.
+/// `RedisRevokedTokens` and `PgRevokedTokens` do; `InMemoryRevokedTokens` is
+/// for tests, and for a server whose accounts an identity provider keeps,
+/// where nothing asks it.
 ///
 /// A list knows when it began, and refuses every token issued before then,
 /// since it cannot tell which of them were revoked: a list in memory begins
-/// when its process starts, and a list in Redis when it finds that its
-/// server is new, restarted, was replaced or lost its data, any of which may
-/// have lost entries (ADR 0099). The client gets a 401, and refreshes: once,
-/// since no token is issued before the list has begun
+/// when its process starts, and one in Redis or in Postgres when it finds
+/// that its server is new, restarted, was replaced or lost its data, any of
+/// which may have lost entries (ADRs 0099 and 0231). The client gets a 401,
+/// and refreshes: once, since no token is issued before the list has begun
 /// ([`begin`](Self::begin)).
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
@@ -461,6 +463,12 @@ pub trait RevokedTokens: Send + Sync {
         session: Option<SessionId>,
         issued_at: Timestamp,
     ) -> Result<bool, AppError>;
+
+    /// Deletes up to `limit` entries whose time has passed, and returns how
+    /// many it did, for the sweep of what is kept no longer (ADR 0039). A
+    /// list whose entries go by themselves, as in Redis and in memory, has
+    /// none to delete.
+    async fn delete_expired(&self, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Checks the tokens of an identity provider (`OidcTokens`, over OpenID

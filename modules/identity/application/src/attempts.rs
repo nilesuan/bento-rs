@@ -217,6 +217,10 @@ mod tests {
             self.asked.lock().unwrap().push((flow, keys));
             Ok(self.answer)
         }
+
+        async fn delete_ended(&self, _: u32) -> Result<u64, AppError> {
+            unreachable!("a flow deletes no count")
+        }
     }
 
     fn recording(answer: Attempt) -> Arc<Recording> {

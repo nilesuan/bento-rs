@@ -10,6 +10,7 @@
 //! | `modules/<module>/<layer>`     | one layer of a module     |
 //! | `framework`                    | what every program shares |
 //! | `testing`                      | what programs' tests use  |
+//! | `load-tests`                   | the load tests            |
 //! | `server`                       | the program (binary)      |
 //! | `xtask`                        | repository tooling        |
 //! | `cargo-bento`                  | what starts a project     |
@@ -53,6 +54,8 @@ pub enum Role {
     Framework,
     /// What the tests of a program are made with.
     Testing,
+    /// The load tests, which start the program and send it requests.
+    LoadTests,
     /// The program: its name, its modules and how each is wired.
     Server,
     Tooling,
@@ -104,6 +107,7 @@ impl fmt::Display for Role {
             Self::Web => f.write_str("shared/web"),
             Self::Framework => f.write_str("framework"),
             Self::Testing => f.write_str("testing"),
+            Self::LoadTests => f.write_str("load-tests"),
             Self::Server => f.write_str("server"),
             Self::Tooling => f.write_str("xtask"),
             Self::Command => f.write_str("cargo-bento"),
@@ -140,6 +144,7 @@ pub fn role_of(dir: &Path) -> Option<Role> {
         ["shared", "web"] => Some(Role::Web),
         ["framework"] => Some(Role::Framework),
         ["testing"] => Some(Role::Testing),
+        ["load-tests"] => Some(Role::LoadTests),
         ["server"] => Some(Role::Server),
         ["xtask"] => Some(Role::Tooling),
         ["cargo-bento"] => Some(Role::Command),
@@ -207,12 +212,14 @@ pub fn may_depend_on(from: &Role, to: &Role) -> bool {
         _ if *to == Role::Testing => false,
         // It writes projects, and no crate uses it.
         _ if *to == Role::Command => false,
+        // It measures a build of the program that ships, from outside.
+        _ if *to == Role::LoadTests => false,
         // A project's `xtask` calls the checks, a package of the same role.
         _ if *to == Role::Tooling => matches!(from, Role::Tooling | Role::Command),
         Role::Server => true,
         Role::Framework | Role::Testing => *to != Role::Server,
         Role::Platform | Role::Web => *to == Role::Kernel,
-        Role::Kernel | Role::Tooling | Role::Command => false,
+        Role::Kernel | Role::LoadTests | Role::Tooling | Role::Command => false,
         Role::Module { module, layer } => {
             let own = |wanted: Layer| matches!(to, Role::Module { module: m, layer: l } if m == module && *l == wanted);
             match layer {
@@ -391,6 +398,7 @@ fn rule(from: &Role, to: &Role) -> &'static str {
             "testing is for the tests of the program alone, in the [dev-dependencies] of server"
         }
         (_, Role::Command) => "nothing depends on cargo-bento, which writes projects",
+        (_, Role::LoadTests) => "nothing depends on the load tests",
         (_, Role::Tooling) => "only xtask and cargo-bento use the checks",
         (Role::Server, _) => "server may depend on anything else",
         (Role::Framework, _) => {
@@ -401,6 +409,9 @@ fn rule(from: &Role, to: &Role) -> &'static str {
         (Role::Web, _) => "web may only depend on kernel",
         (Role::Kernel, _) => "kernel must not depend on another of these crates",
         (Role::Tooling, _) => "xtask must not depend on another of these crates than the checks",
+        (Role::LoadTests, _) => {
+            "the load tests measure the program from outside, and depend on none of these crates"
+        }
         (Role::Command, _) => "cargo-bento may only depend on xtask",
         (Role::Module { layer, .. }, _) => match layer {
             Layer::Contracts => "contracts may only depend on kernel",
@@ -725,8 +736,8 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
             None => violations.push(format!(
                 "{name} lives in {dir}, where no crate is expected. Crates live in server/, xtask/ \
                  or modules/<module>/<layer>/, with layer one of contracts, domain, application, \
-                 infrastructure, api, and Bento's own also in framework/, testing/, cargo-bento/ \
-                 or shared/<kernel|platform|web>/. Move it{or_add_it}.",
+                 infrastructure, api, and Bento's own also in framework/, testing/, load-tests/, \
+                 cargo-bento/ or shared/<kernel|platform|web>/. Move it{or_add_it}.",
                 name = package.name,
                 dir = relative.display(),
                 // A project takes the checks, and their kinds of crates, as
@@ -1333,6 +1344,38 @@ mod tests {
             assert!(!may_depend_on(&other, &Role::Command), "{other}");
         }
         assert!(!may_depend_on(&Role::Tooling, &Role::Command));
+    }
+
+    /// What they measure is the program as it ships, so nothing that they are
+    /// built with may change how it is built.
+    #[test]
+    fn the_load_tests_depend_on_none_of_the_crates_and_none_on_them() {
+        assert_eq!(role_of(Path::new("load-tests")), Some(Role::LoadTests));
+        for other in [
+            Role::Kernel,
+            Role::Platform,
+            Role::Web,
+            Role::Framework,
+            Role::Testing,
+            Role::Server,
+            Role::Tooling,
+            Role::Command,
+            module("orders", Layer::Api),
+        ] {
+            assert!(!may_depend_on(&Role::LoadTests, &other), "{other}");
+            assert!(!may_depend_on(&other, &Role::LoadTests), "{other}");
+        }
+        let refused = violation(
+            "load-tests",
+            &Role::LoadTests,
+            &member("server", Role::Server),
+            false,
+        );
+        assert_eq!(
+            refused.expect("it starts the program that was built, and is no part of it"),
+            "load-tests (load-tests) depends on server (server), but the load tests measure the program \
+             from outside, and depend on none of these crates."
+        );
     }
 
     #[test]
