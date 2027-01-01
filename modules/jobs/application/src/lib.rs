@@ -20,6 +20,7 @@ mod measure_backlog;
 mod measure_schedules;
 mod queue_scheduled_job;
 mod retry_dead_job;
+mod take_turn;
 mod view;
 
 use std::sync::Arc;
@@ -41,6 +42,7 @@ pub use measure_backlog::MeasureBacklog;
 pub use measure_schedules::MeasureSchedules;
 pub use queue_scheduled_job::{Looked, Progress, QueueScheduledJob};
 pub use retry_dead_job::RetryDeadJob;
+pub use take_turn::TakeTurn;
 pub use view::DeadJobView;
 
 /// Every jobs use case, cloned into each transport (REST, GraphQL), and
@@ -49,6 +51,7 @@ pub use view::DeadJobView;
 pub struct JobsUseCases {
     pub enqueue_job: EnqueueJob,
     pub claim_jobs: ClaimJobs,
+    pub take_turn: TakeTurn,
     pub finish_job: FinishJob,
     pub list_dead_jobs: ListDeadJobs,
     pub get_dead_job: GetDeadJob,
@@ -99,6 +102,12 @@ impl JobsUseCases {
                 queue.clone(),
                 dead.clone(),
                 keys.clone(),
+                catalog.clone(),
+                clock.clone(),
+            ),
+            take_turn: TakeTurn::new(
+                keys.clone(),
+                schedules.clone(),
                 catalog.clone(),
                 clock.clone(),
             ),
@@ -157,7 +166,7 @@ impl JobsUseCases {
 mod testing {
     use std::{sync::Arc, time::Duration};
 
-    use jobs_domain::{ChangeLog, JobCatalog};
+    use jobs_domain::{Backlog, ChangeLog, ClaimedJob, JobCatalog, JobQueue, QueuedJob};
     use jobs_infrastructure::{
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
@@ -261,6 +270,60 @@ mod testing {
                 .await
                 .unwrap()
                 .into_items()
+        }
+    }
+
+    /// A queue that does what it is told, and whose answer to each change is
+    /// lost: its caller hears of a failure a second later.
+    pub struct LosesAnswers(pub Arc<InMemoryJobQueue>);
+
+    impl LosesAnswers {
+        async fn lose<T, U>(&self, answer: Result<T, AppError>) -> Result<U, AppError> {
+            answer.expect("the change itself works");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(internal("the queue did not answer"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JobQueue for LosesAnswers {
+        async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
+            self.lose(self.0.push(job).await).await
+        }
+
+        async fn claim(
+            &self,
+            now: Timestamp,
+            lease_until: Timestamp,
+            limit: u32,
+        ) -> Result<Vec<ClaimedJob>, AppError> {
+            self.0.claim(now, lease_until, limit).await
+        }
+
+        async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+            self.lose(self.0.complete(job).await).await
+        }
+
+        async fn retry(
+            &self,
+            job: &ClaimedJob,
+            run_at: Timestamp,
+            error: &str,
+        ) -> Result<(), AppError> {
+            self.lose(self.0.retry(job, run_at, error).await).await
+        }
+
+        async fn pass_over(
+            &self,
+            job: &ClaimedJob,
+            run_at: Timestamp,
+            since: Option<Timestamp>,
+        ) -> Result<(), AppError> {
+            self.lose(self.0.pass_over(job, run_at, since).await).await
+        }
+
+        async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+            self.0.backlog(now).await
         }
     }
 

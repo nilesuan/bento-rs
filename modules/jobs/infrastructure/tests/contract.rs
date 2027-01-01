@@ -803,6 +803,7 @@ mod keys {
             keys_kept_together_are_each_kept_for_the_job_that_holds_it,
             only_the_job_that_holds_a_key_releases_it,
             keys_released_together_are_each_freed_for_the_job_that_holds_it,
+            a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
             takes_made_at_once_give_the_key_to_one_job,
             a_take_waits_to_see_the_job_that_holds_the_key_queued,
             a_take_that_waits_takes_the_key_once_it_is_released,
@@ -830,6 +831,7 @@ mod keys {
                 keys_kept_together_are_each_kept_for_the_job_that_holds_it,
                 only_the_job_that_holds_a_key_releases_it,
                 keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
                 takes_made_at_once_give_the_key_to_one_job,
                 a_take_that_waits_takes_the_key_once_it_is_released,
             ];
@@ -851,6 +853,7 @@ mod keys {
                 keys_kept_together_are_each_kept_for_the_job_that_holds_it,
                 only_the_job_that_holds_a_key_releases_it,
                 keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
                 takes_made_at_once_give_the_key_to_one_job,
                 a_take_that_waits_takes_the_key_once_it_is_released,
             ];
@@ -1088,6 +1091,30 @@ mod keys {
             let taken = keys.take(kind, key, late, now, until).await;
             assert_eq!(taken.expect("take"), holder, "{why}");
         }
+    }
+
+    async fn a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let (first, second) = (JobId::generate(), JobId::generate());
+        let take = async |job| {
+            let taken = keys.take(SWEEP, key, job, now, until).await;
+            taken.expect("take")
+        };
+        assert_eq!(take(first).await, first, "about to be queued");
+
+        for (kind, job) in [(SWEEP, second), (BUILD, first)] {
+            keys.give_up(kind, key, job).await.expect("not its own");
+        }
+        assert_eq!(take(first).await, first, "still its own");
+        keys.give_up(SWEEP, key, first).await.expect("give up");
+        assert_eq!(take(second).await, second, "free");
+
+        keys.refresh(&[(SWEEP, key, second)], until)
+            .await
+            .expect("queued");
+        keys.give_up(SWEEP, key, second).await.expect("give up");
+        assert_eq!(take(first).await, second, "a worker has it");
     }
 
     async fn takes_made_at_once_give_the_key_to_one_job(keys: &dyn UniqueKeys) {
@@ -1444,7 +1471,9 @@ mod schedules {
 mod unique {
     use std::sync::{Arc, Mutex};
 
-    use jobs_application::{Claim, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob};
+    use jobs_application::{
+        Claim, Enqueued, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob,
+    };
     use jobs_domain::{JobCatalog, KEY_HOLD, QUEUING_HOLD};
     use kernel::{
         JobKind, NewJob, Schedule, ScheduledRun, When,
@@ -1470,6 +1499,7 @@ mod unique {
             a_time_that_comes_before_the_job_of_the_last_is_over_gets_none,
             servers_that_look_at_once_queue_one_job_for_a_time,
             a_server_that_stops_halfway_leaves_no_time_without_its_job,
+            of_the_jobs_of_a_schedule_that_a_queue_holds_one_runs,
         ];
 
         #[tokio::test]
@@ -1612,7 +1642,9 @@ mod unique {
                 self.dead.clone(),
                 self.keys.clone(),
                 self.schedules.clone(),
-                JobCatalog::new([SWEEP, BUILD]).expect("a catalog"),
+                JobCatalog::new([SWEEP, BUILD])
+                    .expect("a catalog")
+                    .with_schedules([Schedule::always(SWEEP, When::every_minutes(1))]),
                 Arc::new(Now {
                     told: self.told.clone(),
                     ahead,
@@ -1968,6 +2000,40 @@ mod unique {
         let run = jobs.claim_one().await;
         assert_eq!(run.job().id(), queued.expect("enqueue"));
         jobs.nothing_else_due().await;
+    }
+
+    /// As when the queue took one and its answer was lost, so that another was
+    /// queued for the same time.
+    async fn of_the_jobs_of_a_schedule_that_a_queue_holds_one_runs(jobs: &Unique) {
+        let run = ScheduledRun { time: time(1) }.job(SWEEP).expect("a job");
+        let key = run.unique_key().map(UniqueKey::of);
+        for _ in 0..3 {
+            let (id, due) = (JobId::generate(), time(1));
+            let job = QueuedJob::new(id, SWEEP.name(), run.payload(), due, due, None);
+            let pushed = jobs.queue.push(&job.with_unique_key(key)).await;
+            pushed.expect("push");
+        }
+        let mut claims = Vec::new();
+        while claims.len() < 3 {
+            let more = jobs.claim().await;
+            assert!(!more.is_empty(), "three wait");
+            claims.extend(more);
+        }
+
+        let mut runs = 0;
+        for claim in &claims {
+            let turn = jobs.now().take_turn.execute(claim).await;
+            runs += usize::from(turn.expect("the store of keys answers"));
+        }
+        assert_eq!(runs, 1);
+
+        for claim in &claims {
+            assert_eq!(jobs.finish(claim, Ok(())).await, Outcome::Done);
+        }
+        jobs.nothing_else_due().await;
+        let queued = jobs.now().enqueue_job.execute_and_tell(run, None).await;
+        let queued = queued.expect("enqueue");
+        assert!(matches!(queued, Enqueued::New(_)), "the key is free");
     }
 }
 

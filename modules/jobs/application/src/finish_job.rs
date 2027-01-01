@@ -93,11 +93,9 @@ impl FinishJob {
     ) -> Result<Outcome, AppError> {
         let err = match outcome {
             Ok(()) => {
-                // Another claim may hold it, its lease having run out: then
-                // that claim's try ends it, and releases its key.
-                if self.queue.complete(&claim.job).await? {
-                    release(&*self.keys, [claim.job.job()]).await;
-                }
+                let ended = self.queue.complete(&claim.job).await;
+                self.release_key(claim, &ended).await;
+                ended?;
                 return Ok(Outcome::Done);
             }
             Err(err) => err,
@@ -189,16 +187,44 @@ impl FinishJob {
             error: details,
             now,
         };
-        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await?;
-        if ended {
-            release(&*self.keys, [claim.job.job()]).await;
-        }
+        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
+        self.release_key(claim, &ended).await;
+        ended?;
         tracing::error!(
             error = err.source().unwrap_or(err),
             details = %details,
             "the job died; an admin can retry it"
         );
         Ok(Outcome::Dead)
+    }
+
+    /// Releases the unique key of `claim`'s job, if the job has left the
+    /// queue, which answered `ended`.
+    async fn release_key(&self, claim: &Claim, ended: &Result<bool, AppError>) {
+        let job = claim.job.job();
+        if leaves_its_key(&self.catalog, job.kind(), ended) {
+            release(&*self.keys, [job]).await;
+        }
+    }
+}
+
+/// Whether the unique key of a job of `kind` is to be released, now that the
+/// queue was asked to take the job out, and answered `ended`: it is if the job
+/// has left the queue. If another claim holds the job, its lease having run
+/// out, that claim's try ends it, and releases its key.
+///
+/// Where nothing tells, the queue may have lost only its answer, and then
+/// nobody else would release the key before it expires. A job of a schedule
+/// leaves it: should it come back, it asks for the key again at its turn
+/// ([`TakeTurn`](crate::TakeTurn)). Any other keeps it, since it would not ask.
+pub(crate) fn leaves_its_key(
+    catalog: &JobCatalog,
+    kind: &str,
+    ended: &Result<bool, AppError>,
+) -> bool {
+    match ended {
+        Ok(ended) => *ended,
+        Err(_) => catalog.runs_on_a_schedule(kind),
     }
 }
 
@@ -211,7 +237,8 @@ pub(crate) struct Death<'a> {
 }
 
 /// Keeps the job of `death` as a dead job, then takes it out of the queue.
-/// Returns whether it did: the caller then releases the job's unique key. If
+/// Returns whether it did: the caller then releases the job's unique key
+/// ([`leaves_its_key`]). If
 /// its lease has run out and another claim holds it, the dead job is forgotten
 /// again: the job is not dead, and the other claim's try decides what becomes
 /// of it, and of its key.
@@ -276,8 +303,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::testing::{
-        DELETE_CONTENT, Jobs, SEND_SUMMARY, at, enqueue, internal, kill, kill_one_of,
+    use crate::{
+        Enqueued,
+        testing::{
+            DELETE_CONTENT, Jobs, LosesAnswers, SEND_SUMMARY, at, enqueue, internal, kill,
+            kill_one_of,
+        },
     };
 
     #[tokio::test]
@@ -367,9 +398,6 @@ mod tests {
         );
     }
 
-    /// What killed the job is the event's error, so that an error tracker
-    /// files dead jobs by it: an internal error's cause, or the error
-    /// itself. `details` holds the text that admins read.
     /// One that fails each time leaves one, not one after another.
     #[tokio::test]
     async fn of_the_dead_jobs_of_a_schedule_the_newest_is_kept() {
@@ -397,6 +425,40 @@ mod tests {
         );
     }
 
+    /// The queue has forgotten the job, and only its answer was lost: nobody
+    /// else would release the key, and the schedule's times would be left out
+    /// until it expires.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_of_a_schedule_frees_its_key_though_the_queues_answer_is_lost() {
+        let gone = || AppError::not_found("orders.not_found", "no such order");
+        for (kind, frees_it) in [(SEND_SUMMARY, true), (DELETE_CONTENT, false)] {
+            for outcome in [Ok(()), Err(gone())] {
+                let jobs = Jobs::new();
+                let now = jobs.at(at(0));
+                let job = || NewJob::new(kind, &()).unwrap().unique_by("schedule");
+                now.enqueue_job.execute(job(), None).await.unwrap();
+                let claims = now.claim_jobs.execute(10).await.unwrap();
+                let finish = FinishJob::new(
+                    Arc::new(LosesAnswers(jobs.queue.clone())),
+                    jobs.dead.clone(),
+                    jobs.keys.clone(),
+                    now.catalog.clone(),
+                    now.clock.clone(),
+                );
+
+                let ended = finish.execute(&claims[0], outcome).await;
+
+                assert_eq!(ended.unwrap_err().kind(), ErrorKind::Internal);
+                let next = now.enqueue_job.execute_and_tell(job(), None).await;
+                let queued = matches!(next.unwrap(), Enqueued::New(_));
+                assert_eq!(queued, frees_it, "{kind}");
+            }
+        }
+    }
+
+    /// What killed the job is the event's error, so that an error tracker
+    /// files dead jobs by it: an internal error's cause, or the error
+    /// itself. `details` holds the text that admins read.
     #[tokio::test]
     async fn a_dead_job_is_logged_with_what_killed_it_as_the_error() {
         let jobs = Jobs::new();

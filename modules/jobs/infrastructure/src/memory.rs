@@ -264,6 +264,18 @@ impl UniqueKeys for InMemoryUniqueKeys {
         }
         Ok(())
     }
+
+    async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = (kind.to_owned(), key);
+        if keys
+            .get(&slot)
+            .is_some_and(|held| held.job == job && !held.queued)
+        {
+            keys.remove(&slot);
+        }
+        Ok(())
+    }
 }
 
 /// [`Schedules`] kept in memory, for tests and for running the server without

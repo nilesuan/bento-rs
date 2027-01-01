@@ -20,6 +20,7 @@ use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{
     Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
+    TakeTurn,
 };
 use jobs_domain::{JobCatalog, QUEUING_HOLD};
 use kernel::{Actor, AppError, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob};
@@ -379,6 +380,7 @@ impl Line {
 #[derive(Clone)]
 pub struct Worker {
     claim: ClaimJobs,
+    turn: TakeTurn,
     finish: FinishJob,
     handlers: Arc<Handlers>,
     concurrency: u32,
@@ -395,6 +397,7 @@ impl Worker {
     pub fn new(jobs: &JobsUseCases, handlers: Handlers, concurrency: NonZeroU32) -> Self {
         Self {
             claim: jobs.claim_jobs.clone(),
+            turn: jobs.take_turn.clone(),
             finish: jobs.finish_job.clone(),
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
@@ -528,7 +531,12 @@ impl Worker {
         let tags = [("job.id", id.as_str()), ("job.kind", kind.name())];
         let attempt = async {
             let started = Instant::now();
-            let result = self.try_job(kind, job).await;
+            let result = match self.turn.execute(&claim).await {
+                Ok(true) => self.try_job(kind, job).await,
+                // Another job of its schedule runs in its place: it is done.
+                Ok(false) => Ok(()),
+                Err(err) => Err(err),
+            };
             let done = result.is_ok();
             let ending = self.clone().end(claim, result, started);
             if done {
@@ -659,12 +667,15 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
+    use jobs_domain::{
+        Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys as _, retry_delay,
+    };
     use jobs_infrastructure::{
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
     use kernel::{
-        Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
+        Actor, Clock, ErrorKind, FixedClock, PageRequest, Schedule, ScheduledRun, SystemClock,
+        TimeDelta, Timestamp, When,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
     };
     use notifications_domain::{
@@ -698,6 +709,8 @@ mod tests {
         .with_max_attempts(1);
     const PANICS: JobKind = JobKind::new("tests:Panics").with_max_attempts(1);
     const OTHER: JobKind = JobKind::new("tests:Other");
+    /// Runs on a schedule.
+    const SWEEP: JobKind = JobKind::new("tests:Sweep");
 
     /// `APP_REQUEST_TIMEOUT_SECS`, by default.
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -838,6 +851,7 @@ mod tests {
     /// The jobs module in memory, with a handler for each kind.
     struct Setup {
         jobs: JobsUseCases,
+        keys: Arc<InMemoryUniqueKeys>,
         handlers: Handlers,
         counted: Arc<Counted>,
     }
@@ -849,14 +863,17 @@ mod tests {
     /// As [`setup`], with `queue`.
     fn setup_with(queue: Arc<dyn JobQueue>) -> Setup {
         let dead = Arc::new(InMemoryDeadJobRepository::default());
+        let keys = Arc::new(InMemoryUniqueKeys::default());
         let jobs = JobsUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
             queue,
             dead.clone(),
             dead,
-            Arc::new(InMemoryUniqueKeys::default()),
+            keys.clone(),
             Arc::new(InMemorySchedules::default()),
-            JobCatalog::new([WORKS, SLOW, PANICS, OTHER]).unwrap(),
+            JobCatalog::new([WORKS, SLOW, PANICS, OTHER, SWEEP])
+                .unwrap()
+                .with_schedules([Schedule::always(SWEEP, When::every_minutes(1))]),
             Arc::new(SystemClock),
             TimeDelta::days(90),
         );
@@ -868,11 +885,13 @@ mod tests {
                 (SLOW, Arc::new(Sleeps)),
                 (PANICS, Arc::new(Panics)),
                 (OTHER, counted.clone()),
+                (SWEEP, counted.clone()),
             ])
             .unwrap();
         handlers.check(&jobs.catalog).unwrap();
         Setup {
             jobs,
+            keys,
             handlers,
             counted,
         }
@@ -1200,6 +1219,52 @@ mod tests {
                 "internal: the try took longer than 20ms".to_owned()
             )
         );
+    }
+
+    /// Has `queue` hold a job of [`SWEEP`], as its schedule queues it.
+    async fn push_sweep(queue: &InMemoryJobQueue) -> UniqueKey {
+        let now = SystemClock.now();
+        let run = ScheduledRun { time: now }.job(SWEEP).unwrap();
+        let key = UniqueKey::of(run.unique_key().unwrap());
+        let (id, kind) = (JobId::generate(), SWEEP.name());
+        let job = QueuedJob::new(id, kind, run.payload(), now, now, None);
+        queue.push(&job.with_unique_key(Some(key))).await.unwrap();
+        key
+    }
+
+    /// A queue can hold two, as when its answer to the first was lost.
+    #[tokio::test]
+    async fn of_two_jobs_of_a_schedule_that_are_due_one_runs_and_the_other_is_done() {
+        let (spans, _traced) = traced();
+        let queue = InMemoryJobQueue::default();
+        let setup = setup_with(Arc::new(queue.clone()));
+        for _ in 0..2 {
+            push_sweep(&queue).await;
+        }
+
+        assert_eq!(setup.worker(4).run_due().await, [SWEEP, SWEEP]);
+
+        assert_eq!(setup.counted.done.load(Ordering::SeqCst), 1);
+        assert_eq!(outcomes(&spans), ["done", "done"]);
+        assert!(setup.worker(4).run_due().await.is_empty(), "none is left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_of_a_schedule_is_tried_again_where_nothing_tells_whether_another_goes() {
+        let (spans, _traced) = traced();
+        let queue = InMemoryJobQueue::default();
+        let setup = setup_with(Arc::new(queue.clone()));
+        let key = push_sweep(&queue).await;
+        // Another is being queued, and nobody can say yet whether it runs.
+        let (now, other) = (SystemClock.now(), JobId::generate());
+        let until = now + TimeDelta::minutes(1);
+        let taken = setup.keys.take(SWEEP.name(), key, other, now, until).await;
+        assert_eq!(taken.unwrap(), other);
+
+        setup.worker(4).run_due().await;
+
+        assert_eq!(setup.counted.done.load(Ordering::SeqCst), 0);
+        assert_eq!(outcomes(&spans), ["retried"]);
     }
 
     #[tokio::test]

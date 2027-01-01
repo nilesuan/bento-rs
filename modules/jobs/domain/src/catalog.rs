@@ -94,7 +94,12 @@ impl JobCatalog {
     /// time would leave one dead job after another. Those of a kind that is
     /// never swept are all kept.
     pub fn keeps_newest_dead(&self, name: &str) -> bool {
-        self.scheduled.contains(&name) && !self.never_swept().any(|kept| kept == name)
+        self.runs_on_a_schedule(name) && !self.never_swept().any(|kept| kept == name)
+    }
+
+    /// Whether the kind named exactly `name` runs on a schedule.
+    pub fn runs_on_a_schedule(&self, name: &str) -> bool {
+        self.scheduled.contains(&name)
     }
 
     fn every_kind(&self) -> impl Iterator<Item = &JobKind> {

@@ -677,8 +677,8 @@ impl PgUniqueKeys {
             // another row has it, as `APP_ENCRYPTION` says: so it is found by
             // both while a release from before runs, and by its code alone
             // once none does.
-            let statement = match change.until {
-                Some(_) => sqlx::query(
+            let statement = match change.fate {
+                KeyFate::Kept(_) => sqlx::query(
                     "UPDATE jobs.unique_keys AS held \
                      SET queued = true, expires_at = GREATEST(held.expires_at, $5), \
                          key_code = COALESCE(held.key_code, kept.free_code), \
@@ -696,20 +696,23 @@ impl PgUniqueKeys {
                      WHERE held.kind = kept.kind AND held.job_id = kept.job_id \
                          AND (held.key_hash = kept.key_hash OR held.key_code = kept.key_code)",
                 ),
-                None => sqlx::query(
+                KeyFate::Freed | KeyFate::FreedUnlessQueued => sqlx::query(
                     "DELETE FROM jobs.unique_keys AS held \
                      USING UNNEST($1::text[], $2::bytea[], $3::bytea[], $4::uuid[]) \
                          AS freed (kind, key_hash, key_code, job_id) \
                      WHERE held.kind = freed.kind AND held.job_id = freed.job_id \
-                         AND (held.key_hash = freed.key_hash OR held.key_code = freed.key_code)",
+                         AND (held.key_hash = freed.key_hash OR held.key_code = freed.key_code) \
+                         AND NOT ($5 AND held.queued)",
                 ),
             };
             let statement = statement.bind(kinds).bind(hashes).bind(codes).bind(jobs);
-            let statement = match change.until {
-                Some(until) => statement
+            let statement = match change.fate {
+                KeyFate::Kept(until) => statement
                     .bind(PgTimestamp::from(until))
                     .bind(self.keys.mode() == EncryptionMode::On),
-                None => statement,
+                KeyFate::Freed | KeyFate::FreedUnlessQueued => {
+                    statement.bind(change.fate == KeyFate::FreedUnlessQueued)
+                }
             };
             let made = async {
                 let mut tx = self.db.writer().begin_with(BEGIN_CHANGE).await?;
@@ -726,22 +729,30 @@ impl PgUniqueKeys {
 /// look and its take.
 const TAKES: usize = 10;
 
-/// A change to keys that jobs hold: each kind, key and job of `held` is kept
-/// until `until`, as of a job that is queued, or freed if there is no
-/// `until`. It leaves alone a key that the job it names no longer holds, so
+/// A change to keys that jobs hold: what becomes of each kind, key and job of
+/// `held`. It leaves alone a key that the job it names no longer holds, so
 /// it may be made late, or twice.
 struct KeyChange {
     held: Vec<(String, UniqueKey, JobId)>,
-    until: Option<Timestamp>,
+    fate: KeyFate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFate {
+    /// Kept until then, as of a job that is queued.
+    Kept(Timestamp),
+    Freed,
+    /// Freed, unless its job is known to be queued.
+    FreedUnlessQueued,
 }
 
 impl KeyChange {
-    fn new(held: &[(&str, UniqueKey, JobId)], until: Option<Timestamp>) -> Self {
+    fn new(held: &[(&str, UniqueKey, JobId)], fate: KeyFate) -> Self {
         let held = held
             .iter()
             .map(|(kind, key, job)| ((*kind).to_owned(), *key, *job))
             .collect();
-        Self { held, until }
+        Self { held, fate }
     }
 }
 
@@ -777,7 +788,7 @@ impl UniqueKeys for PgUniqueKeys {
             let taken = self.take_if_free(kind, key, job, now, until).await;
             let (holder, queued) = taken.inspect_err(|_| {
                 // The key may be taken all the same, and only the answer lost.
-                self.make_later(KeyChange::new(&[(kind, key, job)], None));
+                self.make_later(KeyChange::new(&[(kind, key, job)], KeyFate::Freed));
             })?;
             if holder == job || queued {
                 return Ok(holder);
@@ -791,11 +802,17 @@ impl UniqueKeys for PgUniqueKeys {
         held: &[(&str, UniqueKey, JobId)],
         until: Timestamp,
     ) -> Result<(), AppError> {
-        self.make(KeyChange::new(held, Some(until))).await
+        self.make(KeyChange::new(held, KeyFate::Kept(until))).await
     }
 
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
-        self.make(KeyChange::new(held, None)).await
+        self.make(KeyChange::new(held, KeyFate::Freed)).await
+    }
+
+    async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+        let held = [(kind, key, job)];
+        self.make(KeyChange::new(&held, KeyFate::FreedUnlessQueued))
+            .await
     }
 }
 

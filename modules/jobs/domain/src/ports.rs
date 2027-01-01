@@ -169,6 +169,12 @@ pub trait UniqueKeys: Send + Sync {
     /// were never queued, so nothing else frees their keys before these
     /// expire.
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError>;
+
+    /// Frees `key` of `kind`, which `job` took, because queuing that job
+    /// failed, as [`release`](Self::release) does, but not if the job is known
+    /// to be queued ([`refresh`](Self::refresh)). A worker that claimed it has
+    /// said so then: the queue took the job, and only its answer was lost.
+    async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
 }
 
 /// How far each schedule has come, for every instance that queues its jobs:

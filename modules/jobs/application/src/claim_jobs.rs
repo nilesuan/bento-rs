@@ -8,7 +8,7 @@ use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
 use crate::{
     enqueue_job::{refresh, release},
-    finish_job::{Death, bury},
+    finish_job::{Death, bury, leaves_its_key},
 };
 
 /// How much longer than the longest try a lease lasts: time for a worker
@@ -125,8 +125,8 @@ impl ClaimJobs {
     }
 
     /// Keeps `job` as a dead job: it was claimed again after the last try
-    /// its `kind` allows, which never ended. Returns whether it left the
-    /// queue.
+    /// its `kind` allows, which never ended. Returns whether its unique key is
+    /// to be released.
     async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: Timestamp) -> bool {
         let before = job
             .job()
@@ -144,7 +144,7 @@ impl ClaimJobs {
     /// Leaves `job`, of a kind that this catalog does not hold, for a worker
     /// that knows the kind, untried. Once workers have passed it over for
     /// [`UNKNOWN_KIND_PATIENCE`], keeps it as a dead job instead. Returns
-    /// whether it left the queue.
+    /// whether its unique key is to be released.
     async fn pass_over(&self, job: &ClaimedJob, now: Timestamp) -> bool {
         let queued = job.job();
         let since = queued.passed_over_at().unwrap_or(now);
@@ -183,8 +183,8 @@ impl ClaimJobs {
         false
     }
 
-    /// Keeps `job` as a dead job, because of `reason`. Returns whether it
-    /// left the queue.
+    /// Keeps `job` as a dead job, because of `reason`. Returns whether its
+    /// unique key is to be released.
     async fn bury(&self, job: &ClaimedJob, reason: &str, now: Timestamp) -> bool {
         let queued = job.job();
         // This claim runs nothing: the job was tried one time fewer.
@@ -194,26 +194,22 @@ impl ClaimJobs {
             error: reason,
             now,
         };
-        match bury(&*self.queue, &*self.dead, &self.catalog, death).await {
-            Ok(ended) => {
-                tracing::error!(
-                    error = %reason,
-                    job.id = %queued.id(),
-                    job.kind = queued.kind(),
-                    "the job died; an admin can retry it"
-                );
-                ended
-            }
-            Err(err) => {
-                tracing::error!(
-                    error = err.source().unwrap_or(&err),
-                    details = ?err,
-                    job.id = %queued.id(),
-                    "could not keep a dead job; it will be claimed again"
-                );
-                false
-            }
+        let ended = bury(&*self.queue, &*self.dead, &self.catalog, death).await;
+        match &ended {
+            Ok(_) => tracing::error!(
+                error = %reason,
+                job.id = %queued.id(),
+                job.kind = queued.kind(),
+                "the job died; an admin can retry it"
+            ),
+            Err(err) => tracing::error!(
+                error = err.source().unwrap_or(err),
+                details = ?err,
+                job.id = %queued.id(),
+                "could not keep a dead job; it will be claimed again"
+            ),
         }
+        leaves_its_key(&self.catalog, queued.kind(), &ended)
     }
 }
 
@@ -253,7 +249,12 @@ mod tests {
     use kernel::{Change, FixedClock, NewJob, Page, PageRequest, testing::TracedErrors};
 
     use super::*;
-    use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
+    use crate::{
+        Enqueued,
+        testing::{
+            DELETE_CONTENT, Jobs, LosesAnswers, SEND_RECEIPT, SEND_SUMMARY, at, enqueue, internal,
+        },
+    };
 
     /// Reads `first` once, then `later`: as if setting aside what the first
     /// claim took had taken that long, one write for each job.
@@ -369,6 +370,10 @@ mod tests {
         async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
             self.releases.lock().unwrap().push(held.len());
             Err(internal("the store did not answer"))
+        }
+
+        async fn give_up(&self, _: &str, _: UniqueKey, _: JobId) -> Result<(), AppError> {
+            unreachable!("a worker queues no job")
         }
     }
 
@@ -578,6 +583,42 @@ mod tests {
         assert!(claims.is_empty(), "out of tries: {claims:?}");
         assert_eq!(jobs.dead_jobs().await.len(), 2);
         assert_eq!(*keys.releases.lock().unwrap(), [2]);
+    }
+
+    /// As when its last try ends: see `FinishJob`.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_of_a_schedule_out_of_tries_frees_its_key_though_the_queues_answer_is_lost() {
+        let jobs = Jobs::new();
+        let job = || {
+            NewJob::new(SEND_SUMMARY, &())
+                .unwrap()
+                .unique_by("schedule")
+        };
+        jobs.at(at(0))
+            .enqueue_job
+            .execute(job(), None)
+            .await
+            .unwrap();
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+        // Neither of SEND_SUMMARY's tries ends.
+        for seconds in [0, lease] {
+            let claims = jobs.at(at(seconds)).claim_jobs.execute(10).await.unwrap();
+            assert_eq!(claims.len(), 1);
+        }
+        let now = jobs.at(at(2 * lease));
+        let claim = ClaimJobs::new(
+            Arc::new(LosesAnswers(jobs.queue.clone())),
+            jobs.dead.clone(),
+            jobs.keys.clone(),
+            now.catalog.clone(),
+            now.clock.clone(),
+        );
+
+        assert!(claim.execute(10).await.unwrap().is_empty());
+
+        assert_eq!(jobs.dead_jobs().await.len(), 1);
+        let next = now.enqueue_job.execute_and_tell(job(), None).await.unwrap();
+        assert!(matches!(next, Enqueued::New(_)), "{next:?}");
     }
 
     #[tokio::test]
