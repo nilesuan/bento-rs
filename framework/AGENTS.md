@@ -37,6 +37,7 @@ src/health.rs          the health probes, for serve and for work (APP_HEALTH_POR
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
+src/hosts.rs           middleware: refuses a request for a host that APP_ALLOWED_HOSTS does not list, but a probe's (ADR 0242)
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
                        per principal or per address, counted in the attempts' store, each kind apart; a route's own from Bento::route_limits;
                        and the check that they can be counted, as serve starts
