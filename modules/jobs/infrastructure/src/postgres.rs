@@ -12,7 +12,7 @@ use kernel::{
 use platform::{
     config::EncryptionMode,
     crypto::{KeysError, ModuleKeys, Opener},
-    database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    database::{Database, PgTimestamp, list_changes, push_equals, push_page, record_change},
 };
 use sqlx::{
     FromRow, PgPool, Postgres, QueryBuilder,
@@ -956,7 +956,8 @@ impl DeadJobRepository for PgDeadJobRepository {
                    AND enqueued_at > '-infinity' AND enqueued_at < '10000-01-01 00:00:00+00'"
             ));
             if let Some(kind) = kind {
-                query.push(" AND kind = ").push_bind(kind.to_owned());
+                query.push(" AND ");
+                push_equals(&mut query, "kind", kind);
             }
             push_page(&mut query, &next, ("died_at", "id"), true)?;
             let rows: Vec<DeadRow> = query
