@@ -2,9 +2,9 @@
 //! stop, answers readiness with 503 while it still serves, for
 //! `APP_SHUTDOWN_DELAY_SECS`, then stops; `work` answers the probes on
 //! `APP_HEALTH_PORT`, and its readiness fails while it cannot reach the job
-//! queue. Past a limit on requests, `serve` still answers the probes; and
-//! behind an identity provider it counts requests in its memory, so that
-//! they need no cache server.
+//! queue. Past a limit on requests, `serve` still answers the probes, as it
+//! does for a host that it refuses; and behind an identity provider it
+//! counts requests in its memory, so that they need no cache server.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -26,7 +26,7 @@ use std::{
 };
 
 use database::Database;
-use http::{free_port, get};
+use http::{free_port, get, send};
 use identity_infrastructure::testing::{AUDIENCE, FakeProvider};
 
 // The tests are in a module named after the integration whose service
@@ -181,6 +181,49 @@ mod binary {
 
         for probe in ["/health/live", "/health/ready"] {
             assert_eq!(get(port, probe, deadline), Some(200), "{probe}");
+        }
+    }
+
+    /// The hosts that it answers for, as `serve` takes them from its settings
+    /// (ADR 0242), and as a client names them on the wire: `get` and `send`
+    /// send `host: localhost`.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_refuses_other_hosts_once_a_list_is_set_and_never_the_probes() {
+        let database = Database::create(
+            "allowed_hosts",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let port = free_port();
+        let _serve = Bento::start(
+            "serve",
+            &database.url,
+            dir.path(),
+            &[
+                ("APP_PORT", &port.to_string()),
+                ("APP_ALLOWED_HOSTS", "api.example.com, localhost"),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        wait_for(port, "/health/ready", 200, deadline);
+        let get_with = |target: &str, headers: &str| {
+            send(port, &format!("GET {target}"), headers, "", deadline)
+        };
+
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(
+            get_with("http://evil.example/api/v1/users/me", ""),
+            Some(421)
+        );
+        // A second `Host` line, whichever of the two counts.
+        let second = "host: evil.example\r\n";
+        assert_eq!(get_with("/api/v1/users/me", second), Some(400));
+
+        for probe in ["/health/live", "/health/ready"] {
+            let elsewhere = format!("http://10.0.0.7:{port}{probe}");
+            assert_eq!(get_with(&elsewhere, ""), Some(200), "{probe}");
+            assert_eq!(get_with(probe, second), Some(200), "{probe}");
         }
     }
 

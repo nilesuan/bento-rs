@@ -44,6 +44,7 @@ uuid = { workspace = true, features = ["v4"] }
 kernel = { workspace = true, features = ["testing"] }
 # In-memory exporters, and a Sentry client that keeps its events.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+proptest.workspace = true
 sentry = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 # `io-util`: tests that answer as Postgres does. `test-util`: tests that stop

@@ -1259,6 +1259,13 @@ async fn serve(
             "CORS allows web apps on these origins"
         );
     }
+    if !config.http.allowed_hosts.is_empty() {
+        let hosts = config.http.allowed_hosts.iter().map(ToString::to_string);
+        tracing::info!(
+            hosts = %hosts.collect::<Vec<_>>().join(", "),
+            "requests for other hosts are refused, but for the health probes (APP_ALLOWED_HOSTS)"
+        );
+    }
     if config.http.graphql_introspection {
         tracing::info!("GraphQL answers introspection (APP_GRAPHQL_INTROSPECTION=true)");
     }
@@ -1277,6 +1284,7 @@ async fn serve(
             max_downloads: files.max_downloads,
         }),
         cors_allowed_origins,
+        allowed_hosts: config.http.allowed_hosts.clone(),
         graphql: switches.graphql(),
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
