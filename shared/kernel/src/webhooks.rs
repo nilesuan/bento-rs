@@ -27,22 +27,26 @@
 //! /// the carrier.
 //! #[derive(Serialize, Deserialize)]
 //! pub struct RefreshParcel {
-//!     pub parcel_id: String,
+//!     pub parcel_id: u64,
 //! }
 //!
 //! #[derive(Deserialize)]
-//! struct ParcelNews {
-//!     event: String,
-//!     parcel_id: String,
+//! #[serde(tag = "event")]
+//! enum News {
+//!     #[serde(rename = "parcel.delivered")]
+//!     Delivered { parcel_id: u64 },
+//!     #[serde(other)]
+//!     Other,
 //! }
 //!
 //! /// The job to queue for what the carrier sent, or none.
 //! fn parcel_news(delivery: &Delivery<'_>) -> Result<Option<NewJob>, AppError> {
-//!     let news: ParcelNews = delivery.json()?;
-//!     if news.event != "parcel.delivered" {
-//!         return Ok(None);
+//!     match delivery.json()? {
+//!         News::Delivered { parcel_id } => {
+//!             NewJob::new(REFRESH_PARCEL, &RefreshParcel { parcel_id }).map(Some)
+//!         }
+//!         News::Other => Ok(None),
 //!     }
-//!     NewJob::new(REFRESH_PARCEL, &RefreshParcel { parcel_id: news.parcel_id }).map(Some)
 //! }
 //! ```
 

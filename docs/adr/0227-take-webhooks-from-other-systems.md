@@ -45,11 +45,11 @@ Another system says that something happened there, such as that a parcel arrived
 ## Consequences
 
 - A module takes a webhook in a few lines, and `kernel::testing::webhook_headers` signs a request as each sender does, for its tests.
-- **A webhook can be lost**, as when this server is down for longer than the sender tries. GitHub and GitLab try once. So what depends on the news also looks by itself now and then.
+- **A webhook can be lost**, as when this server is down for longer than the sender tries. GitHub tries once. So what depends on the news also looks by itself now and then.
 - **Whoever has the secret can send anything.** A leaked one is changed as above, and its webhook turned off meanwhile, at once.
 - **A secret in a header signs nothing.** Whoever reads one request on its way can write others. So the guide prefers a signature wherever the sender offers one.
 - **An old request from GitHub counts again**, once its delivery is forgotten, for whoever recorded it: it has no time in it. It costs one more look at GitHub.
-- **16 large requests at once take up to 48 MiB**, since a buffer that grows holds its content twice for a moment. Somebody with four addresses can hold all 16 places for as long as a request may take, with no secret, where the sender signs: what it sends cannot be told from a request until all of it is here. Large requests then get a 503 or a 429. Smaller ones, to whichever webhook, go on ([KI-94](../product/known-issues.md)).
+- **16 large requests at once take some 21 MiB**, measured on 2027-01-01 with 16 of 1 MiB. Somebody with four addresses can hold all 16 places for as long as a request may take, with no secret, where the sender signs: what it sends cannot be told from a request until all of it is here. Large requests then get a 503 or a 429. Smaller ones, to whichever webhook, go on ([KI-94](../product/known-issues.md)).
 - Another secret takes a restart, until an admin can set one while the server runs (#446).
 - Slack checks a new address for its events with a question that wants an answer of its own (`url_verification`), which nothing gives yet. Its other requests are taken.
 - A request cut short, by its timeout or by a sender that leaves, is in no count.
