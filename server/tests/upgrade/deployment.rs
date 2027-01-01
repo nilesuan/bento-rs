@@ -6,8 +6,9 @@
 use std::{
     cell::RefCell,
     fs::{self, File},
+    io::{Read as _, Seek as _},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,6 +46,23 @@ pub struct Deployment {
     connection: RefCell<PgConnection>,
     /// Dropped last, once nothing is connected to it.
     _database: Database,
+}
+
+/// How `child` has ended, once it has. One that takes longer than [`PATIENCE`]
+/// is killed.
+fn ended(child: &mut Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match child.try_wait().expect("its status") {
+            Some(status) => return Some(status),
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// `serve` or `work`, killed when it is dropped if it still runs.
@@ -170,17 +188,27 @@ impl Deployment {
     /// Runs a command of `release` to its end. What it printed, once it has
     /// ended well.
     pub fn run(&self, release: &Release, args: &[&str]) -> Result<String, String> {
-        let output = self.command(release, args).output();
-        let output = output.unwrap_or_else(|err| panic!("{}: {err}", release.program.display()));
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        let said = String::from_utf8_lossy(&output.stderr);
-        Err(format!(
-            "`{}` of {} failed: {said}",
-            args.join(" "),
-            release.name
-        ))
+        let [printed, said] = [(); 2].map(|()| tempfile::tempfile().expect("a file"));
+        let same = |file: &File| file.try_clone().expect("the same file");
+        let mut command = self.command(release, args);
+        command.stdin(Stdio::null()).stdout(same(&printed));
+        let child = command.stderr(same(&said)).spawn();
+        let mut child = child.unwrap_or_else(|err| panic!("{}: {err}", release.program.display()));
+        let ended = ended(&mut child);
+        let read = |mut file: File| {
+            let mut text = String::new();
+            file.rewind()
+                .and_then(|()| file.read_to_string(&mut text))
+                .expect("what it wrote");
+            text
+        };
+        let how = match ended {
+            Some(status) if status.success() => return Ok(read(printed)),
+            Some(_) => "failed",
+            None => "did not end",
+        };
+        let (command, name) = (args.join(" "), &release.name);
+        Err(format!("`{command}` of {name} {how}: {}", read(said)))
     }
 
     /// Starts a server of `release` beside those that run, and sends people
@@ -260,16 +288,9 @@ impl Deployment {
             .args(["-TERM", &process.child.id().to_string()])
             .status();
         assert!(told.expect("kill runs").success(), "SIGTERM was not sent");
-        let deadline = Instant::now() + PATIENCE;
-        let ended = loop {
-            match process.child.try_wait().expect("its status") {
-                Some(status) => break status.success(),
-                None if Instant::now() > deadline => break false,
-                None => thread::sleep(Duration::from_millis(20)),
-            }
-        };
+        let ended = ended(&mut process.child);
         self.desk.servers.remove(&process.probes);
-        if ended {
+        if ended.is_some_and(|status| status.success()) {
             return Ok(());
         }
         let logged = fs::read_to_string(&process.log).unwrap_or_default();

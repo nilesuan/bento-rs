@@ -43,7 +43,7 @@ impl<'r> Rollout<'r> {
         thread::sleep(Duration::from_millis(1100));
         deployment.work(last)?;
         let settings = Settings::make(&deployment, last);
-        let settings = settings.map_err(|why| account(&deployment, Some(&why)))?;
+        let settings = settings.map_err(|why| went_wrong(&deployment, Some(&why)))?;
         let mut rollout = Self {
             last,
             new,
@@ -156,7 +156,7 @@ impl<'r> Rollout<'r> {
             }
         }
         if went.is_err() || journal.failed() {
-            return Err(account(&self.deployment, went.err().as_deref()));
+            return Err(went_wrong(&self.deployment, went.err().as_deref()));
         }
         Ok(())
     }
@@ -268,7 +268,7 @@ impl Errands {
 }
 
 /// What went wrong: in the requests, and `beside` them.
-fn account(deployment: &Deployment, beside: Option<&str>) -> String {
+fn went_wrong(deployment: &Deployment, beside: Option<&str>) -> String {
     let failures = deployment.desk.journal.failures(|id| deployment.logged(id));
     let beside = beside.map(|what| format!("\n- {what}"));
     failures + &beside.unwrap_or_default()

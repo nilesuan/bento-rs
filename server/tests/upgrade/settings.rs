@@ -2,7 +2,7 @@
 //! account, a feature that is on, and the record of it all. Either release
 //! has to show it as it was, and to heed it.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     deployment::Deployment,
@@ -19,9 +19,8 @@ const STOPS: &str = "stops-orders";
 const ROLE: &str = "order_desk";
 const GROUP: &str = "helpers";
 
-/// What the code of a release says, and not an admin, or what changes as it
-/// is used.
-const NOT_KEPT: [&str; 3] = ["allOrNothing", "lasting", "lastUsedAt"];
+/// What the code says of a feature, and no admin.
+const SAID_OF_A_FEATURE: [&str; 3] = ["allOrNothing", "description", "lasting"];
 
 pub struct Settings {
     pub admin: Person,
@@ -120,7 +119,6 @@ impl Settings {
             format!("/groups/{GROUP}/members"),
             format!("/users/{}/groups", helper.id),
             format!("/users/{}/policies", stopped.id),
-            format!("/users/{}/roles", admin.id),
             account.clone(),
             format!("{account}/roles"),
             secrets,
@@ -143,7 +141,7 @@ impl Settings {
         for (path, shown) in &mut self.shown {
             let answer = desk.ask(&Request::get(path, &self.admin.token), 200)?;
             let mut now = answer.json();
-            forget_what_is_not_kept(&mut now);
+            forget_what_no_admin_set_up(&mut now);
             let rows = now["items"].as_array().or(now.as_array());
             if rows.is_some_and(Vec::is_empty) {
                 return Err(desk.wrong(&answer, "it shows nothing of what the admin set up"));
@@ -181,20 +179,26 @@ impl Settings {
     }
 }
 
-/// Takes away what another release may well show in another way.
-fn forget_what_is_not_kept(value: &mut Value) {
+/// Takes away what another release may well show in another way: what is built
+/// in, the features that nobody has set, what the code says of the others,
+/// and when a secret was last used.
+fn forget_what_no_admin_set_up(value: &mut Value) {
+    let is_feature = |fields: &Map<String, Value>| fields.contains_key("rollout");
     match value {
         Value::Array(items) => {
-            // Of the features, the one that is on.
-            items.retain(|item| item.get("rollout") != Some(&Value::Null));
-            items.iter_mut().for_each(forget_what_is_not_kept);
+            items.retain(|item| {
+                let untouched =
+                    item.as_object().is_some_and(is_feature) && item["updatedAt"].is_null();
+                item["builtIn"] != json!(true) && !untouched
+            });
+            items.iter_mut().for_each(forget_what_no_admin_set_up);
         }
         Value::Object(fields) => {
-            let built_in = fields.get("builtIn") == Some(&Value::Bool(true));
-            fields.retain(|name, _| {
-                !NOT_KEPT.contains(&name.as_str()) && (!built_in || name == "name")
-            });
-            fields.values_mut().for_each(forget_what_is_not_kept);
+            fields.remove("lastUsedAt");
+            if is_feature(fields) {
+                fields.retain(|name, _| !SAID_OF_A_FEATURE.contains(&name.as_str()));
+            }
+            fields.values_mut().for_each(forget_what_no_admin_set_up);
         }
         _ => {}
     }
@@ -217,6 +221,26 @@ pub fn lost(seen: &Value, known: &Value) -> Option<String> {
         }
         _ => (seen != known).then(|| format!("{seen} instead of {known}")),
     }
+}
+
+#[test]
+fn what_the_code_says_is_nothing_that_an_admin_set_up() {
+    let desk = json!({ "name": "desk", "description": "Ours", "builtIn": false });
+    let set = json!({ "name": "a:On", "rollout": { "everyone": true }, "updatedAt": "2027" });
+    let mut on = set.clone();
+    on["description"] = json!("What it does");
+    on["lasting"] = json!(true);
+    let mut shown = json!([
+        { "name": "admin", "description": "Everything", "builtIn": true },
+        desk,
+        on,
+        { "name": "a:Off", "rollout": { "everyone": false }, "updatedAt": null },
+        { "id": 1, "lastUsedAt": null },
+    ]);
+
+    forget_what_no_admin_set_up(&mut shown);
+
+    assert_eq!(shown, json!([desk, set, { "id": 1 }]));
 }
 
 #[test]

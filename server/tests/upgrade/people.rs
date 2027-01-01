@@ -3,7 +3,7 @@
 //! either release, has to be the same.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -240,30 +240,33 @@ impl Person {
         Ok(())
     }
 
-    /// Exactly the orders that they made, each as it was, a few at a time:
-    /// one release's cursor may go to the other.
+    /// Exactly the orders that they made, each once and as it was, a few at a
+    /// time: one release's cursor may go to the other. Each page shows more of
+    /// them, or this would never end.
     fn see_their_orders(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        let mut seen = 0;
+        let mut seen = BTreeSet::new();
         let mut cursor = String::new();
         loop {
             let request = format!("/orders?limit=5{cursor}");
             let page = desk.ask(&Request::get(&request, &self.token), 200)?;
             let shown = page.json();
+            let before = seen.len();
             for order in shown["items"].as_array().into_iter().flatten() {
-                let known = self.orders.get(order["id"].as_str().unwrap_or_default());
+                let id = order["id"].as_str().unwrap_or_default();
+                let known = self.orders.get(id);
                 let lost = known.map_or(Some(format!("{order}")), |known| lost(order, known));
                 if let Some(lost) = lost {
                     return Err(desk.wrong(&page, &format!("an order is not as it was: {lost}")));
                 }
-                seen += 1;
-            }
-            match shown["nextCursor"].as_str() {
-                Some(next) => cursor = format!("&after={next}"),
-                None if seen == self.orders.len() => return Ok(()),
-                None => {
-                    let made = self.orders.len();
-                    return Err(desk.wrong(&page, &format!("it shows {seen} orders, not {made}")));
+                if !seen.insert(id.to_owned()) {
+                    return Err(desk.wrong(&page, &format!("an order is there twice: {order}")));
                 }
+            }
+            let (shows, made) = (seen.len(), self.orders.len());
+            match shown["nextCursor"].as_str() {
+                Some(next) if shows > before => cursor = format!("&after={next}"),
+                None if shows == made => return Ok(()),
+                _ => return Err(desk.wrong(&page, &format!("it shows {shows} orders, not {made}"))),
             }
         }
     }
