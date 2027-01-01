@@ -11,12 +11,34 @@ use std::{
 /// `v0.4.0`.
 const FROM: &str = "UPGRADE_FROM";
 
-/// What a deployment has to set for this version while the release that is
-/// named runs beside it, as the changelog's Required action says. Most
-/// releases ask for nothing. A change that adds a line here asks every
-/// deployment to do the same, so it goes in the changelog, and in
-/// `framework/UPGRADE.md` for a project.
-const SET_BESIDE: &[(&str, &[(&str, &str)])] = &[("v0.4.0", &[("APP_ENCRYPTION", "both")])];
+/// What the upgrade from one release asks of a deployment beside what every
+/// upgrade does.
+struct Asks {
+    /// The tag of that release.
+    from: &'static str,
+    /// What this version has in its environment as long as that release runs,
+    /// or may run again.
+    beside: Settings,
+    /// What this version is told to do once that is over, before each of its
+    /// processes starts again without `beside`, and after.
+    then: &'static [&'static str],
+}
+
+type Settings = &'static [(&'static str, &'static str)];
+
+/// Most releases ask for nothing. A change that adds to this list asks every
+/// deployment for the same, so it goes in the changelog, as a Required
+/// action, and in `framework/UPGRADE.md` for a project.
+const ASKS: &[Asks] = &[Asks {
+    from: "v0.4.0",
+    beside: &[("APP_ENCRYPTION", "both")],
+    then: &["keys", "rotate", "--all"],
+}];
+
+fn asks() -> Option<&'static Asks> {
+    let last = last_release()?;
+    ASKS.iter().find(|asks| asks.from == last.name)
+}
 
 /// A build of the program.
 #[derive(Debug, Clone)]
@@ -24,22 +46,30 @@ pub struct Release {
     /// How a failure names it.
     pub name: String,
     pub program: PathBuf,
-    /// What it needs in its environment beside what every build does.
-    pub settings: Vec<(String, String)>,
+    /// What it has in its environment beside what every build does.
+    pub settings: Settings,
 }
 
 /// The program that this package builds, to upgrade to.
 pub fn this_version() -> Release {
-    let from = last_release().map(|last| last.name.as_str());
-    let beside = SET_BESIDE.iter().filter(|(tag, _)| from == Some(*tag));
-    let settings = beside.flat_map(|(_, settings)| settings.iter());
     Release {
         name: "this version".to_owned(),
         program: this_program().to_owned(),
-        settings: settings
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect(),
+        settings: asks().map_or(&[], |asks| asks.beside),
     }
+}
+
+/// What is left to do once the last release is gone for good, if anything is:
+/// what this version is told, and how it runs from then on.
+pub fn for_good() -> Option<(&'static [&'static str], Release)> {
+    let then = asks()?.then;
+    let before = this_version();
+    let after = Release {
+        name: format!("{} for good", before.name),
+        settings: &[],
+        ..before
+    };
+    Some((then, after))
 }
 
 fn this_program() -> &'static Path {
@@ -56,7 +86,7 @@ pub fn last_release() -> Option<&'static Release> {
         Some(Release {
             program: build(&tag),
             name: tag,
-            settings: Vec::new(),
+            settings: &[],
         })
     })
     .as_ref()

@@ -7,6 +7,7 @@
 - Amended by [0156](0156-let-install-action-fall-back-to-nothing.md): cargo-machete is installed with `fallback: none`, so that the action installs nothing whose hash its manifest does not hold, and `cargo xtask architecture` checks every step that runs it
 - Amended by [0160](0160-run-the-tests-that-a-listed-file-holds.md): a file that an integration lists also calls, in its own package, for the tests of each integration whose tests it holds, as `platform`'s resources hold Postgres's and Redis's
 - Amended by [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md): a pull request from a fork gets the checks of a push too, from `fork.yml`, with a token that can only read and no secret, so nobody pushes its commits here to run them
+- Amended by [0240](0240-go-through-each-upgrade-in-a-test.md): a seventh integration, `upgrade`, whose tests start the last release beside this version, and run for a change to what two releases share
 
 ## Context
 

@@ -160,7 +160,8 @@ impl Deployment {
         command
             .args(args)
             .env_clear()
-            .envs(self.env.iter().chain(&release.settings).cloned())
+            .envs(self.env.iter().cloned())
+            .envs(release.settings.iter().copied())
             .current_dir(self.dir.path());
         command
     }

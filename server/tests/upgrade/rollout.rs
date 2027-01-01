@@ -6,7 +6,7 @@ use std::{mem, thread, time::Duration};
 use crate::{
     deployment::Deployment,
     people::{ASKED, Crowd, Person, each},
-    releases::Release,
+    releases::{Release, for_good},
     requests::{Desk, Failed, Request},
     settings::Settings,
 };
@@ -84,7 +84,7 @@ impl<'r> Rollout<'r> {
     }
 
     /// This version takes over, the last release does again, and then this
-    /// version. Nothing is left to do then. How it all went.
+    /// version, for good. Nothing is left to do then. How it all went.
     pub fn there_and_back(mut self) -> Result<String, String> {
         let (last, new) = (self.last, self.new);
         for (way, from, to) in [
@@ -100,7 +100,18 @@ impl<'r> Rollout<'r> {
             let alone = format!("{way}{} alone", to.name);
             self.step(&alone, true, |deployment, _| deployment.stop(from, "serve"))?;
         }
-        self.end()
+        let Some((told, after)) = for_good() else {
+            return self.end(new);
+        };
+        self.step(&format!("{} alone", after.name), true, |deployment, _| {
+            deployment.run(new, told)?;
+            deployment.serve(&after)?;
+            deployment.stop(new, "work")?;
+            deployment.work(&after)?;
+            deployment.stop(new, "serve")?;
+            deployment.run(&after, told).map(drop)
+        })?;
+        self.end(&after)
     }
 
     /// Takes a step: `does` what the step is about, while people ask. It ends
@@ -147,15 +158,20 @@ impl<'r> Rollout<'r> {
         Ok(())
     }
 
-    fn end(self) -> Result<String, String> {
+    /// What has to be so at the end, when `stays` runs alone.
+    fn end(self, stays: &Release) -> Result<String, String> {
         let deployment = &self.deployment;
         // A job that was tried has to end. Others wait for their time, as the
         // last pass over a deleted user's data does.
         let under_way = "SELECT count(*) FROM jobs.jobs WHERE attempts > 0 OR run_at <= now()";
         deployment.wait_until("all jobs are done", || deployment.count(under_way) == 0)?;
-        for person in &self.people {
-            person.got_every_email(&deployment.mail)?;
-        }
+        let missing = || {
+            let mut people = self.people.iter();
+            people.find_map(|person| person.got_every_email(&deployment.mail).err())
+        };
+        deployment
+            .wait_until("people have every email", || missing().is_none())
+            .map_err(|waited| format!("{}; {waited}", missing().unwrap_or_default()))?;
         let kept: usize = self.people.iter().map(|person| person.files.len()).sum();
         let contents = deployment.contents().len();
         if contents != kept {
@@ -177,7 +193,7 @@ impl<'r> Rollout<'r> {
         if !errors.is_empty() {
             return Err(format!("errors were logged:\n{}", errors.join("\n")));
         }
-        deployment.run(self.new, &["keys", "check"])?;
+        deployment.run(stays, &["keys", "check"])?;
         let people = self.people.len();
         Ok(format!(
             "{}\n{people} people, who kept {kept} files",

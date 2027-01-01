@@ -59,7 +59,7 @@ pub struct Person {
     pub email: String,
     name: String,
     password: String,
-    /// How often they have changed it.
+    /// How often they have had a new one, in either way.
     changes: usize,
     pub token: String,
     refresh_token: String,
@@ -81,7 +81,7 @@ impl Person {
     /// Somebody new, at `name`@example.com.
     pub fn sign_up(desk: &Desk, name: &str) -> Result<Self, Failed> {
         let email = format!("{name}@example.com");
-        let password = format!("{name}-correct-horse-0");
+        let password = password(name, 0);
         let account = json!({ "email": email, "name": name, "password": password });
         let session = desk.ask(&Request::anyone("/auth/sign-up", &account), 201)?;
         Ok(Self {
@@ -315,13 +315,13 @@ impl Person {
 
     fn next_password(&mut self) -> String {
         self.changes += 1;
-        format!("{}-correct-horse-{}", self.name, self.changes)
+        password(&self.name, self.changes)
     }
 
-    /// At every other visit, and not while a link is under way, which would
-    /// work no more.
+    /// Every other new password takes the one that they have, and no link.
+    /// Never while a link is under way, which would work no more.
     fn change_password(&mut self, desk: &Desk, _: &MailServer) -> Went {
-        if self.resets > self.used || self.orders.len() % 4 != 0 {
+        if self.resets > self.used || self.changes % 2 == 0 {
             return Ok(());
         }
         let next = self.next_password();
@@ -379,6 +379,12 @@ impl Person {
         }
         Ok(())
     }
+}
+
+/// What `name` chooses after so many `changes`: nothing that a stricter rule
+/// for new passwords is likely to refuse.
+fn password(name: &str, changes: usize) -> String {
+    format!("{name} purple monkey dishwasher {changes}")
 }
 
 /// Those who ask, each in a thread of their own, until they are to rest.
