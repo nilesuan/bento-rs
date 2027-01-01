@@ -177,7 +177,9 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `left out a time of a schedule: …`, each time that comes while the job of an earlier one waits, runs or is to be tried again | `job.id` (of that job), `job.kind`, `time` | [queue_scheduled_job.rs] |
 | ERROR | `looking whether a time of a schedule has come failed; …`, every 5 seconds until the flags, the queue and the jobs database answer | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.kind` | [schedules.rs] |
 | WARN | `could not note that a time of a schedule is dealt with; …`, and `could not give back a time of a schedule: …` | `error`, `job.kind`, and `time` of the first | [queue_scheduled_job.rs] |
-| INFO | `dropped a job of a schedule at its turn: another waits or runs, and stands for both`, as after the queue took a job but its answer was lost | `other.id` | [take_turn.rs] |
+| INFO | `dropped a job of a schedule at its turn: another has begun since, …`, as after the queue took a job but its answer was lost, or after a long backlog | `other.id` | [take_turn.rs] |
+| WARN | `could not tell whether another run of the schedule goes; …`, and `could not tell whether the feature of a schedule is on; …`, each time that a job's turn comes, every 10 seconds, until the jobs database, or the flags, answer | `error`; of the second also `details` (the error's `Debug`: its kind, code and message, and each cause's message) and `feature` | [take_turn.rs], [jobs.rs] |
+| WARN | `could not note that a run of a schedule has ended; …` | `error` | [take_turn.rs] |
 | WARN | `could not forget the dead jobs of a schedule from before this one; …` | `error`, `job.kind` | [finish_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |

@@ -1,9 +1,9 @@
 //! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
 //! of `kernel::Jobs`, and [`QueueScheduledJob`] queues the jobs of the
-//! modules' `kernel::Schedule`s. [`ClaimJobs`] and [`FinishJob`] are what the
-//! server's worker runs each try with. [`MeasureBacklog`], [`CountDeadJobs`]
-//! and [`MeasureSchedules`] are what its metrics read. The rest is what admins
-//! do with dead jobs, and
+//! modules' `kernel::Schedule`s. [`ClaimJobs`], [`TakeTurn`] and
+//! [`FinishJob`] are what the server's worker runs each try with.
+//! [`MeasureBacklog`], [`CountDeadJobs`] and [`MeasureSchedules`] are what its
+//! metrics read. The rest is what admins do with dead jobs, and
 //! [`DeleteOldDeadJobs`], which `framework` runs to forget those that no admin
 //! acted on. What admins did is recorded, for the audit module.
 

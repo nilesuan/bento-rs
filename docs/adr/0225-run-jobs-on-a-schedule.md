@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2027-01-01
-- Amends [0019](0019-background-jobs.md): a module can have a kind of job run on a schedule. A worker asks, at the turn of such a job, whether another one of it runs, and of its dead jobs only the newest is kept
+- Amends [0019](0019-background-jobs.md): a module can have a kind of job run on a schedule. A worker asks, at the turn of such a job, whether another run of it goes, and of its dead jobs only the newest is kept. And a try can change what its job carries into the next one
 - Amends [0086](0086-let-a-job-be-unique-by-a-key.md): a dispatch that failed leaves the key to its job where a worker has claimed that job meanwhile. And a job of a schedule releases its key also where the queue did not say whether it took the job out
 - Amends [0134](0134-plug-modules-in-through-one-trait.md): a module's `Manifest` names its schedules
 
@@ -27,8 +27,12 @@ Not taken:
 - **The unique key of a job alone** ([ADR 0086](0086-let-a-job-be-unique-by-a-key.md)). It keeps a second run from beginning beside the first. But a run that is over in a second leaves the key free for the next instance that looks, and no key tells that a time was missed.
 - **A lock held while the job is queued**, whether of a row, an advisory one or a leader's. A queue may take a minute to answer, and a connection would wait as long. An advisory lock also needs a session, which PgBouncer shares out between transactions ([ADR 0113](0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 - **The next time in the table**, in place of the last one that is done. After a change from monthly to hourly, the schedule would sleep for weeks.
-- **A job refused at its turn because another began for the same time.** That also refuses a run that somebody asks for on purpose, to do a day again.
-- **One id for all the jobs of one time**, so that a copy is known by it. Two copies could then not be told apart, and both would hold the key.
+- **The key as what decides at a job's turn too.** It expires an hour after its job is due. In a backlog longer than that, each job would find it with one that was queued later, and be dropped, so that none ever ran. And a key that is freed late, after an outage of the database, may by then be that of a job that runs.
+- **Dropping a job because another runs**, in place of having it wait. A worker that was killed looks like one that runs, for as long as it might have run, and the next run would be lost with its own.
+- **Telling a copy by when it was queued**, against when the last run began. Two servers' clocks say the two.
+- **One run for each job that waited.** A RabbitMQ that took nothing for a day and then takes all at once would bring the 96 runs in a row after all.
+- **Having the first of them run for its own time.** A summary would then be about the oldest day, and none about the newest.
+- **One id for all the jobs of one time**, so that a copy is known by it. Two copies could then not be told apart, and both would run.
 - **Cron's own notation**, at first. Four functions cover most schedules, read as they sound, and do not compile with a mistake in them. The notation needs a crate or a parser, and can come as one more [`When`](../../shared/kernel/src/schedules.rs).
 - **Times in a time zone**, at first. A time at night comes twice, or not at all, on the days that the clocks change, and Bento carries no list of zones.
 - **A list of schedules for admins, and a button that runs one now**, at first. The list of features shows what is on, and the metrics say when each last had a job.
@@ -66,21 +70,27 @@ Each process that runs workers looks at each schedule once a second. How far a s
 
 - **The newest time alone counts.** However many were missed, they get one job, for the newest.
 - **A schedule that no process has seen before begins then**: it is done until that moment. So is one whose feature was off, until the last time that passed.
-- **If the process stops between 3 and 4**, another claims the time a minute later. While the first job waits or runs, its key keeps a second one out. And as a job begins, it notes its own time itself.
-- **A time that the database's clock expects in more than five minutes is refused**: the look fails, and says that one of the two clocks is wrong. Otherwise one server whose clock is a year ahead would silence a schedule for that year, for all.
+- **If the process stops between 3 and 4**, another claims the time a minute later. While the first job waits or runs, its key keeps a second one out. And as a job begins, its time is noted with that.
+- **A server whose clock is more than five minutes ahead of the database's queues nothing.** Its look fails, and says that one of the two clocks is wrong. Otherwise one server whose clock is a year ahead would silence a schedule for that year, for all. For the same reason, how long a claim or a run may hold the row goes by the database's clock alone.
 
 ### Two never run at once
 
-The key keeps a second job from being queued, but a queue can still hold two: it took one and its answer was lost, or a job waited for a worker for so long that its key expired (`KEY_HOLD`). So **a job of a schedule takes the key again at its turn** ([`TakeTurn`](../../modules/jobs/application/src/take_turn.rs)), for as long as it may run. If another job holds it, this one is dropped, with a line in the log: the other stands for both. If nothing can tell, the try fails, as on any other fault, and comes back later.
+The key keeps a second job from being queued, but a queue can hold two all the same: it took one and its answer was lost, a job waited for a worker for so long that its key expired (`KEY_HOLD`), or somebody asked for one. So **the schedule's row says which run goes, and each job asks it at its turn** ([`TakeTurn`](../../modules/jobs/application/src/take_turn.rs)):
 
-For that, two answers that get lost no longer leave the wrong job with the key:
+- **One run goes at a time.** It has the row until it ends. Should its worker have been killed, it has it until the kind's timeout is over, and for a minute more. A job whose turn comes meanwhile is put off for 10 seconds, which costs it no try.
+- **Of the jobs that the schedule queued itself, the first to begin does for all.** It runs for the newest time that has come, and its later tries run for that one too. The others for a time until then are dropped at their turn, with a line in the log: a run has begun since their time came. So a backlog of hours ends in one run.
+- **A job that somebody asked for runs for the time that it names**, whatever else ran, and stands for no other. That is one that a use case queued, or a dead job that an admin retried. It waits for its turn as well.
+- **Where nothing can tell, the job is put off** in the same way, with a warning: an outage of the jobs database, or of what says whether a feature is on, uses up no tries.
+- **A run that began, or ended, without the database's answer is ended in the background**, by its own id, for about four minutes.
+
+The key then says only which times are left out. For that, two answers that get lost no longer leave it with the wrong job:
 
 - **A dispatch that failed gives the key up, but not where a worker has claimed its job meanwhile** (`UniqueKeys::give_up`): then the queue had taken it. This holds for every job with a key.
-- **A job that ended releases its key also where the queue did not say whether it took the job out.** Otherwise the schedule would leave its times out for an hour or more. Should the job come back, it asks for the key again. Only jobs of a schedule do this, since no other asks.
+- **A job that ended releases its key also where the queue did not say whether it took the job out.** Otherwise the schedule would leave its times out for an hour or more. Only jobs of a schedule do this: should one come back, the row keeps it from running beside another.
 
 ### What stops it
 
-- **Turned off, a schedule stops at once**: a job that waits is dropped at its turn (`still_on`), whoever queued it. A run that has begun goes on to its end.
+- **Turned off, a schedule stops at once**: a job that waits is dropped at its turn (`still_on`), whoever queued it. A run that has begun goes on to its end. While nothing can tell whether it is off, its jobs wait.
 - **The schedules of a module that is off do nothing**, those that say `always` included, whether or not it ran before.
 - **A job that fails for good leaves one dead job**, the newest. The one before goes, so that a schedule which fails each time does not fill the list. Those of a kind that is `never_swept()` all stay.
 
@@ -93,16 +103,18 @@ Each start logs the schedules that are on, and those that wait for their feature
 ## Consequences
 
 - **A project with no schedule pays nothing**: no loop, no query. One migration adds an empty table, with a lock timeout, and the running release does not know it.
-- **What a time costs.** Each process that looks asks for the feature, and makes one short transaction in the jobs database. The one that queues makes one more, beside what a job unique by a key costs ([ADR 0086](0086-let-a-job-be-unique-by-a-key.md#consequences)), and the job's turn takes three more.
+- **What a time costs.** Each process that looks asks for the feature, and makes one short transaction in the jobs database. The one that queues makes one more, beside what a job unique by a key costs ([ADR 0086](0086-let-a-job-be-unique-by-a-key.md#consequences)). Each try of the job takes two more, as it begins and as it ends, and each time that one is put off takes one.
 - **A run begins within seconds of its time, if a worker is free.** What must happen to the second needs something else.
-- **A time can still get two runs, one after the other**, so a handler allows for that, as each does ([ADR 0019](0019-background-jobs.md)). It takes a queue that took a job and lost its answer, so that another was queued and was over before the first had its turn. Or a process that stopped before it noted the time, while the job could not note it either.
-- **One job can still run twice at once**, as any can: on SQS, which now and then hands one message out twice, or where a worker stood still until its lease had run out, and then went on. Its key is its own both times.
+- **A job can still run twice, one after the other**, as any can, so its handler allows for that ([ADR 0019](0019-background-jobs.md)). A worker may be stopped as a run ends, before the queue has heard of it, and SQS hands a message out twice now and then. Both runs are for the same time.
+- **Two can still run at once where a worker stood still**, as a machine that is paused does, until the kind's timeout and a minute were over, and then went on. So they can while a release that first puts an older kind on a schedule is rolled out, since a worker of the one before knows of no turns.
+- **After a worker was killed in the middle of a run, the next run waits** until the first would have timed out, and a minute more: two minutes, with the timeout that a kind has unless it says otherwise. That holds for the job itself too, which RabbitMQ hands out again at once.
 - **A time can be left out though nothing runs.** On SQS and RabbitMQ that is so where a worker is killed after its job left the queue and before it released the key, where the jobs database is then away for more than about four minutes, or where the broker loses the job's message. The times that come before the key expires are left out: for an hour after the job's lease, or its time. On Postgres, a job and its key end together.
 - **The count of times left out can be one too high.** A process that took a time over from one that stopped finds the first job there, and counts it as left out.
 - **A change in the code counts from the next start.** A time of the new schedule that has already come since the last one that was done gets its job at the deploy: one that moves from 06:30 to 08:00, deployed at 09:00, runs then, for 08:00. While two releases run side by side, the times of both count.
 - **A feature that is turned on while no worker runs** looks, to the next worker, as if workers had been away: the newest time since the last look gets a job. So does a schedule that comes back to the code, or a module that is turned on again.
-- **A missed day is missed.** One job makes up for all, and is told of the newest time only. A handler that has to do each day finds out which ones are left to do.
-- **Anything else that queues the kind** is up to the module. It queues a `ScheduledRun` too, so that it does not run beside the schedule's own, and it is dropped as well while the feature is off. An admin's retry of a dead job has no key, and may run beside the next run ([ADR 0086](0086-let-a-job-be-unique-by-a-key.md)).
+- **A missed day is missed.** One job makes up for all, and is told the newest time only. A handler that has to do each day finds out which ones are left to do, or somebody asks for a run for each.
+- **Anything else that queues the kind** is up to the module. A job of it that carries a `ScheduledRun` waits for its turn, and is dropped while the feature is off. With another payload it is no run of the schedule's, and may go beside one.
+- **An admin's retry of a dead job is for the time that it failed for**: a job that ran for a newer time than its own carries that one from then on. Only where the queue could not be told so after the last try, as when the worker was killed in it, is the retry for the time that the job was queued for.
 - **A kind whose name changes begins anew**, and the row of the old name stays in the table. So does that of a schedule that is gone.
 - **Runs need not follow each other evenly.** One that fails holds back the next until its last try, which takes one to two hours with the ten tries that a kind has unless it says otherwise. A schedule that comes often does well with fewer.
 - Progress of a job ([#87](https://github.com/nilesuan/bento-rs/issues/87)), cancelling one ([#542](https://github.com/nilesuan/bento-rs/issues/542)), and moving Bento's own two timers onto schedules are not part of this.

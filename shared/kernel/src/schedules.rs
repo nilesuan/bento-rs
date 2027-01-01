@@ -37,11 +37,11 @@ use crate::{AppError, Feature, JobKind, NewJob, Timestamp};
 /// ];
 /// ```
 ///
-/// Two of its jobs never run at once, unless something else queues the kind
-/// too: a time that comes while the job of an earlier one waits, runs or is
-/// to be tried again is left out. Where no worker ran for a while, one job
-/// makes up for every time that was missed, and is for the newest of them. A
-/// schedule that is new begins with its next time.
+/// Two of its jobs never run at once. A time that comes while the job of an
+/// earlier one waits, runs or is to be tried again is left out. Where no
+/// worker ran for a while, one job makes up for every time that was missed,
+/// and is for the newest of them. A schedule that is new begins with its next
+/// time.
 ///
 /// As any job, one may run twice, so its handler must allow for that. Of
 /// those that die, the newest is kept for an admin, and the one before goes,
@@ -113,16 +113,20 @@ impl Schedule {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledRun {
-    /// The time that the job is for, the same in each of its tries: go by it,
-    /// and not by the clock, to tell which day a daily summary is about. The
-    /// job runs a moment later, or long after where no worker was free.
+    /// The time that the job is for: the newest that had come as it began,
+    /// and the same in each of its tries. Go by it, and not by the clock, to
+    /// tell which day a daily summary is about. The job runs a moment later,
+    /// or long after where no worker was free.
     pub time: Timestamp,
 }
 
 impl ScheduledRun {
-    /// The job of `kind` for this time, as its schedule queues it. While one
-    /// waits, runs or is to be tried again, another queues nothing: a use case
-    /// that lets an admin run it now queues this too.
+    /// The job of `kind` for this time, unique by the schedule's own key:
+    /// while one waits, runs or is to be tried again, another queues nothing.
+    /// A use case that lets an admin run it now queues this.
+    ///
+    /// One that does an earlier time again queues [`NewJob::new`] with this
+    /// run, and no key. Either job waits for its turn, and runs for this time.
     pub fn job(self, kind: JobKind) -> Result<NewJob, AppError> {
         Ok(NewJob::new(kind, &self)?.unique_by("schedule"))
     }

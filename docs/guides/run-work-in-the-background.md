@@ -247,7 +247,7 @@ impl JobHandler for SendDailySummary {
 }
 ```
 
-- **Go by that time, never by the clock.** The job can run hours late, as after an outage, and is then still about the right day.
+- **Go by that time, never by the clock.** The job can run hours late, as after an outage, and is then still about the right day. It is the newest time that had come as the job began, and the same in each of its tries.
 - **Look for the work that is left**, such as orders that nobody was told of yet, rather than for what the last 15 minutes brought. Times that were missed get one job, not one each.
 - **Do no harm when it runs twice**, as every job.
 - **Queue a job for each customer**, where there is something to do for each. One that fails is then tried again alone. A schedule for each customer is not needed.
@@ -274,16 +274,23 @@ What you can count on, whatever the queue:
 | When | Then |
 | --- | --- |
 | Several instances look at the same moment, and their clocks differ by seconds | The time gets one job |
-| The last run still goes, waits for a worker, or is to be tried again | The new time is left out, and counted. Two never run at once |
-| No worker ran for a day | One job once a worker is back, for the newest of the times that were missed |
+| The last run still goes, waits for a worker, or is to be tried again | The new time is left out, and counted |
+| No worker ran for a day, or the jobs of hours wait for one | One run once a worker is free, for the newest of the times that were missed |
+| Two jobs of it are due at once, such as the schedule's and one that an admin asked for | One runs, and the other waits for its turn. It is not tried until then, and loses no try |
+| A worker is killed in the middle of a run | The next run, which may be the same job's, waits until that one would have timed out, and a minute more |
 | The schedule is new, or was just turned on | It begins with its next time |
 | Its times changed in the code | The new ones count from the deploy on. While the old release still runs, those of both count |
 | The queue or the jobs module's database does not answer, or nothing can tell whether the feature is on | The time waits, and is looked at again every few seconds |
 | A run fails for good | It is a [dead job](#when-a-job-dies), and the next time gets its run. Of a schedule's dead jobs, only the newest is kept |
 
-A run begins within seconds of its time, if a worker is free. Now and then a time gets a second run after the first, as when an instance stops at the wrong moment: [the record](../adr/0225-run-jobs-on-a-schedule.md#consequences) lists every such case. `jobs.schedule.runs` counts the times that got a job and those left out, and `jobs.schedule.since_last_run` says how long ago each schedule had its last one ([observability](observability.md#what-is-recorded)).
+A run begins within seconds of its time, if a worker is free. As any job, one can run twice, as when its worker is stopped at the wrong moment, but one run after the other: [the record](../adr/0225-run-jobs-on-a-schedule.md#consequences) has the details. `jobs.schedule.runs` counts the times that got a job and those left out, and `jobs.schedule.since_last_run` says how long ago each schedule had its last one ([observability](observability.md#what-is-recorded)).
 
-To let an admin **run one now**, have a use case queue what the schedule queues: `self.jobs.enqueue(ScheduledRun { time: self.clock.now() }.job(SEND_DAILY_SUMMARY)?)`. While one waits or runs already, that returns its id and queues nothing. While the feature is off, the job is dropped at its turn.
+To let an admin ask for a run, have a use case queue one:
+
+- **Run one now**: `self.jobs.enqueue(ScheduledRun { time: self.clock.now() }.job(SEND_DAILY_SUMMARY)?)`. While one waits or runs already, that returns its id and queues nothing.
+- **Do a day again**: `self.jobs.enqueue(NewJob::new(SEND_DAILY_SUMMARY, &ScheduledRun { time })?)`, for any `time`. Without the schedule's key, it always queues a job, which runs for that time.
+
+Either waits for its turn, and is dropped while the feature is off.
 
 ### Which way to take
 
