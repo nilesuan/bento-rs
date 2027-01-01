@@ -108,6 +108,14 @@ impl PgAttemptLimiter {
     }
 }
 
+/// How long an attempt has to wait, where `here` says that a key has had its
+/// most.
+fn full(here: &Mutex<Windows>, limits: &[AttemptLimit]) -> Option<Duration> {
+    let (here, now) = (lock(here), Instant::now());
+    let left = limits.iter().filter_map(|limit| here.left(limit, now));
+    left.max()
+}
+
 /// Counts an attempt against the key of each of `limits`, in their order.
 async fn count(
     connection: &mut PgConnection,
@@ -195,21 +203,24 @@ impl AttemptLimiter for PgAttemptLimiter {
         if limits.is_empty() {
             return Ok(Attempt::Allowed);
         }
-        let asked = Instant::now();
-        let full = {
-            let here = lock(&self.here);
-            let left = limits.iter().filter_map(|limit| here.left(limit, asked));
-            left.max()
-        };
-        if let Some(left) = full {
+        if let Some(left) = full(&self.here, limits) {
             return Ok(refused_for(left));
         }
+        let asked = Instant::now();
         let (database, here) = (self.database.clone(), Arc::clone(&self.here));
         let limits = limits.to_vec();
         to_its_end(async move {
             let mut tx = begin(&database).await?;
-            let counted = count(&mut tx, &limits).await?;
-            let wait = count_here(&mut lock(&here), asked, &limits, &counted);
+            // Of many that come at once, others may have had a key's most
+            // while this one waited for its connection: it need not wait for
+            // the key's row as well.
+            let wait = match full(&here, &limits) {
+                None => {
+                    let counted = count(&mut tx, &limits).await?;
+                    count_here(&mut lock(&here), asked, &limits, &counted)
+                }
+                left => left,
+            };
             if let Some(wait) = wait {
                 tx.rollback().await.map_err(AppError::internal)?;
                 return Ok(refused_for(wait));

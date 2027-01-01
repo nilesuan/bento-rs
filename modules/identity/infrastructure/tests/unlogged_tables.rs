@@ -23,21 +23,21 @@ async fn hold(pool: &PgPool, lock: &'static str) -> PgTransaction<'static> {
     holding
 }
 
-/// Returns once some statement in this database waits for a lock.
-async fn somebody_waits(pool: &PgPool) {
-    let waits = "SELECT EXISTS (SELECT FROM pg_locks JOIN pg_database ON oid = database \
-                 WHERE datname = current_database() AND NOT granted)";
+/// Returns once as many as `sessions` of this database wait for a lock.
+async fn wait_for_a_lock(pool: &PgPool, sessions: i64) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
     for _ in 0..200 {
-        if sqlx::query_scalar(waits)
+        let waiting: i64 = sqlx::query_scalar(waiting)
             .fetch_one(pool)
             .await
-            .expect("ask")
-        {
+            .expect("ask");
+        if waiting >= sessions {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    unreachable!("nothing waits for the lock");
+    unreachable!("they do not wait for a lock");
 }
 
 /// The same database, over one connection.
@@ -253,7 +253,7 @@ mod postgres {
             let (session, list) = (SessionId::new(), PgRevokedTokens::new(pool.clone()));
             let mut other = hold(&pool, LOCKS_THE_LIST).await;
             let asked = tokio::spawn(async move { refuses(&list, session, later()).await });
-            somebody_waits(&pool).await;
+            wait_for_a_lock(&pool, 1).await;
 
             for (id, began) in [(Uuid::nil(), Some(1_i64)), (session.as_uuid(), None)] {
                 sqlx::query(
@@ -357,17 +357,32 @@ mod postgres {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn two_that_list_the_same_sessions_at_once_both_do(pool: PgPool) {
-            let list = PgRevokedTokens::new(pool);
-            let sessions: Vec<_> = (0..100).map(|_| SessionId::new()).collect();
-            let backwards: Vec<_> = sessions.iter().copied().rev().collect();
-            for _ in 0..20 {
-                let (one, other) = tokio::join!(
-                    list.revoke_sessions(&sessions, MINUTE),
-                    list.revoke_sessions(&backwards, MINUTE),
-                );
-                one.expect("list them");
-                other.expect("list them");
-            }
+            let list = PgRevokedTokens::new(pool.clone());
+            let sessions = [(); 3].map(|()| SessionId::new());
+            let [first, middle, last] = sessions;
+            let backwards = [last, middle, first];
+            let listed = list.revoke_sessions(&sessions, MINUTE).await;
+            listed.expect("each has its row");
+            // Each gets as far as this one, had it begun at its own end.
+            let in_the_middle = hold(
+                &pool,
+                "SELECT FROM identity.revoked_tokens \
+                 WHERE id = (SELECT id FROM identity.revoked_tokens \
+                     ORDER BY id LIMIT 1 OFFSET 1) FOR UPDATE",
+            )
+            .await;
+
+            let (one, other, ()) = tokio::join!(
+                list.revoke_sessions(&sessions, MINUTE),
+                list.revoke_sessions(&backwards, MINUTE),
+                async {
+                    wait_for_a_lock(&pool, 2).await;
+                    in_the_middle.rollback().await.expect("rollback");
+                },
+            );
+
+            one.expect("list them");
+            other.expect("list them");
         }
 
         /// Instances sweep at the same moment, a batch at a time.
@@ -514,6 +529,43 @@ mod postgres {
             assert!(asked.is_err(), "the other had none, and has to be asked");
         }
 
+        /// A flood of guesses at one address comes at once, before any of them
+        /// is counted.
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn of_many_at_once_only_those_that_may_be_allowed_ask_the_table(pool: PgPool) {
+            // What a transaction took from a sequence stays taken, though the
+            // transaction is undone.
+            run(
+                &pool,
+                "CREATE SEQUENCE identity.asked; \
+                 CREATE FUNCTION identity.asked() RETURNS trigger LANGUAGE plpgsql \
+                     AS 'BEGIN PERFORM nextval(''identity.asked''); RETURN NEW; END'; \
+                 CREATE TRIGGER asked BEFORE INSERT ON identity.attempt_counts \
+                     FOR EACH ROW EXECUTE FUNCTION identity.asked()",
+            )
+            .await;
+            // One after the other: each waits for the one connection.
+            let limiter = PgAttemptLimiter::new(over_one_connection(&pool), 1_000);
+            let limits = [limit(3)];
+
+            let mut attempts = tokio::task::JoinSet::new();
+            for _ in 0..50 {
+                let limiter = limiter.clone();
+                attempts.spawn(async move { attempt(&limiter, &limits).await });
+            }
+
+            let answers = attempts.join_all().await;
+
+            let allowed = answers.iter().filter(|answer| **answer == Attempt::Allowed);
+            assert_eq!(allowed.count(), 3);
+            let asked: i64 = sqlx::query_scalar("SELECT last_value FROM identity.asked")
+                .fetch_one(&pool)
+                .await
+                .expect("how often it was asked");
+            assert_eq!(asked, 3);
+        }
+
         /// Whoever hangs up before each answer would else try as often as they
         /// like: a transaction that is dropped is undone.
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
@@ -552,14 +604,30 @@ mod postgres {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn attempts_that_share_keys_do_not_hold_each_other_up_for_good(pool: PgPool) {
-            let limiter = PgAttemptLimiter::new(pool, 1_000);
-            let limits: Vec<_> = (0..20).map(|_| limit(1_000)).collect();
-            let backwards: Vec<_> = limits.iter().copied().rev().collect();
-            for _ in 0..50 {
-                let (one, other) =
-                    tokio::join!(attempt(&limiter, &limits), attempt(&limiter, &backwards),);
-                assert_eq!([one, other], [Attempt::Allowed; 2]);
-            }
+            let limiter = PgAttemptLimiter::new(pool.clone(), 1_000);
+            let limits = [(); 3].map(|()| limit(3));
+            let [first, middle, last] = limits;
+            let backwards = [last, middle, first];
+            assert_eq!(attempt(&limiter, &limits).await, Attempt::Allowed);
+            // Each gets as far as this one, had it begun at its own end.
+            let in_the_middle = hold(
+                &pool,
+                "SELECT FROM identity.attempt_counts \
+                 WHERE id = (SELECT id FROM identity.attempt_counts \
+                     ORDER BY id LIMIT 1 OFFSET 1) FOR UPDATE",
+            )
+            .await;
+
+            let (one, other, ()) = tokio::join!(
+                attempt(&limiter, &limits),
+                attempt(&limiter, &backwards),
+                async {
+                    wait_for_a_lock(&pool, 2).await;
+                    in_the_middle.rollback().await.expect("rollback");
+                },
+            );
+
+            assert_eq!([one, other], [Attempt::Allowed; 2]);
         }
 
         /// It waited for the row while another attempt, of a later
@@ -571,7 +639,7 @@ mod postgres {
             let (limiter, limits) = (PgAttemptLimiter::new(pool.clone(), 1_000), [limit(1)]);
             let mut other = hold(&pool, LOCKS_THE_COUNTS).await;
             let trying = tokio::spawn(async move { attempt(&limiter, &limits).await });
-            somebody_waits(&pool).await;
+            wait_for_a_lock(&pool, 1).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
 
             sqlx::query(

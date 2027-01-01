@@ -3,6 +3,8 @@
 //! database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
+use std::time::Duration;
+
 use identity_domain::{
     AppAddress, AppName, ChangeLog, ClientSecret, ClientSecretRepository, CodeChallenge,
     ConnectedApp, ConnectedAppRepository, Connection, Credential, CredentialRepository, Exchange,
@@ -41,6 +43,16 @@ async fn postgres(pool: PgPool, mode: EncryptionMode) -> (Database, ModuleKeys) 
     };
     let keys = module_keys(&pool, "identity", protected, mode).await;
     (with_read_only_reader(pool), keys)
+}
+
+/// `pool`'s database, with a reader where nobody answers: neither the list of
+/// revoked tokens nor the counts of attempts may go by a replica, which may
+/// be behind.
+fn by_the_writer_alone(pool: PgPool) -> Database {
+    let nowhere = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://localhost:1/nowhere");
+    Database::new(pool, nowhere.expect("a database's URL"))
 }
 
 async fn credentials(pool: PgPool, mode: EncryptionMode) -> PgCredentialRepository {
@@ -2840,10 +2852,7 @@ mod revoked_tokens {
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, PgRevokedTokens, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
-    use platform::{
-        cache::{RedisCache, patient_redis_connection},
-        testing::with_read_only_reader,
-    };
+    use platform::cache::{RedisCache, patient_redis_connection};
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -2870,7 +2879,7 @@ mod revoked_tokens {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgRevokedTokens::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => PgRevokedTokens::new(crate::by_the_writer_alone(pool));
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
@@ -3090,10 +3099,7 @@ mod attempts {
         InMemoryAttemptLimiter, PgAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
     };
     use kernel::TimeDelta;
-    use platform::{
-        cache::{RedisCache, patient_redis_connection},
-        testing::with_read_only_reader,
-    };
+    use platform::cache::{RedisCache, patient_redis_connection};
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -3124,7 +3130,7 @@ mod attempts {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgAttemptLimiter::new(with_read_only_reader(pool), 1_000);
+        postgres(pool: PgPool) => PgAttemptLimiter::new(crate::by_the_writer_alone(pool), 1_000);
     }
 
     /// What the keys of one check's own start with.
