@@ -6,7 +6,21 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Added
+
+- **A module can have a job run on a schedule** (#64, [ADR 0225](docs/adr/0225-run-jobs-on-a-schedule.md), which amends ADRs [0019](docs/adr/0019-background-jobs.md), [0086](docs/adr/0086-let-a-job-be-unique-by-a-key.md) and [0134](docs/adr/0134-plug-modules-in-through-one-trait.md)): every quarter of an hour, each morning, each Monday, or on the first of each month, in UTC. Until now a project needed a cron outside for that, or a job that queued its own next run, which one failure ended for good. The module lists its `Schedule`s beside its kinds of job, gives them to its manifest with `.schedules(SCHEDULES)`, and handles such a job as any other. [The guide](docs/guides/run-work-in-the-background.md#run-a-job-on-a-schedule) has an example with its test, for which `TestApp` has `queue_scheduled_jobs()`.
+
+  **Each time gets one job**, however many instances run, whichever queue holds the jobs, and where an instance stops halfway. While the job of an earlier time waits, runs or is to be tried again, the new time is left out, and counted, so that no run begins beside the last one. Where no worker ran for a day, one job makes up for all the times that were missed. It carries the time that it is for, so that a summary which is sent late is still about the right day. And of a schedule's dead jobs, only the newest is kept.
+
+  **It is off until an admin turns it on**, with `bento set-rollout` or over the API, and stops as they turn it off again, both with no restart. Only a schedule that the code calls `Schedule::always` has no flag. No module of Bento's has a schedule, so a program without one of its own does nothing more than before. There is no cron notation, no time zone, no list for admins and no button to run one now, at first. The metrics `jobs.schedule.runs` and `jobs.schedule.since_last_run` say whether each schedule still runs, and [RB-13](docs/product/runbook.md#rb-13-a-job-on-a-schedule-that-does-not-run) what to do where one does not. `bento work` fails its liveness probe once the looks at a schedule hang.
+
+  `bento migrate` adds the table `jobs.schedules`, which the release before does not touch. Where the instances connect as a [database role](docs/product/build-and-deployment.md#two-database-roles) that does not own the tables, that role needs `SELECT`, `INSERT` and `UPDATE` on it, which the default privileges there give.
+
+  A project that takes Bento as packages gets this with the release. A project made from an earlier commit copies `shared/kernel/src/schedules.rs`, with its lines in `lib.rs`, `modules/jobs/`, whole, with its migration `20261231233024_keep_schedules.sql`, and `framework/src/schedules.rs`, with what changed beside it in `backlogs.rs`, `commands.rs`, `health.rs`, `jobs.rs`, `module.rs`, `modules.rs`, `program.rs` and `retention.rs`, and in `testing/src/app.rs`.
+
 ### Fixed
+
+- **A unique job that runs keeps its key, also where the queue's answer to it was lost** (#64, [ADR 0225](docs/adr/0225-run-jobs-on-a-schedule.md), which amends [ADR 0086](docs/adr/0086-let-a-job-be-unique-by-a-key.md)). Where a queue took a job but its answer got lost, as when the connection broke at that moment, the dispatch failed and freed the key. By then, a worker could be running the job, and the next dispatch with that key queued a second one beside it. Now the key stays with a job that a worker has claimed. The entry above says how a project gets this.
 
 - **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.
 
