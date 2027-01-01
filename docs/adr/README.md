@@ -93,7 +93,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted; amended by 0073 and 0211 |
 | [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076, 0141 and 0154 |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted; amended by 0073 |
-| [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120 and 0125 |
+| [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120, 0125 and 0236 |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070, 0210 and 0211 |
 | [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |
 | [0070](0070-leave-harden-runner-out-of-the-jobs-that-can-ask-for-an-oidc-token.md) | Leave Harden-Runner out of the jobs that can ask for an OIDC token | accepted |
@@ -211,3 +211,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0220](0220-keep-each-tenants-rows-apart.md) | Keep each tenant's rows apart in one database, where Postgres hides those of every other tenant, and the server says for each transaction which one it is (amends 0005, 0012, 0019, 0042, 0086, 0105, 0184 and 0185) | accepted |
 | [0221](0221-give-each-tenant-policies-of-its-own.md) | Give each tenant roles and policies of its own, under those of the deployment, which reach a tenant's things only where they name them (amends 0009, 0013, 0029, 0182 and 0183) | accepted |
 | [0222](0222-let-one-account-belong-to-several-tenants.md) | Let one account belong to several tenants, by invitation, and a session be in one, which its tokens name (amends 0008, 0015, 0025 and 0026) | accepted |
+| [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |

@@ -446,8 +446,10 @@ impl Tried<'_> {
                 self.row(after, version, None, FIRST),
                 "{table}: a release from before writes {name} alone. What was made of the value \
                  before has to go then, or it would count again, and key_version too once it \
-                 says nothing. The table needs a trigger for that, as \
-                 docs/guides/encrypt-sensitive-data.md has one"
+                 says nothing. The table needs a trigger for that, as {} has one",
+                kernel::document!(
+                    "docs/guides/encrypt-sensitive-data.md#encrypt-a-column-that-holds-readable-values-already"
+                )
             );
 
             // As this release writes it, encrypted anew; and with `off`.
@@ -524,20 +526,28 @@ impl Tried<'_> {
                 let found = updated.unwrap_or_else(|_| left.clone());
                 if is_readable_too {
                     assert_eq!(
-                        found, left,
+                        found,
+                        left,
                         "{table}: a release from before changes {tie} alone, which the value of \
                          {encrypted} is tied to, so that it opens no more. It has to go then, \
                          since {name} holds the value too, which would not count beside it \
                          either, and key_version once it says nothing. The table's trigger has \
-                         to do that, as the one in docs/guides/encrypt-sensitive-data.md does"
+                         to do that, as the one in {} does",
+                        kernel::document!(
+                            "docs/guides/encrypt-sensitive-data.md#encrypt-a-column-that-holds-readable-values-already"
+                        )
                     );
                 } else {
                     assert_eq!(
-                        found, left,
+                        found,
+                        left,
                         "{table}: a trigger takes away what {encrypted} holds where {tie} \
                          changes, though {name} does not hold the value. It has to stay, and \
                          opens no more, or the value would be gone, and nobody would be told. \
-                         docs/guides/encrypt-sensitive-data.md has a trigger that leaves it"
+                         {} has a trigger that leaves it",
+                        kernel::document!(
+                            "docs/guides/encrypt-sensitive-data.md#encrypt-a-column-that-holds-readable-values-already"
+                        )
                     );
                 }
 

@@ -448,8 +448,11 @@ impl UserRepository for PgUserRepository {
                     Err(broken) => tracing::error!(
                         error = &broken as &dyn std::error::Error,
                         user.id = %id,
-                        "a user was left out of a list, since their row is broken: RB-12 of \
-                         docs/product/runbook.md puts it right"
+                        "a user was left out of a list, since their row is broken: {} puts it \
+                         right",
+                        kernel::document!(
+                            "docs/product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name"
+                        )
                     ),
                 }
             }
@@ -660,8 +663,10 @@ fn not_found(id: Option<Uuid>, error: &(dyn std::error::Error + 'static)) {
     tracing::error!(
         error,
         user.id = id.map(tracing::field::display),
-        "a user was not found by their address, since their row is broken: RB-12 of \
-         docs/product/runbook.md puts it right"
+        "a user was not found by their address, since their row is broken: {} puts it right",
+        kernel::document!(
+            "docs/product/runbook.md#rb-12-find-someone-or-correct-their-address-or-name"
+        )
     );
 }
 
