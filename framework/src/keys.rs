@@ -196,8 +196,11 @@ async fn rotate(
             ErrorKind::Conflict,
             "keys.rows_left_out",
             format!(
-                "rows left as they are, for the reasons above: {left_out}. \
-                 docs/guides/encrypt-sensitive-data.md says what to do about them"
+                "rows left as they are, for the reasons above: {left_out}. {} says what to do \
+                 about them",
+                kernel::document!(
+                    "docs/guides/encrypt-sensitive-data.md#5-find-what-does-not-count"
+                )
             ),
         ));
     }
@@ -241,7 +244,8 @@ async fn relock(keys: &[ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Re
             format!(
                 "versions that stay as they are: {unopened}. If the root key that locked them is \
                  missing in the settings, add it to APP_ENCRYPTION_PREVIOUS_KEYS, and run this \
-                 again. If it is not, `keys list` says more, and docs/product/runbook.md what to do"
+                 again. If it is not, `keys list` says more, and {} what to do",
+                kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
             ),
         ));
     }
@@ -332,8 +336,11 @@ async fn check(keys: &[&ModuleKeys], say: &mut (dyn FnMut(String) + Send)) -> Re
             ErrorKind::Conflict,
             "keys.rows_do_not_count",
             format!(
-                "rows that {those}, for the reasons above: {do_not_count}. \
-                 docs/guides/encrypt-sensitive-data.md says what to do about them"
+                "rows that {those}, for the reasons above: {do_not_count}. {} says what to do \
+                 about them",
+                kernel::document!(
+                    "docs/guides/encrypt-sensitive-data.md#5-find-what-does-not-count"
+                )
             ),
         ));
     }
