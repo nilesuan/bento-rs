@@ -29,10 +29,10 @@ CREATE UNLOGGED TABLE identity.revoked_tokens (
     -- counts on no other server, nor on this one once it has started again:
     -- the rows may be those of a backup.
     server_started_at TIMESTAMPTZ,
-    -- The database that the row was written in (pg_database). A copy of it on
-    -- the same server, made with CREATE DATABASE … TEMPLATE, has the row as it
-    -- was, and nothing that was listed since.
-    written_in OID,
+    -- The database that the row was written in: its number, pg_database.oid.
+    -- A copy of it on the same server, made with CREATE DATABASE … TEMPLATE,
+    -- has the row as it was, and nothing that was listed since.
+    written_in BIGINT,
     -- The transaction that wrote the row, which Postgres keeps with it too
     -- (xmin). The two differ where the row was put back, as from a dump.
     written_by XID,

@@ -22,7 +22,8 @@ const START: Uuid = Uuid::nil();
 const READ: &str = "SELECT \
          COALESCE(bool_or(began IS NULL), false), \
          max(began) FILTER (WHERE server_started_at = pg_postmaster_start_time() \
-             AND written_in = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND written_in = (SELECT oid::bigint FROM pg_database \
+                 WHERE datname = current_database()) \
              AND xmin = written_by), \
          COALESCE(bool_or(began IS NOT NULL \
              AND expires_at < now() + interval '12 hours'), false) \
@@ -36,7 +37,7 @@ const READ: &str = "SELECT \
 /// it.
 const BEGIN: &str = "INSERT INTO identity.revoked_tokens AS kept \
          (id, expires_at, began, server_started_at, written_in, written_by) \
-     SELECT $1, now() + interval '1 day', $2, pg_postmaster_start_time(), oid, \
+     SELECT $1, now() + interval '1 day', $2, pg_postmaster_start_time(), oid::bigint, \
          pg_current_xact_id()::xid \
      FROM pg_database WHERE datname = current_database() \
      ON CONFLICT (id) DO UPDATE SET \
