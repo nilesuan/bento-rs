@@ -6,6 +6,18 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ## [Unreleased]
 
+### Added
+
+- **What keeps the data of several organizations apart in one deployment** (#88, ADRs [0220](docs/adr/0220-keep-each-tenants-rows-apart.md), [0221](docs/adr/0221-give-each-tenant-policies-of-its-own.md) and [0222](docs/adr/0222-let-one-account-belong-to-several-tenants.md)): [tenants](docs/architecture.md#tenants), of which this is the base. **Nothing turns them on yet**, and a deployment works as before. Each module says of each of its tables whose rows it holds, as `TABLES` in its `infrastructure` crate, with `Manifest::tables`. A table of tenants' has a column that no query names, `tenant_id`, and an index that begins with it. With tenants on, `bento migrate` has Postgres hide each tenant's rows from every other (row-level security), and fill the column with the tenant of the transaction that writes a row. `platform::tenants::working_for` says for whom a task works: the framework runs each request and each job in it, and what a module's database, its cache and its adapters in memory give is that tenant's alone. A job works for the tenant whose request queued it, on every queue. No server with tenants starts where Postgres does not hide the rows from its login, as where that owns the tables, or where a policy that somebody added shows it more.
+
+  Orders and files, and the records of who changed them, are a tenant's. Accounts, feature flags, emails and jobs are the whole deployment's. `cargo xtask new-module` writes a module that keeps tenants apart too, with the tests that show it.
+
+  The migrations add `tenant_id` to `orders.orders`, `orders.changes`, `files.files`, `files.changes`, `jobs.jobs` and `jobs.dead_jobs`, which rewrites no row, and build an index, without blocking writes, on each of the first four.
+
+### Changed
+
+- **`Database::writer()` and `reader()` give `platform::database::Connections`, not sqlx's pool** (#88). They take the calls that `&PgPool` takes, and `pool()` gives it where a function wants one. `acquire()` gives a `Held`, whose `done()` comes after its last statement. `platform::database::list_changes` takes them too. The [upgrade guide](framework/UPGRADE.md#unreleased) says what to look for. A project that holds a copy of Bento takes the whole change with #88's.
+
 ### Fixed
 
 - **A message that sends its reader to one of Bento's documents gives an address that opens** (#516, [ADR 0236](docs/adr/0236-give-the-address-of-a-document-that-a-message-names.md)). What the server says as it does not start, what its commands print and what it logs of a row that does not count named a file such as `docs/guides/encrypt-sensitive-data.md`, or "the runbook". A project that takes Bento as packages has neither. Now each of these 28 messages gives the document's address on GitHub, as the release of the server has it, at the heading that has the steps where there is one. Whatever looks for one in a log looks for the words before the address, which changes with each release.

@@ -26,6 +26,16 @@ ignore = [
 
 **While Bento is not on crates.io,** Cargo takes it from its repository, by the tag of a release. It never moves a tag, so `cargo update` brings no release of Bento, not even a fix. And no advisory reaches a project: `cargo deny` and Dependabot match one only to packages from crates.io. Watch the [releases](https://github.com/nilesuan/bento-rs/releases) and the [security advisories](https://github.com/nilesuan/bento-rs/security/advisories) of the repository instead.
 
+## Unreleased
+
+One deploy takes a project here from 0.4.0 or later.
+
+### Ask a module's database for its pool where a function takes one
+
+- **Likely to matter:** hardly. `Database::writer()` and `reader()` gave sqlx's `&PgPool`, and now give `platform::database::Connections`, which know for which [tenant](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants) the task works. They take the calls that the pool takes, such as `.fetch_all(self.db.reader())` and `self.db.writer().begin()`, so an adapter that `cargo xtask new-module` wrote compiles as it is. One that hands them to a function of its own that takes a `&PgPool`, or holds a connection for several statements, does not.
+- **Search for:** `PgPool`, `PoolConnection` and `.acquire()`, in `modules/*/infrastructure/src/` and `server/src/`.
+- **Do:** have such a function take `platform::database::Connections<'_>` in place of `&PgPool`. Where it is about connections and not about rows, such as one that runs a migration, give it `self.db.writer().pool()`. `acquire()` gives a `platform::database::Held`, which stands for the connection as sqlx's did, `&mut *held`: call `held.done().await?` after the last statement. What a struct kept of `writer()` or `reader()`, it asks for anew for each statement.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.

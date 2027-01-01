@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{AppError, TenantId};
 
 /// Who is asking, and from where.
 ///
@@ -14,6 +14,7 @@ use crate::AppError;
 pub struct Actor {
     principal: Principal,
     source_ip: Option<IpAddr>,
+    tenant: Option<TenantId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ impl Actor {
         Self {
             principal: Principal::Anonymous,
             source_ip: None,
+            tenant: None,
         }
     }
 
@@ -38,6 +40,7 @@ impl Actor {
         Self {
             principal: Principal::User(id),
             source_ip: None,
+            tenant: None,
         }
     }
 
@@ -48,6 +51,7 @@ impl Actor {
         Self {
             principal: Principal::ServiceAccount(id),
             source_ip: None,
+            tenant: None,
         }
     }
 
@@ -58,6 +62,7 @@ impl Actor {
         Self {
             principal: Principal::System,
             source_ip: None,
+            tenant: None,
         }
     }
 
@@ -66,6 +71,15 @@ impl Actor {
     #[must_use]
     pub fn with_source_ip(mut self, ip: IpAddr) -> Self {
         self.source_ip = Some(ip);
+        self
+    }
+
+    /// The same actor, in `tenant`, or in none. `framework` sets it from the
+    /// caller's access token, or from the job that is run, and never from
+    /// anything else that a request says (ADR 0222).
+    #[must_use]
+    pub fn in_tenant(mut self, tenant: impl Into<Option<TenantId>>) -> Self {
+        self.tenant = tenant.into();
         self
     }
 
@@ -103,6 +117,12 @@ impl Actor {
 
     pub fn is_system(&self) -> bool {
         self.principal == Principal::System
+    }
+
+    /// The tenant that the actor is in: whose things they act on. `None` for
+    /// who is in none, as everyone is where the deployment has no tenants.
+    pub fn tenant(&self) -> Option<TenantId> {
+        self.tenant
     }
 
     /// Where the request came from, when the server knows.
@@ -179,6 +199,25 @@ mod tests {
         assert_eq!(Actor::user(user).service_account_id(), None);
         assert_eq!(Actor::anonymous().principal_id(), None);
         assert_eq!(Actor::system().principal_id(), None);
+    }
+
+    #[test]
+    fn is_in_one_tenant_or_in_none_whoever_it_is() {
+        let acme = TenantId::generate();
+
+        for actor in [
+            Actor::anonymous(),
+            Actor::user(Uuid::now_v7()),
+            Actor::service_account(Uuid::now_v7()),
+            Actor::system(),
+        ] {
+            assert_eq!(actor.tenant(), None);
+            let in_acme = actor.clone().in_tenant(acme);
+            assert_eq!(in_acme.tenant(), Some(acme));
+            assert_eq!(in_acme.principal_id(), actor.principal_id());
+            assert_ne!(in_acme, actor, "who acts elsewhere is another actor");
+            assert_eq!(in_acme.in_tenant(None), actor);
+        }
     }
 
     #[test]

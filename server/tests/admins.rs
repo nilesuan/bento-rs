@@ -116,7 +116,7 @@ impl Server {
             .expect("the database");
         for (module, migrator) in program.migrations() {
             let module = resources.module(module).expect("a module");
-            migrate(module.database.writer(), &[migrator])
+            migrate(module.database.writer().pool(), &[migrator])
                 .await
                 .expect("the schema");
         }

@@ -13,7 +13,7 @@ use access_domain::{
     PolicySource, RoleRepository, StoredGrants,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use audit_application::{AuditUseCases, ChangeSources};
 use features_application::FeaturesUseCases;
 use features_domain::{ChangeLog as FeatureChangeLog, FeatureStore};
@@ -56,7 +56,7 @@ use notifications_infrastructure::{
     InMemoryMailbox, InMemoryNotificationRepository, PgNotificationRepository,
 };
 use platform::{
-    cache::{Cache, MemoryCache, RedisCache, Unchecked},
+    cache::{Cache, MemoryCache, PerTenant, RedisCache, Unchecked},
     config::{AttemptLimitsConfig, AuthConfig, Config},
     crypto::{Encryption, ModuleKeys},
     database::Database,
@@ -184,6 +184,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .access(users_domain::authorization::MODULE_ACCESS)
             .jobs(users_domain::jobs::JOBS)
             .migrations(&users_infrastructure::MIGRATOR)
+            .tables(users_infrastructure::TABLES)
             .encrypted(users_infrastructure::ENCRYPTED),
         Manifest::new(FILES)
             .off_until_turned_on()
@@ -191,15 +192,18 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .features(files_domain::features::FEATURES)
             .jobs(files_domain::jobs::JOBS)
             .migrations(&files_infrastructure::MIGRATOR)
+            .tables(files_infrastructure::TABLES)
             .encrypted(files_infrastructure::ENCRYPTED),
         Manifest::new("features")
             .always_on()
             .access(features_domain::authorization::MODULE_ACCESS)
-            .migrations(&features_infrastructure::MIGRATOR),
+            .migrations(&features_infrastructure::MIGRATOR)
+            .tables(features_infrastructure::TABLES),
         Manifest::new("notifications")
             .always_on()
             .jobs(notifications_domain::jobs::JOBS)
             .migrations(&notifications_infrastructure::MIGRATOR)
+            .tables(notifications_infrastructure::TABLES)
             .encrypted(notifications_infrastructure::ENCRYPTED),
         Manifest::new("access")
             .always_on()
@@ -218,6 +222,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .always_on()
             .access(jobs_domain::authorization::MODULE_ACCESS)
             .migrations(&jobs_infrastructure::MIGRATOR)
+            .tables(jobs_infrastructure::TABLES)
             .encrypted(jobs_infrastructure::ENCRYPTED),
         Manifest::new("audit")
             .always_on()
@@ -629,7 +634,8 @@ pub(crate) fn clear_grants(database: Database, keys: ModuleKeys) -> ClearGrants 
 
 impl Program {
     /// Production wiring: each module's Postgres stores on its database,
-    /// and its cache, from `resources`; revoked access tokens, and the
+    /// and its cache, from `resources`, as [`Self::resources`] gives them;
+    /// revoked access tokens, and the
     /// counts of attempts, on the identity module's cache server, or in
     /// memory without one; Argon2
     /// with the recommended settings, `email` to send email, `blobs` to
@@ -650,6 +656,11 @@ impl Program {
     ) -> anyhow::Result<Modules> {
         let database =
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
+        ensure!(
+            resources.has_tenants() == self.has_tenants(&settings.off),
+            "the modules' databases and the tenants' switch disagree: give what \
+             Program::resources returns"
+        );
         self.check()?;
         let mut keys = BTreeMap::new();
         for manifest in self.manifests() {
@@ -818,11 +829,17 @@ impl Program {
             job_changes: Arc::new(dead_jobs),
             job_keys: Arc::new(InMemoryUniqueKeys::default()),
         };
-        let stores = |_: &str| -> anyhow::Result<Stores> {
+        let has_tenants = self.has_tenants(&settings.off);
+        let stores = |module: &str| -> anyhow::Result<Stores> {
+            let cache: Arc<dyn Cache> = Arc::new(MemoryCache::default());
             Ok(Stores {
                 database: None,
                 keys: None,
-                cache: Arc::new(MemoryCache::default()),
+                cache: if has_tenants && !self.is_the_deployments(module) {
+                    Arc::new(PerTenant::new(cache))
+                } else {
+                    cache
+                },
             })
         };
         self.wire(adapters, &stores, &settings, clock).await
@@ -1176,6 +1193,9 @@ impl Program {
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
         let mut job_handlers = Handlers::default();
+        if self.has_tenants(off) {
+            job_handlers.with_tenants();
+        }
         if let Some(files) = &files {
             job_handlers.add(files.job_handlers())?;
         }
@@ -1226,6 +1246,10 @@ impl Program {
                 changes.push((module, keys::records(&own)));
             }
             keys.push(own);
+        }
+        if self.has_tenants(off) {
+            let of_whom = |(module, records)| (module, self.records_of(module, records));
+            changes = changes.into_iter().map(of_whom).collect();
         }
         let audit = AuditUseCases::new(authorizer.clone(), changes);
 

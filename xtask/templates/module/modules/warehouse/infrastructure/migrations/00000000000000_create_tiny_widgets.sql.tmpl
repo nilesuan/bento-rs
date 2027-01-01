@@ -1,6 +1,9 @@
 -- The warehouse module owns every table in the `warehouse` schema.
 CREATE TABLE warehouse.tiny_widgets (
     id         UUID PRIMARY KEY,
+    -- Whose the row is: a tenant's, or with zeros the deployment's own. No
+    -- statement names it: Postgres fills it in once there are tenants.
+    tenant_id  UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     -- A users-module id. Deliberately no foreign key: modules never reference
     -- each other's tables.
     owner_id   UUID NOT NULL,
@@ -9,3 +12,4 @@ CREATE TABLE warehouse.tiny_widgets (
 );
 
 CREATE INDEX tiny_widgets_owner_idx ON warehouse.tiny_widgets (owner_id, created_at, id);
+CREATE INDEX tiny_widgets_tenant_idx ON warehouse.tiny_widgets (tenant_id, created_at, id);

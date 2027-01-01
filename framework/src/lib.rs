@@ -53,6 +53,7 @@ mod serve;
 mod set_rollout;
 mod standard_input;
 mod switches;
+mod tenants;
 mod terminal;
 #[cfg(test)]
 mod testing;

@@ -15,8 +15,15 @@ pub use customers::CachedCustomerDirectory;
 pub use memory::InMemoryOrderRepository;
 pub use postgres::PgOrderRepository;
 
+use platform::tenants::Table;
 use sqlx::migrate::Migrator;
 
 /// The orders module's migrations (`migrations/`, embedded at compile time).
 /// Schema and history table come from `sqlx.toml`.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Whose rows each of the module's tables holds.
+pub const TABLES: &[Table] = &[
+    Table::of_tenants("orders.orders"),
+    Table::of_tenants("orders.changes"),
+];

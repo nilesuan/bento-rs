@@ -15,16 +15,17 @@ use files_domain::{
 };
 use files_infrastructure::{
     ENCRYPTED, InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository,
-    S3BlobStore, S3Settings,
+    S3BlobStore, S3Settings, TABLES,
 };
 use kernel::{
     Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, Page, PageRequest, SystemClock,
-    TimeAndId, TimeDelta, Timestamp,
+    TenantId, TimeAndId, TimeDelta, Timestamp,
 };
 use object_store::aws::AmazonS3Builder;
 use platform::{
     config::EncryptionMode,
-    testing::{module_keys, with_read_only_reader},
+    tenants::working_for,
+    testing::{module_keys, with_read_only_reader, with_tenants},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -63,6 +64,55 @@ mod records {
     async fn postgres_files(pool: PgPool, mode: EncryptionMode) -> PgFileRepository {
         let keys = module_keys(&pool, "files", ENCRYPTED, mode).await;
         PgFileRepository::new(with_read_only_reader(pool), keys)
+    }
+
+    /// The same in a tenant, as a server with tenants has it: Postgres hides
+    /// all other rows from its login.
+    mod in_a_tenant {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                stores_and_finds_files,
+                lists_an_owners_files_newest_first,
+                pages_through_an_owners_files_both_ways,
+                deletes_files,
+                deleting_a_missing_file_is_not_found,
+                finds_some_of_an_owners_files_up_to_a_limit,
+                records_who_deleted_each_file,
+                a_duplicate_record_leaves_the_file_as_it_was,
+                tells_which_keys_a_record_names,
+                gives_the_keys_of_the_newest_files,
+                the_key_of_a_deleted_file_is_named_no_more,
+            ];
+
+            #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => {
+                let keys = module_keys(&pool, "files", ENCRYPTED, EncryptionMode::On).await;
+                let files = with_tenants(&pool, TABLES).await;
+                PgFileRepository::new(files.of_tenant(TenantId::generate()), keys)
+            };
+        }
+    }
+
+    /// What two tenants see of each other's files: nothing.
+    mod tenants {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [each_tenant_has_its_own_files_and_records];
+
+            #[tokio::test]
+            in_memory() => InMemoryFileRepository::default();
+
+            #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => {
+                let keys = module_keys(&pool, "files", ENCRYPTED, EncryptionMode::On).await;
+                PgFileRepository::new(with_tenants(&pool, TABLES).await, keys)
+            };
+        }
     }
 
     /// What is kept of the files themselves, with `APP_ENCRYPTION` set to
@@ -146,6 +196,54 @@ mod records {
         let mut changes = page.into_items();
         changes.retain(|change| change.action != "files:MakeKey");
         changes
+    }
+
+    /// Of one owner who is in two tenants, and an admin in each: what is done
+    /// in one shows in no other, nor outside of them, and changes nothing
+    /// there. Only the sweep of contents knows of everybody's: it would delete
+    /// those that it does not.
+    async fn each_tenant_has_its_own_files_and_records(files: &dyn Store) {
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let ada = owner();
+        let now = SystemClock.now();
+        let hers = file_at(ada, "acme.pdf", now);
+        let key = hers.blob_key().clone();
+        let deletion = deleted_by(&Actor::user(Uuid::now_v7()), &hers, now);
+        working_for(acme, files.insert(&hers))
+            .await
+            .expect("insert");
+
+        for whom in [Some(globex), None] {
+            working_for(whom, async {
+                assert_eq!(files.find_by_id(hers.id()).await.expect("find"), None);
+                let listed = files.list_by_owner(ada, PageRequest::default()).await;
+                assert!(listed.expect("list").items().is_empty());
+                let some = files.some_of_owner(ada, now, 10).await;
+                assert_eq!(some.expect("some_of_owner"), []);
+                let deleted = files.delete(hers.id(), Some(&deletion)).await;
+                let code = deleted.expect_err("it is not there").code();
+                assert_eq!(code, "files.not_found");
+                let all = std::slice::from_ref(&key);
+                let named = files.existing_keys(all).await;
+                assert_eq!(named.expect("existing_keys"), all);
+                let newest = files.newest_keys(10).await;
+                assert_eq!(newest.expect("newest_keys"), all);
+            })
+            .await;
+        }
+        working_for(acme, async {
+            let found = files.find_by_id(hers.id()).await.expect("find");
+            assert_eq!(found, Some(hers.clone()), "as it was");
+            let deleted = files.delete(hers.id(), Some(&deletion)).await;
+            deleted.expect("delete");
+            let records = recorded(files, &ChangeFilter::default()).await;
+            assert_eq!(records, [deletion]);
+        })
+        .await;
+        for whom in [Some(globex), None] {
+            let theirs = working_for(whom, recorded(files, &ChangeFilter::default())).await;
+            assert!(theirs.is_empty(), "{theirs:?}");
+        }
     }
 
     async fn stores_and_finds_files(files: &dyn FileRepository) {

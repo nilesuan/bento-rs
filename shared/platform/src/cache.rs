@@ -13,7 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use kernel::AppError;
+use kernel::{AppError, TenantId};
 use redis::{
     Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo as _, Pipeline, RedisError, ServerErrorKind,
     Value,
@@ -25,8 +25,9 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
+use uuid::Uuid;
 
-use crate::telemetry;
+use crate::{telemetry, tenants::works_for};
 
 /// Bytes under string keys, each kept for a time to live.
 ///
@@ -1187,6 +1188,50 @@ impl Cache for Namespaced {
     }
 }
 
+/// Puts whom the task works for in front of every key, so that what a module
+/// remembers for one tenant is never found for another
+/// ([ADR 0220](../../../docs/adr/0220-keep-each-tenants-rows-apart.md)).
+/// Once there are tenants, `framework` gives each module its cache this way,
+/// but one whose tables are all the deployment's
+/// ([`Resources::with_tenants`](crate::resources::Resources::with_tenants)).
+///
+/// Where nobody said whom the task works for, every call is an error, as a
+/// statement is there: an adapter that caches then takes it for a miss.
+pub struct PerTenant {
+    inner: Arc<dyn Cache>,
+}
+
+impl PerTenant {
+    pub fn new(inner: Arc<dyn Cache>) -> Self {
+        Self { inner }
+    }
+
+    /// `key` with the tenant's id in front, or zeros for the deployment's
+    /// own: every key has one, so that none can be taken for another's.
+    fn key(key: &str) -> Result<String, AppError> {
+        let whom = works_for().ok_or_else(|| {
+            AppError::internal("nobody said whom this task works for, so whose entry is meant")
+        })?;
+        let id = whom.tenant().map_or(Uuid::nil(), TenantId::as_uuid);
+        Ok(format!("{id}/{key}"))
+    }
+}
+
+#[async_trait]
+impl Cache for PerTenant {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
+        self.inner.get(&Self::key(key)?).await
+    }
+
+    async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
+        self.inner.set(&Self::key(key)?, value, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), AppError> {
+        self.inner.delete(&Self::key(key)?).await
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
@@ -1204,6 +1249,8 @@ pub(crate) mod tests {
         layer::SubscriberExt as _,
         registry::LookupSpan,
     };
+
+    use crate::tenants::{Whom, working_for};
 
     use super::*;
 
@@ -2808,5 +2855,35 @@ pub(crate) mod tests {
             shared.get("orders:key").await.unwrap(),
             Some(b"orders".to_vec())
         );
+    }
+
+    /// One tenant's order count is not another's, nor the deployment's, and an
+    /// adapter that asks for nobody known finds nothing.
+    #[tokio::test]
+    async fn what_a_module_remembers_is_found_by_the_tenant_it_is_of_alone() {
+        let shared: Arc<dyn Cache> = Arc::new(MemoryCache::default());
+        let orders = PerTenant::new(shared.clone());
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let set = |value: &'static [u8]| orders.set("count", value, MINUTE);
+        working_for(acme, set(b"12")).await.unwrap();
+        working_for(None, set(b"3")).await.unwrap();
+
+        // There is none to take away.
+        working_for(globex, orders.delete("count")).await.unwrap();
+        let found = async |whom: Whom| working_for(whom, orders.get("count")).await.unwrap();
+
+        assert_eq!(found(acme.into()).await, Some(b"12".to_vec()));
+        assert_eq!(found(Whom::Deployment).await, Some(b"3".to_vec()));
+        assert_eq!(found(globex.into()).await, None);
+        let own = format!("{}/count", Uuid::nil());
+        assert_eq!(shared.get(&own).await.unwrap(), Some(b"3".to_vec()));
+        for refused in [
+            orders.get("count").await.map(drop),
+            set(b"0").await,
+            orders.delete("count").await,
+        ] {
+            let why = format!("{:?}", refused.expect_err("nobody said whose"));
+            assert!(why.contains("nobody said whom"), "{why}");
+        }
     }
 }

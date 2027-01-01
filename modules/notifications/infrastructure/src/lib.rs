@@ -23,8 +23,19 @@ pub use postgres::{ENCRYPTED, PgNotificationRepository};
 pub use senders::{LogEmailSender, MailSetupError, RefusingEmailSender, SmtpEmailSender};
 pub use ses::{SesEmailSender, SesSettings};
 
+use platform::tenants::Table;
 use sqlx::migrate::Migrator;
 
 /// The notifications module's migrations (`migrations/`, embedded at
 /// compile time). Schema and history table come from `sqlx.toml`.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Whose rows the module's tables hold (ADR 0220).
+pub const TABLES: &[Table] = &[
+    Table::of_the_deployment(
+        "notifications.notifications",
+        "the server sends what is due, whoever it is about, and no tenant reads it here",
+    ),
+    Table::of_the_deployment("notifications.changes", "they are of the module's key"),
+    Table::of_the_deployment("notifications.data_keys", "one key encrypts every email"),
+];

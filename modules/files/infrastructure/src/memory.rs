@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     ops::Bound,
     sync::{Arc, PoisonError, RwLock},
@@ -13,6 +13,7 @@ use files_domain::{
     OwnerId, StoredBlob,
 };
 use kernel::{AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, Timestamp};
+use platform::tenants::Apart;
 
 /// [`FileRepository`] and [`ChangeLog`] kept in memory, for tests and for
 /// running the server without a database. Behaves like
@@ -21,8 +22,8 @@ use kernel::{AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClo
 pub struct InMemoryFileRepository {
     /// The files, and the records of those deleted by someone other than
     /// their owner, in one lock, so that a deletion and its record are
-    /// saved together.
-    state: Arc<RwLock<State>>,
+    /// saved together; and apart for each tenant.
+    state: Arc<Apart<RwLock<State>>>,
 }
 
 #[derive(Debug, Default)]
@@ -34,13 +35,15 @@ struct State {
 #[async_trait]
 impl FileRepository for InMemoryFileRepository {
     async fn insert(&self, file: &File) -> Result<(), AppError> {
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let mut state = state.write().unwrap_or_else(PoisonError::into_inner);
         state.files.push(file.clone());
         Ok(())
     }
 
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(state.files.iter().find(|file| file.id() == id).cloned())
     }
 
@@ -49,7 +52,8 @@ impl FileRepository for InMemoryFileRepository {
         owner_id: OwnerId,
         page: PageRequest,
     ) -> Result<Page<File>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         let theirs = state
             .files
             .iter()
@@ -62,7 +66,8 @@ impl FileRepository for InMemoryFileRepository {
     }
 
     async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError> {
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let mut state = state.write().unwrap_or_else(PoisonError::into_inner);
         let State { files, changes } = &mut *state;
         let index = files
             .iter()
@@ -91,7 +96,8 @@ impl FileRepository for InMemoryFileRepository {
     ) -> Result<Vec<FileToErase>, AppError> {
         // To the microsecond, as Postgres keeps both.
         let until = until.trunc_subsecs(6);
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(state
             .files
             .iter()
@@ -104,23 +110,34 @@ impl FileRepository for InMemoryFileRepository {
     }
 
     async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(keys
-            .iter()
-            .filter(|key| state.files.iter().any(|file| file.blob_key() == *key))
-            .cloned()
-            .collect())
+        let named: HashSet<BlobKey> = self
+            .everybodys()
+            .into_iter()
+            .map(|(_, blob_key)| blob_key)
+            .collect();
+        let keys = keys.iter().filter(|key| named.contains(key));
+        Ok(keys.cloned().collect())
     }
 
     async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let mut newest: Vec<&File> = state.files.iter().collect();
-        newest.sort_by_key(|file| Reverse(file.id().as_uuid()));
-        Ok(newest
-            .into_iter()
-            .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .map(|file| file.blob_key().clone())
-            .collect())
+        let mut newest = self.everybodys();
+        newest.sort_by_key(|(id, _)| Reverse(id.as_uuid()));
+        newest.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(newest.into_iter().map(|(_, blob_key)| blob_key).collect())
+    }
+}
+
+impl InMemoryFileRepository {
+    /// Each file's id and where its contents are, whosever it is: the contents
+    /// of everybody are in one store.
+    fn everybodys(&self) -> Vec<(FileId, BlobKey)> {
+        let mut found = Vec::new();
+        for (_, state) in self.state.across_tenants() {
+            let state = state.read().unwrap_or_else(PoisonError::into_inner);
+            let files = state.files.iter();
+            found.extend(files.map(|file| (file.id(), file.blob_key().clone())));
+        }
+        found
     }
 }
 
@@ -131,7 +148,8 @@ impl ChangeLog for InMemoryFileRepository {
         filter: &ChangeFilter,
         page: PageRequest,
     ) -> Result<Page<Change>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         let changes = state
             .changes
             .iter()

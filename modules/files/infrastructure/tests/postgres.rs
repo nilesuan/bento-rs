@@ -19,8 +19,8 @@ use platform::{
     config::EncryptionMode,
     crypto::{ModuleKeys, Renewed},
     testing::{
-        encrypted_columns_are_there, is_readable_in, module_keys, that_finds_by_any_id,
-        unread_module_keys,
+        encrypted_columns_are_there, is_readable_in, module_keys, tables_are_listed,
+        that_finds_by_any_id, unread_module_keys,
     },
 };
 use sqlx::PgPool;
@@ -117,6 +117,12 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn the_migrations_make_what_encryption_needs(pool: PgPool) {
         encrypted_columns_are_there(&pool, "files", ENCRYPTED).await;
+    }
+
+    #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        tables_are_listed(&pool, "files", files_infrastructure::TABLES).await;
     }
 
     #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
@@ -227,13 +233,15 @@ mod postgres {
     /// somebody else's file, nor a file another name or content.
     #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_name_counts_in_its_own_row_for_its_owner_and_its_content_alone(pool: PgPool) {
+    async fn a_name_counts_in_its_own_row_for_its_owner_content_and_tenant_alone(pool: PgPool) {
         for statement in [
             // Somebody else's file.
             "UPDATE files.files AS mine SET owner_id = theirs.owner_id \
              FROM files.files AS theirs WHERE mine.id = $1 AND theirs.id = $2",
             // Another content.
             "UPDATE files.files SET blob_key = $2::text || '-other' WHERE id = $1",
+            // Another tenant.
+            "UPDATE files.files SET tenant_id = $2 WHERE id = $1",
             // The name of another file.
             "UPDATE files.files AS mine \
              SET encrypted_name = theirs.encrypted_name, key_version = theirs.key_version \

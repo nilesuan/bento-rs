@@ -11,7 +11,10 @@ use axum::{
 };
 use identity_application::Authenticate;
 use kernel::{Actor, AppError, ErrorKind};
+use platform::tenants::{Whom, working_for};
 use web::ApiError;
+
+use crate::tenants::for_the_deployment;
 
 /// Where the caller's address comes from, for policies that test
 /// `request:SourceIp`.
@@ -73,7 +76,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
                 other_credentials = true;
                 Actor::anonymous()
             }
-            Some(token) => match auth.authenticate.execute(token).await {
+            // Who calls is the deployment's to know, whichever tenant the
+            // token then names.
+            Some(token) => match for_the_deployment(auth.authenticate.execute(token)).await {
                 Ok(caller) => {
                     session = caller.session;
                     caller.actor
@@ -100,6 +105,7 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         Some(ip) => actor.with_source_ip(ip),
         None => actor,
     };
+    let whom = Whom::from(actor.tenant());
     request.extensions_mut().insert(actor);
     if let Some(session) = session {
         request.extensions_mut().insert(session);
@@ -108,7 +114,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         request.extensions_mut().insert(without_account);
     }
 
-    let mut response = next.run(request).await;
+    // What the request reads and writes is its caller's tenant's, or the
+    // deployment's: the one place where a request is given to either.
+    let mut response = working_for(whom, next.run(request)).await;
     let asks_for_bearer = response
         .headers()
         .get(header::WWW_AUTHENTICATE)

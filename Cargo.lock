@@ -1454,6 +1454,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "bento-kernel",
+ "futures-util",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",

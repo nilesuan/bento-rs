@@ -34,6 +34,7 @@ use crate::{
         SignedTable, Tie,
     },
     database::{Database, list_changes, record_change},
+    tenants::{Table, check_listed, keep_apart},
 };
 
 /// `pool`'s database, with a reader that may not write: its sessions are
@@ -48,6 +49,67 @@ pub fn with_read_only_reader(pool: PgPool) -> Database {
         .max_connections(2)
         .connect_lazy_with(options);
     Database::new(pool, reader)
+}
+
+/// The login of a server with tenants, on every database of the tests' Postgres.
+const SERVER: &str = "a_server_with_tenants";
+
+/// `pool`'s database, as a server with tenants has it: its login does not own
+/// the tables, and Postgres hides from it the rows of `tables` that are not of
+/// whom the task works for ([`tenants::working_for`]). The reader may not
+/// write, as that of [`with_read_only_reader`].
+///
+/// A contract test runs its adapter's checks in a tenant with
+/// `with_tenants(&pool, TABLES).await.of_tenant(TenantId::generate())`.
+///
+/// The tests' own login has to be one that may make another, as a superuser
+/// may.
+///
+/// [`tenants::working_for`]: crate::tenants::working_for
+pub async fn with_tenants(pool: &PgPool, tables: &[Table]) -> Database {
+    let ready = keep_apart(pool, tables).await;
+    ready.expect("Postgres keeps the tables' rows apart");
+    // Tests that run at once share the login, so the second to make it finds
+    // it there. Each has a database of its own to give it rights in.
+    let mut rights = format!(
+        "DO $$ BEGIN CREATE ROLE {SERVER}; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;"
+    );
+    let schemas: BTreeSet<_> = tables
+        .iter()
+        .filter_map(|table| table.name().split_once('.'))
+        .map(|(schema, _)| schema)
+        .collect();
+    for schema in schemas {
+        rights += &format!(
+            " GRANT USAGE ON SCHEMA {schema} TO {SERVER}; \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {SERVER};"
+        );
+    }
+    let given = sqlx::raw_sql(AssertSqlSafe(rights)).execute(pool).await;
+    given.expect("a login for the server");
+    let as_the_server = |more: &[(&str, &str)]| {
+        let options = (*pool.connect_options()).clone();
+        let options = options.options([("role", SERVER)]).options(more.to_vec());
+        PgPoolOptions::new()
+            .max_connections(3)
+            .connect_lazy_with(options)
+    };
+    Database::new(
+        as_the_server(&[]),
+        as_the_server(&[("default_transaction_read_only", "on")]),
+    )
+    .with_tenants()
+}
+
+/// Checks that `tables`, the list of a module, says whose rows each table of
+/// its `schema` holds, and that each of tenants' has what keeps them apart
+/// (ADR 0220). Run it on a database that the module's migrations have made.
+pub async fn tables_are_listed(pool: &PgPool, schema: &str, tables: &[Table]) {
+    let listed = check_listed(pool, schema, tables).await;
+    if let Err(wrong) = listed.expect("Postgres says what the schema holds") {
+        panic!("{wrong}");
+    }
 }
 
 /// `pool`'s database, once somebody who can create an operator there has
@@ -1227,7 +1289,7 @@ pub async fn changes_refuse_edits(pool: &PgPool, table: &'static str) {
     }
 
     let kept = list_changes(
-        pool,
+        Database::from(pool.clone()).reader(),
         table,
         &ChangeFilter::default(),
         &PageRequest::first(10).expect("a page of 10"),

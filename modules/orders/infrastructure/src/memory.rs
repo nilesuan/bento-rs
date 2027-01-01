@@ -5,16 +5,17 @@ use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use orders_domain::{
     ChangeLog, CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus,
 };
+use platform::tenants::Apart;
 
 /// [`OrderRepository`] and [`ChangeLog`] kept in memory, for tests and for
 /// running the server without a database. Behaves like
 /// [`PgOrderRepository`](crate::PgOrderRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryOrderRepository {
-    /// The orders, and the records of those cancelled by someone other
-    /// than their customer, in one lock, so that a cancel and its record
-    /// are saved together.
-    state: Arc<RwLock<State>>,
+    /// For each tenant, its orders, and the records of those cancelled by
+    /// someone other than their customer, in one lock, so that a cancel and
+    /// its record are saved together.
+    state: Arc<Apart<RwLock<State>>>,
 }
 
 #[derive(Debug, Default)]
@@ -26,7 +27,8 @@ struct State {
 #[async_trait]
 impl OrderRepository for InMemoryOrderRepository {
     async fn insert(&self, order: &Order) -> Result<(), AppError> {
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let mut state = state.write().unwrap_or_else(PoisonError::into_inner);
         state.orders.push(order.clone());
         Ok(())
     }
@@ -39,7 +41,8 @@ impl OrderRepository for InMemoryOrderRepository {
     ) -> Result<(), AppError> {
         // Compared and replaced under one lock, as Postgres does in one
         // transaction.
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let mut state = state.write().unwrap_or_else(PoisonError::into_inner);
         let State { orders, changes } = &mut *state;
         let stored = orders
             .iter_mut()
@@ -64,7 +67,8 @@ impl OrderRepository for InMemoryOrderRepository {
     }
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(state.orders.iter().find(|order| order.id() == id).cloned())
     }
 
@@ -73,7 +77,8 @@ impl OrderRepository for InMemoryOrderRepository {
         customer_id: CustomerId,
         page: PageRequest,
     ) -> Result<Page<Order>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         let mine = state
             .orders
             .iter()
@@ -86,7 +91,8 @@ impl OrderRepository for InMemoryOrderRepository {
     }
 
     async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError> {
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let mut state = state.write().unwrap_or_else(PoisonError::into_inner);
         let before = state.orders.len();
         state
             .orders
@@ -102,7 +108,8 @@ impl ChangeLog for InMemoryOrderRepository {
         filter: &ChangeFilter,
         page: PageRequest,
     ) -> Result<Page<Change>, AppError> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.own();
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
         let changes = state
             .changes
             .iter()
