@@ -31,5 +31,6 @@ The ways to check it:
 
 - A change that only breaks what two releases share in another file, such as what a job carries or a token holds, is found on `main`, after the merge. To ask before, run the tests as [testing](../testing.md#commands) says.
 - People in the test ask as a client of the last release does. A change that breaks the API on purpose has to change what they ask too, in the same pull request, and its author then sees what every client has to do during the upgrade.
+- The job takes about a minute longer for it. Where the last release has to be built first, as in the first run on `main` after each release, it takes some four minutes: 4:18 for both tests on GitHub's runner, on 2027-01-01.
 - What it does not show: how long a migration holds its lock on a large table, since those here have a few hundred rows; modules with databases of their own, and replicas; a deployment without a cache server; S3, SQS and RabbitMQ; people who sign in through an identity provider; GraphQL, which has the same use cases; and an upgrade from an earlier release than the last, unless somebody names it.
 - It is in this repository alone. A project that `cargo bento new` made tests its own migrations with the [check](../guides/change-the-database-schema.md#the-check), as before.

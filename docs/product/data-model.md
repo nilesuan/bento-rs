@@ -157,6 +157,7 @@ CI run [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/473646091
 | Every module's migrations apply to an empty database | `#[sqlx::test]`, a fresh database per check; [`telemetry.rs`](../../server/tests/telemetry.rs) starts `bento` with migrations on | c615b15, CI services | PASS | The run above |
 | Postgres adapters behave as the in-memory ones: paging both ways, duplicate email, access's foreign keys, single-use tokens, claims made at once; nothing is written through the reader | Contract suites, `modules/*/infrastructure/tests/contract.rs`, each with a read-only reader | As above | PASS | The run above |
 | Migration names; each history in its own schema | Architecture test ([`architecture.rs`](../../xtask/src/architecture.rs)) | As above | PASS | The run above |
+| The last release runs on this version's tables, alone and beside it, and this version on what it then leaves | [`server/tests/upgrade/`](../testing.md#the-upgrade-from-the-last-release): both programs, with requests all the way, there, back and there again (#575) | `9bd2818`, from 0.5.0, CI services, a few hundred rows | PASS | CI run [53066055620](https://github.com/nilesuan/bento-rs/actions/runs/53066055620), on 2027-01-01 |
 | An edited migration, or an older binary on a newer schema, is refused | None; sqlx's source was read | None | NOT RUN | None |
 | A deep page costs what the first does | ADR 0018's measurement, its build not recorded | Unknown | NOT RUN | [ADR 0018](../adr/0018-keyset-pagination.md) |
 | A restore of Postgres with the blob store | None | A project's deployment | NOT RUN | [Runbook](runbook.md) |
@@ -188,4 +189,4 @@ Each table holds one module's aggregates, rebuilt as domain types by its adapter
 
 - [x] Field meanings and integrity rules are explicit.
 - [ ] Migration, compatibility, and recovery limits are defined. Open: a rule for mixed versions, backups and recovery objectives.
-- [ ] Data handling and verification link to accountable owners and evidence. CI covers migrations and the contract suites; migration refusal and restores are NOT RUN.
+- [ ] Data handling and verification link to accountable owners and evidence. CI covers migrations, the contract suites, and the upgrade from the last release with the way back; migration refusal and restores are NOT RUN.
