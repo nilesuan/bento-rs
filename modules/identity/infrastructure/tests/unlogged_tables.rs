@@ -3,12 +3,55 @@
 //! wherever entries may be missing (ADR 0231), and the counts of attempts
 //! (ADR 0232). Ignored by default, like the contract's Postgres run.
 
-use std::{error::Error as _, time::Duration};
+use std::{
+    error::Error as _,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use identity_infrastructure::{PgAttemptLimiter, PgRevokedTokens};
 use kernel::AppError;
 use sqlx::{AssertSqlSafe, PgPool, PgTransaction, postgres::PgPoolOptions};
 use uuid::Uuid;
+
+/// What this thread logs while [`logged`]'s guard lives.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// How often the log says `message`.
+    fn says(&self, message: &str) -> usize {
+        let log = self.0.lock().expect("no test panicked holding it");
+        String::from_utf8_lossy(&log).matches(message).count()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut log = self.0.lock().expect("no test panicked holding it");
+        log.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn logged() -> (Log, tracing::subscriber::DefaultGuard) {
+    // The test binary's own subscriber first: while tracing knows of one
+    // only, it asks that one alone whether to log an event that a thread
+    // reaches first, and keeps the answer.
+    drop(kernel::testing::TracedErrors::start());
+    let log = Log::default();
+    let lines = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || lines.clone())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
 
 /// Runs `statements`, one after the other.
 async fn run(pool: &PgPool, statements: &'static str) {
@@ -120,6 +163,37 @@ mod postgres {
         }
     }
 
+    /// An instance that is gone amid a write, without a word to Postgres,
+    /// would keep others from the rows that it wrote until Postgres noticed.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn postgres_ends_a_write_that_says_no_more(pool: PgPool) {
+        run(
+            &pool,
+            "CREATE TABLE identity.seen (setting TEXT); \
+             CREATE FUNCTION identity.seen() RETURNS trigger LANGUAGE plpgsql \
+                 AS 'BEGIN INSERT INTO identity.seen VALUES \
+                     (current_setting(''idle_in_transaction_session_timeout'')); \
+                     RETURN NEW; END'; \
+             CREATE TRIGGER seen BEFORE INSERT ON identity.revoked_tokens \
+                 FOR EACH ROW EXECUTE FUNCTION identity.seen(); \
+             CREATE TRIGGER seen BEFORE INSERT ON identity.attempt_counts \
+                 FOR EACH ROW EXECUTE FUNCTION identity.seen()",
+        )
+        .await;
+
+        let list = PgRevokedTokens::new(pool.clone());
+        list.check().await.expect("a start and an entry");
+        let limiter = PgAttemptLimiter::new(pool.clone(), 10);
+        limiter.check().await.expect("a count");
+
+        let seen: Vec<String> = sqlx::query_scalar("SELECT setting FROM identity.seen")
+            .fetch_all(&pool)
+            .await
+            .expect("read them");
+        assert_eq!(seen, ["2s"; 3]);
+    }
+
     mod revoked_tokens {
         use identity_domain::{RevokedTokens, SessionId};
         use kernel::{TimeDelta, Timestamp};
@@ -127,6 +201,7 @@ mod postgres {
         use super::*;
 
         const MINUTE: TimeDelta = TimeDelta::minutes(1);
+        const BEGINS: &str = "the list of revoked access tokens begins again";
 
         /// As one that has been used for an hour: written by the transaction
         /// that it names, as every start that counts.
@@ -226,16 +301,19 @@ mod postgres {
                 list.revoke_sessions(&[listed], MINUTE).await.expect("list");
                 assert!(!refuses(&list, other, half_an_hour_ago()).await, "{way}");
                 let (began, ..) = start(&pool).await;
+                let (log, _guard) = logged();
 
                 run(&pool, happens).await;
 
                 assert!(refuses(&list, other, half_an_hour_ago()).await, "{way}");
+                assert_eq!(log.says(BEGINS), 1, "{way}");
                 let again = start(&pool).await;
                 assert!(again.0 >= began + 3600, "{way}");
                 assert!(again.1 > in_hours(23) && again.1 < in_hours(25), "{way}");
                 // Once: it goes on from there, and keeps what it has.
                 assert!(!refuses(&list, other, later()).await, "{way}");
                 assert_eq!(start(&pool).await, again, "{way}");
+                assert_eq!(log.says(BEGINS), 1, "{way}");
                 let kept = !happens.starts_with("DELETE");
                 assert_eq!(refuses(&list, listed, later()).await, kept, "{way}");
             }
@@ -302,6 +380,7 @@ mod postgres {
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn what_another_instance_listed_while_this_one_began_it_is_refused(pool: PgPool) {
             let (session, list) = (SessionId::new(), PgRevokedTokens::new(pool.clone()));
+            let (log, _guard) = logged();
             let mut other = hold(&pool, LOCKS_THE_LIST).await;
             let asked = tokio::spawn(async move { refuses(&list, session, later()).await });
             wait_for_a_lock(&pool, 1).await;
@@ -325,6 +404,7 @@ mod postgres {
 
             assert!(asked.await.expect("it answers"));
             assert_eq!(start(&pool).await.0, 1, "it left the other's start");
+            assert_eq!(log.says(BEGINS), 0, "the other says so");
         }
 
         /// A token lives an hour at most, so a list that is asked to begin
