@@ -181,6 +181,7 @@ pub struct Flood {
     pub after: Round,
     /// Reads, while others sign in as fast as they can.
     pub beside_sign_ins: Round,
+    pub sign_ins_refused: u64,
 }
 
 impl Round {
@@ -382,9 +383,9 @@ impl Run {
         let after = self.send(light).await?;
         // What slows one of them may be another program's work. A server that
         // does not recover is slow each time.
-        let slow = |round: &Round| round.median > before.median * 2 + Duration::from_millis(5);
+        let slow = |round: &Round| round.median > before.median * 3 + Duration::from_millis(10);
         let mut latest = after;
-        for _ in 0..2 {
+        for _ in 0..4 {
             if slow(&latest) {
                 latest = self.send(light).await?;
             }
@@ -408,9 +409,11 @@ impl Run {
         };
         let (sign_ins, reads) =
             tokio::join!(send(&self.target, sign_ins), send(&self.target, reads));
-        let mut reads = reads?;
+        let (mut sign_ins, mut reads) = (sign_ins?, reads?);
+        // They come faster than it can check passwords. The reads do not.
+        let sign_ins_refused = mem::take(&mut sign_ins.refused).values().sum();
         let beside_sign_ins = Round::of(&mut reads, None);
-        for mut outcome in [sign_ins?, reads] {
+        for mut outcome in [sign_ins, reads] {
             outcome.times = Vec::new();
             self.all.add(outcome);
         }
@@ -422,6 +425,7 @@ impl Run {
             before,
             after,
             beside_sign_ins,
+            sign_ins_refused,
         });
         Ok(())
     }

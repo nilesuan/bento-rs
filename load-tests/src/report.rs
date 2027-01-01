@@ -296,6 +296,7 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
             before,
             after,
             beside_sign_ins,
+            sign_ins_refused,
         }) = &results.flood
         else {
             continue;
@@ -309,7 +310,7 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
              and 99 in 100 within {}. It refused {refused}. `/health/live` {}.\n\
              - A light load took {} at the median before that, and {} right after.\n\
              - While {SIGN_INS} connections signed in as fast as they could, others read an order in {} \
-             at the median, 99 in 100 within {}.\n\
+             at the median, 99 in 100 within {}. It refused {sign_ins_refused} sign-ins.\n\
              - The most memory that it held: {}.\n",
             count(answers.a_second),
             median(answers),

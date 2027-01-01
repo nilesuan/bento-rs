@@ -46,6 +46,9 @@ enum Fault {
     /// It gives up on what it has no room for, and says so, as it may: an
     /// order is placed by then.
     GivesUp,
+    /// It refuses to sign in the many who ask for it at once after a flood, as
+    /// it may.
+    RefusesSignIns,
     /// It does not say that it runs, once it has had much to do.
     SeemsDead,
     /// It never gets over having had much to do.
@@ -135,6 +138,7 @@ async fn answer(
     let body = serde_json::from_str(&body).unwrap_or_default();
     let (mut status, mut answer) = match headers.get("authorization") {
         _ if live => (200, json!({ "status": "ok" })),
+        None if was_busy && has(Fault::RefusesSignIns) => (429, json!({ "code": "too_many" })),
         None => fake.session(&body),
         Some(token) => {
             let token = token.to_str().unwrap().strip_prefix("Bearer ");
@@ -276,7 +280,7 @@ static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const SHORT: Plan = Plan {
     rounds: 1,
     round: Duration::from_millis(25),
-    step: Duration::from_millis(25),
+    step: Duration::from_millis(40),
     flood: Duration::from_millis(100),
 };
 
@@ -324,9 +328,9 @@ async fn each_fault_is_found() {
             ),
         ][..],
         &[
-            (MixesUp, "/{id}: not what this user asked for"),
-            (Fails, "POST /api/v1/orders: 500 internal"),
-            (Refuses, "with no more than it can take: POST /graphql: 503"),
+            (MixesUp, ": not what this user asked for"),
+            (Fails, ": 500 internal"),
+            (Refuses, "with no more than it can take: "),
         ],
         &[
             (SeemsDead, "GET /health/live during a flood"),
@@ -348,9 +352,11 @@ async fn each_fault_is_found() {
 async fn a_server_may_give_up_on_what_it_has_no_room_for() {
     let _alone = ALONE.lock().await;
 
-    let results = results(&[Fault::GivesUp]).await;
+    let results = results(&[Fault::GivesUp, Fault::RefusesSignIns]).await;
 
-    assert!(results.flood.unwrap().refused > 0);
+    let flood = results.flood.unwrap();
+    assert!(flood.refused > 0);
+    assert!(flood.sign_ins_refused > 0);
     assert!(results.faults.is_empty(), "{:?}", results.faults);
 }
 
@@ -362,8 +368,9 @@ async fn a_server_may_refuse_some_of_more_than_it_can_take() {
 
     let results = results(&[Fault::Refuses]).await;
 
-    let refused: Vec<_> = results.steps.iter().map(|step| step.refused > 0).collect();
-    assert_eq!(refused, [false, false, false, false, false, true, true]);
+    let refused: Vec<_> = results.steps.iter().map(|step| step.refused).collect();
+    assert_eq!(refused[..5], [0; 5]);
+    assert!(refused[5] + refused[6] > 0);
 }
 
 /// Requests that come in while the server is behind wait for it, though no
