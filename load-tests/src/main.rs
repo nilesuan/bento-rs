@@ -10,6 +10,8 @@ mod report;
 mod run;
 mod server;
 mod target;
+#[cfg(test)]
+mod tests;
 mod traffic;
 
 use std::{

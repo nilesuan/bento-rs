@@ -279,7 +279,7 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
             count(answers.a_second),
             median(answers),
             p99(answers),
-            milliseconds(Some(*alive)),
+            alive.map_or_else(|| "no longer".to_owned(), |alive| milliseconds(Some(alive))),
             median(before),
             median(after),
             median(beside_sign_ins),

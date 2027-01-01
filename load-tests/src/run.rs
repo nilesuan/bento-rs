@@ -2,6 +2,7 @@
 
 use std::{
     io::{Read, Write},
+    mem,
     net::{SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -59,6 +60,16 @@ impl Load {
             connections: 32,
         }
     }
+
+    /// These requests, as fast as they are answered.
+    fn traffic(&self) -> Traffic {
+        Traffic {
+            mix: self.mix,
+            connections: self.connections,
+            time: Duration::ZERO,
+            pace: Pace::AsAnswered,
+        }
+    }
 }
 
 /// What an app sends: more reads than writes, and no sign-ins, of which there
@@ -99,6 +110,9 @@ pub const LOADS: [Load; 8] = [
 /// [`MIX`] when each connection waited for its answer.
 const SHARES: [f64; 7] = [0.1, 0.25, 0.5, 0.75, 0.9, 1.0, 1.1];
 
+/// Over how many connections: more than are in use while the server keeps up.
+const SPREAD: usize = 128;
+
 /// How many requests a flood keeps waiting at once, some 50 for each
 /// connection to the database. More would not fit in the 1,024 files that a
 /// process may open on many systems.
@@ -137,8 +151,8 @@ pub struct Results {
 pub struct Flood {
     pub answers: Round,
     pub refused: u64,
-    /// The longest that `/health/live` took.
-    pub alive: Duration,
+    /// The longest that `/health/live` took, if it answered each time.
+    pub alive: Option<Duration>,
     /// A light load, before the flood and right after it.
     pub before: Round,
     pub after: Round,
@@ -178,16 +192,24 @@ pub async fn measure(targets: Vec<Target>, plan: Plan) -> anyhow::Result<Vec<Res
 
     eprintln!("Warming up");
     for run in &mut runs {
-        run.send(MIX.mix, MIX.connections, plan.round, Pace::AsAnswered)
-            .await?;
+        let time = plan.round;
+        run.send(Traffic {
+            time,
+            ..MIX.traffic()
+        })
+        .await?;
         run.results.rounds = LOADS.iter().map(|_| Vec::new()).collect();
     }
     for round in 0..plan.rounds {
         eprintln!("Round {} of {}", round + 1, plan.rounds);
         for (number, load) in LOADS.iter().enumerate() {
             for run in in_turn(&mut runs, round + number) {
+                let time = plan.round;
                 let answers = run
-                    .send(load.mix, load.connections, plan.round, Pace::AsAnswered)
+                    .send(Traffic {
+                        time,
+                        ..load.traffic()
+                    })
                     .await?;
                 if let Some(rounds) = run.results.rounds.get_mut(number) {
                     rounds.push(answers);
@@ -199,14 +221,18 @@ pub async fn measure(targets: Vec<Target>, plan: Plan) -> anyhow::Result<Vec<Res
         .iter()
         .filter_map(Run::capacity)
         .fold(f64::INFINITY, f64::min);
-    anyhow::ensure!(capacity.is_finite(), "no request was answered");
+    anyhow::ensure!(capacity.is_normal(), "no request was answered");
     for (number, share) in SHARES.into_iter().enumerate() {
         let a_second = capacity * share;
         eprintln!("{a_second:.0} requests a second");
         for run in in_turn(&mut runs, number) {
-            let answers = run
-                .send(MIX.mix, FLOOD, plan.step, Pace::Arriving(a_second))
-                .await?;
+            let step = Traffic {
+                connections: SPREAD,
+                time: plan.step,
+                pace: Pace::Arriving(a_second),
+                ..MIX.traffic()
+            };
+            let answers = run.send(step).await?;
             run.results.steps.push((a_second, answers));
         }
     }
@@ -214,7 +240,7 @@ pub async fn measure(targets: Vec<Target>, plan: Plan) -> anyhow::Result<Vec<Res
     for mut run in runs {
         eprintln!("{FLOOD} requests at once");
         run.flood(capacity).await?;
-        results.push(run.finish().await?);
+        results.push(run.finish().await);
     }
     Ok(results)
 }
@@ -246,20 +272,8 @@ impl Run {
         }
     }
 
-    /// The answers to `mix`, each of which must be right.
-    async fn send(
-        &mut self,
-        mix: &'static [Operation],
-        connections: usize,
-        time: Duration,
-        pace: Pace,
-    ) -> anyhow::Result<Round> {
-        let traffic = Traffic {
-            mix,
-            connections,
-            time,
-            pace,
-        };
+    /// The answers to `traffic`, each of which must be right.
+    async fn send(&mut self, traffic: Traffic) -> anyhow::Result<Round> {
         let before = self.target.usage();
         let mut outcome = send(&self.target, traffic).await?;
         let cpu = self
@@ -267,29 +281,22 @@ impl Run {
             .usage()
             .zip(before)
             .map(|(after, before)| after.cpu.saturating_sub(before.cpu));
-        let refused = std::mem::take(&mut outcome.refused);
         self.note(&mut outcome);
-        self.fault("with no more than it can take", refused);
         Ok(Round::of(&mut outcome, cpu))
     }
 
-    /// Keeps what is checked at the end, and what was wrong.
+    /// Keeps the orders, for the check at the end, and what was not right.
     fn note(&mut self, outcome: &mut Outcome) {
         self.placed.append(&mut outcome.placed);
         self.unanswered.append(&mut outcome.unanswered);
-        self.fault("", std::mem::take(&mut outcome.wrong));
-    }
-
-    fn fault(&mut self, when: &str, faults: impl IntoIterator<Item = (String, u64)>) {
-        for (what, count) in faults {
-            let when = if when.is_empty() {
-                ""
-            } else {
-                &format!(", {when}")
-            };
-            self.results
-                .faults
-                .push(format!("{count} times{when}: {what}"));
+        let faults = &mut self.results.faults;
+        for (what, count) in mem::take(&mut outcome.wrong) {
+            faults.push(format!("{count} times: {what}"));
+        }
+        for (what, count) in mem::take(&mut outcome.refused) {
+            faults.push(format!(
+                "{count} times, with no more than it can take: {what}"
+            ));
         }
     }
 
@@ -309,48 +316,46 @@ impl Run {
     /// Sends more than the server can take, and looks at what it does with
     /// that, and what is left of it afterwards.
     async fn flood(&mut self, capacity: f64) -> anyhow::Result<()> {
-        let light = Pace::Arriving(capacity / 10.0);
-        let (step, mix) = (self.plan.step, MIX.mix);
-        let before = self.send(mix, FLOOD, step, light).await?;
+        let light = Traffic {
+            time: self.plan.step,
+            pace: Pace::Arriving(capacity / 10.0),
+            ..MIX.traffic()
+        };
+        let before = self.send(light).await?;
 
         let probe = Probe::start(self.target.address);
         let flood = Traffic {
-            mix,
             connections: FLOOD,
             time: self.plan.flood,
-            pace: Pace::AsAnswered,
+            ..MIX.traffic()
         };
         let mut outcome = send(&self.target, flood).await?;
         let alive = probe.stop();
+        let refused = mem::take(&mut outcome.refused).values().sum();
         self.note(&mut outcome);
-        let refused = outcome.refused.values().sum();
         let answers = Round::of(&mut outcome, None);
+        if let Err(fault) = &alive {
+            let fault = format!("GET /health/live during a flood: {fault}");
+            self.results.faults.push(fault);
+        }
 
-        let after = self.send(mix, FLOOD, step, light).await?;
+        let after = self.send(light).await?;
         if after.median > before.median * 2 + Duration::from_millis(5) {
             self.results.faults.push(format!(
                 "a light load took {:?} at the median after a flood, and {:?} before it",
                 after.median, before.median
             ));
         }
-        let alive = alive.unwrap_or_else(|fault| {
-            self.results
-                .faults
-                .push(format!("GET /health/live during a flood: {fault}"));
-            ALIVE_WITHIN
-        });
 
         let sign_ins = Traffic {
             mix: &[SignIn],
             connections: 64,
-            time: step,
             pace: Pace::AsAnswered,
+            ..light
         };
         let reads = Traffic {
             mix: &[ReadOrder],
-            connections: 32,
-            time: step,
-            pace: Pace::Arriving(capacity / 10.0),
+            ..light
         };
         let (sign_ins, reads) =
             tokio::join!(send(&self.target, sign_ins), send(&self.target, reads));
@@ -361,7 +366,7 @@ impl Run {
         self.results.flood = Some(Flood {
             answers,
             refused,
-            alive,
+            alive: alive.ok(),
             before,
             after,
             beside_sign_ins: Round::of(&mut reads, None),
@@ -370,14 +375,14 @@ impl Run {
     }
 
     /// Looks for the orders that the server confirmed.
-    async fn finish(mut self) -> anyhow::Result<Results> {
+    async fn finish(mut self) -> Results {
         self.results.memory = self.target.usage().map(|usage| usage.memory);
-        let faults = self
-            .target
-            .check_orders(&self.placed, &self.unanswered)
-            .await?;
+        let faults = self.target.check_orders(&self.placed, &self.unanswered);
+        let faults = faults
+            .await
+            .unwrap_or_else(|err| vec![format!("its orders could not be read: {err:#}")]);
         self.results.faults.extend(faults);
-        Ok(self.results)
+        self.results
     }
 }
 

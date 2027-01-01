@@ -88,10 +88,17 @@ impl Target {
                 repeated += usize::from(!orders.insert(order));
             }
         }
+        let mut listing = JoinSet::new();
+        for (whose, user) in self.users.iter().enumerate() {
+            let (address, token) = (self.address, user.token.clone());
+            listing.spawn(async move { anyhow::Ok((whose, orders_of(address, &token).await?)) });
+        }
         let (mut lost, mut twice, mut unknown) = (0, 0, 0);
-        let mut connection = Connection::open(self.address).await?;
-        for (whose, (user, confirmed)) in self.users.iter().zip(&confirmed).enumerate() {
-            let listed = orders_of(&mut connection, user).await?;
+        while let Some(listed) = listing.join_next().await {
+            let (whose, listed) = listed??;
+            let Some(confirmed) = confirmed.get(whose) else {
+                continue;
+            };
             let distinct: HashSet<&str> = listed.iter().map(String::as_str).collect();
             let in_doubt = unanswered.iter().filter(|user| **user == whose).count();
             lost += confirmed.difference(&distinct).count();
@@ -145,14 +152,16 @@ async fn sign_up(address: SocketAddr, number: usize) -> anyhow::Result<(User, Ve
     Ok((user, orders))
 }
 
-/// The ids of all of `user`'s orders, a page after another.
-async fn orders_of(connection: &mut Connection, user: &User) -> anyhow::Result<Vec<String>> {
+/// The ids of all the orders of the user whose `token` it is, a page after
+/// another.
+async fn orders_of(address: SocketAddr, token: &str) -> anyhow::Result<Vec<String>> {
+    let mut connection = Connection::open(address).await?;
     let mut ids = Vec::new();
     let mut after = String::new();
     loop {
         let path = format!("/api/v1/orders?limit=100{after}");
         let page = connection
-            .json(Method::GET, &path, Some(&user.token), None)
+            .json(Method::GET, &path, Some(token), None)
             .await?;
         let items = page.get("items").and_then(Value::as_array);
         for item in items.context("a list without items")? {
