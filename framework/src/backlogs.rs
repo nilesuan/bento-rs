@@ -374,6 +374,10 @@ mod tests {
             unreachable!("a gauge only counts")
         }
 
+        async fn is_dead(&self, _: JobId) -> Result<bool, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
         async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
             unreachable!("a gauge only counts")
         }

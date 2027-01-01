@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, error::Error as _, sync::Arc, time::Duration};
 
 use files_application::SweepUnusedContent;
 use identity_application::{DeleteExpiredTokens, DeletedTokens};
-use jobs_application::DeleteOldDeadJobs;
+use jobs_application::{DeleteExpiredKeys, DeleteOldDeadJobs};
 use kernel::{AppError, Sweep, SweptBatch};
 use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
 use platform::{crypto::ModuleKeys, telemetry};
@@ -57,6 +57,9 @@ pub struct Swept {
     pub tokens: DeletedTokens,
     pub notifications: u64,
     pub dead_jobs: u64,
+    /// The keys of unique jobs, and the deliveries of webhooks, that no job
+    /// holds any more.
+    pub unique_keys: u64,
     /// The records of users' erasures that ended long enough ago that their
     /// ids are no longer refused.
     pub erasures: u64,
@@ -74,9 +77,10 @@ impl Swept {
 
 /// Deletes, in every module, what is kept past its retention period: the
 /// identity module's tokens that stopped working, the notifications that
-/// were sent or given up on, the dead jobs that no admin acted on, the
-/// records of users' erasures that ended long enough ago (ADR 0094), and
-/// what the project's modules sweep.
+/// were sent or given up on, the dead jobs that no admin acted on, the keys
+/// of unique jobs that expired, those of webhooks' deliveries among them (ADR
+/// 0228), the records of users' erasures that ended long enough ago (ADR
+/// 0094), and what the project's modules sweep.
 ///
 /// Each instance runs one, every [`SWEEP_INTERVAL`]. Each use case deletes
 /// a bounded batch of rows that no other instance holds, and the sweeper
@@ -95,6 +99,7 @@ pub struct Sweeper {
     tokens: Option<DeleteExpiredTokens>,
     notifications: DeleteOldNotifications,
     dead_jobs: DeleteOldDeadJobs,
+    unique_keys: DeleteExpiredKeys,
     erasures: DeleteEndedErasures,
     project: Vec<ModuleSweep>,
     /// `None` while the files module is off: nobody could stop it.
@@ -111,6 +116,7 @@ impl Sweeper {
             tokens: modules.identity.delete_expired_tokens().cloned(),
             notifications: modules.notifications.delete_old.clone(),
             dead_jobs: modules.jobs.delete_old_dead_jobs.clone(),
+            unique_keys: modules.jobs.delete_expired_keys.clone(),
             erasures: modules.users.delete_ended_erasures.clone(),
             project: modules.plugged.sweeps.clone(),
             unused_contents: modules
@@ -263,7 +269,15 @@ impl Sweeper {
             |batch| swept.dead_jobs += batch,
         )
         .await;
-        failed("jobs", None, result);
+        failed("jobs", Some("dead jobs"), result);
+        let result = drain(
+            shutdown,
+            || async { self.unique_keys.execute().await.map_err(|err| (0, err)) },
+            |batch: &u64| *batch >= u64::from(DeleteExpiredKeys::BATCH_SIZE),
+            |batch| swept.unique_keys += batch,
+        )
+        .await;
+        failed("jobs", Some("unique keys"), result);
         let result = drain(
             shutdown,
             || async { self.erasures.execute().await.map_err(|err| (0, err)) },
@@ -281,6 +295,7 @@ impl Sweeper {
                 identity.connected_apps = swept.tokens.connected_apps,
                 notifications.notifications = swept.notifications,
                 jobs.dead_jobs = swept.dead_jobs,
+                jobs.unique_keys = swept.unique_keys,
                 users.erasures = swept.erasures,
                 "deleted rows kept past their retention period"
             );
@@ -444,8 +459,9 @@ mod tests {
     use async_trait::async_trait;
     use files_application::SweepUnusedContent;
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use jobs_application::DeleteOldDeadJobs;
+    use jobs_application::{DeleteExpiredKeys, DeleteOldDeadJobs};
     use jobs_domain::{DeadJob, DeadJobRepository, JobCatalog, JobId};
+    use jobs_infrastructure::InMemoryUniqueKeys;
     use kernel::{
         AppError, Clock, FixedClock, Jobs, NewJob, Page, PageRequest, Sweep, SweptBatch,
         SystemClock, TimeDelta, Timestamp,
@@ -1031,8 +1047,8 @@ mod tests {
         );
     }
 
-    /// A sweeper of the outbox and the dead jobs, and of erasures that
-    /// there are none of.
+    /// A sweeper of the outbox and the dead jobs, and of unique keys and
+    /// erasures, that there are none of.
     fn sweeper(outbox: &Arc<FullBatches>, dead_jobs: &Arc<FullBatches>) -> Sweeper {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Sweeper {
@@ -1047,6 +1063,10 @@ mod tests {
                 &JobCatalog::default(),
                 clock.clone(),
                 TimeDelta::days(90),
+            ),
+            unique_keys: DeleteExpiredKeys::new(
+                Arc::new(InMemoryUniqueKeys::default()),
+                clock.clone(),
             ),
             erasures: DeleteEndedErasures::new(
                 Arc::new(InMemoryUserRepository::default()),
@@ -1309,6 +1329,10 @@ mod tests {
         }
 
         async fn find(&self, _: JobId) -> Result<Option<DeadJob>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn is_dead(&self, _: JobId) -> Result<bool, AppError> {
             unreachable!("a sweep only deletes")
         }
 

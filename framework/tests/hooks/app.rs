@@ -227,7 +227,25 @@ impl Running {
             }
             None => Body::empty(),
         };
-        let request = request.body(body).expect("a request");
+        self.answer(request.body(body).expect("a request")).await
+    }
+
+    /// Sends `body` as it is, with `headers`, as another system does.
+    pub async fn send_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&'static str, String)],
+        body: Body,
+    ) -> Answer {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        self.answer(request.body(body).expect("a request")).await
+    }
+
+    async fn answer(&self, request: Request<Body>) -> Answer {
         let response = self.router.clone().oneshot(request).await;
         let (parts, body) = response.expect("the router never fails").into_parts();
         let body = body.collect().await.expect("a body").to_bytes();

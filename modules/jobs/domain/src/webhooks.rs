@@ -62,10 +62,10 @@ impl WebhookCatalog {
             .and_then(|index| self.0.get(index))
     }
 
-    /// The largest request that any of them takes, in bytes.
-    pub fn largest_body(&self) -> usize {
-        let bodies = self.0.iter().map(|webhook| webhook.declared.max_body());
-        bodies.max().unwrap_or_default()
+    /// Those that the settings give no secret.
+    pub fn without_a_secret(&self) -> impl Iterator<Item = &IncomingWebhook> {
+        let without = self.0.iter().filter(|webhook| webhook.secrets.is_empty());
+        without.map(Webhook::declared)
     }
 }
 
@@ -144,6 +144,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::JobId;
 
     fn nothing(_: &Delivery<'_>) -> Result<Option<NewJob>, AppError> {
         Ok(None)
@@ -176,8 +177,22 @@ mod tests {
         for none in ["orders:parcelnews", "orders:ParcelNew", "", "orders"] {
             assert_eq!(find(none), None, "{none}");
         }
-        assert_eq!(catalog.largest_body(), 200_000);
-        assert_eq!(WebhookCatalog::default().largest_body(), 0);
+    }
+
+    #[test]
+    fn tells_which_webhooks_have_no_secret() {
+        // Made anew each time, so that none is in the code.
+        let text = JobId::generate().to_string();
+        let secret = PARCELS.check().secret(&text).unwrap();
+        let catalog = WebhookCatalog::new([
+            Webhook::new(PARCELS, vec![secret]),
+            Webhook::new(PAYMENTS, Vec::new()),
+        ])
+        .unwrap();
+
+        let without = catalog.without_a_secret().map(IncomingWebhook::name);
+
+        assert_eq!(without.collect::<Vec<_>>(), ["billing:PaymentNews"]);
     }
 
     #[test]

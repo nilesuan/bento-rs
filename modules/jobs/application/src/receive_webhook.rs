@@ -60,6 +60,18 @@ impl ReceiveWebhook {
             })
     }
 
+    /// The webhooks that are on, and take nothing for want of a secret: the
+    /// server names them as it starts.
+    pub async fn on_without_a_secret(&self) -> Vec<IncomingWebhook> {
+        let mut webhooks = Vec::new();
+        for webhook in self.webhooks.without_a_secret() {
+            if self.features.is_on_for_anyone(webhook.feature()).await {
+                webhooks.push(*webhook);
+            }
+        }
+        webhooks
+    }
+
     /// Takes the request with these `headers` to the webhook `name`. `body`
     /// is asked for its text only once the headers are found right, as far as
     /// they can be: a sender with another secret in a header, or a time that

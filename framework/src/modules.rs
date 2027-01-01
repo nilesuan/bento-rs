@@ -42,7 +42,7 @@ use identity_infrastructure::{
     PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
     PgServiceAccountStore, RedisRevokedTokens,
 };
-use jobs_application::JobsUseCases;
+use jobs_application::{JobsUseCases, ReceiveWebhook};
 use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
 use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
@@ -90,6 +90,7 @@ use crate::{
     module::{Host, Manifest, Plugged},
     program::Outermost,
     switches::{FeaturesOff, Off, OffModules, not_built},
+    webhooks::CountedWebhooks,
 };
 
 /// A step of the erasure, stopped once it has run for `budget`: one that
@@ -151,6 +152,9 @@ pub struct Modules {
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
     pub jobs: JobsUseCases,
+    /// Takes what other systems send to the webhooks of the modules that are
+    /// on.
+    pub receive_webhook: ReceiveWebhook,
     pub audit: AuditUseCases,
     /// The handler of each kind of job, for the worker.
     pub job_handlers: Handlers,
@@ -892,7 +896,7 @@ impl Program {
             clock.clone(),
             settings.dead_job_retention,
         );
-        let traced_jobs = TracedJobs::new(jobs.enqueue_job.clone(), settings.request_timeout);
+        let traced_jobs = TracedJobs::new(&jobs, settings.request_timeout);
         let queue: Arc<dyn Jobs> = Arc::new(traced_jobs.clone());
 
         // notifications: bridges queue other modules' messages through its
@@ -927,6 +931,18 @@ impl Program {
                 Arc::new(FeaturesOff)
             }
         };
+
+        // The webhooks that other systems send to are the jobs module's too.
+        // Each that a module declares is behind a feature, and takes nothing
+        // without a secret in the settings (ADR 0227).
+        let receive_webhook = ReceiveWebhook::new(
+            authorizer.clone(),
+            features.flags.clone(),
+            self.webhook_catalog(off, &settings.environment)?,
+            Arc::new(traced_jobs.clone()),
+            Arc::new(CountedWebhooks::new()),
+            clock.clone(),
+        );
 
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
@@ -1241,6 +1257,7 @@ impl Program {
             access,
             identity,
             jobs,
+            receive_webhook,
             audit,
             job_handlers,
             queue: traced_jobs,
