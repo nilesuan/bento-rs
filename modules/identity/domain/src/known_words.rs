@@ -33,9 +33,15 @@ impl KnownWords {
     pub fn with<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Self {
         let mut known = self.clone();
         for text in texts {
-            known.add(&folded(text).take(Self::MOST_CHARS).collect::<String>());
             let text: String = text.chars().take(Self::MOST_CHARS).collect();
+            let plain: String = folded(&text).take(Self::MOST_CHARS).collect();
             known.add(&folded(&written_out(&text)).collect::<String>());
+            // And as `Mueller` types it with the key for an `ü`.
+            let pairs = ["ae", "oe", "ue", "aa"];
+            known.add(&pairs.iter().fold(plain.clone(), |text, pair| {
+                text.replace(pair, pair.split_at(1).0)
+            }));
+            known.add(&plain);
         }
         known.words.sort_unstable_by(|one, other| {
             let longest_first = |word: &Vec<char>| Reverse(word.len());
@@ -141,10 +147,12 @@ fn alike(one: char, other: char) -> bool {
 }
 
 /// `text` in lowercase, and without accents: `Muñoz` and `ＭＵＮＯＺ` are both
-/// `munoz`, as the one is typed by who cannot type the other.
+/// `munoz`, as the one is typed by who cannot type the other. What is no
+/// accent, such as the parts of a syllable in Korean, stays together.
 pub(crate) fn folded(text: &str) -> impl Iterator<Item = char> {
     text.nfkd()
         .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .nfc()
         .flat_map(char::to_lowercase)
         .flat_map(|c| {
             // These are letters of their own, so nothing takes them apart.
@@ -212,6 +220,10 @@ mod tests {
             ("Jürgen Weißgärtner", "weissgaertner.juergen", ""),
             ("Ju\u{308}rgen", "juergen", ""),
             ("Søren Ångström", "soeren aangstroem", ""),
+            // Or has the key, and writes it out elsewhere.
+            ("Juergen Mueller", "JürgenMüller1990", "1990"),
+            ("Soeren Aangstroem", "SörenÅngström", ""),
+            ("김민준", "김민준1990", "1990"),
             // What people put after a name that somebody else has.
             ("ada.lovelace90@example.com", "lovelace1815", "1815"),
             ("4da5lovelace", "lovelace", ""),

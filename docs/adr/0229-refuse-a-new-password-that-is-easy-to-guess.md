@@ -28,8 +28,8 @@ Alternatives:
 
 **A new password has 15 to 128 characters, and is refused if it is easy to guess.** Signing up, resetting a password and changing it ask, over REST and GraphQL, and so does `bento seed`, for each of its accounts before it makes the first. Four things make it easy, whatever its capitals and accents ([guessable.rs](../../modules/identity/domain/src/guessable.rs)):
 
-- **It is on a list of 3,000,** the most used passwords of 15 characters or more: as it is, without its marks, with up to four digits after it, or typed more than once.
-- **It is made of what anybody could know:** the person's address and name, what the program is called (`Service::name`), and the address of the web app (`APP_WEB_URL`). These count for nothing, also backwards, with a `0` for an `o`, with `ue` for an `ü`, with marks between the letters, or the last name first ([known_words.rs](../../modules/identity/domain/src/known_words.rs)). The rest has to be hard to guess by itself. So has the whole, where zxcvbn gets these words beside its own, since a short one may stand inside another word: `California2026!` without the `ali` of somebody called Ali looks like chance.
+- **It is on a list of 3,000,** the most used passwords of 15 characters or more, whatever its marks: as it is, with up to four digits before or after it, or typed more than once.
+- **It is made of what anybody could know:** the person's address and name, what the program is called (`Service::name`), and the address of the web app (`APP_WEB_URL`). These count for nothing, also backwards, with a `0` for an `o`, with `ue` for an `ü` or the other way round, with marks between the letters, or the last name first ([known_words.rs](../../modules/identity/domain/src/known_words.rs)). The rest has to be hard to guess by itself. So has the whole, where zxcvbn gets these words beside its own, since a short one may stand inside another word: `California2026!` without the `ali` of somebody called Ali looks like chance.
 - **Fewer than 100 million guesses reach its parts,** where zxcvbn gives 3 points. Each part that zxcvbn finds counts once, and so does their order, but not what it adds for their number. What it takes for chance is read again by itself, and then in its letters, its digits and its marks. The limit can be no higher: `summer holiday 2026`, which #532 wants to pass, takes 140 million.
 - **Its letters and digits are easy to guess by themselves,** with ten times as many guesses for each mark that it holds. So `p-a-s-s-w-o-r-d-1` is `password1`. They must be hard to guess too without what only makes them longer: each character several times in a row, as in `aabbccddeeffgghh`, or digits in turns with the letters, as in `p1a1s1s1w1o1r1d1`. And so must the password without the shift key: `1qaz@WSX` is `1qaz2wsx`.
 
@@ -58,7 +58,8 @@ Alternatives:
   ```sh
   list=https://raw.githubusercontent.com/danielmiessler/SecLists/f79c915b715cd42f08358999605e04fa0874dfe3
   curl -fsS "$list/Passwords/Common-Credentials/xato-net-10-million-passwords-1000000.txt" |
-    tr A-Z a-z | LC_ALL=C awk 'length >= 15 && !seen[$0]++ && ++n <= 3000' |
+    tr A-Z a-z | LC_ALL=C awk 'length >= 15' | LC_ALL=C tr -d '[:punct:] ' |
+    LC_ALL=C awk 'length && !seen[$0]++ && ++n <= 3000' |
     while IFS= read -r used; do printf %s "$used" | sha256sum | cut -c 1-16; done |
     LC_ALL=C sort > modules/identity/domain/src/common_passwords.txt
   ```
