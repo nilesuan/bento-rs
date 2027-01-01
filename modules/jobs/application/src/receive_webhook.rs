@@ -118,10 +118,9 @@ impl ReceiveWebhook {
         body: impl Future<Output = Result<B, AppError>> + Send,
     ) -> Result<Received, AppError> {
         let declared = webhook.declared();
-        // Not `require`, which takes it for off where nothing can tell: the
-        // sender would get a 404, and not send its news again.
-        let is_on = self.features.check(actor, declared.feature()).await?;
-        if !is_on || webhook.secrets().is_empty() {
+        // `check`, not `require`, which takes it for off where nothing can
+        // tell: the sender would get a 404, and not send its news again.
+        if webhook.secrets().is_empty() || !self.features.check(actor, declared.feature()).await? {
             return Err(Feature::unavailable());
         }
         let request = RECEIVE_WEBHOOK.on(incoming_webhook(declared.name()));
@@ -464,14 +463,20 @@ mod tests {
     /// A sender that gets a 404 may never send its news again.
     #[tokio::test]
     async fn while_nobody_can_tell_whether_it_is_on_the_sender_is_asked_to_send_again() {
-        let here = Harness::with(FakeAuthorizer::allow_all(), FakeFeatures::unreadable());
+        let mut here = Harness::with(FakeAuthorizer::allow_all(), FakeFeatures::unreadable());
 
         let (received, asked) = here.send(Sent::default()).await;
 
         assert_eq!(received.unwrap_err().kind(), ErrorKind::Internal);
         assert!(!asked, "its text is not read");
         assert!(here.queued().await.is_empty());
-        assert_eq!(here.counted(), [(NAME, "failed")]);
+
+        here.set.clear();
+        let (received, _) = here.send(Sent::default()).await;
+
+        let err = received.unwrap_err();
+        assert_eq!(err.code(), "feature.unavailable", "without a secret");
+        assert_eq!(here.counted(), [(NAME, "failed"), (NAME, "unavailable")]);
     }
 
     #[tokio::test]

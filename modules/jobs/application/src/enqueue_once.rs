@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jobs_domain::{DeadJobRepository, JobId, QUEUING_HOLD, UniqueKeys, WebhookDelivery};
+use jobs_domain::{DeadJobRepository, JobId, QUEUING_HOLD, UniqueKey, UniqueKeys, WebhookDelivery};
 use kernel::{AppError, Clock, NewJob};
 
 use crate::EnqueueJob;
@@ -71,7 +71,7 @@ impl EnqueueOnce {
             );
             return Ok(false);
         }
-        let doing = match self.enqueue.queue(id, job, trace).await {
+        let doing = match self.queue(id, job, trace).await {
             Ok(doing) => doing,
             Err(err) => {
                 if let Err(err) = self.free(delivery, id).await {
@@ -95,6 +95,28 @@ impl EnqueueOnce {
             );
         }
         Ok(true)
+    }
+
+    /// Queues `job` under `id`, and returns the job that does its work: this
+    /// one, or another that holds `job`'s own unique key. A dead job does no
+    /// work, and may hold its key all the same, as where a worker stopped
+    /// before it released that: `job` takes the key over then.
+    async fn queue(
+        &self,
+        id: JobId,
+        job: NewJob,
+        trace: Option<String>,
+    ) -> Result<JobId, AppError> {
+        let doing = self.enqueue.queue(id, job.clone(), trace.clone()).await?;
+        if doing == id || !self.dead.is_dead(doing).await? {
+            return Ok(doing);
+        }
+        if let Some(key) = job.unique_key().map(UniqueKey::of) {
+            self.keys
+                .release(&[(job.kind().name(), key, doing)])
+                .await?;
+        }
+        self.enqueue.queue(id, job, trace).await
     }
 
     /// Holds `delivery` for `id`, which is about to be queued, unless another
@@ -146,7 +168,7 @@ impl EnqueueOnce {
 mod tests {
     use std::time::Duration;
 
-    use jobs_domain::JobCatalog;
+    use jobs_domain::{JobCatalog, key_expiry};
     use kernel::{
         Actor, ErrorKind, Feature, FixedClock, TimeDelta, Timestamp,
         webhooks::{self, Check, IncomingWebhook},
@@ -336,6 +358,32 @@ mod tests {
         for name in ["msg_1", "msg_2"] {
             assert!(!queues(&jobs, at(6), name, same_work()).await, "done");
         }
+    }
+
+    /// As where a worker stopped between the death of a job and the release
+    /// of its key, or the store of keys did not answer.
+    #[tokio::test]
+    async fn a_dead_job_that_still_holds_its_key_does_no_delivery_s_work() {
+        let jobs = Jobs::new();
+        let same_work = || job().unique_by("parcel/7");
+        assert!(queues(&jobs, at(0), "msg_1", same_work()).await);
+        let [dead] = run(&jobs, at(1), gone).await[..] else {
+            panic!("one job")
+        };
+        let (kind, key) = (DELETE_CONTENT.name(), UniqueKey::of("parcel/7"));
+        let (dead, until) = (JobId::from_uuid(dead), key_expiry(at(1)));
+        let took = jobs.keys.take(kind, key, dead, at(1), until).await.unwrap();
+        assert_eq!(took, dead);
+        let held = [(kind, key, dead)];
+        jobs.keys.refresh(&held, until).await.unwrap();
+
+        assert!(queues(&jobs, at(2), "msg_2", same_work()).await);
+
+        let [doing] = run(&jobs, at(3), || Ok(())).await[..] else {
+            panic!("a job of its own")
+        };
+        assert_ne!(doing, dead.as_uuid());
+        assert!(!queues(&jobs, at(4), "msg_2", same_work()).await, "done");
     }
 
     #[tokio::test]
