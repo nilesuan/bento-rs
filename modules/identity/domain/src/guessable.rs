@@ -289,6 +289,8 @@ mod tests {
             "a brand new passphrase",
             "4@8({[<369!1|70$5+%2",
             "83920174650192837465",
+            // Six letters would be few, but each mark between them counts.
+            "x!#q$%z^&k*(w)p",
             "мой дядя самых честных правил",
             "私の秘密の言葉はとても長いです",
         ] {
