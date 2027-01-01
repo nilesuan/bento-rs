@@ -229,7 +229,8 @@ mod tests {
             &["books:Reserve", ""],
             &["books:Reserve", "10"],
             &["books:Reserve", "null"],
-            &["books:Reserve", "[true]"],
+            // What serde would take for a struct with these four fields.
+            &["books:Reserve", "[true, 0, [], null]"],
             &["books:Reserve", r#"{"everybody": true}"#],
             &["books:Reserve", r#"{"users": ["ada@example.com"]}"#],
             &["books:Reserve", "{}", "{}"],

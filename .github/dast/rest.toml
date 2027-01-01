@@ -9,10 +9,10 @@
 continue-on-failure = true
 headers = { Authorization = "Bearer ${DAST_ADMIN_TOKEN}" }
 
-# Every check of Schemathesis but one: that the server takes whatever the
-# document allows. The document does not say most limits yet, such as how
-# long a password is, so that check would fail on each. Turn it on with
-# #518, which states them.
+# Every check that Schemathesis makes unasked but one: that the server takes
+# whatever the document allows. The document does not say most limits yet,
+# such as how long a password is, so that check would fail on each. Turn it
+# on with #518, which states them.
 [checks]
 positive_data_acceptance.enabled = false
 

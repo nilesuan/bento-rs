@@ -7,7 +7,7 @@
 
 [ADR 0065](0065-test-the-running-server-from-outside.md) had Schemathesis test the GraphQL API alone: the server had no OpenAPI document then, and GraphQL reaches the same use cases as REST. Since #67 it has one, [`server/openapi.json`](../../server/openapi.json). A test keeps it as the code declares it, and the REST compatibility job ([ADR 0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)) keeps a change to it from breaking a client.
 
-Nothing compared it with what the server answers. Each handler names its statuses and bodies by hand, in an attribute beside the code, so an answer that is not what its attribute says passed every check, and broke the clients that are generated from the document. And REST runs code that GraphQL does not: the extractors of bodies, paths and queries, and each route's own.
+Nothing compared it with what the server answers, but for the errors of the token endpoint. Each handler names its statuses and bodies by hand, in an attribute beside the code, so an answer that is not what its attribute says passed every check, and broke the clients that are generated from the document. And REST runs code that GraphQL does not: the extractors of bodies, paths and queries, and each route's own.
 
 Schemathesis tests a REST API as it does a GraphQL one, and checks more: that each status, content type, header and body is as the document says, that what the document forbids is refused, and that what was deleted is gone. Tried on 2026-12-31, it found two bugs in its first 20 runs, which this record's change fixes (#581):
 
@@ -33,7 +33,7 @@ Three things stood between it and the API. A user who has just signed up is refu
 
 - **An operation's attribute is now checked against its handler**, and a wrong status, type or field in it fails the pull request that brings it, or soon after one. A new operation is checked without a line of its own. If it needs a name that the server knows, `rest.toml` gets one.
 - **A run may find what was there before its pull request.** That is a bug all the same, and gets a pull request of its own.
-- **Nine of the 79 operations never succeed here**, since they need what the run cannot make: an app from another host that asks for access, a link from an email, a dead job, or the run's own password changed, which would end its session. The tests of `server/tests/api/` send those.
+- **Nine of the 79 operations never succeed here**, since they need what the run cannot make: an app from another host that asks for access, a link from an email, a dead job, or the run's own password changed, which would end its session. The tests of `server/tests/api/` send those. And some runs never come to end the other sessions of a user that they signed in.
 - **The DAST job takes about a minute longer**, for some 3,400 requests.
 - **Who is refused is not what it checks.** The document has a token as optional on every operation, and the run is an admin's. `server/tests/api/refusals.rs` sends each route as a caller whom no policy allows it.
 - **GraphQL's answers need no such check**: async-graphql makes each from the types that the schema is made of, and refuses a query that the schema does not allow.
