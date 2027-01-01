@@ -18,6 +18,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   A project that takes Bento as packages gets this with the release. A project made from an earlier commit copies `shared/kernel/src/schedules.rs`, with its lines in `lib.rs`, `modules/jobs/`, whole, with its migration `20261231233024_keep_schedules.sql`, and `framework/src/schedules.rs`, with what changed beside it in `backlogs.rs`, `commands.rs`, `health.rs`, `jobs.rs`, `module.rs`, `modules.rs`, `program.rs` and `retention.rs`, and in `testing/src/app.rs`.
 
+### Changed
+
+- **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
+
+  Nothing in the binary changes, and a project has nothing to port.
+
 ### Fixed
 
 - **A unique job that runs keeps its key, also where the queue's answer to it was lost** (#64, [ADR 0225](docs/adr/0225-run-jobs-on-a-schedule.md), which amends [ADR 0086](docs/adr/0086-let-a-job-be-unique-by-a-key.md)). Where a queue took a job but its answer got lost, as when the connection broke at that moment, the dispatch failed and freed the key. By then, a worker could be running the job, and the next dispatch with that key queued a second one beside it. Now the key stays with a job that a worker has claimed. The entry above says how a project gets this.

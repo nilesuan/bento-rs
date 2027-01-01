@@ -7,6 +7,7 @@
 - Amended by [0038](0038-limit-attempts.md): the token endpoint limits how often one address asks for a token, and answers 429 `temporarily_unavailable` past it, and 500 `server_error` when something fails, both in OAuth's form
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): a client secret that expired or was revoked is deleted once its retention period has passed (`AUTH_TOKEN_RETENTION_DAYS`)
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): where people may connect apps, the token endpoint takes `authorization_code` and `refresh_token` from those apps too; every grant takes a `resource`, one part of the API that the token is then for alone
+- Amended by [0222](0222-let-one-account-belong-to-several-tenants.md): a service account is a tenant's or the deployment's
 
 ## Context
 

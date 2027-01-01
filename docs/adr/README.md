@@ -31,31 +31,31 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 |
-| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055 and 0088 |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055, 0088 and 0220 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 and 0045 |
-| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0014, 0015, 0025, 0026, 0038, 0039, 0085 and 0146 |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140 and 0183 |
+| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0014, 0015, 0025, 0026, 0038, 0039, 0085, 0146 and 0222 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140, 0183 and 0221 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0014, 0016, 0039, 0102, 0103 and 0180 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0012, 0097, 0148, 0150, 0151, 0162, 0164 and 0213 |
-| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132, 0135 and 0213 |
-| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165 and 0171 |
+| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132, 0135, 0213 and 0220 |
+| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165, 0171 and 0221 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0025 and 0134 |
-| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053 and 0182 |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053, 0182 and 0222 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048, 0102 and 0184 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
-| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124, 0170 and 0225 |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124, 0170, 0220 and 0225 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086, 0112 and 0184 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 and 0184 |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106, 0141, 0191 and 0200 |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 and 0032 |
-| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038, 0039 and 0165 |
-| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099, 0131, 0144, 0155, 0165 and 0186 |
+| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038, 0039, 0165 and 0222 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099, 0131, 0144, 0155, 0165, 0186 and 0222 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted; amended by 0126 |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
-| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted; amended by 0117 |
+| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted; amended by 0117 and 0221 |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0060, 0066, 0072, 0073, 0075 and 0145 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted; amended by 0139 and 0191 |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040, 0126 and 0134 |
@@ -68,7 +68,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094, 0103, 0164 and 0165 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103, 0122, 0134 and 0182 |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047, 0049 and 0165 |
-| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144, 0146, 0164, 0170 and 0184 |
+| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144, 0146, 0164, 0170, 0184 and 0220 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted; amended by 0103 and 0147 |
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057, 0141, 0156, 0160 and 0210 |
@@ -112,7 +112,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
 | [0084](0084-limit-requests-to-every-route.md) | Limit requests to every route, per principal and per address, in a layer of the server | accepted; amended by 0132 and 0134 |
 | [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md) | Rotate the JWT secret without signing anyone out: sign with the current secret, read with the ones it replaced by their `kid`, and keep the attempt counts by a key of their own | accepted |
-| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184 and 0225 |
+| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184, 0220 and 0225 |
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 and 0191 |
@@ -131,7 +131,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md) | Keep emails while the provider refuses the sender, for up to a day, with no try counted | accepted |
 | [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 and 0146 |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
-| [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
+| [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted; amended by 0220 |
 | [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 and 0200 |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
@@ -191,10 +191,10 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0171](0171-keep-the-flag-of-an-optional-part.md) | Keep the flag of an optional part, which its declaration says; take no rollout to some users for what the server does by itself; and have work that waits in a queue ask for its feature again at its turn (amends 0013, 0164, 0170 and 0190) | accepted |
 | [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md) | Encrypt what must not be readable, with a key for each module, which a root key in the settings opens (amends 0010) | accepted; amended by 0181, 0182, 0184 and 0187 |
 | [0181](0181-change-the-keys-while-the-server-runs.md) | Change a module's key, and the root key, while the server runs: a command makes a new version, it and the workers write the rows anew, and a version that no row has needed for an hour is retired (amends 0047, 0180 and 0182) | accepted; amended by 0184, 0185 and 0187 |
-| [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md) | Count only the rows that Bento signed where they say who someone is or what they may do (amends 0015, 0040, 0122 and 0180) | accepted; amended by 0181 and 0187 |
-| [0183](0183-list-who-may-be-an-admin-in-the-settings.md) | List who may be an admin in the settings, for a project that wants it strict, and show who is one with `bento admins` (amends 0009 and 0100) | accepted |
-| [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md) | Encrypt the personal data that modules keep, and find a row by a fingerprint of its value, which keeps the value unique as well, also while the key changes (amends 0016, 0020, 0021, 0042, 0086, 0180 and 0181) | accepted; amended by 0186 and 0187 |
-| [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md) | Tell what is wrong with a row from what is wrong with its table by what else Postgres writes, while a key is changed: neither holds up what can be done (amends 0181) | accepted |
+| [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md) | Count only the rows that Bento signed where they say who someone is or what they may do (amends 0015, 0040, 0122 and 0180) | accepted; amended by 0181, 0187 and 0221 |
+| [0183](0183-list-who-may-be-an-admin-in-the-settings.md) | List who may be an admin in the settings, for a project that wants it strict, and show who is one with `bento admins` (amends 0009 and 0100) | accepted; amended by 0221 |
+| [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md) | Encrypt the personal data that modules keep, and find a row by a fingerprint of its value, which keeps the value unique as well, also while the key changes (amends 0016, 0020, 0021, 0042, 0086, 0180 and 0181) | accepted; amended by 0186, 0187 and 0220 |
+| [0185](0185-tell-a-rows-fault-from-its-tables-by-what-else-postgres-writes.md) | Tell what is wrong with a row from what is wrong with its table by what else Postgres writes, while a key is changed: neither holds up what can be done (amends 0181) | accepted; amended by 0220 |
 | [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md) | End the sessions and the links of a user whose address an operator corrects, once the new one is saved, so that whoever reads the old one keeps nothing that works (amends 0026, 0093, 0155 and 0184) | accepted |
 | [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md) | Leave a decision record as it is once it is on `main`, released or not, and write what is decided later into one of its own; what was added to four after they were accepted stays, and is named (amends 0180, 0181, 0182 and 0184) | accepted |
 | [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md) | Count the whole store before the daily sweep removes anything, and remove only where the files database names at least as many of its contents as it does not, no more than the count found; keep the sweep's feature once it is on for everyone (amends 0164) | accepted; amended by 0171 |
@@ -208,5 +208,8 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0211](0211-run-codeql-from-a-workflow.md) | Run CodeQL from a workflow, in place of code scanning's default setup, so that a pull request from a fork is scanned too (amends 0064, 0068 and 0210) | accepted; amended by 0212 |
 | [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md) | Keep the dismissed alerts when another scan takes over: leave what default setup uploaded, and keep the names of the workflow's scans (amends 0211) | accepted |
 | [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md) | Ask Postgres first for a post-quantum key exchange, and let no crate of a program take that back: a test and `deny.toml` refuse the library ring (amends 0011, 0012 and 0056) | accepted |
+| [0220](0220-keep-each-tenants-rows-apart.md) | Keep each tenant's rows apart in one database, where Postgres hides those of every other tenant, and the server says for each transaction which one it is (amends 0005, 0012, 0019, 0042, 0086, 0105, 0184 and 0185) | accepted |
+| [0221](0221-give-each-tenant-policies-of-its-own.md) | Give each tenant roles and policies of its own, under those of the deployment, which reach a tenant's things only where they name them (amends 0009, 0013, 0029, 0182 and 0183) | accepted |
+| [0222](0222-let-one-account-belong-to-several-tenants.md) | Let one account belong to several tenants, by invitation, and a session be in one, which its tokens name (amends 0008, 0015, 0025 and 0026) | accepted |
 | [0225](0225-run-jobs-on-a-schedule.md) | Run jobs on a schedule, one for each of its times, and none until an admin turns it on: the scheduler claims a time in a small table of the jobs module, and a job asks at its turn whether another of its schedule runs (amends 0019, 0086 and 0134) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |

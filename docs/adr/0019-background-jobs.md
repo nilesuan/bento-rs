@@ -10,6 +10,7 @@
 - Amended by [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md): the queue says how many jobs are due, and the store of dead jobs how many it keeps, for gauges that every process exports
 - Amended by [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md): a job keeps the `traceparent` and `tracestate` of the request that queued it, whatever `OTEL_PROPAGATORS` says, and never its `baggage`
 - Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): while the files module is off, `files:DeleteContent` fails where the store holds no content of the files that are left
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): a job holds the tenant that it was queued for, and runs for it
 - Amended by [0225](0225-run-jobs-on-a-schedule.md): a module can have a kind of job run on a schedule, one at a time, and of its dead jobs only the newest is kept
 
 ## Context

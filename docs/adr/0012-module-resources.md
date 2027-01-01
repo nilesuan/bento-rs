@@ -10,6 +10,7 @@
 - Amended by [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md): what a module keeps on its cache server that is not a cache, such as the list of revoked tokens, goes over a connection of its own, not the one that the modules' caches share
 - Amended by [0135](0135-have-a-remote-postgres-prove-who-it-is.md): a database server on another machine must prove over TLS who it is, unless its URL or `PGSSLMODE` says otherwise
 - Amended by [0213](0213-ask-postgres-for-a-post-quantum-key-exchange.md): Bento has one provider for rustls, aws-lc-rs, and the server still installs it at startup, since a project's crate may bring a second one
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): a `Database` gives adapters an executor of its own in place of sqlx's pool, and once tenants are on, a module's cache keeps each tenant's entries apart
 
 ## Context
 
