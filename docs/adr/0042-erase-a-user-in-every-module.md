@@ -12,6 +12,7 @@
 - Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): a dead `files:DeleteContent` job no longer leaves its content for good: the daily sweep of the contents that no record names removes it, once an admin turns it on
 - Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): a module that is off still erases what it kept, and while the files module is, its step deletes nothing, and fails, where the store holds no file that it knows
 - Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): with `APP_ENCRYPTION=on`, the default, the emails to an address are found by a fingerprint of it, `recipient_fingerprint`, not by `lower(recipient)`
+- Amended by [0220](0220-keep-each-tenants-rows-apart.md): once tenants are on, a deleted user is erased in each tenant that they were ever in, besides the deployment's own rows
 
 ## Context
 
