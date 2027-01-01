@@ -2,7 +2,7 @@
   <a href="https://bento-rs.dev/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
-      <img src="docs/assets/hero-light.png" width="100%" alt="bento-rs — Rust APIs, out of the box. A smiling crab waves from a bento box.">
+      <img src="docs/assets/hero-light.png" width="100%" alt="bento-rs: Rust APIs, out of the box. A smiling crab waves from a lunch box.">
     </picture>
   </a>
 </p>
