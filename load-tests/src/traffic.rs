@@ -58,8 +58,8 @@ pub struct Outcome {
     pub wrong: BTreeMap<String, u64>,
     /// The orders that the server confirmed: whose, and which.
     pub placed: Vec<(usize, String)>,
-    /// Who sent an order that got no answer: it may have been placed.
-    pub unanswered: Vec<usize>,
+    /// Who sent an order that it did not confirm, and may have placed.
+    pub in_doubt: Vec<usize>,
 }
 
 impl Outcome {
@@ -68,10 +68,10 @@ impl Outcome {
         self.times.len() as f64 / self.took.as_secs_f64()
     }
 
-    fn add(&mut self, other: Self) {
+    pub fn add(&mut self, other: Self) {
         self.times.extend(other.times);
         self.placed.extend(other.placed);
-        self.unanswered.extend(other.unanswered);
+        self.in_doubt.extend(other.in_doubt);
         for (all, more) in [
             (&mut self.refused, other.refused),
             (&mut self.wrong, other.wrong),
@@ -135,9 +135,6 @@ async fn work(
         let answer = match connection.send(request).await {
             Ok((status, body)) => operation.judge(user, status, &body),
             Err(err) => {
-                if operation == Operation::PlaceOrder {
-                    outcome.unanswered.push(whose);
-                }
                 match Connection::open(target.address).await {
                     Ok(another) => connection = another,
                     // Not at once again: nothing listens, for now.
@@ -146,6 +143,9 @@ async fn work(
                 Answer::Wrong(format!("{}: no answer: {err:#}", operation.name()))
             }
         };
+        if operation == Operation::PlaceOrder && answer.leaves_in_doubt() {
+            outcome.in_doubt.push(whose);
+        }
         match answer {
             Answer::Right(order) => {
                 outcome.times.push(since.elapsed());

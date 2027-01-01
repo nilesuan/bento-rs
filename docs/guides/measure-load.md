@@ -28,12 +28,12 @@ The run fails, whatever the machine, where:
 
 - an answer is wrong, or is about another user;
 - the server refuses a request that it has room for, or answers one that it has no room for with anything but 503 or 429;
-- an order that it confirmed is not in the user's list, or is there twice, or one is there that it never confirmed;
+- an order that it confirmed is not in the user's list, or is there twice, or one is there that it neither confirmed nor gave up on half way;
 - `/health/live` takes over a second while the server is busy, after which Kubernetes, say, would take it for dead;
 - a light load stays slower after the flood than it was before;
 - the server logs an error.
 
-The report begins with them, and with the machine. What the build beside yours does wrong is there too, and does not fail the run. Compare no number with one from another machine, or from another day: compare two builds in one run.
+The report begins with them, and with the machine. What the build beside yours does wrong is there too, and does not fail the run. A server that stops ends the run without a report: the error says which it was, how it ended, and what it logged last. Compare no number with one from another machine, or from another day: compare two builds in one run.
 
 ## Compare two builds
 
@@ -59,7 +59,7 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo run --release -p 
   --set DATABASE_MAX_CONNECTIONS=20 --beside target/release/bento
 ```
 
-`--set` may be given more than once. Here a better number is as telling as a worse one, and "alike" says that the setting is not worth having for these requests on this machine.
+`--set` may be given more than once, and for any setting but where the server and its databases are, and how it logs. Here a better number is as telling as a worse one, and "alike" says that the setting is not worth having for these requests on this machine.
 
 ## In CI
 

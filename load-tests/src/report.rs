@@ -243,18 +243,21 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
     let steps = results.first().map_or(0, |results| results.steps.len());
     for number in 0..steps {
         for (column, results) in results.iter().enumerate() {
-            let Some((a_second, answers)) = results.steps.get(number) else {
+            let Some(step) = results.steps.get(number) else {
                 continue;
             };
             if column == 0 {
-                write!(out, "| {} |", count(*a_second))?;
+                write!(out, "| {} |", count(step.came))?;
+            }
+            write!(out, " {}", count(step.answers.a_second))?;
+            if step.refused > 0 {
+                write!(out, ", {} refused", step.refused)?;
             }
             write!(
                 out,
-                " {} | {} | {} |",
-                count(answers.a_second),
-                milliseconds(Some(answers.median)),
-                milliseconds(Some(answers.p99)),
+                " | {} | {} |",
+                milliseconds(Some(step.answers.median)),
+                milliseconds(Some(step.answers.p99)),
             )?;
         }
         writeln!(out)?;
@@ -268,14 +271,14 @@ fn slows_down(results: &[Results], out: &mut String) -> fmt::Result {
         let keeps_up = results
             .steps
             .iter()
-            .take_while(|(_, answers)| answers.p99 <= QUICK)
+            .take_while(|step| step.answers.p99 <= QUICK)
             .last();
         match keeps_up {
-            Some((a_second, _)) => writeln!(
+            Some(step) => writeln!(
                 out,
                 "{build}99 in 100 were answered within {} ms up to {} requests a second.\n",
                 QUICK.as_millis(),
-                count(*a_second),
+                count(step.came),
             )?,
             None => writeln!(
                 out,
@@ -307,8 +310,7 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
             out,
             "{program}:\n\n\
              - With {FLOOD} requests waiting at once, it answered {} a second, half of them within {} \
-             and 99 in 100 within {}. It refused {refused}. `/health/live` answered within {} \
-             all the while.\n\
+             and 99 in 100 within {}. It refused {refused}. `/health/live` {}.\n\
              - A light load took {} at the median before that, and {} right after.\n\
              - While {SIGN_INS} connections signed in as fast as they could, others read an order in {} \
              at the median, 99 in 100 within {}.\n\
@@ -316,7 +318,13 @@ fn takes_more(about: &About, results: &[Results], out: &mut String) -> fmt::Resu
             count(answers.a_second),
             median(answers),
             p99(answers),
-            alive.map_or_else(|| "no longer".to_owned(), |alive| milliseconds(Some(alive))),
+            alive.map_or_else(
+                || "did not answer in time".to_owned(),
+                |alive| format!(
+                    "answered within {} all the while",
+                    milliseconds(Some(alive))
+                )
+            ),
             median(before),
             median(after),
             median(beside_sign_ins),
@@ -377,6 +385,7 @@ fn milliseconds(time: Option<Duration>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::Step;
 
     /// Rounds that answered so many requests a second, for so many
     /// microseconds of CPU each.
@@ -447,7 +456,11 @@ mod tests {
         Results {
             rounds: vec![vec![round(20); rounds_of_each]; LOADS.len()],
             steps: [(500.0, 5), (1000.0, 9), (2000.0, 800), (2500.0, 90)]
-                .map(|(came, p99)| (came, round(p99)))
+                .map(|(came, p99)| Step {
+                    came,
+                    answers: round(p99),
+                    refused: u64::from(came > 2000.0) * 7,
+                })
                 .to_vec(),
             faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
             ..Results::default()
@@ -483,6 +496,8 @@ mod tests {
         // More came in than it answers, at 2,000 a second. That 2,500 look
         // better again is chance.
         assert!(alone.contains("\n99 in 100 were answered within 100 ms up to 1,000 requests"));
+        assert!(alone.contains("\n| 2,000 | 1,000 | "));
+        assert!(alone.contains("\n| 2,500 | 1,000, 7 refused | "));
         assert!(!alone.contains("Verdict"));
         assert!(beside.starts_with("# Load test of bento 2, beside bento 1\n"));
         assert!(beside.contains("\nThat: 99 in 100 were answered within 100 ms up to 1,000"));

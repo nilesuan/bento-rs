@@ -70,12 +70,12 @@ impl Target {
     }
 
     /// What is wrong with the orders that the server has, if anything, once it
-    /// has confirmed `placed`, and `unanswered` got no answer: each order that
-    /// it confirmed is there once, with no other.
+    /// has confirmed `placed`: each order that it confirmed is there once, and
+    /// no other, but for those that the users `in_doubt` sent.
     pub async fn check_orders(
         &self,
         placed: &[(usize, String)],
-        unanswered: &[usize],
+        in_doubt: &[usize],
     ) -> anyhow::Result<Vec<String>> {
         let mut confirmed: Vec<HashSet<&str>> = self
             .first_orders
@@ -100,7 +100,7 @@ impl Target {
                 continue;
             };
             let distinct: HashSet<&str> = listed.iter().map(String::as_str).collect();
-            let in_doubt = unanswered.iter().filter(|user| **user == whose).count();
+            let in_doubt = in_doubt.iter().filter(|user| **user == whose).count();
             lost += confirmed.difference(&distinct).count();
             twice += listed.len() - distinct.len();
             unknown += distinct

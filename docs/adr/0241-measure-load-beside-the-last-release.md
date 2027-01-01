@@ -24,7 +24,7 @@ What could send the load:
 - **It reads each answer, and looks for what must hold at any speed**, which fails the run on any machine:
   - each answer is right, and about the user who asked;
   - with no more than it can take, the server refuses nothing. With more, it may answer 503 or 429, and no other error;
-  - each order that it confirmed is in its user's list once, and no other order is;
+  - each order that it confirmed is in its user's list once, and no other order is, unless the server gave up on it half way;
   - while 512 requests wait, `/health/live` answers within a second, which is what Kubernetes gives a probe by default;
   - after that, a light load is answered as quickly as before;
   - the server logs no error.

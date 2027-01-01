@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::bail;
+
 use crate::{
     operations::Operation::{self, *},
     target::Target,
@@ -140,13 +142,23 @@ pub struct Round {
 pub struct Results {
     /// The rounds of each of [`LOADS`].
     pub rounds: Vec<Vec<Round>>,
-    /// How many requests a second came in at each step, and the answers.
-    pub steps: Vec<(f64, Round)>,
+    /// The answers to each rate of requests.
+    pub steps: Vec<Step>,
     pub flood: Option<Flood>,
     /// The most memory that it held at once, in bytes.
     pub memory: Option<u64>,
     /// What went wrong, whatever the machine.
     pub faults: Vec<String>,
+}
+
+/// What a server did with so many requests a second.
+#[derive(Debug, Clone, Copy)]
+pub struct Step {
+    pub came: f64,
+    pub answers: Round,
+    /// How many it refused, as it may from where more come in than it can
+    /// take.
+    pub refused: u64,
 }
 
 /// What a server did with more than it can take.
@@ -224,19 +236,31 @@ pub async fn measure(targets: Vec<Target>, plan: Plan) -> anyhow::Result<Vec<Res
         .iter()
         .filter_map(Run::capacity)
         .fold(f64::INFINITY, f64::min);
-    anyhow::ensure!(capacity.is_normal(), "no request was answered");
+    if !capacity.is_normal() {
+        let wrong = runs.iter().flat_map(|run| run.all.wrong.keys());
+        let wrong: Vec<_> = wrong.map(String::as_str).collect();
+        bail!("none of {} was answered: {}", MIX.name, wrong.join("; "));
+    }
     for (number, share) in SHARES.into_iter().enumerate() {
-        let a_second = capacity * share;
-        eprintln!("{a_second:.0} requests a second");
+        let came = capacity * share;
+        eprintln!("{came:.0} requests a second");
         for run in in_turn(&mut runs, number) {
-            let step = Traffic {
+            let traffic = Traffic {
                 connections: SPREAD,
                 time: plan.step,
-                pace: Pace::Arriving(a_second),
+                pace: Pace::Arriving(came),
                 ..MIX.traffic()
             };
-            let answers = run.send(step).await?;
-            run.results.steps.push((a_second, answers));
+            let (answers, refused) = if share < 1.0 {
+                (run.send(traffic).await?, 0)
+            } else {
+                run.send_more(traffic).await?
+            };
+            run.results.steps.push(Step {
+                came,
+                answers,
+                refused,
+            });
         }
     }
     let mut results = Vec::with_capacity(runs.len());
@@ -260,8 +284,8 @@ struct Run {
     target: Arc<Target>,
     plan: Plan,
     results: Results,
-    placed: Vec<(usize, String)>,
-    unanswered: Vec<usize>,
+    /// What came of all that was sent, but for the times.
+    all: Outcome,
 }
 
 impl Run {
@@ -270,37 +294,37 @@ impl Run {
             target: Arc::new(target),
             plan,
             results: Results::default(),
-            placed: Vec::new(),
-            unanswered: Vec::new(),
+            all: Outcome::default(),
         }
     }
 
-    /// The answers to `traffic`, each of which must be right.
+    /// The answers to `traffic`, no more than the server can take: it must
+    /// answer each request, and right.
     async fn send(&mut self, traffic: Traffic) -> anyhow::Result<Round> {
         let before = self.target.usage();
-        let mut outcome = send(&self.target, traffic).await?;
+        let outcome = send(&self.target, traffic).await?;
         let cpu = self
             .target
             .usage()
             .zip(before)
             .map(|(after, before)| after.cpu.saturating_sub(before.cpu));
-        self.note(&mut outcome);
-        Ok(Round::of(&mut outcome, cpu))
+        Ok(self.note(outcome, cpu))
     }
 
-    /// Keeps the orders, for the check at the end, and what was not right.
-    fn note(&mut self, outcome: &mut Outcome) {
-        self.placed.append(&mut outcome.placed);
-        self.unanswered.append(&mut outcome.unanswered);
-        let faults = &mut self.results.faults;
-        for (what, count) in mem::take(&mut outcome.wrong) {
-            faults.push(format!("{count} times: {what}"));
-        }
-        for (what, count) in mem::take(&mut outcome.refused) {
-            faults.push(format!(
-                "{count} times, with no more than it can take: {what}"
-            ));
-        }
+    /// The answers to `traffic`, more than the server can take, and how many
+    /// requests it refused, as it may. What it does answer must be right.
+    async fn send_more(&mut self, traffic: Traffic) -> anyhow::Result<(Round, u64)> {
+        let mut outcome = send(&self.target, traffic).await?;
+        let refused = mem::take(&mut outcome.refused).values().sum();
+        Ok((self.note(outcome, None), refused))
+    }
+
+    /// Keeps what came of some traffic, for the end, but for the times.
+    fn note(&mut self, mut outcome: Outcome, cpu: Option<Duration>) -> Round {
+        let round = Round::of(&mut outcome, cpu);
+        outcome.times = Vec::new();
+        self.all.add(outcome);
+        round
     }
 
     /// What the server answered of [`MIX`], in a second.
@@ -332,11 +356,9 @@ impl Run {
             time: self.plan.flood,
             ..MIX.traffic()
         };
-        let mut outcome = send(&self.target, flood).await?;
+        let flood = self.send_more(flood).await;
         let alive = probe.stop();
-        let refused = mem::take(&mut outcome.refused).values().sum();
-        self.note(&mut outcome);
-        let answers = Round::of(&mut outcome, None);
+        let (answers, refused) = flood?;
         if let Err(fault) = &alive {
             let fault = format!("GET /health/live during a flood: {fault}");
             self.results.faults.push(fault);
@@ -371,9 +393,8 @@ impl Run {
         };
         let (sign_ins, reads) =
             tokio::join!(send(&self.target, sign_ins), send(&self.target, reads));
-        let (mut sign_ins, mut reads) = (sign_ins?, reads?);
-        self.note(&mut sign_ins);
-        self.note(&mut reads);
+        self.note(sign_ins?, None);
+        let beside_sign_ins = self.note(reads?, None);
 
         self.results.flood = Some(Flood {
             answers,
@@ -381,19 +402,32 @@ impl Run {
             alive: alive.ok(),
             before,
             after,
-            beside_sign_ins: Round::of(&mut reads, None),
+            beside_sign_ins,
         });
         Ok(())
     }
 
-    /// Looks for the orders that the server confirmed.
+    /// Says what was wrong of all that came back, and looks for the orders
+    /// that the server confirmed.
     async fn finish(mut self) -> Results {
         self.results.memory = self.target.usage().map(|usage| usage.memory);
-        let faults = self.target.check_orders(&self.placed, &self.unanswered);
-        let faults = faults
-            .await
-            .unwrap_or_else(|err| vec![format!("its orders could not be read: {err:#}")]);
-        self.results.faults.extend(faults);
+        let faults = &mut self.results.faults;
+        for (what, count) in &self.all.wrong {
+            faults.push(format!("{count} times: {what}"));
+        }
+        for (what, count) in &self.all.refused {
+            faults.push(format!(
+                "{count} times, with no more than it can take: {what}"
+            ));
+        }
+        let orders = self
+            .target
+            .check_orders(&self.all.placed, &self.all.in_doubt);
+        faults.extend(
+            orders
+                .await
+                .unwrap_or_else(|err| vec![format!("its orders could not be read: {err:#}")]),
+        );
         self.results
     }
 }
@@ -414,8 +448,14 @@ impl Probe {
             let mut longest = Duration::ZERO;
             loop {
                 let start = Instant::now();
-                alive(address).map_err(|err| format!("{err}, after {:?}", start.elapsed()))?;
-                longest = longest.max(start.elapsed());
+                let answer = alive(address);
+                let took = start.elapsed();
+                answer.map_err(|err| format!("{err}, after {took:?}"))?;
+                // A connection and each part of an answer may take so long.
+                if took > ALIVE_WITHIN {
+                    return Err(format!("it took {took:?}"));
+                }
+                longest = longest.max(took);
                 if stopped.load(Ordering::Relaxed) {
                     return Ok(longest);
                 }
@@ -434,7 +474,8 @@ impl Probe {
     }
 }
 
-/// Fails unless the server says within [`ALIVE_WITHIN`] that it runs.
+/// Fails unless the server says that it runs, without a pause of more than
+/// [`ALIVE_WITHIN`].
 fn alive(address: SocketAddr) -> std::io::Result<()> {
     let mut stream = TcpStream::connect_timeout(&address, ALIVE_WITHIN)?;
     stream.set_read_timeout(Some(ALIVE_WITHIN))?;
@@ -447,5 +488,31 @@ fn alive(address: SocketAddr) -> std::io::Result<()> {
     } else {
         let status = answer.lines().next().unwrap_or("nothing");
         Err(std::io::Error::other(status.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use super::*;
+
+    /// Each part comes in time, and the last of them does not.
+    #[test]
+    fn a_server_must_have_said_in_time_that_it_runs() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let probe = Probe::start(listener.local_addr().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        // Else its end would be an error.
+        let _ = stream.read(&mut [0; 1024]).unwrap();
+
+        for part in ["HTTP/1.1 200 OK\r\n", "\r\n"] {
+            thread::sleep(ALIVE_WITHIN * 3 / 5);
+            stream.write_all(part.as_bytes()).unwrap();
+        }
+        drop(stream);
+
+        let fault = probe.stop().unwrap_err();
+        assert!(fault.starts_with("it took 1."), "{fault}");
     }
 }

@@ -136,11 +136,8 @@ impl Server {
     async fn wait_until_ready(&mut self) -> anyhow::Result<()> {
         let deadline = Instant::now() + STARTS_WITHIN;
         loop {
-            if let Some(status) = self.process.try_wait()? {
-                bail!(
-                    "the server stopped as it started, {status}: {}",
-                    self.last_words()
-                );
+            if let Some(ended) = self.ended() {
+                bail!("the server did not start: {ended}");
             }
             if let Ok(mut connection) = Connection::open(self.address).await
                 && let Ok(_) = connection
@@ -162,6 +159,12 @@ impl Server {
 
     pub fn id(&self) -> u32 {
         self.process.id()
+    }
+
+    /// How it ended, if it has, and what it logged last.
+    pub fn ended(&mut self) -> Option<String> {
+        let status = self.process.try_wait().ok()??;
+        Some(format!("it stopped, {status}: {}", self.last_words()))
     }
 
     /// The errors that it has logged.

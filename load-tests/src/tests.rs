@@ -43,8 +43,9 @@ enum Fault {
     Fails,
     /// It refuses a request that it has room for.
     Refuses,
-    /// It refuses what it has no room for, and says so, as it may.
-    RefusesTheRest,
+    /// It gives up on what it has no room for, and says so, as it may: an
+    /// order is placed by then.
+    GivesUp,
     /// It does not say that it runs, once it has had much to do.
     SeemsDead,
     /// It never gets over having had much to do.
@@ -132,9 +133,8 @@ async fn answer(
     fake.at_once.fetch_sub(1, Relaxed);
 
     let body = serde_json::from_str(&body).unwrap_or_default();
-    let (status, answer) = match headers.get("authorization") {
+    let (mut status, mut answer) = match headers.get("authorization") {
         _ if live => (200, json!({ "status": "ok" })),
-        _ if busy && has(Fault::RefusesTheRest) => (503, json!({ "code": "full" })),
         None => fake.session(&body),
         Some(token) => {
             let token = token.to_str().unwrap().strip_prefix("Bearer ");
@@ -146,6 +146,9 @@ async fn answer(
             fake.answer_user(token.unwrap().parse().unwrap(), &uri, &body, fault)
         }
     };
+    if busy && !live && has(Fault::GivesUp) {
+        (status, answer) = (503, json!({ "code": "request.timeout" }));
+    }
     (StatusCode::from_u16(status).unwrap(), Json(answer))
 }
 
@@ -256,7 +259,9 @@ fn options_say_what_to_measure() {
         "--besides c",
         "--beside",
         "--set NAME",
+        "--set LOG_FORMAT=pretty",
         "--set DATABASE_URL=postgres://db.example.com/app",
+        "--set ORDERS_DATABASE_READ_URL=postgres://db.example.com/app",
         "c",
     ] {
         assert!(read(wrong).is_err(), "{wrong}");
@@ -340,13 +345,25 @@ async fn each_fault_is_found() {
 }
 
 #[tokio::test]
-async fn a_server_may_refuse_what_it_has_no_room_for() {
+async fn a_server_may_give_up_on_what_it_has_no_room_for() {
     let _alone = ALONE.lock().await;
 
-    let results = results(&[Fault::RefusesTheRest]).await;
+    let results = results(&[Fault::GivesUp]).await;
 
     assert!(results.flood.unwrap().refused > 0);
-    assert!(results.faults.is_empty());
+    assert!(results.faults.is_empty(), "{:?}", results.faults);
+}
+
+/// From where more comes in than it can take, a refusal is no fault, and the
+/// report says how many there were.
+#[tokio::test]
+async fn a_server_may_refuse_some_of_more_than_it_can_take() {
+    let _alone = ALONE.lock().await;
+
+    let results = results(&[Fault::Refuses]).await;
+
+    let refused: Vec<_> = results.steps.iter().map(|step| step.refused > 0).collect();
+    assert_eq!(refused, [false, false, false, false, false, true, true]);
 }
 
 /// Requests that come in while the server is behind wait for it, though no

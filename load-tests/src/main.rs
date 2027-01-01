@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -89,10 +90,14 @@ fn options(mut arguments: impl Iterator<Item = String>) -> anyhow::Result<Option
                 let (name, value) = setting
                     .split_once('=')
                     .context("--set takes a setting as NAME=value")?;
-                // Where the server is, and its database, are the load tests'
-                // to choose: never a database that people use.
-                if ["APP_HOST", "APP_PORT", "DATABASE_URL"].contains(&name) {
-                    bail!("the load tests set {name} themselves");
+                // Where the server is, and how it logs, which they read. And
+                // its databases, of which each module may have one of its
+                // own: never one that people use.
+                if ["APP_HOST", "APP_PORT", "LOG_FORMAT"].contains(&name)
+                    || name.ends_with("DATABASE_URL")
+                    || name.ends_with("DATABASE_READ_URL")
+                {
+                    bail!("the load tests choose {name} themselves");
                 }
                 settings.push((name.to_owned(), value.to_owned()));
             }
@@ -136,8 +141,21 @@ async fn run(options: &Options, database_url: &str) -> anyhow::Result<ExitCode> 
         Some(server) => server.database.version().await?,
         None => bail!("no program to measure"),
     };
-    let mut results = run::measure(targets, options.plan).await?;
-    for (results, server) in results.iter_mut().zip(&servers) {
+    let mut results = match run::measure(targets, options.plan).await {
+        Ok(results) => results,
+        Err(err) => {
+            // Most likely, one of them has stopped, or is about to.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for (server, program) in servers.iter_mut().zip(&programs) {
+                if let Some(ended) = server.ended() {
+                    return Err(err.context(format!("{program}: {ended}")));
+                }
+            }
+            return Err(err);
+        }
+    };
+    for (results, server) in results.iter_mut().zip(&mut servers) {
+        results.faults.extend(server.ended());
         let errors = server.errors();
         if let Some(first) = errors.first() {
             let count = errors.len();

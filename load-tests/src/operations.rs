@@ -45,6 +45,19 @@ pub enum Answer {
     Wrong(String),
 }
 
+impl Answer {
+    /// Whether the server may have done what it was asked for all the same.
+    /// One that runs out of time half way does not know, and says so; any
+    /// other refusal comes before it begins.
+    pub fn leaves_in_doubt(&self) -> bool {
+        match self {
+            Self::Right(_) => false,
+            Self::Refused(what) => what.ends_with(" request.timeout"),
+            Self::Wrong(_) => true,
+        }
+    }
+}
+
 impl Operation {
     pub fn name(self) -> &'static str {
         match self {
@@ -263,8 +276,9 @@ mod tests {
         let read = Operation::ReadOrder;
         let problem = |code: &str| json!({ "code": code });
 
+        let timeout = judge(read, 503, &problem("request.timeout"));
         assert_eq!(
-            judge(read, 503, &problem("request.timeout")),
+            timeout,
             Answer::Refused("GET /api/v1/orders/{id}: 503 request.timeout".to_owned())
         );
         assert!(matches!(
@@ -279,5 +293,9 @@ mod tests {
             judge(read, 404, &Value::Null),
             Answer::Wrong("GET /api/v1/orders/{id}: 404".to_owned())
         );
+
+        assert!(timeout.leaves_in_doubt());
+        assert!(judge(read, 500, &problem("internal")).leaves_in_doubt());
+        assert!(!judge(read, 503, &problem("request.at_capacity")).leaves_in_doubt());
     }
 }
