@@ -192,9 +192,10 @@ async fn what_a_module_cannot_do_without_runs_with_no_feature() {
 
     app.advance(quarter);
     assert_eq!(scheduler.look().await, [WEED]);
-    let first = EACH_QUARTER.when().latest(app.now());
-    // The job of the time before waits: this one is left out.
+    // The job of the time before waits: this one is left out, and that job
+    // makes up for both.
     app.advance(quarter);
+    let second = EACH_QUARTER.when().latest(app.now());
     assert!(scheduler.look().await.is_empty());
     app.run_jobs().await;
     assert!(
@@ -207,8 +208,8 @@ async fn what_a_module_cannot_do_without_runs_with_no_feature() {
     app.run_jobs().await;
     assert!(scheduler.look().await.is_empty());
 
-    let newest = first + quarter + TimeDelta::days(1);
-    assert_eq!(garden.gardener.did(WEED), [first, newest]);
+    let newest = second + TimeDelta::days(1);
+    assert_eq!(garden.gardener.did(WEED), [second, newest]);
 }
 
 /// A run that is tried again holds back the next. Once it has died, the next

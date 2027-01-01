@@ -305,6 +305,11 @@ impl Handlers {
     }
 }
 
+/// How long the store of the flags has to say whether the feature of a schedule
+/// is on, at the turn of a job. One that hangs would otherwise take a worker's
+/// slot, and then a try, for as long as the job may run.
+const FLAG_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
 /// A handler whose jobs run while a feature is on: see
 /// [`Handlers::run_while_on`].
 struct WhileOn {
@@ -316,8 +321,14 @@ struct WhileOn {
 #[async_trait]
 impl JobHandler for WhileOn {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        let features = &self.features;
-        match features.still_on(&Actor::system(), self.feature).await {
+        let (features, system) = (&self.features, Actor::system());
+        let asked = features.still_on(&system, self.feature);
+        let answer = tokio::time::timeout(FLAG_ANSWERS_WITHIN, asked).await;
+        let too_late = |_| {
+            let within = FLAG_ANSWERS_WITHIN;
+            Err(AppError::internal(format!("no answer within {within:?}")))
+        };
+        match answer.unwrap_or_else(too_late) {
             Ok(true) => self.handler.handle(job).await,
             Ok(false) => Ok(()),
             // Its handler never began, so this costs it no try: an outage
@@ -682,7 +693,10 @@ impl JobMetrics {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        future::pending,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
     use jobs_infrastructure::{
@@ -999,7 +1013,25 @@ mod tests {
         (ended, counted.done.load(Ordering::SeqCst))
     }
 
-    #[tokio::test]
+    /// What says whether a feature is on, and hangs.
+    struct Silent;
+
+    #[async_trait]
+    impl FeatureFlags for Silent {
+        async fn is_on(&self, _: &Actor, _: Feature) -> bool {
+            pending().await
+        }
+
+        async fn is_on_for_anyone(&self, _: Feature) -> bool {
+            pending().await
+        }
+
+        async fn check(&self, _: &Actor, _: Feature) -> Result<bool, AppError> {
+            pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_job_of_a_schedule_runs_if_its_feature_is_on_and_waits_if_nothing_can_tell() {
         let (ended, ran) = run_while_on(FakeFeatures::on(&[SWEEPING])).await;
         assert_eq!((ended.unwrap(), ran), ((), 1));
@@ -1007,9 +1039,12 @@ mod tests {
         assert_eq!((ended.unwrap(), ran), ((), 0), "it is dropped");
 
         // Put off, it keeps its tries.
-        let (ended, ran) = run_while_on(FakeFeatures::unreadable()).await;
-        let waits = ended.unwrap_err().retry_after();
-        assert_eq!((waits, ran), (Some(Duration::from_secs(10)), 0));
+        let unreadable = run_while_on(FakeFeatures::unreadable()).await;
+        let silent = run_while_on(Silent).await;
+        for (ended, ran) in [unreadable, silent] {
+            let waits = ended.unwrap_err().retry_after();
+            assert_eq!((waits, ran), (Some(Duration::from_secs(10)), 0));
+        }
 
         // The worker leaves it for a process that has its module on.
         let (ended, ran) = run_while_on(FeaturesOff).await;
