@@ -13,6 +13,7 @@
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in ends every session of the user too, and lists them as a password reset does; the session that it answers with goes on
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): an app's connection is a session of the person's, which a sign-out from every other session, a password reset and the rest end too; disconnecting the app ends that one alone, and lists it
 - Amended by [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): correcting a user's address ends every session of theirs too, and lists them as a password reset does
+- Amended by [0222](0222-let-one-account-belong-to-several-tenants.md): the list of what is revoked holds suspended tenants too
 
 ## Context
 

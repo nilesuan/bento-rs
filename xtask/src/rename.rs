@@ -188,7 +188,9 @@ pub fn check_name(name: &str) -> Result<(), String> {
 /// - the command that makes and updates a project, `cargo <current>`, and its
 ///   package, `cargo-<current>`;
 /// - its table in the root `Cargo.toml`, `[workspace.metadata.<current>]`,
-///   which that command and the checks read.
+///   which that command and the checks read;
+/// - the address of its website, `<current>-rs.dev`: with a project's name in
+///   it, the README would send its readers to whoever has that address.
 pub struct Names<'a> {
     current: &'a str,
     new: &'a str,
@@ -246,11 +248,14 @@ impl<'a> Names<'a> {
     /// `before`, are the name of something of Bento's own.
     fn kept(&self, before: &str, found: &str) -> usize {
         let after = &found[self.current.len()..];
-        let whole = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_".contains(c));
+        let ends =
+            |rest: &str| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_".contains(c));
+        let resource = before.ends_with("urn:") && after.starts_with(':');
         let command_or_table = ["cargo ", "cargo-", "workspace.metadata."]
             .iter()
             .any(|start| before.ends_with(start));
-        if before.ends_with("urn:") && after.starts_with(':') || whole && command_or_table {
+        let website = after.strip_prefix("-rs.dev").is_some_and(ends);
+        if resource || website || ends(after) && command_or_table {
             self.current.len()
         } else {
             self.package_at(found).map_or(0, str::len)
@@ -632,6 +637,25 @@ mod tests {
                 None
             ),
             "cargo betas, cargo-beta, metadata.beta, cargo run -- beta"
+        );
+    }
+
+    /// It is Bento's in every project. The one with a project's name in it
+    /// may be anyone's.
+    #[test]
+    fn the_websites_address_stays() {
+        assert_eq!(
+            renamed(
+                "[Docs](https://alpha-rs.dev/docs/) of alpha-rs, on alpha-rs.dev.",
+                "beta",
+                None
+            ),
+            "[Docs](https://alpha-rs.dev/docs/) of beta, on alpha-rs.dev."
+        );
+        // Others that only start the same way.
+        assert_eq!(
+            renamed("alpha.dev, alpha-rs.device, alpha-rs.dev-1", "beta", None),
+            "beta.dev, beta.device, beta.dev-1"
         );
     }
 
