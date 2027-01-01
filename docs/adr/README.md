@@ -213,3 +213,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0222](0222-let-one-account-belong-to-several-tenants.md) | Let one account belong to several tenants, by invitation, and a session be in one, which its tokens name (amends 0008, 0015, 0025 and 0026) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |
 | [0240](0240-go-through-each-upgrade-in-a-test.md) | Go through an upgrade from the last release to this version, back and forward again, in a test that runs for a change to what two releases share (amends 0045) | accepted |
+| [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
