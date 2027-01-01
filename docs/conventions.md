@@ -74,6 +74,7 @@ The [glossary](glossary.md) says what a port, an adapter, a bridge and most of t
 - **Startup**: `anyhow` is used only in `framework` and `server`, for what stops the program as it starts.
 - **Panics**: a panic fails the request or the job it happens in, so clippy refuses indexing, slicing and `panic!` outside tests ([ADR 0063](adr/0063-refuse-indexing-slicing-and-panic-outside-tests.md)), as it refuses `unwrap()`. Use `get()`, `split_at_checked`, an iterator or a pattern, or `expect("why this cannot fail")` for a real invariant. A test crate whose helpers index or panic allows the lints at its root, with a comment that says why.
 - `Display` of an `AppError` is safe to show a client; its `Debug` (with the source) is for logs.
+- **A message that sends its reader to a document of Bento's gives its address**, in an error, a log or what a command prints: `kernel::document!("docs/product/runbook.md#rb-05-handle-dead-jobs")`, never the path alone. A project has no `docs/`, and whoever runs a server may have only its image. In `server` and `modules/orders`, whose code projects copy, the message says itself what to do ([ADR 0236](adr/0236-give-the-address-of-a-document-that-a-message-names.md)).
 
 ## Lists
 

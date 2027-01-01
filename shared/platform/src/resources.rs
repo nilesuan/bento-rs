@@ -507,7 +507,10 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Shortfall) {
                     error = %error,
                     "the pool holds fewer connections than it keeps open, and cannot open more: \
                      check that Postgres answers, and takes as many connections as the pools keep \
-                     open (DATABASE_MIN_CONNECTIONS and the like, docs/guides/run-the-image.md)"
+                     open (DATABASE_MIN_CONNECTIONS and the like). {} says how to count them",
+                    kernel::document!(
+                        "docs/guides/run-the-image.md#4-count-the-databases-connections"
+                    )
                 );
             } else {
                 tracing::debug!(
