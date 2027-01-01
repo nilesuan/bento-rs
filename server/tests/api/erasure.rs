@@ -213,6 +213,10 @@ impl RevokedTokens for NotesHowLong {
     ) -> Result<bool, AppError> {
         self.list.is_revoked(principal, session, issued_at).await
     }
+
+    async fn delete_expired(&self, limit: u32) -> Result<u64, AppError> {
+        self.list.delete_expired(limit).await
+    }
 }
 
 /// How long the entry of whoever is deleted lasts depends on how long a

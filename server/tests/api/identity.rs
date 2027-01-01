@@ -286,6 +286,10 @@ impl RevokedTokens for RefusedWhileTold {
     ) -> Result<bool, AppError> {
         self.list.is_revoked(principal, session, issued_at).await
     }
+
+    async fn delete_expired(&self, limit: u32) -> Result<u64, AppError> {
+        self.list.delete_expired(limit).await
+    }
 }
 
 #[tokio::test]

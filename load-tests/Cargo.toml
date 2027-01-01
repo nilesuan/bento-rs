@@ -1,0 +1,36 @@
+[package]
+name = "load-tests"
+description = "The load tests: how many requests the program handles, where it slows down, and whether it stays right with more than it can take."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# It depends on no crate of the workspace: it measures the program that
+# `cargo build --release -p server` makes, from outside. A build that shares
+# a command with tests would turn on what only tests use (ADR 0241).
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+dotenvy.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+# Servers with a fault each, which the checks must find.
+[dev-dependencies]
+axum.workspace = true
+
+[lints]
+workspace = true

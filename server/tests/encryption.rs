@@ -463,15 +463,13 @@ mod binary {
         assert!(correct.wait().expect("its status").success());
 
         assert_eq!(execute(&kept.database, LINKS), 0);
-        // Without a cache server, nothing tells this one: the access token
-        // works until it expires, as the command says, or until its session
-        // is to be refreshed.
+        // The command is a process of its own, and the server heeds what it
+        // put on the list, without a cache server too.
         let token = ada["accessToken"].as_str().expect("a token");
-        assert_eq!(server.get("/api/v1/users/me", token).0, 200);
+        assert_eq!(server.get("/api/v1/users/me", token).0, 401);
         let refresh = json!({ "refreshToken": ada["refreshToken"] });
         let (status, _) = server.post_json("/api/v1/auth/refresh", &refresh);
         assert_eq!(status, 401);
-        assert_eq!(server.get("/api/v1/users/me", token).0, 401);
         assert_eq!(sign_in(&server, "ada@example.com", "ada"), 401);
         assert_eq!(sign_in(&server, "ada@example.org", "ada"), 200);
         ask_for_a_link("ada@example.com");

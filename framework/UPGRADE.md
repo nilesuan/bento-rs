@@ -28,7 +28,25 @@ ignore = [
 
 ## Unreleased
 
-One deploy takes a project here from 0.4.0 or later.
+One deploy takes a project here from 0.5.0 or later.
+
+### Give the server's database role its rights on two new tables
+
+- **Likely to matter:** to a deployment without a cache server, whose instances connect as a database role that does not own the tables, and where the default privileges are not set. Without `CACHE_URL` or `IDENTITY_CACHE_URL`, the list of signed-out tokens and the counts of wrong passwords now live in `identity.revoked_tokens` and `identity.attempt_counts`, so that every instance shares them. `serve` and `work` stop as they start where their role may not read and write both.
+- **Search for:** nothing in the project, but for each database that it is deployed to: once `migrate` has run, the query under "Check each database" in [two database roles](https://github.com/nilesuan/bento-rs/blob/main/docs/product/build-and-deployment.md#two-database-roles) lists what the role lacks.
+- **Do:** run `GRANT SELECT, INSERT, UPDATE, DELETE ON identity.revoked_tokens, identity.attempt_counts TO <role>;` as the role that runs the migrations, between `migrate` and the rollout. The same page has the default privileges, which spare you that from then on.
+
+### Do without the cache server, if you ran one only for sign-outs
+
+- **Likely to matter:** to a project that set `CACHE_URL` only because it runs more than one instance. Sign-outs and the limits on wrong passwords now hold on all of them with Postgres alone. A cache server still counts the limits on requests, `APP_RATE_LIMIT_*`, for all of them, and keeps the modules' caches.
+- **Search for:** `CACHE_URL` in the deployment's settings.
+- **Do:** nothing, to keep it: with a cache server, nothing changes. To take it away, follow "Moving the list from a cache server to Postgres" in [run the image](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#3-run-it-in-kubernetes): it stops every instance first.
+
+### Give your own adapters of two ports their new method
+
+- **Likely to matter:** hardly: to a project that took over the package `identity-infrastructure` or `identity-application`, or that implements `RevokedTokens` or `AttemptLimiter` itself, as for a test.
+- **Search for:** `impl RevokedTokens for`, `impl AttemptLimiter for` and `DeletedTokens {`.
+- **Do:** add `delete_expired` to the first and `delete_ended` to the second. Each deletes up to `limit` entries that are over, and returns how many; one that keeps nothing past its time returns `Ok(0)`. `DeletedTokens` has two more fields, `revocations` and `attempt_counts`.
 
 ### Ask a module's database for its pool where a function takes one
 
