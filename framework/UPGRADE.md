@@ -30,6 +30,12 @@ ignore = [
 
 One deploy takes a project here from 0.5.0 or later.
 
+### Ask people for a password that is hard to guess
+
+- **Likely to matter:** to a project whose people sign in with a password, and hardly to one behind an identity provider. A new password now has 15 to 128 characters, not 12, and is refused if many people use it, if it follows a pattern, such as a row of keys, and if it is made of the person's address or name, of the program's name, or of the address of the web app. Whoever has a password that would be refused now still signs in with it. The link of a reset works on after a refusal, for 10 tries in 15 minutes by default (`AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`): then the answer is 429 `identity.too_many_attempts`.
+- **Search for:** `weak_password`, and a least length of 12, in the web app and in every other client that signs people up, resets a password or changes one; `SEED_PASSWORD` wherever it is set; and `"password"` in `server/tests/`, for tests that sign up with a password of their own.
+- **Do:** have each form ask for 15 characters, suggest a few words that have nothing to do with each other, and show the answer's `detail` where its `code` is `identity.weak_password`: it says why, and what to choose instead. Give `SEED_PASSWORD` and the tests a password that passes, such as `testing::PASSWORD`.
+
 ### Give the server's database role its rights on two new tables
 
 - **Likely to matter:** to a deployment without a cache server, whose instances connect as a database role that does not own the tables, and where the default privileges are not set. Without `CACHE_URL` or `IDENTITY_CACHE_URL`, the list of signed-out tokens and the counts of wrong passwords now live in `identity.revoked_tokens` and `identity.attempt_counts`, so that every instance shares them. `serve` and `work` stop as they start where their role may not read and write both.
@@ -47,12 +53,6 @@ One deploy takes a project here from 0.5.0 or later.
 - **Likely to matter:** hardly: to a project that took over the package `identity-infrastructure` or `identity-application`, or that implements `RevokedTokens` or `AttemptLimiter` itself, as for a test.
 - **Search for:** `impl RevokedTokens for`, `impl AttemptLimiter for` and `DeletedTokens {`.
 - **Do:** add `delete_expired` to the first and `delete_ended` to the second. Each deletes up to `limit` entries that are over, and returns how many; one that keeps nothing past its time returns `Ok(0)`. `DeletedTokens` has two more fields, `revocations` and `attempt_counts`.
-
-### Ask people for a password that is hard to guess
-
-- **Likely to matter:** to a project whose people sign in with a password, and hardly to one behind an identity provider. A new password now has 15 to 128 characters, not 12, and is refused if many people use it, if it follows a pattern, such as a row of keys, and if it is made of the person's address or name, of the program's name, or of the address of the web app. Whoever has a password that would be refused now still signs in with it. The link of a reset works on after a refusal, for 10 tries in 15 minutes by default (`AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`): then the answer is 429 `identity.too_many_attempts`.
-- **Search for:** `weak_password`, and a least length of 12, in the web app and in every other client that signs people up, resets a password or changes one; `SEED_PASSWORD` wherever it is set; and `"password"` in `server/tests/`, for tests that sign up with a password of their own.
-- **Do:** have each form ask for 15 characters, suggest a few words that have nothing to do with each other, and show the answer's `detail` where its `code` is `identity.weak_password`: it says why, and what to choose instead. Give `SEED_PASSWORD` and the tests a password that passes, such as `testing::PASSWORD`.
 
 ## 0.5.0
 
