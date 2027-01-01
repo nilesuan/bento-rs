@@ -525,8 +525,9 @@ impl InstallBuiltIns {
                     policy = %urn,
                     "a built-in policy does not count, and cannot be written again: another row \
                      has its name, which somebody gave it in the database. Give each row its own \
-                     name back, with the SQL in docs/product/runbook.md: each counts again then, if \
-                     nothing else was changed in it. Whoever holds either is refused until then"
+                     name back, with the SQL that {} has: each counts again then, if nothing else \
+                     was changed in it. Whoever holds either is refused until then",
+                    kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
                 );
                 Ok(Installed::Left)
             }
@@ -643,8 +644,8 @@ fn leave_another_row(urn: &str) -> Installed {
     tracing::error!(
         built_in = urn,
         "another row has the name of a built-in role or policy, which somebody gave it in the \
-         database, and is left as it is. Give each row its own name back, with the SQL in \
-         docs/product/runbook.md"
+         database, and is left as it is. Give each row its own name back, with the SQL in {}",
+        kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
     );
     Installed::Left
 }
