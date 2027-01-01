@@ -29,10 +29,11 @@ pub struct Caller {
 /// secret was revoked, its service account or its user was deleted, or it
 /// was issued before the list of revoked tokens began.
 ///
-/// A token this server signed costs no database query: it checks the
-/// signature and the expiry, then asks the list of revoked tokens, one
-/// round trip to Redis (ADR 0026). When the list cannot answer, the request
-/// fails (500) rather than let a revoked token in. An app's token alone
+/// A token this server signed costs one round trip: it checks the
+/// signature and the expiry, then asks the list of revoked tokens, on the
+/// module's cache server (ADR 0026), or in its database without one (ADR
+/// 0231). When the list cannot answer, the request fails (500) rather than
+/// let a revoked token in. An app's token alone
 /// costs one more look: whether the feature is on for its user. An identity
 /// provider's token costs a lookup of the account it is linked to instead,
 /// and the first one of each of the provider's users makes that account (see

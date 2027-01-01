@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Amends [0026](0026-revoke-access-tokens.md) and [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)
 - Amended by [0084](0084-limit-requests-to-every-route.md): before an access token is issued, whether the list has begun is asked over a connection of its own, so that a flood of tries to sign in holds up the check of no token; where it has not, it still begins over the one that checks tokens
+- Amended by [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md): without a cache server, the list lives in Postgres, and begins again by signs of Postgres's own
 
 ## Context
 

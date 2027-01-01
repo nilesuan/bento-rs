@@ -22,6 +22,7 @@
 | `workflows/rescan.yml` | Weekly, and from Run workflow | Scans the newest release's image, and checks `main`'s crates for advisories ([ADR 0066](../docs/adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)) |
 | `workflows/mutants.yml` | On each pull request whose change holds Rust code, or changes this workflow | Reports the mutants of the change that no test catches, with cargo-mutants ([ADR 0069](../docs/adr/0069-report-the-mutants-no-test-catches.md)) |
 | `workflows/dast.yml` | On each pull request, each push to `main`, weekly, and from Run workflow | Tests the running server from outside, and REST's answers against `server/openapi.json` ([ADR 0239](../docs/adr/0239-test-rest-from-its-document-and-hold-its-answers-to-it.md)). Not yet a required check ([ADR 0065](../docs/adr/0065-test-the-running-server-from-outside.md)) |
+| `workflows/load.yml` | Weekly, from Run workflow, and on a pull request that changes the load tests | Measures `main` under load beside the last release. Reports and never gates, as `mutants.yml` ([ADR 0241](../docs/adr/0241-measure-load-beside-the-last-release.md)) |
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, the fuzz build's included, and new commits for the actions |
 
 ## Commands
