@@ -54,7 +54,8 @@ impl ClearGrants {
                  count. A built-in one is written again as it ships by the next start of a \
                  server, or of a command such as `{program} admins`. Where that stops, because a \
                  row is not signed, or leaves it, because another row has its name, and for any \
-                 other policy, docs/product/runbook.md has the SQL"
+                 other policy, {} has the SQL",
+                kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection")
             );
         }
         let id = Uuid::parse_str(&id)
@@ -254,7 +255,9 @@ mod tests {
         assert!(refused.contains("such as `my-api admins`"), "{refused}");
         let (_, sql) = refused.split_once("Where that stops").expect("what then");
         assert!(sql.contains("another row has its name"), "{refused}");
-        assert!(sql.contains("docs/product/runbook.md"), "{refused}");
+        let runbook =
+            kernel::document!("docs/product/runbook.md#cybersecurity-procedure-selection");
+        assert!(sql.contains(runbook), "{refused}");
     }
 
     #[test]

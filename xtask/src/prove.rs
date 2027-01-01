@@ -350,8 +350,7 @@ fn install_verus(pin: &Pin, target: &Path) -> Result<PathBuf, String> {
         return Ok(installed);
     }
     let platform = platform(env::consts::OS, env::consts::ARCH).ok_or(
-        "Verus runs on Linux and macOS, on x86-64 and arm64: run this there, or leave it to \
-             CI's Proofs job",
+        "Verus runs on Linux and macOS, on x86-64 and arm64: run this there, or leave it to CI",
     )?;
     let expected = sha256.get(platform).ok_or_else(|| {
         format!("[workspace.metadata.prove.sha256] in the root Cargo.toml has no {platform}")
