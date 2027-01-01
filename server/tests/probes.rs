@@ -186,7 +186,7 @@ mod binary {
 
     /// The hosts that it answers for, as `serve` takes them from its settings
     /// (ADR 0242), and as a client names them on the wire: `get` and `send`
-    /// send `host: localhost`.
+    /// send `host: localhost`. What it refuses counts against no limit.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn serve_refuses_other_hosts_once_a_list_is_set_and_never_the_probes() {
@@ -203,6 +203,7 @@ mod binary {
             &[
                 ("APP_PORT", &port.to_string()),
                 ("APP_ALLOWED_HOSTS", "api.example.com, localhost"),
+                ("APP_RATE_LIMIT_PER_ADDRESS", "1"),
             ],
         );
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -211,14 +212,16 @@ mod binary {
             send(port, &format!("GET {target}"), headers, "", deadline)
         };
 
-        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
-        assert_eq!(
-            get_with("http://evil.example/api/v1/users/me", ""),
-            Some(421)
-        );
         // A second `Host` line, whichever of the two counts.
         let second = "host: evil.example\r\n";
-        assert_eq!(get_with("/api/v1/users/me", second), Some(400));
+        for _ in 0..2 {
+            let elsewhere = get_with("http://evil.example/api/v1/users/me", "");
+            assert_eq!(elsewhere, Some(421));
+            assert_eq!(get_with("/api/v1/users/me", second), Some(400));
+        }
+        // The one request that the limit allows is still to come.
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(429));
 
         for probe in ["/health/live", "/health/ready"] {
             let elsewhere = format!("http://10.0.0.7:{port}{probe}");
