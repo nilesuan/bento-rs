@@ -24,8 +24,7 @@ src/large_answers.rs   what the answer to a GraphQL operation takes while it is 
 src/unread.rs          a request's body, which tells whether its client is still sending as it is answered (ADR 0149)
 src/openapi.rs         the REST API's OpenAPI document, from the routes of every module that is on (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
-src/dead_jobs.rs, src/set_rollout.rs, src/clear_grants.rs, src/admins.rs, src/users_command.rs, src/emails_command.rs
-                       what each of these commands reads from its arguments, does with a module's use cases, and prints
+src/dead_jobs.rs, src/set_rollout.rs, src/clear_grants.rs, src/admins.rs, src/users_command.rs, src/emails_command.rs  what each of these commands reads from its arguments, does with a module's use cases, and prints
 src/time_limit.rs      how long each of them may take once started: as long as a request
 src/terminal.rs        makes a text safe to print
 src/keys.rs            the same for `keys`, which takes as long as the rows do; what a start says of the previous root keys;
@@ -35,12 +34,10 @@ src/graphiql.rs        GraphiQL's page, at GET /graphql only with GraphQL on and
 src/graphiql.html      the page, and the query that GraphiQL reads the schema with (ADR 0076)
 src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the workers' loops
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
-src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
-                       the identity.attempts.refused metric, and the check of their script as serve and work start
-src/hosts.rs           middleware: refuses a request for a host that APP_ALLOWED_HOSTS does not list, but a probe's (ADR 0242)
+src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted, the identity.attempts.refused metric, and the check of their script as serve and work start
+src/hosts.rs           middleware: the hosts that the server answers for (APP_ALLOWED_HOSTS, ADR 0242)
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
-                       per principal or per address, counted in the attempts' store, each kind apart; a route's own from Bento::route_limits;
-                       and the check that they can be counted, as serve starts
+                       per principal or per address, counted in the attempts' store, each kind apart; a route's own from Bento::route_limits; and the check that they can be counted, as serve starts
 src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check (features.checks)
 src/authorizer.rs      CountedAuthorizer, the kernel::Authorizer that modules ask: counts each denial (access.denials, ADR 0133)
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
