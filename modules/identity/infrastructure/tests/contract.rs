@@ -3,6 +3,8 @@
 //! database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
+use std::time::Duration;
+
 use identity_domain::{
     AppAddress, AppName, ChangeLog, ClientSecret, ClientSecretRepository, CodeChallenge,
     ConnectedApp, ConnectedAppRepository, Connection, Credential, CredentialRepository, Exchange,
@@ -41,6 +43,16 @@ async fn postgres(pool: PgPool, mode: EncryptionMode) -> (Database, ModuleKeys) 
     };
     let keys = module_keys(&pool, "identity", protected, mode).await;
     (with_read_only_reader(pool), keys)
+}
+
+/// `pool`'s database, with a reader where nobody answers: neither the list of
+/// revoked tokens nor the counts of attempts may go by a replica, which may
+/// be behind.
+fn by_the_writer_alone(pool: PgPool) -> Database {
+    let nowhere = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://localhost:1/nowhere");
+    Database::new(pool, nowhere.expect("a database's URL"))
 }
 
 async fn credentials(pool: PgPool, mode: EncryptionMode) -> PgCredentialRepository {
@@ -2838,9 +2850,10 @@ mod revoked_tokens {
     use std::time::Duration;
 
     use identity_domain::{RevokedTokens, SessionId};
-    use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
+    use identity_infrastructure::{InMemoryRevokedTokens, PgRevokedTokens, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
     use platform::cache::{RedisCache, patient_redis_connection};
+    use sqlx::PgPool;
     use uuid::Uuid;
 
     // Each check gets a list that begins as it starts.
@@ -2854,6 +2867,7 @@ mod revoked_tokens {
             a_token_issued_before_the_list_began_is_refused,
             a_client_that_refreshes_at_once_is_refused_once,
             a_token_issued_once_the_list_has_begun_works_at_once,
+            the_sweep_deletes_nothing_that_still_counts,
         ];
 
         #[tokio::test]
@@ -2862,6 +2876,10 @@ mod revoked_tokens {
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
         redis() => redis();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgRevokedTokens::new(crate::by_the_writer_alone(pool));
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
@@ -3033,15 +3051,41 @@ mod revoked_tokens {
         list.revoke_sessions(&[], MINUTE)
             .await
             .expect("revoke none");
-        let sessions = [SessionId::new(), SessionId::new()];
+        let (one, other) = (SessionId::new(), SessionId::new());
+        let sessions = [one, other, one];
 
         list.revoke_sessions(&sessions, MINUTE)
             .await
-            .expect("revoke two");
+            .expect("revoke two, one of them named twice");
 
         for session in sessions {
             assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
         }
+    }
+
+    /// Some lists forget what is past by themselves, and have nothing to
+    /// delete: none may delete an entry that still refuses a token, nor what
+    /// says that the list has begun.
+    async fn the_sweep_deletes_nothing_that_still_counts(list: &dyn RevokedTokens) {
+        let (user, session, past) = (Uuid::now_v7(), SessionId::new(), SessionId::new());
+        list.begin().await.expect("begin");
+        let issued_at = Timestamp::now();
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[past], TimeDelta::milliseconds(1))
+            .await
+            .expect("revoke");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let deleted = list.delete_expired(100).await.expect("sweep");
+        let again = list.delete_expired(100).await.expect("sweep again");
+
+        assert!(deleted <= 1, "deleted {deleted}");
+        assert_eq!(again, 0);
+        assert!(revoked(list, user, Some(session)).await);
+        let refused = list.is_revoked(user, Some(past), issued_at).await;
+        assert!(!refused.expect("ask"), "the list has begun again");
     }
 }
 
@@ -3052,21 +3096,24 @@ mod attempts {
         Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
     };
     use identity_infrastructure::{
-        InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+        InMemoryAttemptLimiter, PgAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
     };
     use kernel::TimeDelta;
     use platform::cache::{RedisCache, patient_redis_connection};
+    use sqlx::PgPool;
     use uuid::Uuid;
 
     kernel::contract_tests! {
         checks: [
             allows_the_most_attempts_then_refuses_until_the_window_ends,
             a_window_ends_and_its_count_starts_again,
+            a_window_lasts_from_its_first_attempt,
             a_refused_attempt_counts_against_no_key,
             keys_count_apart,
             the_wait_is_the_longest_of_the_full_keys,
             attempts_made_together_are_never_allowed_past_a_limit,
             an_attempt_with_no_limit_is_allowed,
+            the_sweep_deletes_no_count_of_a_window_still_open,
         ];
 
         #[tokio::test]
@@ -3081,6 +3128,10 @@ mod attempts {
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
         redis() => redis(&prefix());
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgAttemptLimiter::new(crate::by_the_writer_alone(pool), 1_000);
     }
 
     /// What the keys of one check's own start with.
@@ -3164,6 +3215,20 @@ mod attempts {
         assert!(refused(limiter, &[once]).await.is_some());
     }
 
+    async fn a_window_lasts_from_its_first_attempt(limiter: &dyn AttemptLimiter) {
+        let twice = limit(key(), 2, TimeDelta::milliseconds(1_500));
+        assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        for _ in 0..2 {
+            assert_eq!(attempt(limiter, &[twice]).await, Attempt::Allowed);
+        }
+
+        assert!(refused(limiter, &[twice]).await.is_some());
+    }
+
     async fn a_refused_attempt_counts_against_no_key(limiter: &dyn AttemptLimiter) {
         let (once, twice) = (limit(key(), 1, MINUTE), limit(key(), 2, MINUTE));
         assert_eq!(attempt(limiter, &[once, twice]).await, Attempt::Allowed);
@@ -3226,10 +3291,28 @@ mod attempts {
         }
     }
 
+    /// Some stores forget a count by themselves, and have none to delete.
+    async fn the_sweep_deletes_no_count_of_a_window_still_open(limiter: &dyn AttemptLimiter) {
+        let once = limit(key(), 1, MINUTE);
+        let brief = limit(key(), 1, TimeDelta::milliseconds(1));
+        assert_eq!(attempt(limiter, &[once]).await, Attempt::Allowed);
+        assert_eq!(attempt(limiter, &[brief]).await, Attempt::Allowed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let deleted = limiter.delete_ended(100).await.expect("sweep");
+        let again = limiter.delete_ended(100).await.expect("sweep again");
+
+        assert!(deleted <= 1, "deleted {deleted}");
+        assert_eq!(again, 0);
+        assert!(refused(limiter, &[once]).await.is_some());
+        assert_eq!(attempt(limiter, &[brief]).await, Attempt::Allowed);
+    }
+
     /// Two instances of the server, each with a limiter of its own on one
     /// store: a clone of the one in memory, as the tasks of one process
-    /// share it, or another client of the same Redis, as instances share a
-    /// cache server. The server's limits on requests count so (ADR 0084).
+    /// share it, or another client of the same Redis or Postgres, as
+    /// instances share it. The server's limits on requests count so
+    /// (ADR 0084), and those on attempts.
     mod shared {
         use super::*;
 
@@ -3247,6 +3330,13 @@ mod attempts {
             redis() => {
                 let prefix = prefix();
                 let instance = || RememberingAttemptLimiter::new(redis(&prefix), 1_000);
+                (instance(), instance())
+            };
+
+            #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => {
+                let instance = || PgAttemptLimiter::new(pool.clone(), 1_000);
                 (instance(), instance())
             };
         }
