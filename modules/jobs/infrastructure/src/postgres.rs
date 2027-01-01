@@ -1435,3 +1435,39 @@ impl ChangeLog for PgDeadJobRepository {
         list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::{sync::mpsc, time::Instant};
+
+    use super::*;
+
+    /// Longer than a failover takes, and a second where only an answer was
+    /// lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_made_later_is_tried_for_four_minutes_until_one_works() {
+        for (works_at, tries_at) in [
+            (None, &[1, 3, 7, 15, 31, 63, 127, 255][..]),
+            (Some(7), &[1, 3, 7]),
+        ] {
+            let began = Instant::now();
+            let (tries, mut tried) = mpsc::unbounded_channel();
+            make_later(&Arc::default(), move || {
+                let at = began.elapsed().as_secs();
+                tries.send(at).unwrap();
+                async move {
+                    (works_at == Some(at))
+                        .then_some(())
+                        .ok_or_else(|| AppError::internal("no answer"))
+                }
+            });
+
+            let mut seconds = Vec::new();
+            while let Some(at) = tried.recv().await {
+                seconds.push(at);
+            }
+
+            assert_eq!(seconds, tries_at);
+        }
+    }
+}
