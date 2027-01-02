@@ -93,7 +93,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 - `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`; if a crate with contracts, `cargo xtask prove`.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
-- `server/schema.graphql` and `server/openapi.json` are regenerated, never edited by hand, and committed if the API changed.
+- `server/`'s `schema.graphql`, `openapi.json` and `queries.txt` are regenerated and committed, never edited.
 - Docs are updated when commands, rules, layout or behaviour change, this file and the changed folder's AGENTS.md included.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
 - A notable change has an entry under Unreleased in [CHANGELOG.md](CHANGELOG.md); a fix says what a project must change to get it. What a change asks of projects goes in `framework/UPGRADE.md`.

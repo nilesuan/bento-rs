@@ -26,7 +26,7 @@
 - [ ] A change to who may do what, or to what only admins may change, and what someone does to another user's data, leave a record in the module's `changes`
 - [ ] New data about users is erased with them, but for the records of changes; rows that pile up and stop being needed are deleted after a retention period
 - [ ] New logs, spans and metrics show what the issue wants to know, and hold no secret or personal data
-- [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
+- [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, `server/openapi.json` if a REST route or wire type did, and `server/queries.txt` if a list makes more or fewer queries
 - [ ] A change that breaks REST or GraphQL clients on purpose declares each finding of that API's compatibility check in `server/openapi-breaking.md` or `server/graphql-breaking.md`, with its date and replacement, and in `CHANGELOG.md`
 - [ ] Migrations are new files only; no merged migration was edited, or deleted without its whole module
 - [ ] Contracts in `verus!` blocks are unchanged, or "How" says what each new or changed one promises, and links the maintainer's agreement to a change

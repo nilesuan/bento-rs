@@ -14,9 +14,10 @@ struct Run {
 }
 
 /// Has the snapshot at `path` hold `current`: writes it where it was asked
-/// to, or where there is none yet, as in a new project. Otherwise fails with
-/// `out_of_date`, which says what to run, unless it holds `current` already.
-pub(crate) fn check(path: &Path, current: &str, out_of_date: &str) {
+/// to, or where there is none yet, as in a new project. Otherwise fails
+/// unless it holds `current` already, with `out_of_date`, which ends before
+/// the command to run, `update`.
+pub(crate) fn check(path: &Path, current: &str, update: &str, out_of_date: &str) {
     let is_set = |variable| std::env::var_os(variable).is_some();
     let run = Run {
         updates: is_set("UPDATE_SNAPSHOTS"),
@@ -25,11 +26,14 @@ pub(crate) fn check(path: &Path, current: &str, out_of_date: &str) {
     let holds = holds(path, current, run);
     assert!(
         path.exists(),
-        "{} is missing, and CI writes none: run the tests on your machine, and commit what they \
-         write",
+        "{} is missing, and CI writes none. Run on your machine\n\n    {update}\n\nand commit the \
+         file.",
         path.display()
     );
-    assert!(holds, "{out_of_date}");
+    assert!(
+        holds,
+        "{out_of_date}\n\n    {update}\n\nand commit the updated file."
+    );
 }
 
 /// Whether the snapshot at `path` holds `current`, once `run` has written

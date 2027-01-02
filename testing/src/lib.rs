@@ -7,6 +7,8 @@
 //!
 //! - [`refusals`]: every route and field refuses a caller whom no policy
 //!   allows it, and changes nothing;
+//! - [`queries`]: no list makes more queries for more rows, and how many each
+//!   makes is committed;
 //! - [`openapi`]: the REST API's document is the committed one, and follows
 //!   the rules that every route does;
 //! - [`schema`]: the GraphQL schema is the committed one;
@@ -23,7 +25,9 @@
 
 mod app;
 pub mod built_ins;
+mod database;
 pub mod openapi;
+pub mod queries;
 pub mod refusals;
 mod requests;
 pub mod schema;
@@ -32,5 +36,6 @@ pub mod tls;
 mod users;
 
 pub use app::{CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, Options, TestApp};
+pub use database::Database;
 pub use requests::{RawResponse, TestResponse, bearer, names};
 pub use users::{ListCallers, PASSWORD, TestUser};

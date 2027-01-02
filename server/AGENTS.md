@@ -9,6 +9,7 @@ src/<module>.rs        plugs a module in (Module): what it declares, its adapter
 schema.graphql         GraphQL schema snapshot (generated, committed)
 openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         each module's built-in policies and their revision, and the built-in roles (generated, committed)
+queries.txt            how many queries each list makes of the database (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters), with what those of every program share, in `testing` (ADR 0201)
 ```
 
@@ -34,6 +35,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 | List who is an admin, and through what | `cargo run -p server -- admins` |
 | Fill an empty development database | `SEED_PASSWORD='<password>' cargo run -p server -- seed` |
 | Update `built-ins.json`, once the module's `revision` is raised | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins` |
+| Update `queries.txt`, once a list is new or makes more or fewer queries | `DATABASE_URL=postgres://bento:bento@localhost:5432/bento UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 | See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
 
@@ -55,7 +57,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
   - every module and GraphQL are on, whatever `app.toml` says;
   - GraphiQL, introspection and the limits on requests are off, as in a deployment that sets none of them.
 
-  A new route or GraphQL field gets a test there, for REST and for GraphQL, and a row in `tests/api/refusals.rs` for each action that it asks for, which checks that a caller whom no policy allows it is refused ([testing](../docs/testing.md#writing-tests)).
+  A new route or GraphQL field gets a test there, for REST and for GraphQL, and a row in `tests/api/refusals.rs` for each action that it asks for, which checks that a caller whom no policy allows it is refused ([testing](../docs/testing.md#writing-tests)). A new list also gets a row in `tests/api/queries.rs`, which checks that it makes no more queries for 20 rows than for 2 ([ADR 0235](../docs/adr/0235-keep-how-many-queries-each-list-makes.md)).
 - **A route's own limits on requests** are given to `Bento::route_limits` in `src/lib.rs`, by method and route as the router declares it: its requests then count apart, in place of the default. One that names no route limits nothing ([ADR 0084](../docs/adr/0084-limit-requests-to-every-route.md)).
 - **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. The framework builds the document from the routers that it serves, with `web::ApiConventions`.
 - **A module's `revision`**, in its `MODULE_ACCESS`, goes up by one in any pull request that changes a policy that it ships, or, in access's, a built-in role: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, a revision that went down, and a policy that moved to a module whose revision is too low. Once they are right, it writes `built-ins.json`, with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.

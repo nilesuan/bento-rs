@@ -27,7 +27,7 @@ Read all that it prints. Where it ends with an `error:`, it changed nothing, and
 - **A file that is still deleted**, though Bento changed it: leave it so, and name it in the pull request.
 - **The rules that it could not apply** make edits that a release asks for. Install `ast-grep`, then run the commands that it prints.
 - **Each edit that a release asks for**, below a `###` heading: search as it says, in every module of this project and in `server/`, then do it wherever it applies. Do it even where the code compiles without it.
-- **The lockfile and the API's descriptions** are never edited by hand: run the commands that it prints. Then read what changed in `server/openapi.json`, `server/schema.graphql` and `server/built-ins.json`. What went from there breaks whoever calls this API, or gives someone more or fewer rights: say so in the pull request.
+- **The lockfile and the API's descriptions** are never edited by hand: run the commands that it prints. Nor is `server/queries.txt`: where a test with a database says that it is out of date, run the command that the test prints. Then read what changed in `server/openapi.json`, `server/schema.graphql` and `server/built-ins.json`. What went from there breaks whoever calls this API, or gives someone more or fewer rights: say so in the pull request.
 
 `git diff --check` finds a mark that you forgot.
 

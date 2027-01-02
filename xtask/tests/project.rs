@@ -209,9 +209,9 @@ fn marked(text: &str, example: bool) -> String {
     let mut inside = false;
     let mut kept = String::new();
     for line in text.lines() {
-        match line.trim() {
-            "// example:start" => inside = true,
-            "// example:end" => inside = false,
+        match line.trim().trim_start_matches(['/', '#']) {
+            " example:start" => inside = true,
+            " example:end" => inside = false,
             _ if inside && !example => {}
             _ => kept.extend([line, "\n"]),
         }
@@ -547,6 +547,23 @@ fn the_generators_write_what_the_checks_accept_beside_the_example() {
         ),
         "{manifest}"
     );
+    // In order, as the tests that count them write them.
+    let counts = project.read("server/queries.txt");
+    let named: Vec<&str> = counts
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| Some(line.rsplit_once(' ')?.0))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            "GET /api/v1/arctic-foxes",
+            "GET /api/v1/orders",
+            "query arcticFoxes",
+            "query orders",
+        ],
+        "{counts}"
+    );
 }
 
 #[test]
@@ -565,6 +582,9 @@ fn the_generators_write_the_first_module_of_a_project() {
     let (asks, world) = refusals.split_once("async fn world()").expect("both");
     assert!(asks.contains("\"menagerie:GetArcticFox\","), "{refusals}");
     assert!(world.contains("\"<arctic-fox>\","), "{refusals}");
+    let queries = project.read("server/tests/api/queries.rs");
+    let row = "list(\"GET /api/v1/arctic-foxes\", \"arcticFoxes\")";
+    assert!(queries.contains(row), "{queries}");
     let manifest = project.read("Cargo.toml");
     let members = manifest.split_once("\n]\n").expect("the members").0;
     assert!(members.contains("\"modules/menagerie/api\","), "{manifest}");

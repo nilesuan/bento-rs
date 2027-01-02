@@ -19,7 +19,10 @@ use sqlx::{
     AssertSqlSafe, Connection as _, PgConnection, PgPool,
     postgres::{PgDatabaseError, PgPoolOptions},
 };
-use tracing::{Dispatch, field, instrument::WithSubscriber as _, level_filters::LevelFilter};
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tracing::{
+    Dispatch, dispatcher, field, instrument::WithSubscriber as _, level_filters::LevelFilter,
+};
 use tracing_subscriber::{
     Layer,
     layer::{Context, SubscriberExt as _},
@@ -134,21 +137,70 @@ pub async fn that_finds_by_any_id(pool: &PgPool, found: Uuid) -> PgPool {
 /// Does `work`, and returns what came of it with the statements that it ran,
 /// each as it is, in their order: for a test that something takes the same
 /// for whoever asks, such as a look for an address that nobody has (ADR
-/// 0146). Without those of a task that it spawns, and those that begin and
-/// end a transaction.
+/// 0146). A transaction's `COMMIT` is one of them, but sqlx logs no `BEGIN`.
+/// Without those of a task that it spawns, and without what sqlx asks for
+/// itself ([`SQLX_LOOKS_UP_A_TYPE`]).
 pub async fn statements_of<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
-    let ran = Arc::new(Mutex::new(Vec::new()));
-    // While there is one subscriber, tracing takes the thread that logs a
-    // thing first to speak for all, and that of another test has none. So
-    // there are two from the start, of which this one wants nothing.
-    let _another = Dispatch::new(registry().with(LevelFilter::OFF));
-    let log = Dispatch::new(registry().with(Statements(ran.clone())));
-    let done = work.with_subscriber(log).await;
-    let mut ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
-    (done, std::mem::take(&mut *ran))
+    let log = StatementLog::new();
+    let done = work.with_subscriber(log.dispatch.clone()).await;
+    (done, log.take())
 }
 
-/// Keeps the statements that sqlx logs.
+/// The same, with those of the tasks that it spawns: for a test that counts
+/// all that a request asks of the database (ADR 0235). What other tests run
+/// beside it is not among them, nor is what such a task runs once `work` is
+/// done.
+///
+/// # Panics
+///
+/// On a runtime of several threads, where a task could run one unseen:
+/// `#[tokio::test]` makes one of a single thread.
+pub async fn every_statement_of<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+    assert_eq!(
+        Handle::current().runtime_flavor(),
+        RuntimeFlavor::CurrentThread,
+        "a task on another thread would run its statements unseen"
+    );
+    let log = StatementLog::new();
+    // For the thread, which every task of its runtime runs on.
+    let logging = dispatcher::set_default(&log.dispatch);
+    let done = work.await;
+    drop(logging);
+    (done, log.take())
+}
+
+/// Where sqlx logs the statements that run while `dispatch` is there.
+struct StatementLog {
+    dispatch: Dispatch,
+    ran: Arc<Mutex<Vec<String>>>,
+    _another: Dispatch,
+}
+
+impl StatementLog {
+    fn new() -> Self {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        Self {
+            // While there is one subscriber, tracing takes the thread that
+            // logs a thing first to speak for all, and that of another test
+            // has none. So there are two from the start, of which this one
+            // wants nothing.
+            _another: Dispatch::new(registry().with(LevelFilter::OFF)),
+            dispatch: Dispatch::new(registry().with(Statements(ran.clone()))),
+            ran,
+        }
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.ran.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// How sqlx's own statement starts that looks up a type which Postgres does
+/// not have by itself, such as an enum of a module's. Each connection runs it
+/// when it first meets one, so which request it falls to is chance.
+const SQLX_LOOKS_UP_A_TYPE: &str = "SELECT pg_type.oid,";
+
+/// Keeps the statements that sqlx logs, but for its own.
 struct Statements(Arc<Mutex<Vec<String>>>);
 
 impl<S: tracing::Subscriber> Layer<S> for Statements {
@@ -162,8 +214,12 @@ impl<S: tracing::Subscriber> Layer<S> for Statements {
         let text = [statement.whole, statement.summary]
             .into_iter()
             .find(|text| !text.is_empty());
+        let text = text.expect("sqlx logs the statement");
+        if text.starts_with(SQLX_LOOKS_UP_A_TYPE) {
+            return;
+        }
         let mut ran = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        ran.push(text.expect("sqlx logs the statement"));
+        ran.push(text);
     }
 }
 

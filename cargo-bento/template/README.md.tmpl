@@ -40,7 +40,7 @@ What these write compiles and passes its tests, for you to make yours: [add a mo
 `orders` is an example, which shows every pattern. To take it out, once you have a module of your own:
 
 1. Delete `modules/orders`, `server/src/orders.rs` and `server/tests/api/orders.rs`.
-2. Delete what names it in `Cargo.toml`, `server/Cargo.toml`, `server/src/lib.rs`, `server/tests/api/main.rs` and `server/tests/api/refusals.rs`. In `Cargo.toml`, below `[workspace.metadata.bento]`, say `example = false`, or the next `cargo bento update` brings news of it.
+2. Delete what names it in `Cargo.toml`, `server/Cargo.toml`, `server/src/lib.rs`, `server/tests/api/main.rs`, `server/tests/api/refusals.rs`, `server/tests/api/queries.rs` and `server/queries.txt`. In `Cargo.toml`, below `[workspace.metadata.bento]`, say `example = false`, or the next `cargo bento update` brings news of it.
 3. Name your own module as the example, in its place, in `AGENTS.md`, `modules/AGENTS.md` and `server/AGENTS.md`.
 4. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api`, then the checks.
 
@@ -59,6 +59,8 @@ What these write compiles and passes its tests, for you to make yours: [add a mo
 CI runs them for each pull request, with the tests that need a database, `cargo deny` and a build of the image. [AGENTS.md](AGENTS.md) has the other commands and the rules, for people and for coding agents.
 
 The tests compare the API with three files that describe it: `server/openapi.json`, `server/schema.graphql` and, for the policies, `server/built-ins.json`. Where one is missing, they write it, but in CI they fail: run them before you commit, and commit what they wrote. `UPDATE_SNAPSHOTS=1 cargo test -p server --test api` writes them again.
+
+A fourth, `server/queries.txt`, says how many queries each list of the project's modules makes of the database. A test with a database counts them, and fails a list that makes one for each of its rows: [AGENTS.md](AGENTS.md#commands) has the command that writes the file again.
 
 ## Deploy it
 

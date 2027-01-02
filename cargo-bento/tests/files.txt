@@ -27,11 +27,13 @@ rust-toolchain.toml
 server/AGENTS.md
 server/CLAUDE.md
 server/Cargo.toml
+server/queries.txt
 server/src/lib.rs
 server/src/main.rs
 server/tests/api/built_ins.rs
 server/tests/api/main.rs
 server/tests/api/openapi.rs
+server/tests/api/queries.rs
 server/tests/api/refusals.rs
 server/tests/api/schema.rs
 server/tests/api/support.rs
