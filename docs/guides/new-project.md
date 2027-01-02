@@ -197,7 +197,7 @@ With `files` on, choose where contents go in each environment (`FILES_STORAGE`: 
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi built_ins`, then the checks below.
 8. Its data stays in the database, in the `orders` schema with its migration history. Before anything is deployed, drop it (`DROP SCHEMA orders CASCADE;`), or reset the database. Once a release has run with the module, wait until no instance runs a release that has it, and until you will not roll back to one, then delete its policies and its data as the database guide says ([remove a module](change-the-database-schema.md#common-changes)). A rollback assumes the schema only grew ([change the database schema](change-the-database-schema.md)): a release with the module would find its tables gone, or make them again empty, and its orders lost. No migration drops it, since a module's migrations change only its own schema.
 
-Then add your own modules, which `cargo xtask new-module <module>` writes: [add-a-module.md](add-a-module.md).
+Then add your own modules, which `cargo xtask new-module <module>` writes: [add-a-module.md](add-a-module.md). In `server/tests/upgrade/`, which has nothing to do until you have released for the first time, have people use one of them where they use orders (`people.rs`, `settings.rs` and `rollout.rs`), and break its tables (`BREAKS`, in `main.rs`).
 
 ## 4. Configure sign-in and email
 
