@@ -1,7 +1,9 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046), and what somebody writes into the
-//! module's tables with SQL counts for nothing (ADR 0182). Ignored by
-//! default, like the contract's Postgres run.
+//! record edited or removed (ADR 0046), what somebody writes into the
+//! module's tables with SQL counts for nothing (ADR 0182), and while somebody
+//! locks the links of an identity provider's users, one look at a time at one
+//! waits for them (ADR 0247). Ignored by default, like the contract's
+//! Postgres run.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -29,8 +31,9 @@ use platform::{
     config::EncryptionMode::{self, Both, Off, On},
     crypto::Protected,
     testing::{
-        encrypted_columns_are_there, every_column_has_its_place, is_readable_in, module_keys,
-        signed_tables_are_there, statements_of, with_read_only_reader,
+        encrypted_columns_are_there, every_column_has_its_place, is_a_common_read, is_readable_in,
+        module_keys, signed_tables_are_there, statements_of, that_waits_a_second_for_locks,
+        with_read_only_reader,
     },
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
@@ -287,6 +290,18 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
         platform::testing::changes_refuse_edits(&pool, "identity.changes").await;
+    }
+
+    /// Behind an identity provider, each signed-in request makes it.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn whose_account_a_providers_user_has_is_a_common_read(pool: PgPool) {
+        let stores = stores(&that_waits_a_second_for_locks(&pool), On).await;
+
+        is_a_common_read(&pool, "identity.external_identities", async || {
+            stores.identities.find(&identity()).await
+        })
+        .await;
     }
 
     /// Whoever adds a column signs it, or says here why it makes no

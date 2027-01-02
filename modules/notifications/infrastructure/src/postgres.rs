@@ -12,7 +12,7 @@ use platform::{
         EncryptedColumn, InPlace, KeysError, Mark, ModuleKeys, Opener, RowOpener, RowSealer, Same,
         Tie, Unopened,
     },
-    database::{Database, PgTimestamp},
+    database::{Database, PgTimestamp, SureWrites},
 };
 use sqlx::{Postgres, postgres::PgArguments, query::Query};
 use uuid::Uuid;
@@ -124,6 +124,7 @@ macro_rules! values {
 pub struct PgNotificationRepository {
     db: Database,
     keys: ModuleKeys,
+    writes: SureWrites,
 }
 
 impl PgNotificationRepository {
@@ -141,6 +142,7 @@ impl PgNotificationRepository {
         Self {
             db: db.into(),
             keys,
+            writes: SureWrites::new("the outbox"),
         }
     }
 
@@ -202,12 +204,14 @@ impl PgNotificationRepository {
 }
 
 /// Begins a claim. Postgres ends it by itself once a statement has taken 3
-/// seconds, as when it waits for a lock, or once nothing has followed for as
-/// long, as when its instance is gone. Given up on from here alone, a
-/// statement would keep its connection for as long as the lock lasts, as
-/// would that of each later try, until the pool had none left for any
-/// module.
+/// seconds, as when it waits for a lock, for which the session allows less
+/// ([`LOCK_WAIT`](platform::database::LOCK_WAIT)), or once nothing has
+/// followed for as long, as when its instance is gone. Given up on from here
+/// alone, a statement would keep its connection for as long as the lock
+/// lasts, as would that of each later try, until the pool had none left for
+/// any module.
 const BEGIN_CLAIM: &str = "BEGIN; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '3s'; \
      SET LOCAL idle_in_transaction_session_timeout = '3s'";
 
@@ -217,12 +221,15 @@ const BEGIN_CLAIM: &str = "BEGIN; \
 /// the table waits 5 seconds for its lock, with every later statement
 /// behind it.
 const BEGIN_SAVE: &str = "BEGIN; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '8s'; \
      SET LOCAL idle_in_transaction_session_timeout = '8s'";
 
 /// As [`BEGIN_CLAIM`], for holding an email. The hold itself has no limit:
 /// while a worker is stuck in a send, no other may send the email.
-const BEGIN_HOLD: &str = "BEGIN; SET LOCAL statement_timeout = '3s'";
+const BEGIN_HOLD: &str = "BEGIN; \
+     SET LOCAL lock_timeout = 0; \
+     SET LOCAL statement_timeout = '3s'";
 
 /// As [`BEGIN_CLAIM`], for a count, which nothing waits for.
 const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
@@ -251,6 +258,7 @@ fn ties<'t>(recipient: Option<&'t str>, subject: Option<&'t str>) -> [Tie<'t>; 2
 
 /// What a row holds for the values of its email. Whoever writes one of them
 /// writes all, since a row has one version of the key.
+#[derive(Clone)]
 struct Values<'v> {
     body: InPlace<'v>,
     recipient: InPlace<'v>,
@@ -501,25 +509,28 @@ impl NotificationRepository for PgNotificationRepository {
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         let key = self.keys.to_write().await?;
         let row = key.row(notification.id().as_uuid());
-        let insert = sqlx::query(concat!(
-            "INSERT INTO notifications.notifications (",
-            values!(),
-            ", id, status, attempts, created_at, next_attempt_at, sent_at, account_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18)"
-        ));
-        Values::of(notification, &row)?
-            .bind(insert)
-            .bind(notification.id().as_uuid())
-            .bind(status_name(notification.status()))
-            .bind(attempts(notification)?)
-            .bind(PgTimestamp::from(notification.created_at()))
-            .bind(PgTimestamp::from(notification.next_attempt_at()))
-            .bind(notification.sent_at().map(PgTimestamp::from))
-            .bind(notification.account_id())
-            .execute(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
+        let values = Values::of(notification, &row)?;
+        let attempts = attempts(notification)?;
+        let insert = || {
+            let insert = sqlx::query(concat!(
+                "INSERT INTO notifications.notifications (",
+                values!(),
+                ", id, status, attempts, created_at, next_attempt_at, sent_at, account_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                         $17, $18)"
+            ));
+            let values = values.clone().bind(insert);
+            values
+                .bind(notification.id().as_uuid())
+                .bind(status_name(notification.status()))
+                .bind(attempts)
+                .bind(PgTimestamp::from(notification.created_at()))
+                .bind(PgTimestamp::from(notification.next_attempt_at()))
+                .bind(notification.sent_at().map(PgTimestamp::from))
+                .bind(notification.account_id())
+        };
+        // What the email is about is saved by now, such as a new account.
+        self.writes.write(self.db.writer(), insert).await?;
         Ok(())
     }
 
@@ -772,8 +783,18 @@ impl NotificationRepository for PgNotificationRepository {
         let to_the_address = self.keys.find(&RECIPIENT, address).await?;
         // Nobody has the address since a time that Bento never writes, so an
         // email from then is no reason to keep it.
+        //
+        // A worker holds an email that it sends, for less than a minute, and a
+        // session gives up on a lock after 2 seconds (LOCK_WAIT). The statement
+        // itself says that it waits for longer, in no transaction around it: an
+        // erasure goes on to its next step after a few seconds, and drops this.
+        // A transaction would be undone then. This goes through all the same,
+        // once the send has ended.
         let result = sqlx::query(concat!(
-            "DELETE FROM notifications.notifications \
+            "WITH patience AS MATERIALIZED ( \
+                 SELECT set_config('lock_timeout', '1min', true) \
+             ) \
+             DELETE FROM notifications.notifications USING patience \
              WHERE channel IN ('email', 'encrypted_email') \
                AND (account_id = $1 \
                     OR (account_id IS NULL AND id = ANY($2) \

@@ -1,6 +1,9 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
+mod common_read;
 mod connections;
+mod gate;
+mod sure_writes;
 
 use std::{
     collections::BTreeMap,
@@ -12,7 +15,10 @@ use std::{
     ops,
     pin::pin,
     str::FromStr as _,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
@@ -41,8 +47,11 @@ use tokio::{
 };
 use tracing::instrument::WithSubscriber as _;
 
+pub use common_read::CommonRead;
 use connections::Rows;
 pub use connections::{Connections, Held};
+pub use gate::waited_for_a_lock;
+pub use sure_writes::SureWrites;
 
 use crate::{
     cache::{Cache, Namespaced},
@@ -429,13 +438,69 @@ impl fmt::Debug for ReadYourWrites {
 ///   another client may prepare its own on the same connection. That one
 ///   then runs, with the first client's values, and without an error where
 ///   both take the same types.
+///
+/// A statement waits [`LOCK_WAIT`] at most for a lock that another
+/// transaction holds, then fails, with nothing changed
+/// ([`OwnSessions`]).
 pub fn pool(url: &str, max_connections: NonZeroU32, minimum: u32) -> Result<PgPool, sqlx::Error> {
-    pool_retiring(
-        url,
-        max_connections,
-        minimum,
-        Retiring::new(LIFETIME, KEEP_EVERY),
-    )
+    let sessions = OwnSessions::default();
+    pool_of(url, max_connections, minimum, &sessions)
+}
+
+/// [`pool`], whose connections limit their statements' waits for as long as
+/// `sessions` says that what one sets stays with it.
+pub(crate) fn pool_of(
+    url: &str,
+    max_connections: NonZeroU32,
+    minimum: u32,
+    sessions: &OwnSessions,
+) -> Result<PgPool, sqlx::Error> {
+    let retiring = Retiring::new(LIFETIME, KEEP_EVERY);
+    pool_retiring(url, max_connections, minimum, retiring, sessions)
+}
+
+/// How long a statement waits for a lock that another transaction holds, on
+/// a table, an index or a row, or of a number (ADR 0247).
+///
+/// Nothing in this process can end that wait: given up on here, a statement
+/// goes on waiting in Postgres, and keeps its connection as long. So while
+/// somebody locks one table, each request that needs it would take one more,
+/// until the pool had none left for any module.
+///
+/// A statement that may rightly wait for longer sets its own, in its own
+/// transaction: `SET LOCAL lock_timeout`.
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Has the session wait [`LOCK_WAIT`] at most for each lock, where nobody has
+/// said how long it does: neither its role, its database or its URL, whatever
+/// they say, 0 included, which is for good, nor the server's settings, but
+/// for 0 there, which is what Postgres does without any.
+const LIMIT_LOCK_WAITS: &str = "SELECT set_config(name, '2s', false) FROM pg_settings \
+     WHERE name = 'lock_timeout' AND setting = '0' \
+       AND source IN ('default', 'environment variable', 'configuration file', 'command line')";
+
+/// Whether each connection of a pool has a session of its own, in which what
+/// it sets as it opens stays with it: unless [`lending`] finds a connection
+/// pooler that lends its own for one transaction at a time
+/// ([`Lending::Transactions`]). There, other clients would get what one sets,
+/// so the pool sets nothing, and its role has to ([`Found::waits_for_good`]).
+///
+/// Cloning is cheap: clones say the same.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnSessions(Arc<AtomicBool>);
+
+impl Default for OwnSessions {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl OwnSessions {
+    /// They have none: the connections that the pool opens from now on set
+    /// nothing.
+    pub(crate) fn are_lent(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// How long a connection lives before its pool closes it as it is given
@@ -443,13 +508,14 @@ pub fn pool(url: &str, max_connections: NonZeroU32, minimum: u32) -> Result<PgPo
 /// session gathers over time.
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
-/// [`pool`], whose connections `retiring` closes once they have lived their
-/// time.
+/// [`pool_of`], whose connections `retiring` closes once they have lived
+/// their time.
 pub(crate) fn pool_retiring(
     url: &str,
     max_connections: NonZeroU32,
     minimum: u32,
     retiring: Retiring,
+    sessions: &OwnSessions,
 ) -> Result<PgPool, sqlx::Error> {
     let mut options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
     if turns_statement_names_off(url) {
@@ -463,9 +529,21 @@ pub(crate) fn pool_retiring(
         options = options.ssl_mode(PgSslMode::VerifyFull);
     }
     let retiring = Arc::new(retiring);
+    let sessions = sessions.clone();
     let mut pool = PgPoolOptions::new()
         .max_connections(max_connections.get())
         .acquire_timeout(Duration::from_secs(5))
+        .after_connect(move |connection, _| {
+            let own = sessions.0.load(Ordering::Relaxed);
+            Box::pin(async move {
+                if own {
+                    // In one round trip, and under no name: `raw_sql` prepares
+                    // nothing.
+                    sqlx::raw_sql(LIMIT_LOCK_WAITS).execute(connection).await?;
+                }
+                Ok(())
+            })
+        })
         // sqlx's own would close at once every connection opened together,
         // as a pool that keeps a minimum opens them as `serve` starts: for a
         // while then, a request may find none idle, and open its own.
@@ -486,8 +564,9 @@ pub(crate) fn pool_retiring(
 
 /// A pool of one connection with `pool`'s settings, the proof of who the
 /// server is included, for checks that take connections of their own and
-/// leave `pool` as it was, as [`lending`] does. Every pool is made here or
-/// by [`pool`].
+/// leave `pool` as it was, as [`lending`] does, and for migrations, which wait
+/// for their locks for as long as they say: its session has no
+/// [`LOCK_WAIT`]. Every pool is made here or by [`pool`].
 fn pool_of_one_like(pool: &PgPool) -> PgPool {
     PgPoolOptions::new()
         .max_connections(1)
@@ -868,12 +947,34 @@ pub enum Lending {
     MixedStatements,
 }
 
-/// How connections to `pool`'s database reach Postgres, and at which
-/// isolation level one of them runs a transaction that names none, where that
-/// is not `READ COMMITTED` (ADR 0130). Fails when the database does not
-/// answer, as [`ping`] does, or leaves one of two connections at once without
-/// an answer for as long as `pool` waits for a connection, as a pooler in
-/// session mode does with only one left.
+/// What [`lending`] finds of a database's connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub lending: Lending,
+    /// The isolation level at which one of them runs a transaction that names
+    /// none, where that is not `READ COMMITTED` (ADR 0130).
+    pub isolation: Option<String>,
+    /// Whether a statement on one of them, which sets nothing itself, waits
+    /// for a lock for as long as another transaction holds it: no
+    /// `lock_timeout` is in force there (ADR 0247).
+    pub waits_for_good: bool,
+}
+
+impl Found {
+    /// Nothing else that the connections show can be told: the answers may
+    /// be those of another client's statement.
+    const MIXED: Self = Self {
+        lending: Lending::MixedStatements,
+        isolation: None,
+        waits_for_good: false,
+    };
+}
+
+/// How connections to `pool`'s database reach Postgres, and what sessions
+/// they find there. Fails when the database does not answer, as [`ping`] does,
+/// or leaves one of two connections at once without an answer for as long as
+/// `pool` waits for a connection, as a pooler in session mode does with only
+/// one left.
 ///
 /// Each connection here is a new one, of a pool of its own with `pool`'s
 /// settings, and does not go back: the checks leave `pool` as it was, with
@@ -881,28 +982,29 @@ pub enum Lending {
 /// (ADR 0136). One stays, while eight others come and go. So many come
 /// since several poolers may share one address: of nine connections to
 /// eight poolers, two reach the same one.
-pub async fn lending(pool: &PgPool) -> Result<(Lending, Option<String>), sqlx::Error> {
+pub async fn lending(pool: &PgPool) -> Result<Found, sqlx::Error> {
     let pool = &pool_of_one_like(pool);
     let mut stays = Client::connect(pool).await?;
-    let (lending, mut isolation) = stays.lending().await?;
-    if lending == Lending::MixedStatements {
-        return Ok((lending, None));
+    let mut found = stays.lending().await?;
+    if found.lending == Lending::MixedStatements {
+        return Ok(Found::MIXED);
     }
     for _ in 1..=8 {
         let mut visitor = Client::connect(pool).await?;
         for client in [&mut visitor, &mut stays] {
             // An answer that differs comes from another of several poolers at
             // the address, and one of the two passes sqlx's names on.
-            let (again, level) = client.lending().await?;
-            if again != lending {
-                return Ok((Lending::MixedStatements, None));
+            let again = client.lending().await?;
+            if again.lending != found.lending {
+                return Ok(Found::MIXED);
             }
-            isolation = isolation.or(level);
+            found.isolation = found.isolation.or(again.isolation);
+            found.waits_for_good |= again.waits_for_good;
         }
         visitor.leave().await;
     }
     stays.leave().await;
-    Ok((lending, isolation))
+    Ok(found)
 }
 
 /// One of the connections of [`lending`], with a statement of its own.
@@ -927,26 +1029,25 @@ impl Client {
     }
 
     /// Runs the statement, and says what its answer shows.
-    async fn lending(&mut self) -> Result<(Lending, Option<String>), sqlx::Error> {
+    async fn lending(&mut self) -> Result<Found, sqlx::Error> {
         self.ran += 1;
         let mark = self.mark;
         // Whose statement ran, how many statements the session ran, this one
         // included, since each run takes a generic plan or a custom one, the
-        // isolation level there, and by which name the session knows the
-        // statement. The mark is part of the text, since a value would come
-        // with whichever statement ran.
+        // isolation level there, how long a statement waits for a lock, and by
+        // which name the session knows the statement. The mark is part of the
+        // text, since a value would come with whichever statement ran.
         let sql = format!(
             "SELECT concat('{mark}|', sum(generic_plans + custom_plans), '|', \
              current_setting('default_transaction_isolation'), '|', \
+             current_setting('lock_timeout'), '|', \
              max(name) FILTER (WHERE statement LIKE '%{mark}%')) FROM pg_prepared_statements"
         );
 
         let answer = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         match timeout(self.patience, answer.fetch_one(&mut self.connection)).await {
             Ok(Ok(answer)) => Ok(self.shown_by(&answer)),
-            Ok(Err(err)) if comes_of_another_statement(&err) => {
-                Ok((Lending::MixedStatements, None))
-            }
+            Ok(Err(err)) if comes_of_another_statement(&err) => Ok(Found::MIXED),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(sqlx::Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -959,12 +1060,12 @@ impl Client {
         }
     }
 
-    fn shown_by(&self, answer: &str) -> (Lending, Option<String>) {
-        let mut parts = answer.splitn(4, '|');
+    fn shown_by(&self, answer: &str) -> Found {
+        let mut parts = answer.splitn(5, '|');
         let mut part = || parts.next().unwrap_or_default();
-        let (mark, ran, level, name) = (part(), part(), part(), part());
+        let (mark, ran, level, lock_timeout, name) = (part(), part(), part(), part(), part());
         if mark != self.mark.to_string() {
-            return (Lending::MixedStatements, None);
+            return Found::MIXED;
         }
         let lending = match name {
             "sqlx_s_1" if ran == self.ran.to_string() => Lending::Sessions,
@@ -975,7 +1076,11 @@ impl Client {
         };
         // Postgres runs the second as the first.
         let committed = matches!(level, "read committed" | "read uncommitted");
-        (lending, (!committed).then(|| level.to_owned()))
+        Found {
+            lending,
+            isolation: (!committed).then(|| level.to_owned()),
+            waits_for_good: lock_timeout == "0",
+        }
     }
 
     /// Closes the connection. It answered all it was asked, so an error now
@@ -1086,20 +1191,20 @@ impl From<sqlx::Error> for MigrationError {
 /// [`MigrationError::LockTimeout`], which names the session that holds the
 /// lock. With neither set, the default, it waits until the lock is free.
 ///
-/// On an error, the connection is closed rather than returned to the pool:
-/// sqlx keeps its own lock when a migration fails, and Postgres frees a
-/// session's locks only when the session ends.
+/// The connection is one of its own, made as `pool` makes its own, but
+/// without the [`LOCK_WAIT`] that those have: a migration says itself how long
+/// it waits for a lock. It is closed as this ends, whatever came of it: sqlx
+/// keeps its own lock when a migration fails, and Postgres frees a session's
+/// locks only when the session ends.
 ///
 /// Await it rather than spawn it: the compiler cannot show that its future
 /// is `Send`, as for any `Migrator::run` on a connection.
 pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), MigrationError> {
-    let mut connection = pool.acquire().await?;
+    let mut connection = pool_of_one_like(pool).acquire().await?.detach();
     let migrated = migrate_in_turn(&mut connection, migrators).await;
-    if migrated.is_err() {
-        // The session ends with the connection, whether or not it closes
-        // cleanly: the error that matters is the migration's.
-        let _ = connection.close().await;
-    }
+    // The session ends with the connection, whether or not it closes cleanly:
+    // the error that matters is the migration's.
+    let _ = connection.close().await;
     migrated
 }
 
@@ -1722,7 +1827,7 @@ pub(crate) mod tests {
     use uuid::Uuid;
 
     use crate::testing::pooler::{
-        GIVES_UP, GONE, Lend, NO_ROW, NO_TEXT, NONE_LEFT, Names, OTHERS, SERIALIZABLE,
+        GIVES_UP, GONE, LIMITED, Lend, NO_ROW, NO_TEXT, NONE_LEFT, Names, OTHERS, SERIALIZABLE,
         TAKES_A_VALUE, USED, pooler,
     };
 
@@ -2281,7 +2386,8 @@ pub(crate) mod tests {
         ] {
             let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN, 0).unwrap();
 
-            assert_eq!(lending(&pool).await.unwrap(), (expected, None));
+            let found = lending(&pool).await.unwrap();
+            assert_eq!((found.lending, found.isolation), (expected, None));
         }
     }
 
@@ -2295,11 +2401,9 @@ pub(crate) mod tests {
         for lend in [first, last, last_visitors] {
             let pool = pool(&pooler(lend, Names::KeptApart).await, NonZeroU32::MIN, 0).unwrap();
 
-            let level = Some("serializable".to_owned());
-            assert_eq!(
-                lending(&pool).await.unwrap(),
-                (Lending::Transactions, level)
-            );
+            let found = lending(&pool).await.unwrap();
+            assert_eq!(found.lending, Lending::Transactions);
+            assert_eq!(found.isolation.as_deref(), Some("serializable"));
         }
 
         // That statements mix comes first: it does more harm.
@@ -2310,10 +2414,30 @@ pub(crate) mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(
-            lending(&pool).await.unwrap(),
-            (Lending::MixedStatements, None)
-        );
+        assert_eq!(lending(&pool).await.unwrap(), Found::MIXED);
+    }
+
+    /// The first client asks first and last. Eight others ask once each.
+    #[tokio::test]
+    async fn one_session_that_waits_for_good_shows() {
+        let none: Lend = |_, _| LIMITED;
+        let first: Lend = |_, trip| if trip < 2 { 0 } else { LIMITED };
+        let last: Lend = |_, trip| if trip == 25 { 0 } else { LIMITED };
+        let last_visitor: Lend = |client, _| if client == 8 { 0 } else { LIMITED };
+        for (lend, expected) in [
+            (none, false),
+            (first, true),
+            (last, true),
+            (last_visitor, true),
+        ] {
+            let pool = pool(&pooler(lend, Names::KeptApart).await, NonZeroU32::MIN, 0).unwrap();
+
+            let found = lending(&pool).await.unwrap();
+            assert_eq!(
+                (found.lending, found.waits_for_good),
+                (Lending::Transactions, expected)
+            );
+        }
     }
 
     /// Each client has a connection of its own, but for one round trip: the
@@ -2355,10 +2479,7 @@ pub(crate) mod tests {
         ] {
             let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN, 0).unwrap();
 
-            assert_eq!(
-                lending(&pool).await.unwrap(),
-                (Lending::MixedStatements, None)
-            );
+            assert_eq!(lending(&pool).await.unwrap(), Found::MIXED);
         }
     }
 

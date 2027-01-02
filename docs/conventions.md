@@ -115,6 +115,9 @@ Postgres runs each transaction at `READ COMMITTED`, its default, and no command 
 
 - **Take a lock first, then read what it protects in a later statement of the same transaction,** as identity's adapters do with `lock_user`. A statement that does both may read what was there before the wait.
 - **Test it with a second transaction that holds the lock,** changes what is read, and commits while the adapter waits, as `a_reset_reads_its_link_once_it_holds_the_users_lock` does, in `modules/identity/infrastructure/tests/contract.rs`.
+- **Count on no wait of more than 2 seconds.** After that, Postgres ends a statement that waits for a lock, with `canceling statement due to lock timeout`, and nothing of its transaction is kept ([ADR 0247](adr/0247-let-a-lock-on-one-table-fail-only-the-requests-that-need-it.md)). Where a statement may rightly wait for longer, such as one that saves that an email was sent, its transaction says for how long: `begin_with("BEGIN; SET LOCAL lock_timeout = '1min'")`. A test that holds the lock over `platform::testing::that_hardly_waits_for_locks` shows that it does, as `a_try_and_an_erasure_wait_for_as_long_as_they_say_themselves` does, in `modules/notifications/infrastructure/tests/postgres.rs`.
+- **Put a read that nearly every request makes in a `platform::database::CommonRead`**, so that while somebody locks its table, one at a time waits for it, and not each. `platform::testing::is_a_common_read` tests one.
+- **Put a write that other work hangs on in a `platform::database::SureWrites`**, one for each table, as the outbox and the job queue do. It tries again for 8 seconds, and so outlasts a migration, which waits 5 at most for its lock with every later statement behind it.
 
 ## Async and traits
 

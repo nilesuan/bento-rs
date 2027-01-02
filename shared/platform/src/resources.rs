@@ -19,7 +19,7 @@ use crate::{
         redis_connection, redis_connection_apart,
     },
     config::{Config, DatabaseEndpoint, Endpoint},
-    database::{self, Database, Failing, KEEP_EVERY, Lending, Pass, ReadYourWrites},
+    database::{self, Database, Failing, KEEP_EVERY, Lending, OwnSessions, Pass, ReadYourWrites},
 };
 
 /// How each pool of [`Resources`] opens its connections.
@@ -92,6 +92,8 @@ struct Pool {
     /// otherwise. Never sqlx's own minimum, which stays 0
     /// ([`database::pool`]).
     minimum: u32,
+    /// Whether its connections limit their statements' waits for a lock.
+    sessions: OwnSessions,
 }
 
 /// How many connections a pool has: see [`Resources::pool_use`].
@@ -184,9 +186,11 @@ impl Resources {
     /// and runs transactions at `READ COMMITTED` by default, and that no
     /// connection pooler in front of one could mix up its clients'
     /// statements, or, where this process `migrates`, stands in the way of
-    /// that. Caches are not checked: see
-    /// [`check_caches`](Self::check_caches). The checks take connections of
-    /// their own, and leave the pools as they were: see
+    /// that. Behind one that lends its connections for a transaction, the
+    /// pools set nothing on theirs, and it warns where a statement then waits
+    /// for a lock for good ([`database::LOCK_WAIT`]). Caches are not checked:
+    /// see [`check_caches`](Self::check_caches). The checks take connections
+    /// of their own, and leave the pools as they were: see
     /// [`open_minimums`](Self::open_minimums).
     pub async fn connect(
         config: &Config,
@@ -194,7 +198,13 @@ impl Resources {
         opening: Opening,
     ) -> Result<Self, ResourceError> {
         let resources = Self::new(config, opening)?;
-        for Pool { endpoint, pool, .. } in &resources.pools {
+        for Pool {
+            endpoint,
+            pool,
+            sessions,
+            ..
+        } in &resources.pools
+        {
             let variable = &endpoint.variable;
             // Each module's migrations run on its writer, whose variable is
             // the one to change. The pool may go by another.
@@ -204,7 +214,7 @@ impl Resources {
                 .map(|module| &module.database.writer);
             let migrated = writers.find(|writer| migrates && writer.endpoint.url == endpoint.url);
 
-            let (lending, isolation) = database::lending(pool).await.map_err(|err| {
+            let found = database::lending(pool).await.map_err(|err| {
                 if database::failed_over_tls(&err) {
                     ResourceError::Unproven {
                         variable: variable.clone(),
@@ -214,7 +224,7 @@ impl Resources {
                     unavailable(variable, err)
                 }
             })?;
-            match (lending, migrated) {
+            match (found.lending, migrated) {
                 (Lending::MixedStatements, _) => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
@@ -222,9 +232,25 @@ impl Resources {
                     let variable = writer.endpoint.variable.clone();
                     return Err(ResourceError::MigratesThroughAPooler(variable));
                 }
-                (Lending::Transactions, None) | (Lending::Sessions, _) => {}
+                (Lending::Transactions, None) => {
+                    sessions.are_lent();
+                    if found.waits_for_good {
+                        tracing::warn!(
+                            variable = %variable,
+                            "behind this connection pooler, a statement waits for a lock for as \
+                             long as another transaction holds it: while somebody locks a table, \
+                             the requests that need it can take every connection. Run ALTER ROLE \
+                             <role> SET lock_timeout = '2s' for the role that it connects as, \
+                             then have the pooler replace its connections, as {} says",
+                            kernel::document!(
+                                "docs/guides/run-the-image.md#5-put-a-connection-pooler-in-front-of-postgres"
+                            )
+                        );
+                    }
+                }
+                (Lending::Sessions, _) => {}
             }
-            if let Some(level) = isolation {
+            if let Some(level) = found.isolation {
                 return Err(ResourceError::Isolation {
                     variable: variable.clone(),
                     level,
@@ -390,6 +416,7 @@ impl Resources {
             endpoint,
             pool,
             minimum,
+            ..
         } in &self.pools
         {
             database::open_minimum(pool, *minimum)
@@ -657,18 +684,20 @@ impl Connections {
             Opening::OnFirstUse => 0,
             Opening::KeepMinimum => database.min_connections(),
         };
-        let pool =
-            database::pool(&endpoint.url, database.max_connections, minimum).map_err(|err| {
-                ResourceError::InvalidUrl {
-                    variable: endpoint.variable.clone(),
-                    cause: err.into(),
-                }
-            })?;
+        let sessions = OwnSessions::default();
+        let size = database.max_connections;
+        let pool = database::pool_of(&endpoint.url, size, minimum, &sessions).map_err(|err| {
+            ResourceError::InvalidUrl {
+                variable: endpoint.variable.clone(),
+                cause: err.into(),
+            }
+        })?;
         self.pools.insert(endpoint.url.clone(), pool.clone());
         self.resources.pools.push(Pool {
             endpoint: endpoint.clone(),
             pool: pool.clone(),
             minimum,
+            sessions,
         });
         Ok(pool)
     }
@@ -749,7 +778,7 @@ mod tests {
     use crate::{
         cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime},
         tenants::working_for,
-        testing::pooler::{Lend, Names, pooler},
+        testing::pooler::{LIMITED, Lend, Names, pooler},
     };
 
     use super::*;
@@ -1062,6 +1091,39 @@ mod tests {
                 refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
                 "{refusal}"
             );
+        }
+    }
+
+    /// Another client would get what a connection sets there (ADR 0247). So
+    /// its role has to limit how long a statement waits for a lock, and a
+    /// start says so where it does not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn behind_a_pooler_that_lends_for_a_transaction_a_start_warns_and_sets_nothing() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let without: Lend = |_, _| 0;
+        let limited: Lend = |_, _| LIMITED;
+        for (lend, warns) in [(without, 1), (limited, 0)] {
+            let lending = pooler(lend, Names::KeptApart).await;
+            let logged = crate::database::tests::Logged::of("platform::resources");
+
+            let config = config(&[("DATABASE_URL", &lending)]);
+            let resources = Resources::connect(&config, false, Opening::OnFirstUse)
+                .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+                .await
+                .expect("it starts");
+
+            let lines = logged.take();
+            assert_eq!(lines.len(), warns, "{lines:#?}");
+            for line in lines {
+                assert!(line.starts_with("WARN"), "{line}");
+                assert!(line.contains("DATABASE_URL"), "{line}");
+                assert!(line.contains("SET lock_timeout = '2s'"), "{line}");
+            }
+            // The pooler hangs up on one that sets anything.
+            let orders = resources.module("orders").expect("a module").database;
+            let opened = orders.writer().acquire().await.map(drop);
+            opened.expect("a connection");
         }
     }
 
@@ -2019,7 +2081,9 @@ mod tests {
             let apart = Duration::from_millis(500);
             let lifetime = Duration::from_secs(2);
             let retiring = Retiring::new(lifetime, apart);
-            let pool = database::pool_retiring(&named, size, 3, retiring).expect("a pool");
+            let sessions = OwnSessions::default();
+            let pool = database::pool_retiring(&named, size, 3, retiring, &sessions);
+            let pool = pool.expect("a pool");
             let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
             let by_name = "application_name = $1";
             database::open_minimum(&pool, 3)
@@ -2062,7 +2126,9 @@ mod tests {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
             let size = NonZeroU32::new(3).expect("3 is not 0");
             let at_once = Retiring::new(Duration::ZERO, Duration::ZERO);
-            let pool = database::pool_retiring(&url, size, 3, at_once).expect("a pool");
+            let sessions = OwnSessions::default();
+            let pool = database::pool_retiring(&url, size, 3, at_once, &sessions);
+            let pool = pool.expect("a pool");
 
             let (asked, pass) = database::open_minimum_closing(&pool, 3, false).await;
 

@@ -56,6 +56,7 @@ const BATCH_BYTES: i64 = 8 * 1024 * 1024;
 /// left behind, and the version that it needs be retired.
 const BEGIN_LOOK: &str = "BEGIN READ ONLY; \
      SET LOCAL row_security = off; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '30s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 

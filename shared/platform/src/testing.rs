@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-use kernel::{Action, Actor, Author, Change, ChangeFilter, Clock, PageRequest, SystemClock};
+use kernel::{
+    Action, Actor, AppError, Author, Change, ChangeFilter, Clock, PageRequest, SystemClock,
+};
 use sqlx::{
     AssertSqlSafe, Connection as _, PgConnection, PgPool,
     postgres::{PgDatabaseError, PgPoolOptions},
@@ -31,6 +33,7 @@ use tracing_subscriber::{
 use uuid::Uuid;
 
 use crate::{
+    busy::OutOfTime,
     config::EncryptionMode,
     crypto::{
         EncryptedColumn, Encryption, Fingerprint, ModuleKeys, Protected, Replaced, SignedList,
@@ -132,6 +135,60 @@ pub async fn that_finds_by_any_id(pool: &PgPool, found: Uuid) -> PgPool {
         .clone()
         .options([("search_path", "theirs,pg_catalog")]);
     PgPoolOptions::new().connect_lazy_with(options)
+}
+
+/// `pool`'s database, with sessions that give up on a lock after a tenth of a
+/// second, as those of `serve` do after 2 ([`LOCK_WAIT`]). So a test that
+/// holds one for longer shows of a statement which may have to wait for it
+/// that it says so itself.
+///
+/// [`LOCK_WAIT`]: crate::database::LOCK_WAIT
+pub fn that_hardly_waits_for_locks(pool: &PgPool) -> PgPool {
+    with_lock_timeout(pool, "100ms")
+}
+
+/// `pool`'s database, with sessions that give up on a lock after a second: for
+/// [`is_a_common_read`], whose others give up before the one that waits.
+pub fn that_waits_a_second_for_locks(pool: &PgPool) -> PgPool {
+    with_lock_timeout(pool, "1s")
+}
+
+fn with_lock_timeout(pool: &PgPool, limit: &str) -> PgPool {
+    let options = (*pool.connect_options())
+        .clone()
+        .options([("lock_timeout", limit)]);
+    PgPoolOptions::new().connect_lazy_with(options)
+}
+
+/// Checks that `read`, which nearly every request does, is a [`CommonRead`]:
+/// while somebody locks `table` in `pool`'s database, one at a time waits for
+/// it, and the others fail without a connection. Its own sessions [wait for a
+/// second](that_waits_a_second_for_locks).
+///
+/// [`CommonRead`]: crate::database::CommonRead
+pub async fn is_a_common_read<T>(
+    pool: &PgPool,
+    table: &str,
+    read: impl AsyncFn() -> Result<T, AppError>,
+) {
+    let without_asking = |answer: Result<T, AppError>| {
+        let error = answer.err().expect("the table is locked");
+        let source = std::error::Error::source(&error);
+        source.is_some_and(|source| source.is::<OutOfTime>())
+    };
+    read().await.map(drop).expect("nobody has locked it yet");
+    let mut holder = pool.begin().await.expect("a transaction");
+    // The table's name is from the test.
+    let lock = sqlx::raw_sql(AssertSqlSafe(format!("LOCK TABLE {table}")));
+    lock.execute(&mut *holder).await.expect("the lock");
+
+    assert!(!without_asking(read().await), "the first waits");
+    let (one, other) = tokio::join!(read(), read());
+    let failed = [one, other].map(without_asking);
+    assert_ne!(failed[0], failed[1], "one of two waits");
+
+    holder.rollback().await.expect("the lock goes");
+    read().await.map(drop).expect("it can be read again");
 }
 
 /// Does `work`, and returns what came of it with the statements that it ran,

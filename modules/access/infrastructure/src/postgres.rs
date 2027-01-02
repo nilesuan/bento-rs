@@ -11,14 +11,14 @@ use access_domain::{
     authorization::{self, PUTS},
 };
 use async_trait::async_trait;
-use futures_util::future::try_join;
+use futures_util::future::join;
 use kernel::{
     AppError, Author, Change, ChangeFilter, Page, PageRequest, TenantId, TimeAndId, Timestamp,
 };
 use platform::{
     config::EncryptionMode,
     crypto::{ModuleKeys, Sealer, Signature, Signed, SignedList, SignedRow, SignedTable, Unsigned},
-    database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    database::{CommonRead, Database, PgTimestamp, list_changes, push_page, record_change},
     tenants::Table,
 };
 use sqlx::{
@@ -63,6 +63,10 @@ pub struct PgAccessStore {
     keys: ModuleKeys,
     /// What holds in each tenant by the code.
     shipped: Arc<Shipped>,
+    /// What each request asks about its caller.
+    callers: CommonRead,
+    /// What each one in a tenant asks besides.
+    callers_in_tenants: CommonRead,
 }
 
 impl PgAccessStore {
@@ -73,6 +77,8 @@ impl PgAccessStore {
             db: db.into(),
             keys,
             shipped: Arc::default(),
+            callers: CommonRead::new("what callers may do"),
+            callers_in_tenants: CommonRead::new("what callers may do in a tenant"),
         }
     }
 
@@ -194,12 +200,11 @@ impl PgAccessStore {
         principal_id: Option<Uuid>,
         implicit: &RoleName,
     ) -> Result<(Checked, Option<Uuid>), AppError> {
-        let rows = sqlx::query_as(CALLER)
+        let query = sqlx::query_as(CALLER)
             .bind(principal_id)
-            .bind(implicit.as_str())
-            .fetch_all(self.db.of_the_deployment().writer())
-            .await
-            .map_err(AppError::internal)?;
+            .bind(implicit.as_str());
+        let deployments = self.db.of_the_deployment();
+        let rows = self.callers.fetch_all(deployments.writer(), query).await?;
         let found = self.checked(rows, None).await?.of(principal_id)?;
         let mut roles = found.roles.values();
         let implicit = roles.find(|role| role.name == implicit.as_str());
@@ -244,9 +249,8 @@ impl PgAccessStore {
                 .bind(&built_in)
                 .bind(&changed)
         };
-        let rows = query().fetch_all(db.writer()).await;
-        let rows = rows.map_err(AppError::internal)?;
-        let mut found = self.checked(rows, Some(tenant)).await?;
+        let rows = self.callers_in_tenants.fetch_all(db.writer(), query());
+        let mut found = self.checked(rows.await?, Some(tenant)).await?;
         found.add_built_in_roles(&self.shipped);
         if found.not_here() != (Vec::new(), Vec::new()) {
             found = self.read_in(tenant, query()).await?;
@@ -2096,14 +2100,16 @@ impl PolicySource for PgAccessStore {
         principal_id: Uuid,
         implicit: &RoleName,
     ) -> Result<Layers, AppError> {
-        let (deployments, tenants) = try_join(
+        // Neither is dropped where the other fails: it may be the one that
+        // tries whether a lock is gone, and nobody else would for a while.
+        let (deployments, tenants) = join(
             self.policies_for(Some(principal_id), implicit),
             self.held_in(tenant, principal_id, implicit),
         )
-        .await?;
+        .await;
         Ok(Layers {
-            deployments,
-            tenants,
+            deployments: deployments?,
+            tenants: tenants?,
         })
     }
 }

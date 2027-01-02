@@ -1,7 +1,11 @@
 //! A small connection pooler, to show what the server does behind one
 //! (ADR 0125): CI runs no PgBouncer. It knows as much of Postgres's protocol
-//! as the statements of [`lending`](crate::database::lending) take, answers
-//! them itself, and hangs up on any other statement.
+//! as the statements of [`lending`](crate::database::lending) take, and the
+//! one by which a connection limits its waits as it opens (ADR 0247), answers
+//! them itself, and hangs up on any other statement. On that last one, it
+//! hangs up where it keeps its clients' statements apart, since it may lend
+//! its connections for one transaction at a time then: the next client would
+//! get what it sets.
 
 use std::{
     collections::HashMap,
@@ -16,7 +20,8 @@ use tokio::{
 
 /// Which of its connections to Postgres the pooler lends for a round trip, by
 /// the client's number and the round trip's, both from 0. On [`SERIALIZABLE`],
-/// transactions run at that isolation level by default. From [`OTHERS`] on,
+/// transactions run at that isolation level by default. On [`LIMITED`],
+/// statements wait 2 seconds at most for a lock. From [`OTHERS`] on,
 /// they are those of another pooler at the same address, which passes names
 /// on. From [`USED`] on, they already ran a statement of someone else's. On
 /// [`TAKES_A_VALUE`], [`NO_ROW`] and [`NO_TEXT`], someone else's has every
@@ -28,6 +33,7 @@ use tokio::{
 pub type Lend = fn(usize, usize) -> usize;
 
 pub const SERIALIZABLE: usize = 40;
+pub const LIMITED: usize = 41;
 pub const OTHERS: usize = 50;
 pub const USED: usize = 100;
 pub const TAKES_A_VALUE: usize = 1000;
@@ -104,6 +110,16 @@ async fn serve(
         // Terminate: the client leaves.
         if kind == b'X' {
             return Ok(());
+        }
+        // A query in one message: a round trip of its own.
+        if kind == b'Q' {
+            let sets = message.windows(12).any(|words| words == b"lock_timeout");
+            if !sets || matches!(names, Names::KeptApart) {
+                return Ok(());
+            }
+            client.write_all(b"C\0\0\0\x0dSELECT 1\0").await?;
+            client.write_all(READY).await?;
+            continue;
         }
         // Sync ends the round trip.
         if kind == b'S' {
@@ -195,7 +211,11 @@ async fn serve(
                     SERIALIZABLE => b"serializable",
                     _ => b"read committed",
                 };
-                let value = [mark, ran.as_bytes(), level, name].join(&b'|');
+                let lock_timeout: &[u8] = match on {
+                    LIMITED => b"2s",
+                    _ => b"0",
+                };
+                let value = [mark, ran.as_bytes(), level, lock_timeout, name].join(&b'|');
                 let length = u32::try_from(value.len()).expect("a short answer");
                 answers.push(b'D');
                 answers.extend((length + 10).to_be_bytes());

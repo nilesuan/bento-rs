@@ -20,7 +20,7 @@ use platform::{
         EncryptedColumn, ModuleKeys, OfSignedTable, Opener, Sealer, Signature, Signed, SignedRow,
         SignedTable,
     },
-    database::{Database, PgTimestamp, push_page},
+    database::{CommonRead, Database, PgTimestamp, push_page},
 };
 use sqlx::{
     FromRow, PgConnection, Postgres, QueryBuilder, Row,
@@ -1268,12 +1268,17 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
 pub struct PgExternalIdentityRepository {
     db: Database,
     keys: ModuleKeys,
+    /// Behind an identity provider, each signed-in request finds its user.
+    links: CommonRead,
 }
 
 impl PgExternalIdentityRepository {
     pub fn new(db: impl Into<Database>, keys: ModuleKeys) -> Self {
-        let db = db.into();
-        Self { db, keys }
+        Self {
+            db: db.into(),
+            keys,
+            links: CommonRead::new("which users an identity provider's users are"),
+        }
     }
 }
 
@@ -1311,17 +1316,15 @@ impl ExternalIdentityRepository for PgExternalIdentityRepository {
     // From the writer: a link made a moment ago must be found, or the
     // account would be made again.
     async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError> {
-        let link: Option<Signed<LinkRow>> = sqlx::query_as(
+        let query = sqlx::query_as::<_, Signed<LinkRow>>(
             "SELECT id, issuer, subject, user_id, linked_at, key_version, signature \
              FROM identity.external_identities WHERE issuer = $1 AND subject = $2",
         )
         .bind(&identity.issuer)
-        .bind(&identity.subject)
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        let link = self.keys.signed_rows(link).await?;
-        let link = asked_for(link, |link| link.is_of(identity)).pop();
+        .bind(&identity.subject);
+        let links = self.links.fetch_all(self.db.writer(), query).await?;
+        let links = self.keys.signed_rows(links).await?;
+        let link = asked_for(links, |link| link.is_of(identity)).pop();
         Ok(link.map(|(link, _)| link.user_id))
     }
 

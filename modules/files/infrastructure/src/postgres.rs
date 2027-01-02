@@ -11,7 +11,7 @@ use kernel::{
 };
 use platform::{
     crypto::{EncryptedColumn, KeysError, ModuleKeys, Opener, Tie},
-    database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    database::{Database, PgTimestamp, list_changes, push_page, record_change, waited_for_a_lock},
     tenants::Table,
 };
 use sqlx::QueryBuilder;
@@ -181,8 +181,15 @@ impl FileRepository for PgFileRepository {
         .bind(tenant_id)
         .execute(&mut *connection)
         .await
-        // Once sent, an error can mean the reply was lost after the insert.
-        .map_err(AppError::internal)?;
+        .map_err(|error| {
+            if waited_for_a_lock(&error) {
+                FileInsertNotSaved::app_error(error)
+            } else {
+                // Once sent, any other can mean that the reply was lost after
+                // the insert.
+                AppError::internal(error)
+            }
+        })?;
         connection.done().await.map_err(AppError::internal)?;
         Ok(())
     }

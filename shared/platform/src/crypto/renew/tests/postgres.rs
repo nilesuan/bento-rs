@@ -25,7 +25,9 @@ use crate::{
         Encryption, SignedRow,
         keys::tests::{CHANGES, DATA_KEYS},
     },
-    testing::{is_readable_in, the_trigger_for, with_read_only_reader},
+    testing::{
+        is_readable_in, that_hardly_waits_for_locks, the_trigger_for, with_read_only_reader,
+    },
 };
 
 /// Took the place of a readable column, and is tied to another.
@@ -2676,7 +2678,8 @@ async fn what_fails_in_a_function_is_told_by_its_code_alone(pool: PgPool) {
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn a_table_that_somebody_locks_waits_for_the_next_pass(pool: PgPool) {
     migrate(&pool).await;
-    let on = instance(&pool, ON).await;
+    // Its statements say themselves how long they wait.
+    let on = instance(&that_hardly_waits_for_locks(&pool), ON).await;
     save_some(&pool, &on).await;
     on.new_version().await.expect("a new version");
     let mut theirs = pool.begin().await.expect("begin");
@@ -2695,6 +2698,29 @@ async fn a_table_that_somebody_locks_waits_for_the_next_pass(pool: PgPool) {
     theirs.rollback().await.expect("the lock is gone");
     let tended = tend(&on).await;
     assert_eq!((tended.rows, tended.left_out()), (3, 0));
+}
+
+/// A look for rows may take half a minute, and a session gives up on a lock
+/// sooner.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_table_that_is_locked_for_a_moment_is_gone_over_in_the_same_pass(pool: PgPool) {
+    migrate(&pool).await;
+    let on = instance(&that_hardly_waits_for_locks(&pool), ON).await;
+    save_some(&pool, &on).await;
+    on.new_version().await.expect("a new version");
+    let mut theirs = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE things.phones")
+        .execute(&mut *theirs)
+        .await
+        .expect("the lock");
+
+    let (tended, ()) = tokio::join!(tend(&on), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        theirs.rollback().await.expect("the lock is gone");
+    });
+
+    assert_eq!((tended.rows, tended.left_out()), (6, 0));
 }
 
 /// Nor is there anything to say of a row then.

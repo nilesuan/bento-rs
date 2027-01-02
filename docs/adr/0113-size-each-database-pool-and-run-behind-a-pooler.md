@@ -5,6 +5,7 @@
 - Amends [0012](0012-module-resources.md)
 - Amended by [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md): a command stops as it starts where a pooler could mix up its clients' statements
 - Amended by [0136](0136-keep-each-pools-connections-open.md): a pool of `serve` keeps connections open, all of them by default, where "no connection kept open for nothing" stood
+- Amended by [0247](0247-let-a-lock-on-one-table-fail-only-the-requests-that-need-it.md): each connection of a pool sets `lock_timeout` as it opens, but for those that a pooler lends for a transaction, and `migrate` has a connection of its own
 
 ## Context
 

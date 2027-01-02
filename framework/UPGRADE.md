@@ -60,6 +60,18 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the project, but in the deployment: alerts on `ERROR`s, on new issues in Sentry, on the status 500 alone, or on `internal` as the `error.type` of a GraphQL operation; and what its proxy, its service mesh and its clients send again by themselves.
 - **Do:** alert on `/health/ready`, or on the share of 5xx in `http.server.request.duration`, and add `request.server_busy` to what an alert on `api.graphql.operation.duration` looks for. Have a proxy send only a `GET` again after a 503.
 
+### Let the role behind a connection pooler limit waits for locks
+
+- **Likely to matter:** to a deployment behind PgBouncer in transaction mode, or RDS Proxy. A statement now waits 2 seconds at most for a lock that another transaction holds, so that while somebody locks one table, only the requests that need it fail. Each connection to Postgres asks for that as it opens. Through such a pooler none can, so there everything is as before, and each command warns as it starts.
+- **Search for:** nothing in the project, but `pool_mode = transaction` in PgBouncer's settings, or the address of an RDS Proxy in a database URL.
+- **Do:** run `ALTER ROLE <role> SET lock_timeout = '2s';` for the role that the server connects as, then `RECONNECT;` on PgBouncer's console. Where `migrate` connects as the same role, give `migrate`'s own URL `options=-c%20lock_timeout%3D0`, as [the guide](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#5-put-a-connection-pooler-in-front-of-postgres) says.
+
+### Say so where a statement of your own may wait longer than 2 seconds
+
+- **Likely to matter:** seldom: to a project with a statement that waits for a lock which another transaction rightly holds for longer than 2 seconds, such as while that one calls another service. After 2 seconds, Postgres now ends the wait with `canceling statement due to lock timeout`, and the request fails with 503 `request.server_busy`.
+- **Search for:** `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `pg_advisory_lock`, `pg_advisory_xact_lock` and `LOCK TABLE`, in `modules/*/infrastructure/src/` and `server/src/`. A plain `UPDATE` or `DELETE` waits too, for another transaction that has changed the same row, and an `INSERT` for one that has inserted the same key.
+- **Do:** nothing where that other transaction is short, as nearly all are. Otherwise, have the one that waits say for how long it may: `self.db.writer().begin_with("BEGIN; SET LOCAL lock_timeout = '1min'")` in place of `begin()`. `ALTER ROLE <role> SET lock_timeout = 0;` turns the limit off for the whole deployment.
+
 ### Say which hosts an `App` of your own answers for
 
 - **Likely to matter:** hardly. `App` has a new field, `allowed_hosts`, so a project whose own code or tests build one does not compile without it. Nothing that `cargo bento new` writes builds one, and `testing::TestApp` builds its own.

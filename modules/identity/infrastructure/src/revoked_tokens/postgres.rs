@@ -6,7 +6,7 @@ use std::sync::{Arc, atomic::AtomicI64};
 use async_trait::async_trait;
 use identity_domain::{RevokedTokens, SessionId};
 use kernel::{AppError, TimeDelta, Timestamp};
-use platform::database::Database;
+use platform::database::{CommonRead, Database};
 use uuid::Uuid;
 
 use super::{millis, refuses_for_its_age, until_a_token_holds};
@@ -112,6 +112,8 @@ const DELETE_EXPIRED: &str = "DELETE FROM identity.revoked_tokens WHERE id IN ( 
 #[derive(Debug, Clone)]
 pub struct PgRevokedTokens {
     database: Database,
+    /// What each signed-in request asks of the list.
+    reads: CommonRead,
     /// See [`until_a_token_holds`].
     logged_ahead: Arc<AtomicI64>,
 }
@@ -131,6 +133,7 @@ impl PgRevokedTokens {
     pub fn new(database: impl Into<Database>) -> Self {
         Self {
             database: database.into(),
+            reads: CommonRead::new("the list of revoked access tokens"),
             logged_ahead: Arc::default(),
         }
     }
@@ -149,11 +152,9 @@ impl PgRevokedTokens {
     }
 
     async fn reading(&self, entries: &[Uuid]) -> Result<Reading, AppError> {
-        let (listed, began, ends_soon) = sqlx::query_as(READ)
-            .bind([&[START], entries].concat())
-            .fetch_one(self.database.writer())
-            .await
-            .map_err(AppError::internal)?;
+        let query = sqlx::query_as(READ).bind([&[START], entries].concat());
+        let (listed, began, ends_soon) =
+            self.reads.fetch_one(self.database.writer(), query).await?;
         Ok(Reading {
             listed,
             began,

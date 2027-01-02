@@ -67,8 +67,10 @@ const READ_WITHIN: Duration = Duration::from_millis(7_500);
 pub(super) const NONE: &str = "(key_version IS NULL OR key_version <= 0)";
 
 /// Begins a transaction that makes a version of a key. Postgres ends it by
-/// itself once it has waited 5 seconds, as for a lock.
+/// itself once it has waited 5 seconds, as for a lock, for which the session
+/// allows less ([`LOCK_WAIT`](crate::database::LOCK_WAIT)).
 const BEGIN_MAKE: &str = "BEGIN; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '5s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -80,6 +82,7 @@ const BEGIN_MAKE: &str = "BEGIN; \
 const BEGIN_CHANGE: &str = "BEGIN; \
      SET CONSTRAINTS ALL IMMEDIATE; \
      SET LOCAL row_security = off; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '5s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -90,6 +93,7 @@ const BEGIN_CHANGE: &str = "BEGIN; \
 /// [`tenants::check_apart`]: crate::tenants::check_apart
 const BEGIN_CHANGE_ACROSS_TENANTS: &str = "BEGIN; \
      SET CONSTRAINTS ALL IMMEDIATE; \
+     SET LOCAL lock_timeout = 0; \
      SET LOCAL statement_timeout = '5s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -1899,6 +1903,13 @@ pub(super) mod tests {
         }
     }
 
+    /// But for the row policies, which hide nothing from it there.
+    #[test]
+    fn a_change_across_tenants_has_the_limits_of_any_other() {
+        let without_policies = BEGIN_CHANGE.replace("SET LOCAL row_security = off; ", "");
+        assert_eq!(BEGIN_CHANGE_ACROSS_TENANTS, without_policies);
+    }
+
     #[test]
     fn only_what_a_live_version_encrypted_counts_while_encryption_is_on() {
         let root = RootKeys::random();
@@ -2288,7 +2299,8 @@ pub(super) mod tests {
             config::EncryptionConfig,
             crypto::Mark,
             testing::{
-                encrypted_columns_are_there, is_readable_in, the_trigger_for, with_read_only_reader,
+                encrypted_columns_are_there, is_readable_in, that_hardly_waits_for_locks,
+                the_trigger_for, with_read_only_reader,
             },
         };
 
@@ -2785,6 +2797,28 @@ pub(super) mod tests {
             writing.commit().await.expect("commit");
 
             starts.await.expect("no panic").expect("it starts");
+            assert_eq!(versions(&pool).await, [1]);
+        }
+
+        /// As while a migration holds the table for a moment.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_new_version_waits_for_longer_than_a_session_waits_for_a_lock(pool: PgPool) {
+            migrate(&pool).await;
+            let hasty = that_hardly_waits_for_locks(&pool);
+            let keys = ModuleKeys::unread("things", hasty.into(), LISTED, &Encryption::for_tests());
+            let mut locking = pool.begin().await.expect("begin");
+            sqlx::query("LOCK TABLE things.data_keys")
+                .execute(&mut *locking)
+                .await
+                .expect("lock");
+
+            let (made, ()) = tokio::join!(keys.make(1), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                locking.rollback().await.expect("rollback");
+            });
+
+            assert!(made.expect("it waits"), "nobody else made it");
             assert_eq!(versions(&pool).await, [1]);
         }
 
