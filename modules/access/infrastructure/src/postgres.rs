@@ -168,6 +168,23 @@ impl PgAccessStore {
         Checked::read(&opener, rows, tenant)
     }
 
+    /// The policy called `name` among those of `tenant`, which are what `db`
+    /// has. The database is asked for that one alone: any other that it gave
+    /// would be one that nobody asked for.
+    async fn policy_called(
+        &self,
+        name: &str,
+        db: &Database,
+        tenant: Option<TenantId>,
+    ) -> Result<Option<PolicyRow>, AppError> {
+        let query = By::Name(name).ask(policy_rows!("WHERE p.name = $1"));
+        let rows = query.fetch_all(db.writer()).await;
+        let rows = rows.map_err(AppError::internal)?;
+        let mut found = self.checked(rows, tenant).await?;
+        let id = found.find(name, &found.policies)?.map(Named::id);
+        id.map(|id| found.take_policy(id)).transpose()
+    }
+
     /// What applies to `principal_id`, and to everyone who holds `implicit`
     /// without being given it, of the deployment's, once every row of it has
     /// checked out. Whomever the task works for: a visitor in a tenant holds
@@ -1221,12 +1238,14 @@ impl PolicyRepository for PgAccessStore {
     }
 
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
-        let name = name.as_str();
-        let query = policy_rows!("WHERE p.name = $1");
-        let mut found = self.read(By::Name(name), query).await?;
-        let id = found.find(name, &found.policies)?.map(Named::id);
-        id.map(|id| found.take_policy(id)?.into_policy())
-            .transpose()
+        let (name, tenant) = (name.as_str(), self.tenant()?);
+        let mut found = self.policy_called(name, &self.db, tenant).await?;
+        if found.is_none() && tenant.is_some() {
+            let deployments = self.db.of_the_deployment();
+            let built_in = self.policy_called(name, &deployments, None).await?;
+            found = built_in.filter(|policy| policy.built_in);
+        }
+        found.map(PolicyRow::into_policy).transpose()
     }
 
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {

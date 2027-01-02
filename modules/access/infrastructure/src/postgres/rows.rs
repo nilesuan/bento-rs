@@ -329,7 +329,7 @@ pub(crate) struct PolicyRow {
     pub(crate) name: String,
     description: String,
     document: String,
-    built_in: bool,
+    pub(crate) built_in: bool,
     built_in_revision: Option<i32>,
     // Read once the row has checked out: somebody else may have put a time
     // there that no `Timestamp` holds, and that row alone must fail, not the

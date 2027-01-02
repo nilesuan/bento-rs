@@ -546,6 +546,14 @@ async fn a_tenant_changes_a_built_in_role_for_itself_alone(servers: &dyn Servers
             ["Own", "ReportsEditor"]
         );
         assert!(policies_of_role(store, "authenticated").await.is_empty());
+        // Each is still found by its name alone, whatever the roles have.
+        for name in [&own, &editor, &reader] {
+            let found = PolicyRepository::find(store, name).await;
+            let found = found.expect("it is looked for").expect("it is there");
+            assert_eq!(found.name(), name);
+        }
+        let nobodys = PolicyRepository::find(store, &policy_name("Nobodys")).await;
+        assert_eq!(nobodys.expect("it is looked for"), None);
         let in_use = PolicyRepository::delete(store, &own, &change()).await;
         assert_eq!(in_use.expect_err("attached").code(), "access.policy_in_use");
         let changes = seen(store, ada).await.changes;
