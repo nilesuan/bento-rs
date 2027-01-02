@@ -19,12 +19,13 @@ use super::{
 /// that it reads (ADR 0247).
 ///
 /// Each statement that needs a locked table holds its connection for
-/// [`LOCK_WAIT`]. With a pool of 10, five such requests a second hold them
-/// all, and the requests that need other tables wait behind them. So once one
-/// has waited for nothing, the next fail without a connection, but for one at
-/// a time, which tries: the first that gets an answer, as soon as the lock is
-/// gone, opens the way for all. They fail at once, or, where that one has only
-/// just begun, in a moment: it may be about to hear that the lock is gone.
+/// [`LOCK_WAIT`](super::LOCK_WAIT). With a pool of 10, five such requests a
+/// second hold them all, and the requests that need other tables wait behind
+/// them. So once one has waited for nothing, the next fail without a
+/// connection, but for one at a time, which tries: the first that gets an
+/// answer, as soon as the lock is gone, opens the way for all. They fail at
+/// once, or, where that one has only just begun, in a moment: it may be about
+/// to hear that the lock is gone.
 ///
 /// Only for one `SELECT`, the same but for its values, that locks no row: it
 /// waits for nothing but the tables that it names, so what one finds goes for
