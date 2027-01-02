@@ -20,18 +20,17 @@ bytes.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# What a request's errors are sorted by, for as long as it runs.
+tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
-# What a request's errors are sorted by, for as long as it runs.
-tokio.workspace = true
 
 [dev-dependencies]
 # `channel`: a request body that comes piece by piece.
 http-body-util = { workspace = true, features = ["channel"] }
 kernel = { workspace = true, features = ["testing"] }
 proptest.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true
