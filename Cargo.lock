@@ -1021,6 +1021,7 @@ dependencies = [
 name = "bento-checks"
 version = "0.5.0"
 dependencies = [
+ "dotenvy",
  "proc-macro2",
  "pulldown-cmark",
  "serde",

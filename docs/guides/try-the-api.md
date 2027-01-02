@@ -133,5 +133,6 @@ mutation {
 ## Where to go next
 
 - `cargo run -p server -- routes` lists every REST route and GraphQL field that is on, and `http://localhost:8080/api/openapi.json` describes the REST API.
+- [The journeys](../../server/tests/journeys/) show more in the same way, such as resetting a password, uploading a file or letting a program in: each request, in order, with what it must answer. One command [runs them](../testing.md#journeys).
 - [Add a module](add-a-module.md) of your own, with one command.
 - [Commands](../commands.md) lists the rest of what you can run.

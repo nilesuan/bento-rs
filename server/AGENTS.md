@@ -62,7 +62,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 
 ## The tests of Bento itself
 
-This repository's program is also how `framework` and Bento's own modules are tested, end to end. So its tests may name a crate of any module, and there are more of them than a project has:
+This repository's program is also how `framework` and Bento's own modules are tested, end to end. So its tests may name a crate of any module, and there are more than a project has:
 
 ```text
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be, as serve and as work
@@ -81,6 +81,7 @@ tests/probes.rs        serve drains before it stops; work answers its probes, an
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/runbook.rs       on Postgres, the query that docs/product/runbook.md gives names who holds the migration lock
 tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensitive-data.md has a module copy do what its tests ask for
+tests/journeys/        the whole API, as its clients use it, on the program with every service (ADR 0237)
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
