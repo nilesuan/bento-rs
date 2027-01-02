@@ -688,7 +688,7 @@ A caller that tried too often gets `TooManyRequests` (`AppError::too_many_reques
 
 A request may give up on a database that is not broken, only busy: it waited 5 seconds for a connection while each of the pool's was in use, or Postgres ended its statement at a `lock_timeout` or a `statement_timeout`. Its adapter returns `AppError::internal(err)` as for anything unexpected, and `framework/src/busy.rs` tells such an error by its causes, once it becomes the answer to a request ([ADR 0248](adr/0248-answer-503-while-the-database-is-busy.md)):
 
-- **The request gets 503 `request.server_busy`**, over GraphQL an error with that reason, and at the token endpoint OAuth's `temporarily_unavailable`. What can have written nothing is told to come again in 5 seconds: a `GET` by `Retry-After`, and a GraphQL operation in which no mutation began by `retryAfter`. Any other may have saved something, and its answer says so.
+- **The request gets 503 `request.server_busy`**, over GraphQL an error with that reason, and at the token endpoint OAuth's `temporarily_unavailable`. What can have written nothing is told to come again in 5 seconds: a `GET`, or any request whose access token could not be checked, by `Retry-After`, and a GraphQL operation in which no mutation began by `retryAfter`. Any other may have saved something, and its answer says so.
 - **The log has one `WARN`** every 5 seconds at most, with how many requests met it, and which pools were full. None is logged as an `ERROR`.
 - **An adapter that stops waiting by itself**, for a database or for the job queue, says so with `AppError::internal(platform::busy::OutOfTime(…))`. A route that answers in a form of its own asks `web::is_busy`.
 
