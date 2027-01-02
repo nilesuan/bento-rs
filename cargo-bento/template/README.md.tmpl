@@ -51,12 +51,13 @@ What these write compiles and passes its tests, for you to make yours: [add a mo
 
 | Command | What it does |
 | --- | --- |
+| `cargo xtask check` | Checks your change as CI does, committed or not, and names what it could not check here. `--fix` formats the code first |
 | `cargo test --workspace` | Runs every test that needs no database, and the checks of the architecture |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lints |
 | `cargo fmt --all` | Formats the code |
 | `cargo xtask migrations` | Checks that new migrations keep the running release working |
 
-CI runs them for each pull request, with the tests that need a database, `cargo deny` and a build of the image. [AGENTS.md](AGENTS.md) has the other commands and the rules, for people and for coding agents.
+CI makes the same checks of each pull request, with the tests that need a database and a build of the image. [AGENTS.md](AGENTS.md) has the other commands and the rules, for people and for coding agents.
 
 The tests compare the API with three files that describe it: `server/openapi.json`, `server/schema.graphql` and, for the policies, `server/built-ins.json`. Where one is missing, they write it, but in CI they fail: run them before you commit, and commit what they wrote. `UPDATE_SNAPSHOTS=1 cargo test -p server --test api` writes them again.
 

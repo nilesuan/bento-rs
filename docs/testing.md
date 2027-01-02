@@ -51,6 +51,7 @@ if packages=$(cargo xtask affected); then [ -z "$packages" ] || cargo test $pack
                                             # on stderr, how to run the integration tests it calls for
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
+cargo xtask check                           # all that CI would check of your change, as below
 cargo build --release -p server && cargo run --release -p load-tests
                                             # how many requests it handles, and where it slows down,
                                             # with DATABASE_URL set (guides/measure-load.md)
@@ -87,6 +88,56 @@ cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitig
                                             # cargo install --locked cargo-mutants@27.1.0
 ```
 
+### Check a change
+
+`cargo xtask check` makes the checks that [CI](#what-ci-runs) would make of your change, before you push it ([ADR 0233](adr/0233-check-a-change-with-one-command.md)). Your change is what your working tree has and `origin/main` has not, committed or not: fetch `main` first if it is old. It checks the packages that the change can affect, goes on when a check fails, and ends like this, here for a change to the orders that calls `unwrap()` (some lines are cut):
+
+```text
+Check                   Result    Time  Command
+Format                  passed    3.0s  cargo fmt --all --check
+Migrations              passed    0.5s  cargo xtask migrations
+Unused dependencies     passed    1.1s  cargo-machete
+Dependencies            not run         cargo-deny 0.22.3 is not installed
+Workflow lint           in part   0.0s  actionlint
+                                        not the scripts: shellcheck is not installed
+…
+Lint                    FAILED    1.3s  cargo clippy $(cargo xtask affected) --all-targets --locked -- -D warnings
+Tests without services  passed   81.1s  CI=true cargo test $(cargo xtask affected) --locked --no-fail-fast
+…
+Integration tests       not run         postgres: DATABASE_URL is not set
+
+To run the rest here:
+- Dependencies: cargo install cargo-deny --version 0.22.3 --locked
+- Workflow lint: https://github.com/koalaman/shellcheck#installing
+- Integration tests: docker compose up -d --wait postgres, and DATABASE_URL=postgres://bento:bento@localhost:5432/bento
+…
+
+Left to CI:
+- Fuzzing: runs the fuzz targets for five minutes
+- New project: makes two projects on Bento, and builds and tries them
+…
+
+Not committed, so CI will not see it: modules/orders/domain/src/order.rs.
+
+FAILED: Lint.
+```
+
+- **What failed** wrote why above the table, and its command there runs it alone.
+- **What could not run, or only in part,** is no failure: the command exits 1 only if a check that ran failed, and CI makes the rest. It installs nothing but Verus, which the first proof downloads ([guide](guides/prove-a-function.md)). It runs a tool only at the version that the workflows name, since another finds more, or less. One that CI runs from an image also runs from that image, once you have pulled it.
+- **Two checks see less than CI's.** Secrets reads commits, so commit, and run the command again before you push. Workflow security leaves out the audits that ask GitHub, which would get a token of yours.
+- **Workflow lint** reads the scripts in the workflows too, where [shellcheck](https://github.com/koalaman/shellcheck#installing) is installed, at any version.
+- **The integration tests** run for each service that is there, and write to it: Postgres where `DATABASE_URL` says, and the others where something answers on their ports. The table names each place.
+- **API journeys** run once `cargo xtask journeys` has downloaded what it needs.
+- **`--fix`** first formats the code, and writes anew what the API says of itself and, with `DATABASE_URL`, how many queries each list makes. It names the files that changed: read them before you commit them.
+- **`--list`** says what would run, and runs nothing. **`--all`** checks everything, as CI does on `main`.
+- **`--base <branch>`** names the branch that releases are built from, if that is not `main`. A branch that is stacked on another one leaves it out: CI compares it with `main` too.
+
+CI checks every package of a change to what `xtask` is built from, such as `Cargo.lock`, whatever it affects ([below](#what-ci-runs)). The command checks what it affects there too, and its first and last lines say so.
+
+The command has been tried on Linux alone. On Windows, run it in WSL.
+
+**A new check of CI's** is made by the command as well, or left to CI with a reason: add a line to `CHECKS` or `LEFT` in [`xtask/src/check.rs`](../xtask/src/check.rs). A test there compares both with the workflows, and with the CI of a new project, and fails until you do ([what it cannot tell](adr/0233-check-a-change-with-one-command.md#consequences)).
+
 ### The upgrade from the last release
 
 What a migration does, and what an adapter of Postgres, the encryption or the cache leaves for others to read, reaches the last release too: it still runs beside this version during a rollout, and runs again after a rollback. `server/tests/upgrade/` takes a deployment there and back, with both programs ([ADR 0240](adr/0240-go-through-each-upgrade-in-a-test.md)):
@@ -113,7 +164,7 @@ v0.5.0 alone, while this version migrates:
 
 ### Checks with other tools
 
-CI checks the workflows, the code, the history and the REST API with tools that Cargo does not bring. Each command here runs one at the version that CI runs, from the root of your checkout.
+CI checks the workflows, the code, the history and the REST API with tools that Cargo does not bring. `cargo xtask check` runs each that it finds. Each command here runs one alone, at the version that CI runs, from the root of your checkout.
 
 **The workflows' security**, as Workflow security checks it, but offline:
 
@@ -253,7 +304,7 @@ A pull request into another branch, such as one stacked on another pull request,
 
 **`main` checks everything**, and is the only tier that runs some tests. A pull request leaves to it the binary's tests for a change to a module, the upgrade from the last release for a change to what a job or a token carries, the image and the minimum Rust version for a change to code alone, and a test that a change breaks in a way no rule follows, such as through a file the code reads at run time. It also leaves a clash with what `main` gained since the branch left it, which git does not flag: each push checks the branch, not its merge ([ADR 0045](adr/0045-test-in-tiers.md#consequences)). Run workflow on a branch checks everything before it merges.
 
-To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
+To see what CI will choose for your branch, run `cargo xtask check --list`, which names the checks, or `cargo xtask affected --base <the branch it merges into>`, which names the packages. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
 
 ```text
 The integration tests run with rabbitmq: those of rabbitmq in jobs-infrastructure.

@@ -18,6 +18,7 @@ pub mod affected;
 pub mod agents;
 pub mod architecture;
 pub mod authorization;
+pub mod check;
 mod commands;
 pub mod dependencies;
 mod documents;
@@ -153,7 +154,9 @@ impl Fixture {
     /// of the workspace itself, whose own test says that: what was written
     /// into the copy breaks a rule.
     pub(crate) fn new_violations(&self) -> Vec<String> {
-        let known = architecture::check(&workspace_root()).expect("the workspace");
+        static KNOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let known =
+            KNOWN.get_or_init(|| architecture::check(&workspace_root()).expect("the workspace"));
         let mut found = architecture::check(&self.0).expect("its copy");
         found.retain(|violation| !known.contains(violation));
         found

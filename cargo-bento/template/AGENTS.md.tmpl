@@ -20,6 +20,7 @@ This file holds what applies everywhere. A folder with rules of its own has an A
 | What | Command |
 | --- | --- |
 | Build | `cargo build --workspace` |
+| Check your change, as CI does | `cargo xtask check` ([how](docs/testing.md#check-a-change)). `--fix` first formats, and updates the snapshots |
 | Test (no database needed) | `cargo test --workspace` |
 | Test one module | `cargo test -p '<module>-*'` |
 | Test everything, as CI does | `docker compose up -d`, then `DATABASE_URL=postgres://{{name}}:{{name}}@localhost:5432/{{name}} cargo test --workspace -- --include-ignored` |
@@ -75,7 +76,7 @@ Each is here in short, with the number that it has in [Bento's own rules]({{addr
 
 ## Definition of done
 
-- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the tests with Postgres pass too, and so does `cargo xtask migrations`.
+- `cargo xtask check` passes, with `DATABASE_URL` set if you touched SQL. Its last lines name what it could not check.
 - New behaviour has tests at the lowest level that can show it ([testing](docs/testing.md)).
 - `server/schema.graphql`, `server/openapi.json` and `server/queries.txt` are regenerated, never edited by hand, and committed if the API or the queries of a list changed.
 - README.md, this file and the AGENTS.md of the folder you changed are updated when commands, rules, layout or behaviour change.

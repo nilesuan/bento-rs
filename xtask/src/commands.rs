@@ -42,6 +42,20 @@ commands:
                   release, that no copy which the project made of one is
                   behind, and that the project was shown what the release
                   asks of it (ADR 0203); also runs as part of `cargo test`
+  check           make the checks that CI would make of your change, committed
+                  or not, and say how each went, how long it took and the
+                  command that makes it alone. It goes on when one fails. What
+                  could not run is named, with what it takes: a tool, at the
+                  version that CI runs, or a service, such as the Postgres of
+                  DATABASE_URL. So is what CI alone does. Fails only if a check
+                  that ran did
+    --fix           first format the code, and write the snapshots of the API
+                    anew: read what changed before you commit it
+    --base <ref>    the branch releases are built from, which CI compares a
+                    change with, also one that is stacked on another branch
+                    (default: origin/main)
+    --all           check everything, whatever changed, as CI does on `main`
+    --list          say what would run, and run nothing
   copy-dependencies <checkout>
                   copy the dependencies that this checkout has compiled to
                   the empty build folder of another, such as a new worktree,
@@ -123,6 +137,7 @@ pub fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
+        ["check", options @ ..] => check(&root, options),
         ["copy-dependencies", checkout] => copy_dependencies(&root, checkout),
         ["graphql-compatibility"] => graphql_compatibility(&root, "origin/main"),
         ["graphql-compatibility", "--base", base] => graphql_compatibility(&root, base),
@@ -186,6 +201,28 @@ fn usage(root: &Path) -> ExitCode {
 fn failed(root: &Path, why: &str) -> ExitCode {
     eprintln!("error: {}", linked(root, why));
     ExitCode::FAILURE
+}
+
+fn check(root: &Path, options: &[&str]) -> ExitCode {
+    let mut asked = crate::check::Options::default();
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "--base" => match options.next() {
+                Some(value) => asked.base = Some(value),
+                None => return usage(root),
+            },
+            "--all" => asked.all = true,
+            "--fix" => asked.fix = true,
+            "--list" => asked.list = true,
+            _ => return usage(root),
+        }
+    }
+    match crate::check::run(root, &asked) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => failed(root, &err),
+    }
 }
 
 fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
@@ -587,21 +624,12 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 return failed(root, &why);
             }
         };
-        let held = match crate::integrations::held_by(root, &packages) {
-            Ok(held) => held,
-            Err(err) => return failed(root, &err),
-        };
-        let built = match crate::integrations::built_from(root) {
-            Ok(built) => built,
+        let called = match crate::integrations::called_for(root, &packages, &changed) {
+            Ok(called) => called,
             Err(err) => return failed(root, &err),
         };
         explain(&packages, &changed, base);
-        (
-            crate::affected::affected(&packages, &changed),
-            crate::integrations::select(&packages, &changed, &held, &built, |path| {
-                std::fs::read_to_string(root.join(path)).ok()
-            }),
-        )
+        (crate::affected::affected(&packages, &changed), called)
     };
 
     if affected.everything {

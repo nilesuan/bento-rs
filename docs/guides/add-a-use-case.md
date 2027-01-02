@@ -718,12 +718,10 @@ git diff server/openapi.json        # expect only PATCH /api/v1/users/{id} and R
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins
 git diff server/built-ins.json      # expect the new revision, and UsersSelfService's statement and description
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 docker compose up -d --wait postgres
-DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test -p bento-users-infrastructure -- --include-ignored
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo xtask check
 ```
 
-`cargo test --workspace` skips what needs a database, so the last command is what runs the new SQL: the contract's four checks, on Postgres.
+Without `DATABASE_URL`, the last command leaves out what needs a database, and says so. With it, it runs the new SQL too: the contract's four checks, on Postgres.
 
 Then update what describes the module: the routes in the `router` doc comment of `modules/users/api/src/rest.rs`, what users may do in the module doc of `modules/users/domain/src/authorization.rs`, the users row of the table of actions in [What they may do](../architecture.md#what-they-may-do), the [HTTP surface](../architecture.md#http-surface), and what is recorded: renaming someone else, beside deleting a user, in "Changes are recorded" under [What they may do](../architecture.md#what-they-may-do), and in the records row of `docs/product/privacy.md`. Add an entry to the Unreleased section of `CHANGELOG.md`, and commit it as `feat(users): rename users`.

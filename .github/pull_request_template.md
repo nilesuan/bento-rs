@@ -18,7 +18,7 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass
+- [ ] `cargo xtask check` passes, with `DATABASE_URL` set if the change touches SQL
 - [ ] New behaviour has tests at the right level ([docs/testing.md](../docs/testing.md))
 - [ ] New use cases check the caller, with tests for the callers who must be refused
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on

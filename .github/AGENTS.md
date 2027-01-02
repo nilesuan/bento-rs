@@ -27,7 +27,7 @@
 
 ## Commands
 
-What CI runs with zizmor, ast-grep, Betterleaks and oasdiff, you can run too: [testing](../docs/testing.md#checks-with-other-tools) has each command, and [the one that tests the mutants of your change](../docs/testing.md#commands). Don't hand zizmor your own token, which may reach more than this repository.
+`cargo xtask check` makes the checks that CI would make of your change ([testing](../docs/testing.md#check-a-change)). Zizmor, ast-grep, Betterleaks and oasdiff run alone too: [each command](../docs/testing.md#checks-with-other-tools), and [the one that tests the mutants of your change](../docs/testing.md#commands). Don't hand zizmor your own token, which may reach more than this repository.
 
 ## Rules
 
@@ -42,6 +42,7 @@ What CI runs with zizmor, ast-grep, Betterleaks and oasdiff, you can run too: [t
   - The workflow's token can only read (`contents: read`). A job that needs more asks for it in its own `permissions`, and so does `ci.yml`'s call of its workflow.
   - Every job checks out with `persist-credentials: false`, so that the job's token is not on disk while other code runs, and Workflow security fails on a checkout that does not set it ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
 - **Give a new job of a workflow that `ci.yml` calls a name that no other workflow's job has, and make it a required check** of the `main` ruleset, bound to GitHub Actions. The ruleset requires checks by name, and a skipped job counts as passed, so a job of the same name elsewhere could stand in for one that failed. One of `commit.yml` or `secrets.yml` goes in the list of `fork.yml` too.
+- **Each new job, or command, that checks a change takes a line** in `CHECKS` or `LEFT` of `xtask/src/check.rs`, or a test fails ([ADR 0233](../docs/adr/0233-check-a-change-with-one-command.md)).
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.
 - **Never push a fork's commits to a branch here unless the maintainer asks.** Their workflows would run with this repository's secrets.

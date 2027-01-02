@@ -859,9 +859,17 @@ mod tests {
             new_module::write(&copy.0, module, Some(entity), UtcDateTime::UNIX_EPOCH)
                 .expect("a module");
         }
+        // What the two commands write is in these packages. The others are
+        // formatted already, and take seconds.
+        let mut format = crate::cargo(&copy.0);
+        format.args(["fmt", "-p", "server"]);
+        for (module, _) in kept {
+            for layer in ["domain", "application", "infrastructure", "api"] {
+                format.args(["-p", &format!("{module}-{layer}")]);
+            }
+        }
         for verb in ["Get", "Feed", "Delete"] {
-            let formatted = crate::cargo(&copy.0).args(["fmt", "--all"]).status();
-            assert!(formatted.expect("cargo runs").success());
+            assert!(format.status().expect("cargo runs").success());
             for (module, entity) in kept {
                 let entity = Name::snake(entity).expect("a name").to_pascal();
                 let made = write(&copy.0, module, &format!("{verb}{entity}")).expect("a use case");

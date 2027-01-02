@@ -237,11 +237,9 @@ UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins # accept the change
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi # accept the new REST routes
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 docker compose up -d
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries # accept how many queries the new lists make
-DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo xtask check   # the lints, the tests and the rest of what CI checks
 ```
 
 Then update what describes the modules:

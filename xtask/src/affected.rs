@@ -543,7 +543,8 @@ pub fn load(root: &Path) -> Result<Vec<Package>, String> {
     Ok(packages_of(&cargo_metadata(root)?))
 }
 
-fn packages_of(metadata: &Metadata) -> Vec<Package> {
+/// The packages of the workspace that `metadata` describes.
+pub(crate) fn packages_of(metadata: &Metadata) -> Vec<Package> {
     let names: BTreeSet<&str> = metadata
         .packages
         .iter()

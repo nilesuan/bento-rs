@@ -236,7 +236,7 @@ To see it in code, follow an order: [the rule](modules/orders/domain/src/order.r
 | `cargo run -p server` | Runs the API and its background workers |
 | `cargo test --workspace` | Runs every test that needs no service |
 | `cargo test -p 'orders-*'` | Tests one module |
-| `cargo clippy --workspace --all-targets -- -D warnings` | Lints, as CI does |
+| `cargo xtask check` | Checks your change as CI does, before you push it |
 | `cargo xtask architecture` | Checks the rules that keep layers and modules apart |
 | `cargo xtask new-module <module>` | Writes a module, tested and plugged in |
 | `cargo xtask new-use-case <module> <UseCase>` | Writes a use case, with its route, its field and its tests |
