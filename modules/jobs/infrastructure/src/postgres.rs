@@ -10,6 +10,7 @@ use kernel::{
     TimeAndId, TimeDelta, Timestamp,
 };
 use platform::{
+    busy::OutOfTime,
     config::EncryptionMode,
     crypto::{KeysError, ModuleKeys, Opener},
     database::{Connections, Database, PgTimestamp, list_changes, push_page, record_change},
@@ -757,10 +758,9 @@ async fn answer<T>(change: impl Future<Output = Result<T, AppError>>) -> Result<
     tokio::time::timeout(KEYS_ANSWER_WITHIN, change)
         .await
         .map_err(|_| {
-            AppError::internal(format!(
-                "the jobs database did not answer within {}s",
-                KEYS_ANSWER_WITHIN.as_secs()
-            ))
+            let limit = KEYS_ANSWER_WITHIN.as_secs();
+            let cause = format!("the jobs database did not answer within {limit}s");
+            AppError::internal(OutOfTime(cause))
         })?
 }
 

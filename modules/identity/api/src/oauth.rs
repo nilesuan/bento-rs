@@ -38,7 +38,7 @@ use utoipa::{
         },
     },
 };
-use web::{ApiError, Bytes, CurrentActor, Json, log_if_internal, retry_after_secs};
+use web::{ApiError, Bytes, CurrentActor, Json, is_busy, log_if_internal, retry_after_secs};
 
 /// Where the token endpoint is.
 pub const TOKEN_PATH: &str = "/api/v1/auth/token";
@@ -224,6 +224,18 @@ impl OAuthError {
             description: "internal error",
         }
     }
+
+    /// The server has too much to do for now. As for [`too_many_attempts`],
+    /// RFC 6749 names no error for it here. It says nothing of when to try
+    /// again: a code or a refresh token may be used up.
+    fn server_busy() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error: "temporarily_unavailable",
+            description: "the server has too much to do, and gave up on the request; what it \
+                          wrote before then may have been saved",
+        }
+    }
 }
 
 /// An error, in OAuth's form (section 5.2).
@@ -357,7 +369,7 @@ pub(crate) fn schemes() -> OpenApi {
 /// `Retry-After`. What answers before OAuth does, or instead of it, answers
 /// as every other route does, with a problem: behind an identity provider,
 /// 404 `identity.provider_managed`; a body over the limit, 413; a request
-/// out of time, 503.
+/// out of time, 503 `request.timeout`.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/token",
@@ -376,7 +388,7 @@ pub(crate) fn schemes() -> OpenApi {
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
         (status = NOT_FOUND, description = "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server gives no tokens.", body = web::Problem, content_type = "application/problem+json"),
         (status = PAYLOAD_TOO_LARGE, description = "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.", body = web::Problem, content_type = "application/problem+json"),
-        (status = SERVICE_UNAVAILABLE, description = "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).", body = web::Problem, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, description = "`temporarily_unavailable`: the server has too much to do, and gave up on the request. Or, as a problem, `request.timeout`: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`). What it wrote before then may have been saved.", content((ErrorBody = "application/json"), (web::Problem = "application/problem+json"))),
     )
 )]
 pub(crate) async fn token(
@@ -439,7 +451,11 @@ fn refusal(err: AppError, challenge: &Challenge) -> Response {
         "identity.too_many_attempts" => return too_many_attempts(err.retry_after()),
         _ if err.kind() == ErrorKind::Internal => {
             log_if_internal(&err);
-            OAuthError::server_error()
+            if is_busy(&err) {
+                OAuthError::server_busy()
+            } else {
+                OAuthError::server_error()
+            }
         }
         _ => return ApiError(err).into_response(),
     };

@@ -19,6 +19,8 @@ axum.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
+# What a request's errors are sorted by, for as long as it runs.
+tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
@@ -29,7 +31,6 @@ http-body-util = { workspace = true, features = ["channel"] }
 kernel = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

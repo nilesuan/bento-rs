@@ -13,6 +13,9 @@
 //!   [`problem`] answers in the same format what HTTP itself refuses, such
 //!   as a method that a route does not take, and [`Unlogged`] keeps out of
 //!   the log what callers can make fail again and again.
+//! - [`telling_busy`] has the internal errors of a request sorted: those of
+//!   a server that [is busy](is_busy) get a 503 and [`SERVER_BUSY`], and not
+//!   what a broken one's get.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //!   [`Blocks`] reads a large body a block at a time, for a route that passes
@@ -37,6 +40,7 @@
 
 mod actor;
 mod blocks;
+mod busy;
 mod change;
 mod costly;
 mod date_time;
@@ -49,6 +53,7 @@ mod who;
 
 pub use actor::{CurrentActor, CurrentUser, graphql_actor};
 pub use blocks::Blocks;
+pub use busy::{SERVER_BUSY, TellsBusy, is_busy, telling_busy};
 pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use date_time::DateTime;

@@ -56,6 +56,18 @@ impl Health {
         self.0.stopping.load(Ordering::Relaxed)
     }
 
+    /// The pools whose connections are all in use, by the variable that sets
+    /// each one's database.
+    pub(crate) fn full_pools(&self) -> Vec<&str> {
+        let pools = self
+            .0
+            .resources
+            .iter()
+            .flat_map(|resources| resources.pool_use());
+        let full = pools.filter(|pool| pool.used >= pool.limit);
+        full.map(|pool| pool.name).collect()
+    }
+
     /// What readiness checks but the stop: the first problem it finds.
     async fn check(&self) -> Result<(), String> {
         if let Some(resources) = &self.0.resources {

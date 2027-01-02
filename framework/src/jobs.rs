@@ -28,6 +28,7 @@ use opentelemetry::{
     metrics::{Histogram, Meter},
 };
 use platform::{
+    busy::OutOfTime,
     telemetry,
     tenants::{Whom, working_for, works_for},
 };
@@ -175,7 +176,8 @@ impl TracedJobs {
 
 /// The error of a job that the queue has not taken within `waited`.
 fn no_answer(waited: Duration) -> AppError {
-    AppError::internal(format!("the job queue did not answer within {waited:?}"))
+    let cause = format!("the job queue did not answer within {waited:?}");
+    AppError::internal(OutOfTime(cause))
 }
 
 #[async_trait]

@@ -25,7 +25,9 @@ use web::{ApiError, CostlyCalls, CurrentActor, Who};
 use crate::{
     AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
-    build_schema, graphiql,
+    build_schema,
+    busy::{self, Busy},
+    graphiql,
     graphql::{holds_mutation, read_operations},
     large_answers::{LargeAnswers, hold_large_answers},
     observability::{self, HttpMetrics},
@@ -122,8 +124,10 @@ impl App {
     /// errors from use cases and extractors, and HTTP errors such as an
     /// unknown path (404 `request.unknown_route`), a method the route does
     /// not take (405 `request.method_not_allowed`, with `Allow`), and a
-    /// request that runs out of time (503 `request.timeout`). The OAuth
-    /// token endpoint's own errors keep OAuth's format.
+    /// request that runs out of time (503 `request.timeout`) or that the
+    /// database is too busy for (503 `request.server_busy`,
+    /// [`busy::tell_busy`]). The OAuth token endpoint's own errors keep
+    /// OAuth's format.
     ///
     /// Around all of that comes what the project adds with
     /// [`Bento::router`](crate::Bento::router).
@@ -132,6 +136,7 @@ impl App {
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
         let outermost = self.modules.outermost.clone();
+        let busy = Busy::new(self.health.clone());
         let answers = LargeAnswers::default();
         let cors = cors(self.cors_allowed_origins);
 
@@ -215,7 +220,10 @@ impl App {
                     .layer(middleware::from_fn_with_state(
                         self.request_timeout,
                         time_out,
-                    )),
+                    ))
+                    // Around the caller's resolution too, which reads the
+                    // database for each that is signed in.
+                    .layer(middleware::from_fn_with_state(busy, busy::tell_busy)),
             );
         match outermost {
             Some(change) => change(router),
@@ -350,11 +358,12 @@ async fn graphql(
         operations = operations.data(session);
     }
     let execution = schema.execute_batch(operations);
-    let answer = if from_writer {
+    let mut answer = if from_writer {
         reading_from_writer(execution).await
     } else {
         execution.await
     };
+    busy::ask_operations_again_later(&mut answer, &sizes);
     let response = answers.respond(who, answer, &sizes);
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.

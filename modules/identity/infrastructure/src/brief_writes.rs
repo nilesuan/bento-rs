@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kernel::AppError;
 use platform::{
+    busy::OutOfTime,
     database::Database,
     telemetry,
     tenants::{Whom, working_for},
@@ -59,9 +60,9 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
         tokio::time::timeout(LONGEST, work)
             .await
             .unwrap_or_else(|_| {
-                Err(AppError::internal(format!(
-                    "the identity module's database did not answer within {LONGEST:?}"
-                )))
+                let cause =
+                    format!("the identity module's database did not answer within {LONGEST:?}");
+                Err(AppError::internal(OutOfTime(cause)))
             })
     };
     let work = working_for(Whom::Deployment, work);
