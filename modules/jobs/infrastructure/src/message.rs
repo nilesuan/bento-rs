@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jobs_domain::{ClaimedJob, JobId, QueuedJob, UniqueKey, clip_error};
-use kernel::{AppError, Timestamp};
+use kernel::{AppError, TenantId, Timestamp};
 use platform::{
     config::EncryptionMode,
     crypto::{ModuleKeys, Opener},
@@ -71,6 +71,11 @@ struct Message {
     /// release that sets none aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     set_aside: Option<u32>,
+    /// The tenant that the job works for. Absent from the messages of the
+    /// deployment's own jobs. What the job carries is tied to it, so that a
+    /// release that does not know it opens none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<Uuid>,
 }
 
 /// Why a message brings no job.
@@ -155,6 +160,7 @@ pub(crate) struct Body {
     trace: Option<String>,
     passed_over_at: Option<Timestamp>,
     unique_key: Option<UniqueKey>,
+    tenant: Option<TenantId>,
 }
 
 impl Body {
@@ -171,6 +177,7 @@ impl Body {
             trace: job.trace().map(str::to_owned),
             passed_over_at: job.passed_over_at(),
             unique_key: job.unique_key(),
+            tenant: job.tenant(),
         }
     }
 
@@ -212,7 +219,8 @@ impl Body {
 
     /// The message to send, encrypted with `keys` as `APP_ENCRYPTION` says.
     pub(crate) async fn to_message(&self, keys: &ModuleKeys) -> Result<String, AppError> {
-        let ties = ties(&self.kind);
+        let tenant = self.tenant.map(TenantId::as_uuid);
+        let ties = ties(&self.kind, tenant.as_ref());
         let sealer = keys.to_write().await?;
         let row = sealer.row(self.id).tied_to(&ties);
         let payload = row.seal_in_place(&PAYLOAD, &self.payload)?;
@@ -240,6 +248,7 @@ impl Body {
             encrypted_last_error: encrypted_last_error.map(|sealed| STANDARD.encode(sealed)),
             unique_code: unique_key.and_then(|key| key.code().map(|code| hex(code))),
             set_aside: None,
+            tenant_id: tenant,
         };
         serde_json::to_string(&message).map_err(AppError::internal)
     }
@@ -286,6 +295,7 @@ impl Body {
             trace: message.trace,
             passed_over_at: message.passed_over_at,
             unique_key: UniqueKey::from_kept(hash.as_deref(), code.as_deref()),
+            tenant: message.tenant_id.and_then(TenantId::from_uuid),
         })
     }
 
@@ -305,6 +315,7 @@ impl Body {
             self.passed_over_at,
         )
         .with_unique_key(self.unique_key)
+        .in_tenant(self.tenant)
     }
 }
 
@@ -327,7 +338,7 @@ impl Message {
         version: i32,
         opener: &Opener,
     ) -> Result<(Option<String>, Option<String>), Closed> {
-        let ties = ties(&self.kind);
+        let ties = ties(&self.kind, self.tenant_id.as_ref());
         let row = opener.row(self.id, version).tied_to(&ties);
         // What is no base64 opens as little as what somebody has changed.
         let sealed = |text: &Option<String>| {
@@ -516,6 +527,12 @@ mod tests {
         for (changed, minutes, only_here) in [
             // Into a job that deletes a person's data.
             (kind(&sent, "users:EraseUser"), 60, false),
+            // Into one that works for a tenant.
+            (
+                with(&sent, "tenantId", Some(Uuid::now_v7().to_string().into())),
+                60,
+                false,
+            ),
             // With what another job carries.
             (
                 with(&sent, "encryptedPayload", field(&other, "encryptedPayload")),
@@ -818,6 +835,31 @@ mod tests {
             (5, Some("down"), None, lease_until),
             "three tries before it was sent, and two since"
         );
+    }
+
+    /// What names no tenant has no such field, as the releases before tenants
+    /// wrote it ([`a_message_holds_the_job_and_its_tries`]).
+    #[tokio::test]
+    async fn a_message_says_which_tenant_its_job_works_for() {
+        let acme = TenantId::generate();
+        let job = failed("files:DeleteContent").in_tenant(Some(acme));
+        for mode in [On, Both, Off] {
+            let keys = keys(mode);
+
+            let sent = text(body(&job), &keys).await;
+
+            let named = field(&sent, "tenantId");
+            assert_eq!(named, Some(acme.to_string().into()), "{mode:?}");
+            let read = read(&sent, &keys).await;
+            let again = read.into_job(Timestamp::UNIX_EPOCH, 0);
+            assert_eq!(again.tenant(), Some(acme), "{mode:?}");
+            assert_eq!(again.payload(), job.payload(), "{mode:?}");
+        }
+        let on = keys(On);
+        let sent = text(body(&job), &on).await;
+        let nobodys = with(&sent, "tenantId", None);
+        let found = found(&nobodys, &on).await.err();
+        assert!(matches!(found, Some(Unread::Closed { .. })), "{found:?}");
     }
 
     #[tokio::test]

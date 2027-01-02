@@ -37,6 +37,7 @@ const TEMPLATES: &[(&str, &str)] = templates![
     "module/modules/warehouse/infrastructure/src/memory.rs",
     "module/modules/warehouse/infrastructure/src/postgres.rs",
     "module/modules/warehouse/infrastructure/tests/contract.rs",
+    "module/modules/warehouse/infrastructure/tests/postgres.rs",
     "module/server/src/warehouse.rs",
     "module/server/tests/api/warehouse.rs",
     "use-case/change/graphql.rs",

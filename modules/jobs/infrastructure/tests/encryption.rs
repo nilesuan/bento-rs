@@ -18,7 +18,7 @@ use jobs_domain::{
     ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys,
 };
 use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeDelta, Timestamp};
+use kernel::{AppError, Clock, PageRequest, SystemClock, TenantId, TimeDelta, Timestamp};
 use platform::{
     config::EncryptionMode,
     crypto::{ModuleKeys, Renewed},
@@ -240,6 +240,46 @@ mod postgres {
         let claimed = claim(&jobs.queue, start + TimeDelta::hours(2), 10).await;
         assert_eq!(payloads(&claimed), ["whole", "broken"]);
         assert_eq!(claimed[1].job().attempts(), 1);
+    }
+
+    /// Else whoever can write to the tables once could have a tenant's job read
+    /// what another has, or an admin retry it there.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_opens_for_the_tenant_that_it_was_queued_in_alone(pool: PgPool) {
+        let jobs = instance(&pool, ON).await;
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        for (queued_in, moved_to) in [
+            (None, Some(acme)),
+            (Some(acme), None),
+            (Some(acme), Some(globex)),
+        ] {
+            let one = job("moved", 100).in_tenant(queued_in);
+            let died = dead("moved", "why it died", 100).in_tenant(queued_in);
+            jobs.queue.push(&one).await.expect("push");
+            jobs.dead.insert(&died).await.expect("insert");
+            for (id, statement) in [
+                (
+                    one.id(),
+                    "UPDATE jobs.jobs SET tenant_id = $2 WHERE id = $1",
+                ),
+                (
+                    died.id(),
+                    "UPDATE jobs.dead_jobs SET tenant_id = $2 WHERE id = $1",
+                ),
+            ] {
+                let moved = sqlx::query(statement)
+                    .bind(id.as_uuid())
+                    .bind(moved_to.map(TenantId::as_uuid))
+                    .execute(&pool)
+                    .await;
+                assert_eq!(moved.expect("update").rows_affected(), 1);
+            }
+
+            assert!(claim(&jobs.queue, now(), 10).await.is_empty(), "set aside");
+            let found = jobs.dead.find(died.id()).await;
+            found.expect_err("nobody retries or reads it");
+        }
     }
 
     /// Whoever can write to the tables can give a job a time that Bento does

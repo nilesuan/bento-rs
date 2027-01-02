@@ -15,6 +15,8 @@ use std::{
 
 use uuid::Uuid;
 
+use crate::hosts::AllowedHost;
+
 /// The longest a retention period may be: ten years, so that it is always
 /// a date away from now.
 pub const MAX_RETENTION_DAYS: u32 = 3650;
@@ -258,6 +260,11 @@ pub struct HttpConfig {
     /// `https://app.example.com`, `http://localhost:3000`. Empty, the
     /// default, CORS is off, and browsers refuse such calls.
     pub cors_allowed_origins: Vec<String>,
+    /// The hosts that this server answers for (`APP_ALLOWED_HOSTS`), such as
+    /// `api.example.com`, or `*.example.com` for every name under one. A
+    /// request that names another host is refused, but for the health
+    /// probes. Empty, the default, the server answers for any.
+    pub allowed_hosts: Vec<AllowedHost>,
     /// Whether `GET /graphql` serves GraphiQL, the GraphQL IDE that runs in
     /// a browser (`APP_GRAPHIQL`, `false` by default; `.env.example` sets
     /// `true`). It reads the schema by introspection, so `serve` refuses it
@@ -1258,6 +1265,7 @@ impl Config {
                 public_url: env.public_url()?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
+                allowed_hosts: env.hosts("APP_ALLOWED_HOSTS")?,
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
                 graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
                 openapi: env.parse_or("APP_OPENAPI", "false")?,
@@ -1634,6 +1642,32 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             origins.push(origin(named).map_err(invalid)?);
         }
         Ok(origins)
+    }
+
+    /// Hosts separated by commas, or none if the variable is unset or blank.
+    /// One that has commas and no host is refused: whoever set it meant a
+    /// list, and none would have the server answer for every host.
+    fn hosts(&self, name: &'static str) -> Result<Vec<AllowedHost>, ConfigError> {
+        let Some(value) = self.optional(name) else {
+            return Ok(Vec::new());
+        };
+        let hosts: Result<Vec<_>, _> = self
+            .list(name)
+            .iter()
+            .map(|entry| AllowedHost::parse(entry))
+            .collect();
+        let reason = match hosts {
+            Ok(hosts) if !hosts.is_empty() => return Ok(hosts),
+            Ok(_) => {
+                "it has commas and no host. Leave it blank to answer for every host".to_owned()
+            }
+            Err(reason) => reason,
+        };
+        Err(ConfigError::Invalid {
+            name,
+            value,
+            reason,
+        })
     }
 
     /// `APP_PUBLIC_URL`, an [`origin`], and `https` but on this machine.
@@ -2683,6 +2717,7 @@ mod tests {
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
+        assert!(config.http.allowed_hosts.is_empty(), "any host is answered");
         assert!(!config.http.graphiql, "GraphiQL is off");
         assert!(!config.http.graphql_introspection, "introspection is off");
         assert!(!config.http.openapi, "the OpenAPI document is off");
@@ -4434,6 +4469,36 @@ mod tests {
             let err = origins(value).unwrap_err();
             assert!(
                 matches!(&err, ConfigError::Invalid { name: "APP_CORS_ALLOWED_ORIGINS", reason, .. } if reason.contains(says)),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_answers_for_the_hosts_it_is_given() {
+        let hosts = |value: &str| {
+            config(&[DATABASE, SECRET, ("APP_ALLOWED_HOSTS", value)])
+                .map(|config| config.http.allowed_hosts)
+        };
+
+        let listed = hosts(" api.example.com, *.example.org ,[::1],").unwrap();
+        assert_eq!(
+            listed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["api.example.com", "*.example.org", "[::1]"]
+        );
+        assert!(hosts(" ").unwrap().is_empty(), "blank is unset: any host");
+        for (value, says) in [
+            ("api.example.com, *", "leave it blank"),
+            (
+                "api.example.com,https://www.example.com",
+                r#"write "www.example.com""#,
+            ),
+            // It would answer for every host, not for none.
+            (" , ,", "it has commas and no host"),
+        ] {
+            let err = hosts(value).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_ALLOWED_HOSTS", reason, .. } if reason.contains(says)),
                 "{value}: {err}"
             );
         }

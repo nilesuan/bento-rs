@@ -65,6 +65,13 @@ impl SignIn {
         }
     }
 
+    /// What counts the attempts to sign in, for the other use case that
+    /// counts as one ([`ConnectApp`](crate::ConnectApp)). The two share when
+    /// a refusal was last logged, as clones do.
+    pub(crate) fn attempts(&self) -> Attempts {
+        self.attempts.clone()
+    }
+
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
     // authorization: signing in, identity's flow that proves who the caller

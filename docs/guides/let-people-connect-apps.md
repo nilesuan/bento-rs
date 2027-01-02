@@ -44,7 +44,7 @@ AUTH_CONNECTED_APPS=claude.ai,chatgpt.com
 
 Two things around the server have to fit:
 
-- **What is in front of it** passes on `/oauth/authorize` and `/.well-known/oauth-authorization-server` too, not `/api` and `/graphql` alone.
+- **What is in front of it** passes on `/oauth/authorize` and `/.well-known/oauth-authorization-server` too, not `/api` and `/graphql` alone. Where `APP_ALLOWED_HOSTS` lists the hosts that the server answers for, have it list that of `APP_PUBLIC_URL`, or the one that the proxy sends in its place. The page then opens under no other name.
 - **The server itself reaches those hosts**, over HTTPS, port 443. It uses no proxy that the environment names, and it reads from public addresses alone, so that no app can have it call into your network.
 
 Restart the server. Then turn on the feature `identity:ConnectedApps`, which is off, as [every feature](../architecture.md#feature-flags) is until an admin turns it on:

@@ -135,6 +135,13 @@ mod postgres {
 
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        let tables = users_infrastructure::TABLES;
+        platform::testing::tables_are_listed(&pool, "users", tables).await;
+    }
+
+    #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn the_migrations_make_what_encryption_needs(pool: PgPool) {
         encrypted_columns_are_there(&pool, "users", ENCRYPTED).await;
     }

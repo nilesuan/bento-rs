@@ -236,9 +236,20 @@ impl IdentityUseCases {
         apps: &AppSettings,
         request_timeout: Duration,
     ) -> Self {
+        let accounts = AccountUseCases::new(ports, settings, limits);
+        let app_sign_in = apps.sign_in.as_ref().map(|app_sign_in| {
+            AppSignInUseCases::new(
+                ports,
+                settings,
+                limits,
+                &accounts.sign_in,
+                apps,
+                app_sign_in,
+            )
+        });
         Self {
             authenticate: Authenticate::new(ports, apps),
-            accounts: Some(AccountUseCases::new(ports, settings, limits)),
+            accounts: Some(accounts),
             service_accounts: Some(ServiceAccountUseCases::new(
                 ports,
                 settings,
@@ -247,10 +258,7 @@ impl IdentityUseCases {
                 request_timeout,
             )),
             connected_apps: Some(ConnectedAppUseCases::new(ports)),
-            app_sign_in: apps
-                .sign_in
-                .as_ref()
-                .map(|sign_in| AppSignInUseCases::new(ports, settings, limits, apps, sign_in)),
+            app_sign_in,
             delete_expired_tokens: Some(DeleteExpiredTokens::new(ports, settings)),
         }
     }
@@ -396,17 +404,20 @@ pub struct AppSignInUseCases {
 }
 
 impl AppSignInUseCases {
+    /// `sign_in` is the use case that signs people in here: letting an app
+    /// in counts as an attempt at it.
     pub fn new(
         ports: &IdentityPorts,
         settings: SessionSettings,
         limits: &AttemptLimits,
+        sign_in: &SignIn,
         apps: &AppSettings,
-        sign_in: &AppSignInSettings,
+        app_sign_in: &AppSignInSettings,
     ) -> Self {
         Self {
-            describe_app_sign_in: DescribeAppSignIn::new(ports, sign_in),
-            describe_app_request: DescribeAppRequest::new(ports, limits, apps, sign_in),
-            connect_app: ConnectApp::new(ports, limits, apps, sign_in),
+            describe_app_sign_in: DescribeAppSignIn::new(ports, app_sign_in),
+            describe_app_request: DescribeAppRequest::new(ports, limits, apps, app_sign_in),
+            connect_app: ConnectApp::new(ports, sign_in, apps, app_sign_in),
             exchange_app_code: ExchangeAppCode::new(ports, settings, apps),
             refresh_app_session: RefreshAppSession::new(ports, settings, apps),
         }

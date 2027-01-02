@@ -57,6 +57,11 @@
 //! makes one of changes, or the code that it is built with: `shared/`,
 //! `framework/`, `testing/` and `xtask/`. A change to one of Bento's modules
 //! alone leaves it to the run on `main`.
+//!
+//! The [journeys] are run again when code that the program is built from
+//! changes, and when what they run with does. One of them that changes
+//! affects nothing else
+//! ([ADR 0237](../../docs/adr/0237-walk-through-the-whole-api-with-hurl.md)).
 
 use std::{
     collections::BTreeSet,
@@ -64,7 +69,7 @@ use std::{
 };
 
 use crate::{
-    agents,
+    agents, journeys,
     metadata::{Metadata, cargo_metadata},
     upgrade,
 };
@@ -122,6 +127,10 @@ const GENERATORS: &[&str] = &[
     "xtask/src/templates.rs",
     "xtask/templates/",
 ];
+
+/// What the journeys run with, besides the program and themselves: its
+/// switches, its services, and the command that starts it all.
+const JOURNEYS_FILES: &[&str] = &[SWITCHES, "docker-compose.yml", "xtask/src/journeys.rs"];
 
 /// The files that a new project starts with: those that are written for one,
 /// and those that it takes from the repository, as
@@ -202,6 +211,8 @@ pub enum Owner<'a> {
     Switches(&'a str),
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
+    /// A journey, which only the command that runs them reads.
+    Journey,
     /// Agents' instructions, the upgrade guide, or a Markdown file outside
     /// every package, which only the tooling package's architecture test
     /// reads.
@@ -237,6 +248,9 @@ pub struct Affected {
     /// Whether a new project must be made and tried again: never where the
     /// workspace has no package that makes one.
     pub project: bool,
+    /// Whether the journeys must be run again, on the program that is built
+    /// from the change.
+    pub journeys: bool,
 }
 
 impl Affected {
@@ -254,6 +268,7 @@ impl Affected {
             fuzz: true,
             generators: true,
             project: in_folder(packages, MAKER).is_some(),
+            journeys: packages.iter().any(|package| package.name == PROGRAM),
         }
     }
 
@@ -273,17 +288,19 @@ impl Affected {
 
     /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
     /// arguments above, empty when no package is affected; `all`; `image`;
-    /// `msrv`; `fuzz`; `generators`; and `project`.
+    /// `msrv`; `fuzz`; `generators`; `project`; and `journeys`.
     pub fn github_output(&self) -> String {
         format!(
-            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\ngenerators={}\nproject={}\n",
+            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\ngenerators={}\nproject={}\n\
+             journeys={}\n",
             self.cargo_args().join(" "),
             self.everything,
             self.image,
             self.msrv,
             self.fuzz,
             self.generators,
-            self.project
+            self.project,
+            self.journeys
         )
     }
 }
@@ -338,6 +355,14 @@ fn is_only_checked(path: &Path) -> bool {
         || path == Path::new(upgrade::HERE)
 }
 
+/// Whether the file at `path` is a journey, or says what the program is told
+/// for them. It is among the tests of the program's package, and no test there
+/// reads it.
+fn is_journey(path: &Path) -> bool {
+    path.starts_with(journeys::FOLDER) && path.extension().is_some_and(|it| it == "hurl")
+        || path == Path::new(journeys::SETTINGS)
+}
+
 /// What `path`, relative to the workspace root, belongs to.
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     if is_only_checked(path) {
@@ -360,6 +385,9 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     }
     if matches_any(path, FUZZ_FILES) {
         return Owner::Fuzzing;
+    }
+    if is_journey(path) {
+        return Owner::Journey;
     }
     let deepest = packages
         .iter()
@@ -404,10 +432,12 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut fuzz = false;
     let mut generators = false;
     let mut project = false;
+    let mut journeys = false;
     let mut dependencies = false;
     for path in changed {
-        project |= matches_any(path, PROJECT_FILES)
+        project |= matches_any(path, PROJECT_FILES) && !is_journey(path)
             || matches_any(path, PROJECT_CODE) && !instructs_agents(path);
+        journeys |= matches_any(path, JOURNEYS_FILES);
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
@@ -416,6 +446,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
                 image = true;
             }
             Owner::Fuzzing => fuzz = true,
+            Owner::Journey => journeys = true,
             Owner::Instructions(name) => {
                 tests.insert(name);
             }
@@ -434,6 +465,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
         }
     }
 
+    journeys |= built_from(packages, code.clone()).contains(PROGRAM);
     let mut names = reached_from(packages, code);
     names.extend(tests);
     let maker = in_folder(packages, MAKER);
@@ -449,6 +481,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
         fuzz,
         generators,
         project,
+        journeys,
         packages: names.into_iter().map(str::to_owned).collect(),
         image: image || dependencies,
         msrv: dependencies,
@@ -925,8 +958,67 @@ mod tests {
         assert!(
             changing("Cargo.lock")
                 .github_output()
-                .ends_with("\nproject=true\n")
+                .contains("\nproject=true\n")
         );
+    }
+
+    /// The program is built from its own code, and from that of each package
+    /// that it depends on, directly or not.
+    #[test]
+    fn the_journeys_run_again_when_the_program_or_what_they_run_with_changes() {
+        for path in [
+            "server/src/lib.rs",
+            "server/Cargo.toml",
+            "shared/kernel/src/lib.rs",
+            "modules/users/infrastructure/migrations/20260101000000_users.sql",
+            "Cargo.lock",
+            "app.toml",
+            "docker-compose.yml",
+            "server/tests/journeys/sign-up.hurl",
+            "xtask/src/journeys.rs",
+        ] {
+            assert!(changing(&[path]).journeys, "{path}");
+        }
+        for path in [
+            "docs/testing.md",
+            "server/AGENTS.md",
+            "server/tests/api/users.rs",
+            "modules/users/infrastructure/tests/contract.rs",
+            "xtask/src/affected.rs",
+            "Dockerfile",
+        ] {
+            assert!(!changing(&[path]).journeys, "{path}");
+        }
+        assert!(
+            changing(&["server/src/lib.rs"])
+                .github_output()
+                .ends_with("\njourneys=true\n")
+        );
+
+        let checks = [package("xtask", "xtask", &[], &[])];
+        let lock = [PathBuf::from("Cargo.lock")];
+        assert!(!affected(&checks, &lock).journeys, "there is no program");
+    }
+
+    /// Nothing is compiled from one, and no other test reads it.
+    #[test]
+    fn a_journey_that_changes_affects_nothing_else() {
+        for journey in [
+            "server/tests/journeys/sign-up.hurl",
+            "server/tests/journeys/settings.env",
+        ] {
+            let affected = affected(&with_the_maker(), &[PathBuf::from(journey)]);
+            assert_eq!(
+                affected.github_output(),
+                "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n\
+                 project=false\njourneys=true\n",
+                "{journey}"
+            );
+        }
+        // Another file there is one of the package's, as in any folder.
+        let other = changing(&["server/tests/journeys/README.md"]);
+        assert_eq!(names(&other), ["server", "xtask"]);
+        assert!(!other.journeys);
     }
 
     /// Its tests make projects of the repository's files, whichever package
@@ -964,19 +1056,14 @@ mod tests {
 
     #[test]
     fn files_outside_every_package_affect_nothing() {
-        let affected = changing(&[
-            ".env.example",
-            "docker-compose.yml",
-            "docker/elasticmq.conf",
-            "docs/diagram.svg",
-        ]);
+        let affected = changing(&[".env.example", "docker/elasticmq.conf", "docs/diagram.svg"]);
         assert!(affected.packages.is_empty());
         assert!(!affected.image);
         assert!(affected.cargo_args().is_empty());
         assert_eq!(
             affected.github_output(),
             "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n\
-             project=false\n"
+             project=false\njourneys=false\n"
         );
     }
 
@@ -1057,7 +1144,7 @@ mod tests {
         assert_eq!(
             affected.github_output(),
             "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\n\
-             generators=false\nproject=false\n"
+             generators=false\nproject=false\njourneys=false\n"
         );
     }
 
@@ -1098,7 +1185,7 @@ mod tests {
         assert_eq!(
             affected.github_output(),
             "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n\
-             project=false\n"
+             project=false\njourneys=false\n"
         );
 
         let docs = changing(&["docs/testing.md"]);
@@ -1145,14 +1232,14 @@ mod tests {
         assert_eq!(
             some.github_output(),
             "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\n\
-             msrv=false\nfuzz=true\ngenerators=false\nproject=false\n"
+             msrv=false\nfuzz=true\ngenerators=false\nproject=false\njourneys=true\n"
         );
         let all = changing(&["Cargo.lock"]);
         assert_eq!(all.cargo_args(), ["--workspace"]);
         assert_eq!(
             all.github_output(),
             "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\n\
-             generators=true\nproject=false\n"
+             generators=true\nproject=false\njourneys=true\n"
         );
     }
 }

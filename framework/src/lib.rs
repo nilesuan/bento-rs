@@ -34,6 +34,7 @@ mod graphiql;
 mod graphql;
 mod graphql_telemetry;
 mod health;
+mod hosts;
 mod invoked_as;
 mod jobs;
 mod keys;
@@ -53,6 +54,7 @@ mod serve;
 mod set_rollout;
 mod standard_input;
 mod switches;
+mod tenants;
 mod terminal;
 #[cfg(test)]
 mod testing;

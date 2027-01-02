@@ -5,7 +5,11 @@
 use std::time::Duration;
 
 use kernel::AppError;
-use platform::{database::Database, telemetry};
+use platform::{
+    database::Database,
+    telemetry,
+    tenants::{Whom, working_for},
+};
 use sqlx::{PgTransaction, Postgres, postgres::PgArguments, query::Query};
 use tracing::{Instrument, instrument::WithSubscriber};
 
@@ -45,6 +49,9 @@ pub(crate) async fn write(
 /// it leaves before, as a client does that hangs up: dropped, a transaction
 /// is undone. It gives up after [`LONGEST`], so that the tasks of clients
 /// that left do not pile up while the database hangs.
+///
+/// A task of its own has to say whom it works for: the deployment, whose both
+/// tables are.
 pub(crate) async fn to_its_end<T: Send + 'static>(
     work: impl Future<Output = Result<T, AppError>> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -57,8 +64,25 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
                 )))
             })
     };
+    let work = working_for(Whom::Deployment, work);
     let work = telemetry::in_current_reports(work)
         .in_current_span()
         .with_current_subscriber();
     tokio::spawn(work).await.map_err(AppError::internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::TenantId;
+    use platform::tenants::works_for;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_it_runs_works_for_the_deployment_whoever_asked() {
+        let asked = async || to_its_end(async { Ok(works_for()) }).await.unwrap();
+        assert_eq!(asked().await, Some(Whom::Deployment));
+        let acme = TenantId::generate();
+        assert_eq!(working_for(acme, asked()).await, Some(Whom::Deployment));
+    }
 }

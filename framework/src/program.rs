@@ -15,7 +15,7 @@ use jobs_domain::JobCatalog;
 use notifications_contracts::Notifier;
 use notifications_domain::EmailSender;
 use platform::{
-    crypto::{Encryption, ModuleKeys, SignedList},
+    crypto::{EncryptedColumn, Encryption, ModuleKeys, SignedList},
     environment::{Environment, ProjectSettings},
     resources::Resources,
     telemetry::Service,
@@ -238,6 +238,7 @@ impl<Modules: List> Bento<Modules> {
     ///
     /// What it adds is outermost, so it gets nothing of what the framework
     /// does for its own routes: the caller, the request id, the time limit,
+    /// the check of the host that a request names (`APP_ALLOWED_HOSTS`),
     /// the limits on requests and on a body's size, the log and the
     /// metrics. A layer sees each request before the framework does, the
     /// health probes included. Neither is in the OpenAPI document. A route
@@ -497,6 +498,7 @@ impl Program {
                     .strip_prefix(name)
                     .is_some_and(|table| table.starts_with('.'))
             };
+            check_tables(&manifest)?;
             // It has one `key_version` in each row, for its values or for its
             // signature.
             for column in manifest.protected.encrypted {
@@ -552,6 +554,42 @@ impl Program {
     }
 }
 
+/// Fails where the tables that `manifest` lists are not the module's own, or
+/// one is there twice, or its rows could not be gone over after a change of
+/// the module's key.
+fn check_tables(manifest: &Manifest) -> anyhow::Result<()> {
+    let (name, protected) = (manifest.name, manifest.protected);
+    let encrypted = protected.encrypted.iter().map(EncryptedColumn::table);
+    let signed = protected.signed.iter().flat_map(|table| {
+        let lists = table.lists().iter().map(SignedList::table);
+        lists.chain([table.name()])
+    });
+    let has_a_key: BTreeSet<&str> = encrypted.chain(signed).collect();
+    let mut listed = BTreeSet::new();
+    for table in manifest.tables {
+        let whose = table.name();
+        ensure!(
+            whose
+                .split_once('.')
+                .is_some_and(|(schema, _)| schema == name),
+            "the {name} module lists {whose} among its tables, which is not in its own schema: \
+             write the table as `{name}.<table>`"
+        );
+        ensure!(
+            listed.insert(whose),
+            "the {name} module lists {whose} twice among its tables"
+        );
+        // The renewal of a key goes over everybody's rows.
+        ensure!(
+            !table.is_of_tenants() || table.is_looked_up_across() || !has_a_key.contains(whose),
+            "the {name} module encrypts or signs rows of {whose}, and keeps each tenant's from \
+             everybody else: say that they are looked up across tenants, with \
+             Table::looked_up_across, or a change of the module's key would miss them"
+        );
+    }
+    Ok(())
+}
+
 /// `GIT_COMMIT` as the build set it, unless it was blank, as a build
 /// argument that was not given leaves it. Read it in the project's own
 /// crate, with `option_env!`, so that a new commit compiles that crate
@@ -568,6 +606,7 @@ mod tests {
     use std::panic::catch_unwind;
 
     use files_domain::{authorization::GET_FILE, jobs::ERASE_OWNER_FILES_UNTIL};
+    use platform::{crypto::SignedTable, tenants::Table};
 
     use super::*;
     use crate::{Off, modules::FILES, testing::program};
@@ -589,6 +628,67 @@ mod tests {
             assert_eq!(access.installs(FILES), built, "{is:?}");
             assert!(jobs.never_swept().any(|kind| kind == erases), "{is:?}");
             assert!(access.actions().any(|action| action == GET_FILE), "{is:?}");
+        }
+    }
+
+    /// Else a module would say of another's rows whose they are, and a change
+    /// of its key would go over the deployment's rows alone.
+    #[test]
+    fn a_module_lists_its_own_tables_and_has_its_key_reach_every_tenants_rows() {
+        const TEAMS: Table = Table::of_tenants("clubs.teams");
+        const PLAYERS: Table = Table::of_tenants("clubs.players");
+        const MEMBERS: SignedList = SignedList::new("clubs.members", "team_id", "player_id");
+        const SIGNED: &[SignedTable] =
+            &[SignedTable::new("clubs.teams", &["name", "tenant_id"]).with_lists(&[MEMBERS])];
+        const ENCRYPTED: &[EncryptedColumn] = &[EncryptedColumn::new("clubs.players", "name")];
+        let wrong = |tables: &'static [Table]| {
+            let clubs = Manifest::new("clubs").tables(tables);
+            let checked = check_tables(&clubs.signed(SIGNED).encrypted(ENCRYPTED));
+            checked.err().map(|error| error.to_string())
+        };
+
+        let right = wrong(
+            &const {
+                [
+                    TEAMS.looked_up_across(),
+                    PLAYERS.looked_up_across(),
+                    Table::of_tenants("clubs.members").looked_up_across(),
+                    Table::of_tenants("clubs.matches"),
+                    Table::of_the_deployment("clubs.data_keys", "one key for all"),
+                ]
+            },
+        );
+        assert_eq!(right, None);
+        assert_eq!(
+            wrong(&[]),
+            None,
+            "one that says nothing is asked at the start"
+        );
+        for (tables, why) in [
+            (
+                &[TEAMS] as &'static [Table],
+                "encrypts or signs rows of clubs.teams",
+            ),
+            (&[PLAYERS], "encrypts or signs rows of clubs.players"),
+            (
+                &const { [Table::of_tenants("clubs.members")] },
+                "rows of clubs.members",
+            ),
+            (
+                &const { [Table::of_tenants("users.users")] },
+                "not in its own schema",
+            ),
+            (
+                &const { [Table::of_tenants("teams")] },
+                "not in its own schema",
+            ),
+            (
+                &const { [TEAMS.looked_up_across(), TEAMS.looked_up_across()] },
+                "lists clubs.teams twice",
+            ),
+        ] {
+            let said = wrong(tables).expect("it is refused");
+            assert!(said.contains(why), "{said}");
         }
     }
 

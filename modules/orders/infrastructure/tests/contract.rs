@@ -22,14 +22,20 @@ use std::{
 use async_trait::async_trait;
 use kernel::{
     Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
-    TimeAndId, TimeDelta, Timestamp,
+    TenantId, TimeAndId, TimeDelta, Timestamp,
 };
 use orders_domain::{
     ChangeLog, CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus,
     authorization::{self, CANCEL_ORDER},
 };
-use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
-use platform::{cache::MemoryCache, testing::with_read_only_reader};
+use orders_infrastructure::{
+    CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository, TABLES,
+};
+use platform::{
+    cache::MemoryCache,
+    tenants::working_for,
+    testing::{with_read_only_reader, with_tenants},
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -58,6 +64,48 @@ mod orders {
         #[sqlx::test(migrator = "orders_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         postgres(pool: PgPool) => PgOrderRepository::new(with_read_only_reader(pool));
+    }
+
+    /// The same in a tenant, as a server with tenants has it: Postgres hides
+    /// all other rows from its login.
+    mod in_a_tenant {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [
+                stores_finds_and_updates_orders,
+                lists_only_the_customers_orders_newest_first,
+                pages_through_a_customers_orders_both_ways,
+                updating_a_missing_order_is_not_found,
+                an_update_decided_on_an_old_read_changes_nothing,
+                updates_decided_on_one_read_at_once_save_one,
+                deleting_a_customers_orders_leaves_the_others,
+                records_who_cancelled_each_order,
+                a_duplicate_record_leaves_the_order_as_it_was,
+            ];
+
+            #[sqlx::test(migrator = "orders_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PgOrderRepository::new(
+                with_tenants(&pool, TABLES).await.of_tenant(TenantId::generate())
+            );
+        }
+    }
+
+    /// What two tenants see of each other: nothing.
+    mod tenants {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [each_tenant_has_its_own_orders_and_records];
+
+            #[tokio::test]
+            in_memory() => InMemoryOrderRepository::default();
+
+            #[sqlx::test(migrator = "orders_infrastructure::MIGRATOR")]
+            #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+            postgres(pool: PgPool) => PgOrderRepository::new(with_tenants(&pool, TABLES).await);
+        }
     }
 
     fn customer() -> CustomerId {
@@ -95,6 +143,50 @@ mod orders {
             .await
             .expect("the changes")
             .into_items()
+    }
+
+    /// Of one customer who is in two tenants, and an admin in each: what is
+    /// done in one shows in no other, nor outside of them, and changes
+    /// nothing there.
+    async fn each_tenant_has_its_own_orders_and_records(orders: &dyn Store) {
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let ada = customer();
+        let placed = order(ada);
+        let mut cancelled = placed.clone();
+        cancelled.cancel(SystemClock.now()).expect("cancel");
+        let cancel = cancelled_by(&admin(), &cancelled);
+        working_for(acme, orders.insert(&placed))
+            .await
+            .expect("insert");
+
+        for whom in [Some(globex), None] {
+            working_for(whom, async {
+                assert_eq!(orders.find_by_id(placed.id()).await.expect("find"), None);
+                let listed = orders.list_by_customer(ada, PageRequest::default()).await;
+                assert!(listed.expect("list").items().is_empty());
+                let err = orders
+                    .update(&cancelled, OrderStatus::Placed, Some(&cancel))
+                    .await
+                    .expect_err("it is not there");
+                assert_eq!(err.code(), "orders.not_found");
+                assert_eq!(orders.delete_by_customer(ada).await.expect("delete"), 0);
+            })
+            .await;
+        }
+        working_for(acme, async {
+            let found = orders.find_by_id(placed.id()).await.expect("find");
+            assert_eq!(found, Some(placed.clone()), "as it was");
+            orders
+                .update(&cancelled, OrderStatus::Placed, Some(&cancel))
+                .await
+                .expect("update");
+            assert_eq!(recorded(orders, &ChangeFilter::default()).await, [cancel]);
+        })
+        .await;
+        for whom in [Some(globex), None] {
+            let theirs = working_for(whom, recorded(orders, &ChangeFilter::default())).await;
+            assert!(theirs.is_empty(), "{theirs:?}");
+        }
     }
 
     async fn stores_finds_and_updates_orders(orders: &dyn Store) {
