@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    ExternalClaims, ExternalIdentityRepository, ExternalTokens, IdentityError, UserAccounts,
+    ExternalClaims, ExternalIdentityRepository, ExternalTokens, IdentityError, UnmetClaim,
+    UserAccounts,
 };
 use kernel::{AppError, Clock};
 use uuid::Uuid;
 
-use crate::{ProviderPorts, accounts::asked_for};
+use crate::{
+    ProviderPorts,
+    accounts::asked_for,
+    quiet::{LOG_EVERY, QuietPeriods},
+};
 
 /// What `framework` reads from the configuration when an identity provider
 /// keeps the accounts.
@@ -22,7 +27,8 @@ pub struct ProviderSettings {
 
 /// How [`Authenticate`](crate::Authenticate) reads an identity provider's
 /// tokens: a token names one of the provider's users, and each of them has
-/// an account here, made the first time they call.
+/// an account here, made the first time they call. Where whoever runs the
+/// server asks for a claim (ADR 0230), only those whose token has it do.
 #[derive(Clone)]
 pub(crate) struct ProviderSignIn {
     tokens: Arc<dyn ExternalTokens>,
@@ -30,6 +36,7 @@ pub(crate) struct ProviderSignIn {
     accounts: Arc<dyn UserAccounts>,
     clock: Arc<dyn Clock>,
     settings: ProviderSettings,
+    refusals: QuietPeriods,
 }
 
 impl ProviderSignIn {
@@ -40,6 +47,7 @@ impl ProviderSignIn {
             accounts: ports.accounts.clone(),
             clock: ports.clock.clone(),
             settings,
+            refusals: QuietPeriods::new(ports.clock.clone()),
         }
     }
 
@@ -53,12 +61,42 @@ impl ProviderSignIn {
         if claims.expires_at <= self.clock.now() {
             return Err(IdentityError::InvalidToken.into());
         }
+        // Before the account is looked for, so that a refusal asks the
+        // database nothing, and on each call, so that an account from before
+        // opens nothing either.
+        if let Err(unmet) = &claims.required_claim {
+            return Err(self.not_allowed(unmet));
+        }
         // Users are known by who the provider says they are, never by
         // their email: an address can change hands, or be unconfirmed.
         match self.identities.find(&claims.identity).await? {
             Some(user_id) => Ok(user_id),
             None => self.first_call(claims).await,
         }
+    }
+
+    /// The refusal of a good token without the claim that lets its user in.
+    /// It logs which claim, and why, once in [`LOG_EVERY`] at most for each
+    /// reason: how many come is up to everyone else who has an account at
+    /// the provider (ADR 0133). Never what the claim holds, nor whose token
+    /// it is.
+    fn not_allowed(&self, unmet: &UnmetClaim) -> AppError {
+        let reason = if unmet.missing {
+            "the token has no such claim"
+        } else {
+            "the claim has another value"
+        };
+        if self.refusals.is_due(reason) {
+            tracing::warn!(
+                claim = %unmet.claim,
+                reason,
+                "refused a user of the identity provider, whose token does not have what \
+                 AUTH_OIDC_REQUIRED_CLAIM asks for; refusals for this reason in the next {}s are \
+                 not logged",
+                LOG_EVERY.num_seconds()
+            );
+        }
+        IdentityError::AccountNotAllowed.into()
     }
 
     /// Makes the account of a user the provider signed in, from what their
@@ -121,12 +159,16 @@ impl ProviderSignIn {
 mod tests {
     use std::sync::Arc;
 
-    use identity_domain::{Account, ExternalIdentity, ExternalIdentityRepository};
+    use identity_domain::{Account, ExternalIdentity, ExternalIdentityRepository, UnmetClaim};
     use kernel::{ErrorKind, TimeDelta};
 
     use crate::{
-        ProviderSettings,
-        testing::{AnswersWith, ProviderHarness, provider_claims},
+        IdentityUseCases, ProviderPorts, ProviderSettings,
+        quiet::LOG_EVERY,
+        testing::{
+            AnswersWith, Logged, MovingClock, NeverAsked, ProviderHarness, TracedWarnings,
+            provider_claims,
+        },
     };
 
     #[tokio::test]
@@ -247,6 +289,116 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::Unauthorized);
         }
         assert!(harness.users.all().is_empty());
+    }
+
+    /// Of a token that has no `tenant`, or has it with another value.
+    fn unmet(missing: bool) -> Result<(), UnmetClaim> {
+        let claim = "tenant".to_owned();
+        Err(UnmetClaim { claim, missing })
+    }
+
+    #[tokio::test]
+    async fn without_the_required_claim_nobody_comes_in_and_no_account_is_looked_for() {
+        let harness = ProviderHarness::new();
+        let nowhere = Arc::new(NeverAsked);
+        let use_cases = IdentityUseCases::with_provider(
+            &ProviderPorts {
+                identities: nowhere.clone(),
+                accounts: nowhere,
+                ..harness.ports()
+            },
+            ProviderSettings::default(),
+        );
+
+        for missing in [true, false] {
+            let mut claims = provider_claims("ada");
+            claims.required_claim = unmet(missing);
+            let token = harness.tokens.issue(claims);
+
+            let err = use_cases.authenticate.execute(&token).await.unwrap_err();
+
+            assert_eq!(err.code(), "identity.account_not_allowed");
+            assert_eq!(err.kind(), ErrorKind::Forbidden);
+            assert!(!err.message().contains("tenant"), "{}", err.message());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_from_before_opens_nothing_without_the_required_claim() {
+        let harness = ProviderHarness::new();
+        let before = harness.tokens.issue(provider_claims("ada"));
+        harness.authenticate(&before).await.unwrap();
+        let mut claims = provider_claims("ada");
+        claims.required_claim = unmet(false);
+
+        let now = harness.tokens.issue(claims);
+        let err = harness.authenticate(&now).await.unwrap_err();
+
+        assert_eq!(err.code(), "identity.account_not_allowed");
+        assert_eq!(harness.users.all().len(), 1, "her account stays");
+    }
+
+    /// An app answers a 401 with a new token, and a 403 with an explanation.
+    #[tokio::test]
+    async fn an_expired_token_without_the_required_claim_is_an_expired_token() {
+        let harness = ProviderHarness::new();
+        let mut claims = provider_claims("ada");
+        claims.expires_at = harness.now;
+        claims.required_claim = unmet(true);
+
+        let err = harness
+            .authenticate(&harness.tokens.issue(claims))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "identity.invalid_token");
+    }
+
+    #[tokio::test]
+    async fn refusals_for_want_of_the_claim_are_logged_once_in_a_while_for_each_reason() {
+        let harness = ProviderHarness::new();
+        let clock = Arc::new(MovingClock::at(harness.now));
+        let use_cases = IdentityUseCases::with_provider(
+            &ProviderPorts {
+                clock: clock.clone(),
+                ..harness.ports()
+            },
+            ProviderSettings::default(),
+        );
+        // As many clones as transports have one.
+        let refuse = async |subject, missing| {
+            let mut claims = provider_claims(subject);
+            claims.required_claim = unmet(missing);
+            let token = harness.tokens.issue(claims);
+            let refused = use_cases.clone().authenticate.execute(&token).await;
+            let err = refused.unwrap_err();
+            assert_eq!(err.code(), "identity.account_not_allowed");
+        };
+        let logged = |reason: &str| Logged {
+            level: tracing::Level::WARN,
+            message: "refused a user of the identity provider, whose token does not have what \
+                      AUTH_OIDC_REQUIRED_CLAIM asks for; refusals for this reason in the next 5s \
+                      are not logged"
+                .to_owned(),
+            fields: [("claim", "tenant"), ("reason", reason)]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+        };
+        let another = logged("the claim has another value");
+        let missing = logged("the token has no such claim");
+        let traced = TracedWarnings::start();
+
+        for subject in ["ada", "bob", "ada"] {
+            refuse(subject, false).await;
+        }
+        assert_eq!(traced.events(), std::slice::from_ref(&another));
+        for subject in ["ada", "bob"] {
+            refuse(subject, true).await;
+        }
+        assert_eq!(traced.events(), [another.clone(), missing.clone()]);
+        clock.advance(LOG_EVERY);
+        refuse("ada", false).await;
+        assert_eq!(traced.events(), [another.clone(), missing, another]);
     }
 
     #[tokio::test]

@@ -34,6 +34,12 @@ pub enum IdentityError {
     EmailRequired,
     #[error("confirm your email address with the identity provider first")]
     EmailUnverified,
+    /// Names neither the claim that the server asks for nor its value.
+    #[error(
+        "this account may not use this API: whoever runs it lets in only some of the identity \
+         provider's accounts"
+    )]
+    AccountNotAllowed,
     #[error(
         "a service account's name is 1 to 63 characters: a lowercase letter, then lowercase \
          letters, digits, `-` and `_`"
@@ -122,6 +128,11 @@ impl From<IdentityError> for AppError {
             IdentityError::EmailRequired => AppError::forbidden("identity.email_required", message),
             IdentityError::EmailUnverified => {
                 AppError::forbidden("identity.email_unverified", message)
+            }
+            // Not a 401: a client would get a new token, which is refused
+            // too, and go on for ever.
+            IdentityError::AccountNotAllowed => {
+                AppError::forbidden("identity.account_not_allowed", message)
             }
             IdentityError::InvalidServiceAccountName => {
                 AppError::validation("identity.invalid_service_account_name", message)
