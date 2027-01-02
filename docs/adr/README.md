@@ -41,7 +41,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132, 0135, 0213 and 0220 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165, 0171 and 0221 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0025 and 0134 |
-| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053, 0182 and 0222 |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053, 0182, 0222 and 0230 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048, 0102 and 0184 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
@@ -212,6 +212,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0221](0221-give-each-tenant-policies-of-its-own.md) | Give each tenant roles and policies of its own, under those of the deployment, which reach a tenant's things only where they name them (amends 0009, 0013, 0029, 0182 and 0183) | accepted |
 | [0222](0222-let-one-account-belong-to-several-tenants.md) | Let one account belong to several tenants, by invitation, and a session be in one, which its tokens name (amends 0008, 0015, 0025 and 0026) | accepted |
 | [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md) | Refuse a new password that is easy to guess: one that many people use, one that zxcvbn reaches too soon, or one made of the person's address or name or of the service's; and ask for 15 characters (amends 0008, 0038 and 0137) | accepted |
+| [0230](0230-let-in-only-tokens-with-a-given-claim.md) | Let in only tokens with a given claim, behind an identity provider that serves other people too: unset by default, and a 403 for everyone else (amends 0015) | accepted |
 | [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) | Keep the list of revoked tokens in the identity module's database where there is no cache server: an unlogged table, which every instance reads with each token, and which begins again when Postgres restarts or is replaced (amends 0026, 0039, 0099 and 0186) | accepted |
 | [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md) | Count attempts in the identity module's database where there is no cache server, and in each process too, so that no key gets more than its limit from an instance whatever happens to the table (amends 0038 and 0039) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |

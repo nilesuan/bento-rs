@@ -18,7 +18,7 @@ sequenceDiagram
 
 - **Clients sign people in with the provider**, then send its token to the API as `Authorization: Bearer <token>`, as they would send this server's own.
 - **The API checks the token without calling the provider each time**: the signature against the provider's published keys, which it caches; the issuer, exactly; the audience, which says the token is for this API; and the expiry. Tokens must be signed with a private key whose public half the provider publishes (RS256, RS384, RS512, PS256, PS384 or PS512, ES256, ES384, or EdDSA on Ed25519), never with a shared secret, and must name the key (`kid`). An RSA key needs 2048 bits or more, and an Ed25519 key must be 32 bytes long, a point on the curve, and not of small order.
-- **The first call of a new user creates their user** from the token's email address and name, and links it to their identity at the provider: its issuer and the token's subject. From then on the link finds them.
+- **The first call of a new user creates their user** from the token's email address and name, and links it to their identity at the provider: its issuer and the token's subject. From then on the link finds them. Everyone whom the provider gives a token for this API comes in that way, unless you [let in only some of them](#let-in-only-some-of-the-providers-people).
 - **They are users like any other.** Roles, policies, feature rollouts and the ownership of orders and files work as before, and `bento grant-role` gives them roles.
 - **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, of one session or of every other, email verification, changing or resetting a password, and [letting apps into an account](let-people-connect-apps.md) answer 404 with the code `identity.provider_managed`, over REST and GraphQL. The server does not start with `AUTH_CONNECTED_APPS` set.
 
@@ -36,6 +36,7 @@ sequenceDiagram
 | `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` | `false` | `true` says the provider confirms every address it sends, so a token without the claim above counts as confirmed. Leave it `false` unless the provider's own documentation says so: see [Users and their identities](#users-and-their-identities) |
 | `AUTH_OIDC_NAME_CLAIM` | `name` | The user's name. Without one, the user is named after their address (`ada` for `ada@example.com`) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the keys are, for a provider without a discovery document |
+| `AUTH_OIDC_REQUIRED_CLAIM` | everyone comes in | A claim and the value that lets people in, such as `cognito:groups=employees`, where the provider has other people too: see [Let in only some of the provider's people](#let-in-only-some-of-the-providers-people). Blank stops the start |
 
 `AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last. `APP_ENCRYPTION_KEY` is needed all the same, to sign each user's link to their identity, and for the names and addresses that are copied here and the emails that your modules send ([encrypt sensitive data](encrypt-sensitive-data.md)).
 
@@ -144,6 +145,81 @@ Any provider that signs JWTs with a published public key works the same way: set
 
 Whichever the provider, find the claim that says whether it has confirmed the address, and name it with `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`. Set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` only for a provider that sends no such claim, and whose own documentation says it confirms every address it sends.
 
+## Let in only some of the provider's people
+
+Whoever gets a token for this API comes in, and [their first call makes their account](#users-and-their-identities). Where the provider serves other apps too, that can be too many people: an internal tool is for the company's own, say, and its customers sign in at the same provider. The audience does not keep them out. It says which app a token is for, not who may use that app: at Amazon Cognito, "[users in a shared user pool can sign in to any app client](https://docs.aws.amazon.com/cognito/latest/developerguide/application-client-based-multi-tenancy.html)".
+
+**Have the provider keep the others out, if it can.** Then nobody else has a token for this API at all:
+
+- give those who may come in a user pool, a tenant or a realm of their own;
+- or, at Entra ID, turn on [**Assignment required**](https://learn.microsoft.com/en-us/entra/identity-platform/howto-restrict-your-app-to-a-set-of-users) for the API and assign the people or groups who may come in. It gives nobody else an access token, but for Global Administrators, whom it does not hold back.
+
+**Otherwise, name a claim of its tokens, and the value that lets people in** ([ADR 0230](../adr/0230-let-in-only-tokens-with-a-given-claim.md)):
+
+```sh
+AUTH_OIDC_REQUIRED_CLAIM=cognito:groups=employees
+```
+
+- **The claim is what stands before the first `=`, and the value what follows.** A token lets its user in if the claim is that value, or a list that holds it, letter for letter: `Employees` is another value, and so is `employees-of-a-customer`. A boolean counts as the word, so `https://example.com/employee=true` lets in `true` and `"true"`. A number or an object never lets anyone in. Only a claim at the top of the token is read, not one inside another, such as Firebase's `firebase.tenant`.
+- **Everyone else gets 403 `identity.account_not_allowed`**, at every call but the health probes, and no account. It is not a 401, which an app answers with a new token, and that one would be refused too. An account from before opens nothing either: someone whom you take out of the group at the provider is refused with their next token. To stop them before the one that they have expires, give them [the policy that denies everything](#when-someone-leaves-a-company).
+- **Look at the log once after you set it.** Each time a server starts, it says who may come in: `only people whose token has this claim, with this value, may come in`, with the two, or `everyone with a good token may come in`. Nothing else shows that the variable's name is misspelled. A blank value, or one without a claim, an `=` or a value, stops the start.
+- **When nobody comes in, the log says why:** a `WARN` names the claim, and says whether the token had no such claim, or had it with another value, but not which. It comes once every 5 seconds at most for each of the two.
+- **Accounts that others made before stay**, and open nothing any more. An admin can [delete them](#delete-a-user).
+
+Do not use the audience for this. `AUTH_OIDC_AUDIENCE_CLAIM=tenant` with `AUTH_OIDC_AUDIENCE=employees` lets in the employees alone too. But then nothing checks which app a token is for, so whoever gets hold of a token that an employee has for any other app of the provider, such as that app itself, can use this API as that employee.
+
+### Which claim to name
+
+**One that people cannot set themselves.** Bento cannot tell, and whoever can write the value into their own profile comes in. What the providers' own pages say, read on 2027-01-02:
+
+| Provider | Use | Not |
+| --- | --- | --- |
+| Cognito | A group: `cognito:groups=employees`. ID tokens and access tokens both [hold the groups](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-user-groups.html), and adding someone to one takes AWS credentials | A custom attribute, such as `custom:tenant`. Unless an app client says which attributes it may write, [people can change their own](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-settings-attributes.html) through it, and what they write through one client is in the tokens of all |
+| Auth0 | [`org_id`](https://auth0.com/docs/manage-users/organizations/using-tokens), which the token has when they sign in through an organization; or a claim that a post-login Action sets, as [above](#auth0), from [`app_metadata`](https://auth0.com/docs/manage-users/user-accounts/metadata), which people cannot edit | One that comes from `user_metadata`, which they can |
+| Entra ID | An [app role](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps) of the API, which you assign to people or groups: `roles=Employee` | |
+| Okta | A [groups claim](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/) that you add to the authorization server, in the access token: `groups=employees` | One that comes from an attribute that [people may edit](https://help.okta.com/en-us/content/topics/users-groups-profiles/usgp-user-edit-attributes.htm) |
+| Keycloak | A group, which a **Group Membership** mapper puts in a claim: `groups=/employees`, or `groups=employees` with the mapper's **Full group path** off. Or a role, with a **User Realm Role** mapper and a claim of its own, such as `roles`: Keycloak's `realm_access` has the roles inside it, where they are not read | One that comes from an [attribute](https://www.keycloak.org/docs/latest/server_admin/index.html#user-profile) that people may edit |
+| Firebase | A [custom claim](https://firebase.google.com/docs/auth/admin/custom-claims), which only a server with the Admin SDK can set: `employee=true` | |
+| Google | [`hd`](https://developers.google.com/identity/openid-connect/openid-connect), the domain of the Google Workspace or Cloud organization that the account belongs to: `hd=example.com` | |
+
+What this says of Keycloak was tried on 2027-01-02, with Keycloak 26.8.4 and two people of one realm, an employee and a customer. With the group or the role, the employee came in and the customer did not. And with an attribute that the realm let people edit, the customer wrote `employees` there, and came in. What this says of the others was not tried.
+
+### One Cognito user pool for employees and customers
+
+Say a company's customers sign in at the pool already, and only its employees may use a tool that is built on Bento:
+
+1. **Give the tool an app client of its own** in the pool. Its ID is the audience, so that a token for another app is refused, with a 401.
+2. **Make a group for the employees**, and add each of them:
+
+   ```sh
+   aws cognito-idp create-group --user-pool-id <user-pool-id> --group-name employees
+   aws cognito-idp admin-add-user-to-group --user-pool-id <user-pool-id> --username <username> --group-name employees
+   ```
+
+   Where they come in through the company's own provider, they have a group already: Cognito makes one for each identity provider of the pool, `<user-pool-id>_<its name>`, such as `us-east-1_EXAMPLE_MYSSO`, and adds the people who come through it. Name that one in the next step. It does not add [linked users](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-identity-federation-consolidate-users.html), so add those yourself.
+3. **Set the variables**, and restart every instance:
+
+   ```sh
+   AUTH_PROVIDER=oidc
+   AUTH_OIDC_ISSUER=https://cognito-idp.<region>.amazonaws.com/<user-pool-id>
+   AUTH_OIDC_AUDIENCE=<the ID of the tool's app client>
+   AUTH_OIDC_REQUIRED_CLAIM=cognito:groups=employees
+   ```
+
+   To have clients send access tokens instead of ID tokens, do what [Amazon Cognito](#amazon-cognito) says: both hold the groups.
+4. **Look in the log** of each instance for `only people whose token has this claim, with this value, may come in`.
+5. **Try it as both.** Sign in to the tool as an employee, then as a customer, and call `GET /api/v1/users/me` with each token: the employee gets a 200, and the customer a 403 `identity.account_not_allowed`. Whoever joined the group only after they signed in has to sign in again.
+6. **When an employee leaves**, take them out of the group, and end their sessions:
+
+   ```sh
+   aws cognito-idp admin-remove-user-from-group --user-pool-id <user-pool-id> --username <username> --group-name employees
+   aws cognito-idp admin-user-global-sign-out --user-pool-id <user-pool-id> --username <username>
+   ```
+
+   The second revokes their refresh tokens, since AWS's pages do not say whether a token that Cognito renews has the groups of that moment. Nor do they say whether someone who comes in through the company's own provider once more is put back into the group that Cognito made for it, so have that provider sign them in no more. The token that they have already still lets them in until it expires, after an hour by default: to stop them at once, [give them the policy](#when-someone-leaves-a-company) first.
+
+These steps come from AWS's pages, read on 2027-01-02, and were not tried at AWS. What the server does with such tokens has [its tests](#test).
+
 ## Single sign-on (SSO)
 
 With `AUTH_PROVIDER=oidc`, single sign-on is set up at the provider, and needs no setting here beyond those above. People sign in there, and each of your apps sends the API the token it gets. The API checks that token. It does not look at how the person signed in: with a password, with Google, or through their company's own provider.
@@ -168,7 +244,7 @@ Each of the six can sign people in through another provider, over SAML or OpenID
 
 - **To take a company's word for its addresses is to trust its administrators**, who can give an account any address, someone else's included. Trust Email does that, and so do a mapped claim, a blocking function and a connection's setting. Someone who gets a user here with an address that is not theirs keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). So do it only for a company whose administrators give each account the address of the person who uses it, and no other. Otherwise, have your provider ask each person to confirm theirs, as Keycloak can, and Auth0 for Entra ID and AD FS. `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` cannot be set for one company: it takes the word of all of them, and of every other way to sign in at your provider.
 - **One person who comes in two ways**, such as with Google and through their company, may have two identities at the provider, as at Auth0. If both have the same address, the second is refused here, with `users.email_taken`, until the two are linked, here or at the provider, as [Users and their identities](#users-and-their-identities) says. If not, it is a second user. A provider that links them because their addresses match trusts each company further still: whoever sends someone's address signs in as them.
-- **What a company's people may do here** is decided by this API's policies. It reads neither their groups and roles at the company nor which company they come from, and keeps no company's data apart from another's ([Not included](#not-included)).
+- **What a company's people may do here** is decided by this API's policies. Apart from the one claim that may [let them in](#let-in-only-some-of-the-providers-people), it reads neither their groups and roles at the company nor which company they come from, and keeps no company's data apart from another's ([Not included](#not-included)).
 
 ### When someone leaves a company
 
@@ -222,7 +298,7 @@ What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4
 - **A link counts only as this server signed it** ([ADR 0182](../adr/0182-count-only-the-rows-that-bento-signed-where-they-give-access.md)), so nobody signs in as someone else by changing `identity.external_identities`. At a user's first call, the server signs a link to the account with the ID that it makes for them, and to no other that the database finds: that call then fails with an internal error, whose log names both. A link that was changed counts as none, and the user's next call makes their own again, with the same ID. One that you had added yourself is not made again: that call is refused with `users.email_taken` until you [link them anew](#bring-existing-users-along).
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
-- **The provider's scopes, groups and roles are not read.** What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
+- **The provider's scopes, groups and roles are not read**, but for the claim that [lets people in](#let-in-only-some-of-the-providers-people), if you name one. What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
 
 ## The first admin
 
@@ -290,6 +366,7 @@ Deleted or blocked at the provider first, with their sessions ended there too, t
 | The caller is anonymous; a route that needs a user answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` | The token's signature, issuer, audience or expiry is wrong, or it names no user |
 | 403 `identity.email_required` | A new user's token is good but has no email address. The caller is not made anonymous: the request is refused whatever its route, account flows included, and counts against the caller's address where requests are limited |
 | 403 `identity.email_unverified` | A new user's token does not say that the provider has confirmed the address: it says `false`, or, unless `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`, nothing. As above, whatever the route |
+| 403 `identity.account_not_allowed` | The token is good, but does not have the claim that `AUTH_OIDC_REQUIRED_CLAIM` asks for, or not with that value ([who may come in](#let-in-only-some-of-the-providers-people)). As above, whatever the route, and so for someone who has an account |
 | 422 `users.invalid_email` | A new user's address is not one that this server takes: it is not `local@domain.tld`, or it holds a character that does not show, such as a zero-width space ([ADR 0127](../adr/0127-refuse-invisible-characters-in-email-addresses.md)). As above, whatever the route |
 | 500 `internal` | The token names a key the API does not have, and the API cannot tell whether the provider signs with it: the provider's keys cannot be fetched, an outage at the provider or on the way to it, or none of those that it publishes for signatures can be read here, as when it withdraws a key and publishes only keys for signatures that the API cannot read. The log says which |
 | 409 `users.email_taken` | Another user has the address |
@@ -308,12 +385,18 @@ What [Single sign-on](#single-sign-on-sso) says of this server has its tests:
 - in `modules/access/application/src/grants.rs`, the policy that goes with its user in `an_erased_user_loses_their_roles_groups_and_policies`;
 - in `modules/identity/application/src/provider.rs`, a second identity with a taken address in `an_email_another_account_has_is_refused_until_resolved`.
 
+What [Let in only some of the provider's people](#let-in-only-some-of-the-providers-people) says of this server has its tests too:
+
+- in `server/tests/api/provider.rs`, over REST and GraphQL, who comes in and who gets no account in `only_those_whose_token_has_the_required_claim_come_in_and_get_an_account`, the next token of someone who left the group in `whoever_is_taken_out_of_the_required_group_is_refused_with_their_next_token`, and a token for another app in `the_required_claim_lets_in_no_token_for_another_api`;
+- in `server/tests/commands.rs`, a blank value and half a one in `a_required_claim_that_is_blank_or_half_a_one_stops_a_command_with_an_error`, and the two lines of the log in `behind_an_identity_provider_serve_logs_who_may_come_in_and_few_of_the_refusals`.
+
 The query and the commands of [When someone leaves a company](#when-someone-leaves-a-company) have none: they were run by hand, as that section says.
 
 ## Not included
 
 - More than one provider or issuer at a time, Entra ID's `common` and `organizations` endpoints among them, or a provider and passwords together. One provider can bring in many: see [Single sign-on](#single-sign-on-sso).
 - Single sign-on without a provider. This server is not an OpenID Connect client or a SAML service provider: it sends nobody to another provider to sign in.
+- More than one claim or value that lets people in, a pattern, and a claim inside another one: a group at the provider gathers whoever may come in.
 - Companies as tenants. The API does not read which company someone comes from, and does not keep one company's data apart from another's.
 - A company's directory making and removing users here, over SCIM, and its groups giving them roles here.
 - Signing someone out everywhere at once, such as through OpenID Connect's [Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html), and a limit here on how long a provider's token may last.

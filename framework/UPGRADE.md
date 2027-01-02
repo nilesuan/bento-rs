@@ -54,6 +54,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `App {` in the project's Rust files, where the `App` is `framework`'s.
 - **Do:** add `allowed_hosts: Vec::new(),`. It then answers for any host, as before. What `serve` builds takes the hosts from `APP_ALLOWED_HOSTS`, and answers for any while that is unset.
 
+### Say whether a provider's token may come in, where you read it yourself
+
+- **Likely to matter:** hardly: to a project that implements identity's port `ExternalTokens` itself, or whose own code or tests build an `OidcSettings` or an `OidcConfig`. Each has a new field, `required_claim`, for the claim that `AUTH_OIDC_REQUIRED_CLAIM` may ask of an identity provider's tokens.
+- **Search for:** `ExternalClaims {`, `OidcSettings {` and `OidcConfig {`.
+- **Do:** add `required_claim: Ok(())` to the first, and `required_claim: None` to the others. Everyone with a good token then comes in, as before.
+
 ### Put each value in `.env` in quotes, and on one line
 
 - **Likely to matter:** to whoever runs the project with a `.env` in which a value holds a space, a quote or a backslash and is not in quotes, or has several lines, or is followed by two spaces and a comment with an apostrophe. Bento could not read such a line, or took the lines after it for a part of the value, and said nothing, so that those lines, often all of them, counted as unset. Now it reads each line by itself, and every command stops at one that it cannot read, and names the file and the line. It stops too at a `.env` that is there and that it may not read, such as one of root's that systemd reads as its `EnvironmentFile`.
