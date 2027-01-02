@@ -19,6 +19,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     process::{Command, Output},
+    thread,
 };
 
 use checks::{
@@ -450,11 +451,24 @@ fn is_checked_by_everything(step: &Asking, repository: &Repository, env: &[(&str
 
 #[test]
 fn a_change_to_what_xtask_is_built_from_is_checked_by_everything() {
-    for step in asking() {
+    for_each_step(|step| {
         for path in XTASK {
-            is_checked_by_everything(&step, &Repository::changing(path, &step), &[]);
+            is_checked_by_everything(step, &Repository::changing(path, step), &[]);
         }
-    }
+    });
+}
+
+/// Runs `check` for each step that asks, all at the same time: each makes a
+/// repository for each path that it tries.
+fn for_each_step(check: impl Fn(&Asking) + Sync) {
+    thread::scope(|threads| {
+        for step in asking() {
+            threads.spawn(|| {
+                let step = step;
+                check(&step);
+            });
+        }
+    });
 }
 
 /// It may be pointed at `main` later, and GitHub keeps the checks that ran.
@@ -468,9 +482,9 @@ fn a_pull_request_into_another_branch_is_compared_with_main() {
 
 #[test]
 fn a_change_that_leaves_xtask_alone_is_checked_as_xtask_says() {
-    for step in asking() {
+    for_each_step(|step| {
         for path in OTHERS {
-            let (outputs, asked) = Repository::changing(path, &step).run(&step, &[]);
+            let (outputs, asked) = Repository::changing(path, step).run(step, &[]);
             let case = format!("{}: {path}", step.workflow);
             let asked = asked.unwrap_or_else(|| panic!("{case}: xtask was not asked"));
             let (command, expected) = if step.read.contains("server") {
@@ -487,7 +501,7 @@ fn a_change_that_leaves_xtask_alone_is_checked_as_xtask_says() {
             assert_eq!(asked, command, "{case}");
             assert_eq!(outputs, outputs_of(expected), "{case}");
         }
-    }
+    });
 }
 
 /// xtask gives the settings of DAST's scans to no package.

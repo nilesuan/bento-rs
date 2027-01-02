@@ -20,12 +20,11 @@ This repository is AI-first: coding agents write most of its changes. The same r
 2. Make the change, following AGENTS.md and the AGENTS.md of each folder you change.
    - **Style:** code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/), which `cargo fmt` applies, clippy's lints, and the [conventions](docs/conventions.md) of this repository.
    - **Tests:** new behaviour comes with its tests, in the same pull request, at the lowest level that can show it ([testing](docs/testing.md)). The fix of a bug comes with a test that fails without it.
-3. Run the definition-of-done checks locally:
+3. Check your change as CI will, committed or not:
    ```sh
-   cargo fmt --all
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   cargo xtask check
    ```
+   It ends with a table of what passed and what failed, and names what it could not run here, such as a check whose tool you don't have, with the command that installs it ([testing](docs/testing.md#check-a-change)). `--fix` first formats the code, and writes the snapshots of the API anew.
 4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project built on Bento must change to get it.
 5. Open a pull request with the template and link the issue.
 6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A pull request from a fork gets the same checks. GitHub may hold them until the maintainer lets them run, so a check that waits is nothing you did wrong. Twelve of them show twice: `Format and lint`, for one, says how it ended, and `Commit checks / Format and lint` has its log.

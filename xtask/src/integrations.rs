@@ -70,6 +70,25 @@ pub struct Integration {
     pub follows_code: bool,
 }
 
+/// Where tests look for a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// Where this environment variable says.
+    Variable(&'static str),
+    /// At this port of the machine that they run on.
+    Port(u16),
+}
+
+/// The services of `docker-compose.yml` that tests need, each with where they
+/// look for it.
+pub const SERVICES: &[(&str, Found)] = &[
+    ("postgres", Found::Variable("DATABASE_URL")),
+    ("s3mock", Found::Port(9090)),
+    ("elasticmq", Found::Port(9324)),
+    ("rabbitmq", Found::Port(5672)),
+    ("valkey", Found::Port(6379)),
+];
+
 /// The integrations, which CI chooses from.
 pub const INTEGRATIONS: &[Integration] = &[
     Integration {
@@ -548,15 +567,13 @@ impl Configuration {
     }
 
     fn holds(&self, predicate: &Predicate) -> bool {
-        match predicate {
-            Predicate::Literal(value) => *value,
-            Predicate::Option(name, value) => self.options.contains(&(name.clone(), value.clone())),
-            Predicate::All(all) => all.iter().all(|predicate| self.holds(predicate)),
-            Predicate::Any(any) => any.iter().any(|predicate| self.holds(predicate)),
-            Predicate::Not(not) => !self.holds(not),
-            Predicate::Unread(text) => self.options.contains(&(text.clone(), None)),
-        }
+        predicate.holds(&|name, value| self.options.iter().any(|it| is_option(it, name, value)))
     }
+}
+
+/// Whether `option` is the one of this name and value.
+fn is_option(option: &(String, Option<String>), name: &str, value: Option<&str>) -> bool {
+    option.0 == name && option.1.as_deref() == value
 }
 
 /// What a `cfg` tests: an option, `true` or `false`, or `all`, `any` or
@@ -578,6 +595,19 @@ enum Predicate {
 }
 
 impl Predicate {
+    /// Whether it holds in the build that sets the options, by their names and
+    /// values, of which `is_set` is true.
+    fn holds(&self, is_set: &impl Fn(&str, Option<&str>) -> bool) -> bool {
+        match self {
+            Self::Literal(value) => *value,
+            Self::Option(name, value) => is_set(name, value.as_deref()),
+            Self::All(each) => each.iter().all(|predicate| predicate.holds(is_set)),
+            Self::Any(each) => each.iter().any(|predicate| predicate.holds(is_set)),
+            Self::Not(not) => !not.holds(is_set),
+            Self::Unread(text) => is_set(text, None),
+        }
+    }
+
     /// Adds to `options` each that it tests.
     fn options(&self, options: &mut BTreeSet<(String, Option<String>)>) {
         match self {
@@ -969,15 +999,10 @@ pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> b
     }
     let options: Vec<(String, Option<String>)> = options.into_iter().collect();
     (0..1_u32 << options.len()).all(|set| {
-        let configuration = Configuration {
-            options: options
-                .iter()
-                .enumerate()
-                .filter(|(bit, _)| set >> bit & 1 == 1)
-                .map(|(_, option)| option.clone())
-                .collect(),
-        };
-        configuration.holds(&any)
+        any.holds(&|name, value| {
+            let bit = options.iter().position(|it| is_option(it, name, value));
+            bit.is_some_and(|bit| set >> bit & 1 == 1)
+        })
     })
 }
 
@@ -1555,6 +1580,16 @@ pub fn by_reason(reason: &str) -> Option<&'static Integration> {
 /// as one half written, holds each whose reason its text holds anywhere, so
 /// that a change to it runs too many tests rather than too few.
 pub fn held_in(contents: &str) -> BTreeSet<&'static str> {
+    // Most files hold neither that attribute nor a reason, and to read the
+    // syntax of each of them takes seconds.
+    let reasons = INTEGRATIONS.iter().map(|integration| integration.reason);
+    if !["ignore"]
+        .into_iter()
+        .chain(reasons)
+        .any(|text| contents.contains(text))
+    {
+        return BTreeSet::new();
+    }
     match ignored_in(contents) {
         Some(tests) => tests
             .iter()
@@ -2787,6 +2822,20 @@ pub fn select(
     }
 }
 
+/// The integration tests that a change to the files `changed` of the workspace
+/// at `root` calls for, whose packages are `packages`.
+pub fn called_for(
+    root: &Path,
+    packages: &[Package],
+    changed: &[PathBuf],
+) -> Result<Selection, String> {
+    let held = held_by(root, packages)?;
+    let built = built_from(root)?;
+    Ok(select(packages, changed, &held, &built, |path| {
+        fs::read_to_string(root.join(path)).ok()
+    }))
+}
+
 /// The integrations whose tests each package holds, from what its Rust
 /// files hold.
 pub fn held_by(
@@ -2816,6 +2865,40 @@ pub fn held_by(
         }
     }
     Ok(held)
+}
+
+/// The ignored tests that no integration holds, in the files of those of
+/// `packages` whose names are in `of`: each with its file, and its path there.
+/// Here each test names one ([`check`]); a project may have services of its
+/// own.
+pub fn of_none(
+    root: &Path,
+    packages: &[Package],
+    of: &BTreeSet<String>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut found = Vec::new();
+    for path in rust_files(root)? {
+        let (Owner::Code(name) | Owner::Tests(name)) = affected::owner(packages, &path) else {
+            continue;
+        };
+        if !of.contains(name) {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(root.join(&path)) else {
+            continue;
+        };
+        // Most files say no such word, and reading the syntax of each takes
+        // seconds.
+        if !contents.contains("ignore") {
+            continue;
+        }
+        let of_none = ignored_in(&contents).into_iter().flatten().filter(|test| {
+            let reason = test.reason.as_deref();
+            reason.and_then(by_reason).is_none()
+        });
+        found.extend(of_none.map(|test| (path.clone(), test.path.join("::"))));
+    }
+    Ok(found)
 }
 
 /// The integration called `name`.

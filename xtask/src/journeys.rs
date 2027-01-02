@@ -198,6 +198,26 @@ fn choose(root: &Path, names: &[&str]) -> Result<Vec<String>, String> {
     Ok(chosen)
 }
 
+/// Whether a run finds Docker and Hurl here, and so downloads nothing but the
+/// images of services that it has not started before.
+pub(crate) fn runs_here() -> bool {
+    let asks: &[&str] = match Hurl::find() {
+        Hurl::Installed => &["info"],
+        Hurl::Image => &["image", "inspect", IMAGE],
+    };
+    docker(asks)
+}
+
+/// Whether Docker does what `args` say. What it prints is not shown.
+fn docker(args: &[&str]) -> bool {
+    Command::new("docker")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// The Hurl that runs the journeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hurl {
@@ -229,12 +249,7 @@ impl Hurl {
             return Ok(());
         }
         // `docker pull` asks for it again even then, which takes a network.
-        let here = Command::new("docker")
-            .args(["image", "inspect", IMAGE])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if here.is_ok_and(|status| status.success()) {
+        if docker(&["image", "inspect", IMAGE]) {
             return Ok(());
         }
         let status = Command::new("docker")

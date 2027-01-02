@@ -9,6 +9,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use checks::{agents, links, tools, workflows};
@@ -60,6 +61,22 @@ struct Project {
 }
 
 impl Project {
+    /// The one that `options` make. No test changes it, so those that run at
+    /// the same time share it: to make one takes a second.
+    fn of(options: &[&str]) -> Arc<Self> {
+        static MADE: [(&[&str], Mutex<Weak<Project>>); 2] = [
+            (WITH, Mutex::new(Weak::new())),
+            (WITHOUT, Mutex::new(Weak::new())),
+        ];
+        let (_, made) = MADE.iter().find(|it| it.0 == options).expect("one of them");
+        let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.upgrade().unwrap_or_else(|| {
+            let project = Arc::new(Self::new(options));
+            *made = Arc::downgrade(&project);
+            project
+        })
+    }
+
     fn new(options: &[&str]) -> Self {
         let here = tempfile::tempdir().expect("a temporary folder");
         let checkout = checkout();
@@ -114,7 +131,7 @@ fn table(root: &Path, path: &str) -> Table {
 #[test]
 fn a_project_has_the_files_that_are_listed() {
     let made = |options| {
-        let project = Project::new(options);
+        let project = Project::of(options);
         let mut there = BTreeSet::new();
         walk(&project.root, "", &mut there);
         // Its `.gitignore` leaves none of them out.
@@ -174,7 +191,8 @@ fn walk(root: &Path, folder: &str, found: &mut BTreeSet<String>) {
 #[test]
 fn a_project_passes_the_checks_of_its_files() {
     for options in [WITH, WITHOUT] {
-        let Project { root, _here } = &Project::new(options);
+        let project = Project::of(options);
+        let root = &project.root;
         for (check, problems) in [
             ("links", links::check(root)),
             ("agents", agents::check(root)),
@@ -194,7 +212,7 @@ fn each_address_leads_somewhere() {
     let mut files = files(&checkout);
     for options in [WITH, WITHOUT] {
         let mut addresses = Vec::new();
-        for (path, text) in Project::new(options).files() {
+        for (path, text) in Project::of(options).files() {
             for kind in ["blob", "tree"] {
                 // A project that is made of a checkout names `main`.
                 let start = format!("{REPOSITORY}/{kind}/main/");
@@ -227,7 +245,7 @@ fn each_address_leads_somewhere() {
 /// the project's, which has none of Bento's documents (ADR 0236).
 #[test]
 fn no_code_of_a_project_gives_the_address_of_a_document() {
-    for (path, text) in Project::new(WITH).files() {
+    for (path, text) in Project::of(WITH).files() {
         assert!(
             !path.ends_with(".rs") || !text.contains("document!("),
             "{path}, whose code a project copies, calls `kernel::document!`, which would lead \
@@ -245,7 +263,7 @@ fn the_projects_name_is_in_place_of_the_frameworks() {
         .filter_map(|(_, entry)| Some(entry.get("package")?.as_str()?.to_owned()))
         .collect();
     for options in [WITH, WITHOUT] {
-        let mut files = Project::new(options).files();
+        let mut files = Project::of(options).files();
         files.remove("Cargo.lock");
         let mut found = 0;
         for (path, text) in &files {
@@ -281,7 +299,7 @@ fn the_projects_name_is_in_place_of_the_frameworks() {
 /// for a module that `cargo xtask new-module` wrote here, to be tried.
 #[test]
 fn the_program_of_a_project_is_the_one_here() {
-    let theirs = Project::new(WITH).files();
+    let theirs = Project::of(WITH).files();
     let is_new = |module: &str| {
         let manifest = format!("modules/{module}/domain/Cargo.toml");
         !theirs.contains_key(&manifest) && !read(&checkout(), &manifest).contains("\"bento-")
@@ -336,7 +354,7 @@ fn the_rules_are_the_frameworks_in_short() {
     };
     let ours = titles(&read(&checkout(), "AGENTS.md"));
     assert!(ours.len() > 15, "{ours:?}");
-    let theirs = Project::new(WITH).files().remove("AGENTS.md");
+    let theirs = Project::of(WITH).files().remove("AGENTS.md");
     assert_eq!(titles(&theirs.expect("the file")), ours);
 }
 
@@ -345,7 +363,7 @@ fn the_rules_are_the_frameworks_in_short() {
 #[test]
 fn each_crate_is_a_member() {
     for options in [WITH, WITHOUT] {
-        let project = Project::new(options);
+        let project = Project::of(options);
         let workspace = table(&project.root, "workspace");
         let members = workspace["members"].as_array().expect("a list");
         let members: BTreeSet<_> = members.iter().filter_map(|it| it.as_str()).collect();
@@ -369,7 +387,7 @@ fn a_project_starts_with_the_versions_that_the_release_was_tested_with() {
             .collect::<BTreeSet<_>>()
     };
     let ours = locked(&checkout());
-    let theirs = locked(&Project::new(WITH).root);
+    let theirs = locked(&Project::of(WITH).root);
     assert!(theirs.len() > 100, "{} packages", theirs.len());
     let others: Vec<_> = theirs.difference(&ours).collect();
     assert!(others.is_empty(), "{others:?}");
@@ -381,7 +399,7 @@ fn a_project_starts_with_the_versions_that_the_release_was_tested_with() {
 /// same name in every project.
 #[test]
 fn the_tests_of_a_package_find_what_they_need_in_the_services_of_a_project() {
-    let (here, project) = (checkout(), Project::new(WITH));
+    let (here, project) = (checkout(), Project::of(WITH));
     let services = read(&project.root, "docker-compose.yml");
     let between = |text: &str, before: &str, after: char| {
         let (_, rest) = text.split_once(before).expect(before);
@@ -473,6 +491,9 @@ fn a_project_takes_a_release_by_its_tag() {
             .env("CARGO_HOME", here.path().join("cargo"))
             .env("CARGO_NET_OFFLINE", "false")
             .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+            // Cargo would try for ten seconds more to fetch a tag that is not
+            // there.
+            .env("CARGO_NET_RETRY", "0")
             .env("GIT_CONFIG_GLOBAL", &settings)
             .output()
             .expect("run cargo-bento")

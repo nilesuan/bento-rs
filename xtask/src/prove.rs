@@ -323,6 +323,11 @@ fn select<'a>(packages: &'a [Package], options: &[&str]) -> Result<Vec<&'a str>,
     Ok(names)
 }
 
+/// Whether Verus has a release for this machine.
+pub(crate) fn runs_here() -> bool {
+    platform(env::consts::OS, env::consts::ARCH).is_some()
+}
+
 /// Verus's name for a platform that it releases for, and that this command
 /// runs on.
 fn platform(os: &str, arch: &str) -> Option<&'static str> {

@@ -393,3 +393,12 @@ opt-level = 3
 # takes ten times as long unoptimised.
 [profile.dev.package.zxcvbn]
 opt-level = 3
+
+# `cargo xtask` reads every Rust file of the workspace with these, in the
+# checks and in their tests, and takes three times as long while they are
+# unoptimised (ADR 0233).
+[profile.dev.package.proc-macro2]
+opt-level = 1
+
+[profile.dev.package.syn]
+opt-level = 1

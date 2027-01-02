@@ -46,6 +46,7 @@ The commands below are there in such a project too, for its own code.
 
 | Command | What it does |
 | --- | --- |
+| `cargo xtask check` | Make the checks that CI would make of your change, committed or not, and say how each went, how long it took and what it could not run here ([testing](testing.md#check-a-change)). `--fix` first formats the code and writes the API's snapshots, `--list` runs nothing, `--all` checks everything, and `--base <branch>` names the branch that releases are built from, if that is not `main` |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
 | `cargo test -p 'orders-*'` | One module's tests: every package whose name starts with `orders-`. The packages of Bento's own modules start with `bento-`, such as `'bento-users-*'` |
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push, unless you change what xtask is built from, for which it checks everything ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)): `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |

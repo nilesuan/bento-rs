@@ -598,8 +598,20 @@ fn no_further_than_one_deploy() {
         ],
     );
     world.on("1.1.0");
+}
 
-    world.commit("Bento 1.1.0 again");
+/// What is merged into `main` counts as deployed.
+#[test]
+fn the_next_deploy_once_the_last_is_merged() {
+    let mut world = World::new();
+    let project = world.project();
+    world.minor();
+    world.far();
+
+    world.git(&project, &["switch", "--quiet", "--create", "bento"]);
+    let done = said(&world.update(&[]));
+    assert!(done.contains("shop is on Bento v1.1.0 now, and was on Bento v1.0.0."));
+    world.commit("Bento 1.1.0");
     world.git(&project, &["switch", "--quiet", "main"]);
     world.git(&project, &["merge", "--quiet", "bento"]);
     let done = said(&world.update(&[]));

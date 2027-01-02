@@ -21,7 +21,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
 | Test one module | `cargo test -p 'orders-*'` |
-| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`). Its stderr says how to run its integration tests |
+| Check your change, as CI does | `cargo xtask check` ([how](docs/testing.md#check-a-change)). `--fix` first formats, and updates the snapshots |
 | Walk through the API on a real server | `cargo xtask journeys` |
 | Test everything, as CI does on `main` | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
@@ -91,7 +91,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 ## Definition of done
 
-- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`; if a crate with contracts, `cargo xtask prove`.
+- `cargo xtask check` passes, with `DATABASE_URL` set if you touched SQL. Its last lines name what it could not check.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
 - `server/`'s `schema.graphql`, `openapi.json` and `queries.txt` are regenerated and committed, never edited.
 - Docs are updated when commands, rules, layout or behaviour change, this file and the changed folder's AGENTS.md included.
