@@ -1024,6 +1024,7 @@ dependencies = [
 name = "bento-checks"
 version = "0.5.0"
 dependencies = [
+ "async-graphql-parser",
  "dotenvy",
  "proc-macro2",
  "pulldown-cmark",

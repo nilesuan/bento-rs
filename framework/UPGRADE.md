@@ -96,6 +96,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the project, but a client, or a test, that sends such an array.
 - **Do:** send the object.
 
+### Refuse a change that breaks a GraphQL client
+
+- **Likely to matter:** to a project whose clients use GraphQL. Nothing fails without this, and GraphQL is off in a project until something turns it on.
+- **Search for:** `graphql = true` in `app.toml`, and `APP_GRAPHQL=true` where a deployment gets its settings.
+- **Do:** in `.github/workflows/ci.yml`, after each `cargo --locked xtask migrations --base <ref>`, add `cargo --locked xtask graphql-compatibility --base <ref>`, with the same `<ref>`. It compares `server/schema.graphql` with what it was there, and fails on a change that breaks a client, unless `server/graphql-breaking.md` declares it. It prints the line to declare it with.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.

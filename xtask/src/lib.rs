@@ -23,6 +23,7 @@ pub mod dependencies;
 mod documents;
 pub mod fuzzing;
 pub mod generate;
+pub mod graphql;
 pub mod integrations;
 pub mod journeys;
 pub mod links;
