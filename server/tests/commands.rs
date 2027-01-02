@@ -328,6 +328,10 @@ mod binary {
         for (text, number) in [
             ("APP_PORT=80\nAPP_ALLOWED_HOSTS=localhost, 10.0.0.7\n", 2),
             ("APP_ALLOWED_HOSTS=10.0.0.7\0", 1),
+            // dotenvy reads these, and leaves out what it takes for a comment,
+            // and the backslash.
+            ("APP_PORT=80\nAPP_ALLOWED_HOSTS=#10.0.0.7", 2),
+            ("APP_ALLOWED_HOSTS=10.0.0.7\\\r\nAPP_PORT=80", 1),
             // Quotes that nothing closes, before others in the lines below.
             (
                 "APP_PORT=80  # Ada's\nAPP_ALLOWED_HOSTS=*\n# what's next",
@@ -347,12 +351,13 @@ mod binary {
 
         // One that can be read counts to its end, but for what the
         // environment sets. Two files in one have two marks at a line's start.
-        let text = "\u{feff}# What's first\r\nAPP_PORT=none # it's open\r\n\
-                    \u{feff}APP_ALLOWED_HOSTS='localhost, *' ";
+        let text = "\u{feff}# What's first\r\nAPP_PORT=none # it's open \\\r\n\
+                    APP_HOST=#10.0.0.7\r\n\u{feff}APP_ALLOWED_HOSTS='localhost, *' ";
         fs::write(&file, text).expect("write .env");
-        let stderr = stops("migrate", &[("APP_PORT", "80")]);
+        let set = ("APP_HOST", "127.0.0.1");
+        let stderr = stops("migrate", &[set, ("APP_PORT", "80")]);
         assert!(stderr.contains("for APP_ALLOWED_HOSTS"), "{stderr}");
-        let stderr = stops("migrate", &[("APP_ALLOWED_HOSTS", "localhost")]);
+        let stderr = stops("migrate", &[set, ("APP_ALLOWED_HOSTS", "localhost")]);
         assert!(stderr.contains("for APP_PORT"), "{stderr}");
 
         // No file above takes the place of one that cannot be read.
@@ -384,10 +389,66 @@ mod binary {
         assert!(output.status.success(), "{output:?}");
     }
 
+    /// Or the first would count, such as one that is blank and lets the server
+    /// answer for any host, and nothing would say so.
+    #[test]
+    fn a_name_to_which_the_env_file_gives_two_values_stops_every_command() {
+        let two = "APP_ALLOWED_HOSTS=\n# Ours:\nexport APP_ALLOWED_HOSTS=10.0.0.7\n";
+        for name in ["serve", "migrate", "routes"] {
+            let (code, stderr) = run_beside(two, name, &[]);
+
+            assert_eq!(code, Some(1), "{name}: {stderr}");
+            let says = "gives APP_ALLOWED_HOSTS another value than line 1";
+            assert!(stderr.contains("line 3 of "), "{name}: {stderr}");
+            assert!(stderr.contains(says), "{name}: {stderr}");
+            assert!(!stderr.contains("10.0.0.7"), "it repeats the value");
+        }
+
+        // The same value twice stops nothing, nor do two where the
+        // environment sets the name, if to nothing.
+        let (_, stderr) = run_beside("APP_PORT=none\nAPP_PORT='none'", "migrate", &[]);
+        assert!(stderr.contains("for APP_PORT"), "{stderr}");
+        let env: [(&str, &[u8]); 1] = [("APP_ALLOWED_HOSTS", b"")];
+        let (_, stderr) = run_beside(&format!("{two}APP_PORT=none"), "migrate", &env);
+        assert!(stderr.contains("for APP_PORT"), "{stderr}");
+    }
+
+    /// Or nothing would take its place, and nothing would say so: a secret
+    /// would be shorter than it looks, and a list of hosts blank.
+    #[test]
+    fn a_dollar_sign_in_the_env_file_that_stands_for_nothing_stops_every_command() {
+        for (file, number) in [
+            ("APP_ALLOWED_HOSTS=se$cret", 1),
+            // Only a later line sets it.
+            ("APP_PORT=80\nAPP_ALLOWED_HOSTS=${SECRET}\nSECRET=secret", 2),
+            // Nor does it count that the value is the same without it.
+            ("APP_ALLOWED_HOSTS=se\nAPP_ALLOWED_HOSTS=se$cret", 2),
+        ] {
+            for name in ["serve", "migrate", "routes"] {
+                let (code, stderr) = run_beside(file, name, &[]);
+
+                assert_eq!(code, Some(1), "{name}, {file:?}: {stderr}");
+                let line = format!("line {number} of ");
+                let says = "a dollar sign in the value of APP_ALLOWED_HOSTS stands for a variable";
+                assert!(stderr.contains(&line), "{name}, {file:?}: {stderr}");
+                assert!(stderr.contains(says), "{name}, {file:?}: {stderr}");
+                let repeats = stderr.contains("cret") || stderr.contains("SECRET");
+                assert!(!repeats, "it repeats the value: {stderr}");
+            }
+        }
+
+        // One that stands for what a line above sets, if to nothing, and one
+        // in a value that the environment wins over.
+        let file = "NONE=none\nBLANK=\nAPP_HOST=$HOST\nAPP_PORT=$BLANK${NONE}";
+        let (_, stderr) = run_beside(file, "migrate", &[("APP_HOST", b"127.0.0.1")]);
+        assert!(stderr.contains(r#""none" for APP_PORT"#), "{stderr}");
+    }
+
     /// What `times` commands say that start at once where the `.env` is a
     /// named pipe, as some secret managers make, so that no secret is on the
-    /// disk. The lines of `text` are written to it one by one: a moment later,
-    /// or `late`, when each command says that it waits.
+    /// disk. The lines of `text` are written to it one by one, and again for
+    /// whoever opens it next: a moment later, or `late`, when each command
+    /// says that it waits.
     fn say_at_a_pipe(times: usize, text: &str, late: bool) -> Vec<String> {
         let dir = tempfile::tempdir().expect("a new directory");
         // A terminal would obey what is in this name.
@@ -426,9 +487,14 @@ mod binary {
             while late && !files.iter().all(waits) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(50));
             }
-            let mut pipe = fs::File::create(pipe).expect("the pipe");
-            for line in text.split_inclusive('\n') {
-                pipe.write_all(line.as_bytes()).expect("write .env");
+            let open = || fs::OpenOptions::new().write(true).open(&pipe);
+            while let Ok(mut pipe) = open() {
+                for line in text.split_inclusive('\n') {
+                    // Nobody may read it any more.
+                    let _ = pipe.write_all(line.as_bytes());
+                }
+                drop(pipe);
+                thread::sleep(Duration::from_millis(10));
             }
         });
         for command in commands {
@@ -455,6 +521,12 @@ mod binary {
             assert!(said.contains("for APP_ALLOWED_HOSTS"), "{said}");
         }
         assert!(said.iter().any(|said| !said.contains(waits)), "{said:?}");
+
+        // Nor does it harm that it came twice before the command saw the end,
+        // though the last line has none.
+        let twice = "APP_ALLOWED_HOSTS=localhost\nAPP_PORT=none".repeat(2);
+        let said = say_at_a_pipe(1, &twice, false).concat();
+        assert!(said.contains(r#""none" for APP_PORT"#), "{said}");
     }
 
     /// As where somebody did not let the secret manager write to it. Or the
@@ -469,22 +541,22 @@ mod binary {
         );
     }
 
-    /// Or each could go on with a part of its settings. Not on macOS, which
-    /// has no lock for a pipe.
+    /// Or each could go on with a part of its settings, and some would find
+    /// nothing there, and stop. Not on macOS, which has no lock for a pipe.
     #[cfg(target_os = "linux")]
     #[test]
-    fn of_two_commands_that_read_one_named_pipe_each_gets_all_of_it_or_stops() {
+    fn commands_that_read_one_named_pipe_at_once_each_get_all_of_it() {
         let more: String = (0..500).map(|n| format!("SETTING_{n}=none\n")).collect();
 
-        let said = say_at_a_pipe(2, &(more + "APP_ALLOWED_HOSTS='localhost, *'\n"), true);
+        let hosts = "APP_ALLOWED_HOSTS='localhost, *'\n";
 
-        let got_all = |said: &&String| said.contains("for APP_ALLOWED_HOSTS");
-        let stopped = |said: &&String| said.contains("gave nothing");
-        assert!(
-            said.iter().all(|said| got_all(&said) || stopped(&said)),
-            "{said:?}"
-        );
-        assert!(said.iter().any(|said| got_all(&said)), "{said:?}");
+        // A long text, for which the others wait, and a short one, for which
+        // some come too late.
+        for (times, text) in [(3, more + hosts), (8, hosts.to_owned())] {
+            for said in say_at_a_pipe(times, &text, true) {
+                assert!(said.contains("for APP_ALLOWED_HOSTS"), "{said}");
+            }
+        }
     }
 
     /// Or it would count as unset, and nothing would say so: the server would
@@ -516,29 +588,37 @@ mod binary {
     /// a byte order mark stands, and whether the name is a setting's or only
     /// another line uses it.
     #[test]
-    fn what_is_not_utf_8_stops_every_command_though_the_env_file_sets_it_too() {
-        for (variable, file) in [
-            ("APP_ALLOWED_HOSTS", "APP_ALLOWED_HOSTS=localhost"),
-            ("APP_ALLOWED_HOSTS", "\u{feff}APP_ALLOWED_HOSTS=localhost"),
+    fn what_is_not_utf_8_stops_every_command_where_the_env_file_sets_or_uses_it() {
+        for (variable, file, number) in [
+            ("APP_ALLOWED_HOSTS", "APP_ALLOWED_HOSTS=localhost", 1),
+            (
+                "APP_ALLOWED_HOSTS",
+                "\u{feff}APP_ALLOWED_HOSTS=localhost",
+                1,
+            ),
             (
                 "AUTH_OIDC_REQUIRED_CLAIM",
                 "# Two files\r\n\u{feff}export AUTH_OIDC_REQUIRED_CLAIM='groups=all'\r\n",
+                2,
             ),
-            ("HOSTS", "HOSTS=localhost\nAPP_ALLOWED_HOSTS=$HOSTS\n"),
+            ("HOSTS", "HOSTS=localhost\nAPP_ALLOWED_HOSTS=$HOSTS\n", 1),
+            ("HOSTS", "# Ours:\nAPP_ALLOWED_HOSTS=$HOSTS", 2),
         ] {
             for name in ["migrate", "routes"] {
-                stops_at_latin_1(name, variable, file);
+                let stderr = stops_at_latin_1(name, variable, file);
+                let line = format!("line {number} of ");
+                assert!(stderr.contains(&line), "{name}, {file:?}: {stderr}");
             }
         }
 
-        // One that the file does not set stops nothing.
+        // One that the file neither sets nor uses stops nothing.
         let (code, stderr) = run_with_latin_1("routes", "HOSTS", "# HOSTS\nMY_HOSTS=HOSTS\n");
         assert_eq!(code, Some(0), "{stderr}");
     }
 
-    /// Checks that the command `name` stops as [`run_with_latin_1`] runs it,
-    /// and says at which variable.
-    fn stops_at_latin_1(name: &str, variable: &str, file: &str) {
+    /// What the command `name` says as it stops where [`run_with_latin_1`]
+    /// runs it: at which variable, and not at what value.
+    fn stops_at_latin_1(name: &str, variable: &str, file: &str) -> String {
         let (code, stderr) = run_with_latin_1(name, variable, file);
 
         assert_eq!(code, Some(1), "{name}, {file:?}: {stderr}");
@@ -546,12 +626,18 @@ mod binary {
         assert!(stderr.contains(&wrong), "{name}, {file:?}: {stderr}");
         assert!(stderr.contains("it is not UTF-8"), "{name}: {stderr}");
         assert!(!stderr.contains("cher.example"), "it repeats the value");
+        stderr
     }
 
-    /// The exit code of the command `name`, and what it says, where the
-    /// environment holds `variable` in Latin-1, beside a `.env` with `file`
-    /// in it.
+    /// As [`run_beside`], where the environment holds `variable` in Latin-1.
     fn run_with_latin_1(name: &str, variable: &str, file: &str) -> (Option<i32>, String) {
+        // "bücher.example".
+        run_beside(file, name, &[(variable, b"b\xfccher.example")])
+    }
+
+    /// The exit code of the command `name`, and what it says, beside a `.env`
+    /// with `file` in it, where the environment holds `more` too.
+    fn run_beside(file: &str, name: &str, more: &[(&str, &[u8])]) -> (Option<i32>, String) {
         let dir = tempfile::tempdir().expect("a new directory");
         fs::write(dir.path().join(".env"), file).expect("write .env");
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
@@ -561,9 +647,11 @@ mod binary {
             ("AUTH_OIDC_ISSUER", "https://login.example.com"),
             ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
         ];
+        let more = more
+            .iter()
+            .map(|(name, value)| (name, OsStr::from_bytes(value)));
         let output = command(&[name], nowhere, dir.path(), dir.path(), &env)
-            // "bücher.example".
-            .env(variable, OsStr::from_bytes(b"b\xfccher.example"))
+            .envs(more)
             .output()
             .expect("the binary runs");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

@@ -78,11 +78,17 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
 - **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
 
-### Start one command at a time where `.env` is a named pipe
+### Set each name once in `.env`, and put a dollar sign in single quotes
+
+- **Likely to matter:** to whoever runs the project with a `.env` that gives one name two values, or in which a value holds a dollar sign, begins with a `#` or ends in a backslash, and is not in single quotes. Of two values, the first counted. A dollar sign stands for the variable whose name follows it, and where nothing set that one, both were left out: `AUTH_JWT_SECRET=ab$cd-ef` gave `ab-ef`. A value that begins with a `#` was blank, and a backslash at the end was left out. Bento said nothing of any of it. Now every command stops at such a line, and names the file and the line.
+- **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
+- **Do:** take out the line that should not count. Write such a value in single quotes, as in `SMTP_PASSWORD='ab$cd'`, and one that ends in a backslash in double ones, as in `SMTP_PASSWORD="ab\\"`. Where a dollar sign stands for a variable, set that one on a line above: `HOSTS=` there gives nothing where the environment does not set it. What has signed or encrypted something until now, such as `APP_ENCRYPTION_KEY`, is the first of the two values, or the value without what was left out. Keep that, where you keep the database. Where a secret manager writes the line, and you cannot change it, set that name in the environment, which wins over the file: the line then stops nothing.
+
+### Have something write to a `.env` that is a named pipe
 
 - **Likely to matter:** to whoever has a secret manager that puts a `.env` there as a named pipe, as 1Password does. Bento passed over it and said nothing, so what it gives counted as unset. Now each command waits until something has written to it, and after a second says so. Where it gives nothing, the command stops.
 - **Search for:** nothing in the repository. Where `ls -l .env` shows a line that begins with `p`, yours is one.
-- **Do:** start one command at a time: of two that read the pipe at the same moment, one gets nothing, and stops. Where nothing can write to it, as in a container that the secret manager does not reach, hide it with `docker run -v /dev/null:/app/.env`, with the project's directory there in place of `/app`.
+- **Do:** unlock the secret manager before a command starts, or once it says that it waits. It has to write again for each command, as 1Password does: what wrote only once leaves the next one waiting. On macOS, start one command at a time: there, of two that read the pipe at the same moment, one may get nothing, and stop, or each may get a part of a long text, which nothing tells. Where nothing can write to it, as in a container that the secret manager does not reach, hide it with `docker run -v /dev/null:/app/.env`, with the project's directory there in place of `/app`.
 
 ### Write each setting in UTF-8
 
