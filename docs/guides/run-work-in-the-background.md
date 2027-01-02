@@ -277,20 +277,22 @@ What you can count on, whatever the queue:
 | The last run still goes, waits for a worker, or is to be tried again | The new time is left out, and counted |
 | No worker ran for a day, or the jobs of hours wait for one | One run once a worker is free, for the newest of the times that were missed |
 | Two jobs of it are due at once, such as the schedule's and one that an admin asked for | One runs, and the other waits for its turn. It is not tried until then, and loses no try |
-| A worker is killed in the middle of a run | The next run, which may be the same job's, waits until that one would have timed out, and a minute more |
+| A worker is killed in the middle of a run, or stops it at its kind's timeout | The next run, which may be the same job's, waits until a minute after that timeout |
 | The schedule is new, or was just turned on | It begins with its next time |
 | Its times changed in the code | The new ones count from the deploy on. While the old release still runs, those of both count |
 | The queue or the jobs module's database does not answer, or nothing can tell whether the feature is on | The time waits, and is looked at again every few seconds |
-| A run fails for good | It is a [dead job](#when-a-job-dies), and the next time gets its run. Of a schedule's dead jobs, only the newest is kept |
+| A run fails for good | It is a [dead job](#when-a-job-dies), and the next time gets its run. Of those that the schedule queued itself, only the newest is kept |
 
 A run begins within seconds of its time, if a worker is free. As any job, one can run twice, as when its worker is stopped at the wrong moment, but one run after the other: [the record](../adr/0225-run-jobs-on-a-schedule.md#consequences) has the details. `jobs.schedule.runs` counts the times that got a job and those left out, and `jobs.schedule.since_last_run` says how long ago each schedule had its last one ([observability](observability.md#what-is-recorded)).
 
 To let an admin ask for a run, have a use case queue one:
 
-- **Run one now**: `self.jobs.enqueue(ScheduledRun { time: self.clock.now() }.job(SEND_DAILY_SUMMARY)?)`. While one waits or runs already, that returns its id and queues nothing.
-- **Do a day again**: `self.jobs.enqueue(NewJob::new(SEND_DAILY_SUMMARY, &ScheduledRun { time })?)`, for any `time`. Without the schedule's key, it always queues a job, which runs for that time.
+- **Run one now**: `self.jobs.enqueue(ScheduledRun { time: self.clock.now() }.job(SEND_DAILY_SUMMARY)?)`. While one that was asked for this way waits or runs, that returns its id and queues nothing. The schedule's own times get their runs all the same.
+- **Do a day again**: `self.jobs.enqueue(NewJob::new(SEND_DAILY_SUMMARY, &ScheduledRun { time })?)`, for any `time`. It has no key, so it always queues a job, which runs for that time.
 
 Either waits for its turn, and is dropped while the feature is off.
+
+A use case may also queue the kind for other work, such as the summary of one shop, and the handler then tells the two apart by what they carry. A job with any payload but a `ScheduledRun`, also one with a field more than its `time`, has nothing to do with the schedule: it goes beside a run, and while the feature is off.
 
 ### Which way to take
 
@@ -419,7 +421,7 @@ Jobs are not moved from one queue to another. To switch:
 
 ## When a job dies
 
-It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. Of a kind that runs [on a schedule](#run-a-job-on-a-schedule), only the newest dead job is kept. A kind declared `.never_swept()` is the exception to both: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData`, `files:EraseOwnerFilesUntil` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
+It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. Of the jobs that [a schedule](#run-a-job-on-a-schedule) queued itself, only the newest dead one is kept. A kind declared `.never_swept()` is the exception to both: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData`, `files:EraseOwnerFilesUntil` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
 
 | Method | Path | |
 | --- | --- | --- |

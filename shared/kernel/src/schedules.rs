@@ -37,7 +37,7 @@ use crate::{AppError, Feature, JobKind, NewJob, Timestamp};
 /// ];
 /// ```
 ///
-/// Two of its jobs never run at once. A time that comes while the job of an
+/// Two of its runs never go at once. A time that comes while the job of an
 /// earlier one waits, runs or is to be tried again is left out. Where no
 /// worker ran for a while, one job makes up for every time that was missed,
 /// and is for the newest of them. A schedule that is new begins with its next
@@ -46,6 +46,9 @@ use crate::{AppError, Feature, JobKind, NewJob, Timestamp};
 /// As any job, one may run twice, so its handler must allow for that. Of
 /// those that die, the newest is kept for an admin, and the one before goes,
 /// unless the kind is [`never_swept`](JobKind::never_swept).
+///
+/// A module may queue the kind for other work too. A job that carries anything
+/// but a [`ScheduledRun`] has nothing to do with the schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
     kind: JobKind,
@@ -127,8 +130,7 @@ impl ScheduledRun {
     ///
     /// A use case that does an earlier time again queues [`NewJob::new`] with
     /// this run, and no key. Either job waits for its turn, and runs for this
-    /// time. One that carries more than the time is for other work: it has
-    /// nothing to do with the schedule.
+    /// time.
     pub fn job(self, kind: JobKind) -> Result<NewJob, AppError> {
         Ok(NewJob::new(kind, &self)?.unique_by("asked for"))
     }
