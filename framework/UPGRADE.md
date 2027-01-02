@@ -78,6 +78,18 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `PgPool`, `PoolConnection` and `.acquire()`, in `modules/*/infrastructure/src/` and `server/src/`.
 - **Do:** have such a function take `platform::database::Connections<'_>` in place of `&PgPool`. Where it is about connections and not about rows, such as one that runs a migration, give it `self.db.writer().pool()`. `acquire()` gives a `platform::database::Held`, which stands for the connection as sqlx's did, `&mut *held`: call `held.done().await?` after the last statement. What a struct kept of `writer()` or `reader()`, it asks for anew for each statement.
 
+### Narrow a list by a caller's text with `push_equals`
+
+- **Likely to matter:** to a project whose own list takes a filter that is any text, as `GET /api/v1/jobs/dead?kind=…` does. Postgres holds no NUL in a text, and refuses a query that binds one, so `%00` in such a filter answers 500. A text that a type of the domain has checked, such as a name, holds none.
+- **Search for:** `push_bind(` and `.bind(` in `modules/*/infrastructure/src/`, where what is bound is a text as the request had it.
+- **Do:** write `push_equals(&mut query, "status", status)`, from `platform::database`, in place of `query.push("status = ").push_bind(status)`. A test for the port's contract: the list is empty for a filter of `"\0"`.
+
+### Send an object where a route takes one
+
+- **Likely to matter:** hardly. `web::Json` also read a JSON array where the body, or something in it, is an object, with the values in the order of the fields. It refuses one now, with 422 `request.invalid_body`, but for an enum with `#[serde(tag = "…")]` or `#[serde(untagged)]` and what is flattened, which it reads as before. The OpenAPI document never allowed it.
+- **Search for:** nothing in the project, but a client, or a test, that sends such an array.
+- **Do:** send the object.
+
 ## 0.5.0
 
 One deploy takes a project here from 0.4.0 or later.

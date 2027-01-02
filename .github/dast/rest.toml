@@ -1,0 +1,149 @@
+# Schemathesis' settings for the REST API, which it tests against
+# server/openapi.json (ADR 0239). dast.yml gives them what stands in ${…}.
+#
+# It runs as an admin, since most operations answer anyone else with a 403.
+# What it sends, it makes up, valid and invalid, and in part takes from the
+# dictionaries below: names that the server knows, so that most operations
+# also do what they are for, and that answer is compared with the document.
+
+continue-on-failure = true
+headers = { Authorization = "Bearer ${DAST_ADMIN_TOKEN}" }
+
+# Every check that Schemathesis makes unasked but one: that the server takes
+# whatever the document allows. The document does not say most limits yet,
+# such as how long a password is, so that check would fail on each. Turn it
+# on with #518, which states them.
+[checks]
+positive_data_acceptance.enabled = false
+
+# An entry below whose operation the document no longer has fails the run,
+# and so do values that it mostly refuses for a parameter in the path. What
+# else goes out of date here shows in the job's summary, which names the
+# operations that no longer succeed.
+[warnings]
+fail-on = ["unmatched_filter", "dictionary_mismatch"]
+
+# Where two of these match an operation, the first one's settings count.
+
+# A file comes back as it was uploaded, of whatever type that was, so its
+# content is held to no schema. Its status and its headers are.
+[[operations]]
+include-operation-id = "download_file"
+checks.response_schema_conformance.enabled = false
+
+# The token endpoint takes a service account's own credentials.
+[[operations]]
+include-operation-id = "token"
+headers = { Authorization = "Basic ${DAST_CLIENT}" }
+parameters = { "body.grant_type" = { dictionary = "grant-types", probability = 0.8 } }
+
+[[operations]]
+include-operation-id = "sign_in"
+parameters = { "body.email" = { dictionary = "customers", probability = 0.8 } }
+
+[[operations]]
+include-operation-id = "sign_up"
+parameters = { "body.email" = { dictionary = "newcomers", probability = 0.8 } }
+
+[[operations]]
+include-operation-id = "create_service_account"
+parameters = { "body.name" = { dictionary = "names", probability = 0.8 } }
+
+# The seeded admin, the one user that no other operation needs.
+[[operations]]
+include-operation-id = "delete_user"
+parameters = { "path.id" = { dictionary = "leaver", probability = 0.1 } }
+
+[[operations]]
+include-path-regex = "^/api/v1/(users/\\{id\\}/|groups/\\{group\\}/members/)"
+parameters = { "path.id" = { dictionary = "users", probability = 0.8 } }
+
+[[operations]]
+include-path-regex = "^/api/v1/service-accounts/\\{id\\}/"
+parameters = { "path.id" = { dictionary = "service-accounts", probability = 0.8 } }
+
+# A policy's document has a grammar of its own, which the API's document does
+# not hold, so that hardly any that is made up would be one. The fuzz target
+# access_policy_document reads those.
+[[operations]]
+include-operation-id = "put_policy"
+parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 }, "body.document" = { Statement = [{ Effect = "Allow", Action = "orders:ListOrders", Resource = "*" }] } }
+
+[[operations]]
+include-operation-id = "get_policy"
+parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 } }
+
+[[operations]]
+include-operation-id = "delete_policy"
+parameters = { "path.name" = { dictionary = "new-policies", probability = 0.8 } }
+
+[[operations]]
+include-path = "/api/v1/features/{name}"
+parameters = { "path.name" = { dictionary = "features", probability = 0.8 } }
+
+[[operations]]
+include-path = "/api/v1/roles/{role}"
+parameters = { "path.role" = { dictionary = "names", probability = 0.8 } }
+
+[parameters]
+"path.group" = { dictionary = "names", probability = 0.8 }
+"path.role" = { dictionary = "roles", probability = 0.8 }
+"path.policy" = { dictionary = "policies", probability = 0.8 }
+"path.secret" = { dictionary = "secrets", probability = 0.8 }
+"body.password" = { dictionary = "passwords", probability = 0.8 }
+"body.totalCents" = { dictionary = "totals", probability = 0.5 }
+"body.expiresInDays" = { dictionary = "days", probability = 0.5 }
+
+# What `bento seed` makes (framework/src/seed.rs), with its one password.
+[dictionaries.customers]
+values = ["alice@example.com", "bruno@example.com", "chen@example.com", "dana@example.com", "emeka@example.com"]
+
+[dictionaries.passwords]
+values = ["${DAST_PASSWORD}"]
+
+[dictionaries.users]
+from-operation = "GET /api/v1/users"
+pointer = "/items/*/id"
+
+[dictionaries.leaver]
+values = ["${DAST_LEAVER}"]
+
+[dictionaries.service-accounts]
+from-operation = "GET /api/v1/service-accounts"
+pointer = "/items/*/id"
+
+# Each goes with the account that it is of.
+[dictionaries.secrets]
+from-operation = "GET /api/v1/service-accounts/{id}/secrets"
+parameters = { "path.id" = { dictionary = "service-accounts" } }
+pointer = "/*/id"
+
+[dictionaries.newcomers]
+values = ["farah@example.com", "goran@example.com", "hana@example.com", "ivan@example.com", "jo@example.com"]
+
+# The names of what the run makes: groups, roles and service accounts here,
+# and policies below. The run attaches only one of the two policies, since a
+# policy that somebody has cannot be deleted.
+[dictionaries.names]
+values = ["night_shift", "day_shift"]
+
+[dictionaries.roles]
+values = ["support", "night_shift"]
+
+[dictionaries.new-policies]
+values = ["NightShift", "DayShift"]
+
+[dictionaries.policies]
+values = ["OrdersReadOnlyAccess", "NightShift"]
+
+[dictionaries.features]
+values = ["files:SweepUnusedContent", "identity:ConnectedApps", "orders:Reorder"]
+
+[dictionaries.totals]
+values = [1, 4200, 2147483647]
+
+[dictionaries.days]
+values = [1, 90, 365]
+
+[dictionaries.grant-types]
+values = ["client_credentials"]
