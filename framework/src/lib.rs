@@ -30,6 +30,7 @@ mod closing;
 mod commands;
 mod dead_jobs;
 mod emails_command;
+mod env_file;
 mod features;
 mod graphiql;
 mod graphql;

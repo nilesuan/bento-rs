@@ -24,9 +24,11 @@ mod database;
 mod http;
 
 use std::{
+    ffi::OsStr,
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, TcpStream},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, PoisonError},
@@ -621,6 +623,13 @@ mod binary {
                 assert!(stderr.contains(says), "{command:?}: {stderr}");
             }
         }
+        // One that is not UTF-8 is not taken for one that is not set.
+        let output = command(&["grant-role", NOBODY, "admin"], dir.path(), &[url])
+            .env("FILES_STORAGE", OsStr::from_bytes(b"\xff"))
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("for FILES_STORAGE"), "{stderr}");
         // Nothing but a build of the modules needs them.
         let (migrated, stderr) = run(&["migrate"], dir.path(), &s3);
         assert!(migrated.status.success(), "{stderr}");

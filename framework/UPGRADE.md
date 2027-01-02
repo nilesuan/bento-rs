@@ -78,6 +78,18 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
 - **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
 
+### Start one command at a time where `.env` is a named pipe
+
+- **Likely to matter:** to whoever has a secret manager that puts a `.env` there as a named pipe, as 1Password does. Bento passed over it and said nothing, so what it gives counted as unset. Now each command waits until something has written to it, and after a second says so. Where it gives nothing, the command stops.
+- **Search for:** nothing in the repository. Where `ls -l .env` shows a line that begins with `p`, yours is one.
+- **Do:** start one command at a time: of two that read the pipe at the same moment, one gets nothing, and stops. Where nothing can write to it, as in a container that the secret manager does not reach, hide it with `docker run -v /dev/null:/app/.env`, with the project's directory there in place of `/app`.
+
+### Write each setting in UTF-8
+
+- **Likely to matter:** hardly: to whoever gives a setting a value with a letter such as `ü` in another encoding, such as Latin-1. Bento took it for unset, and said nothing. Now every command that reads it stops, and names the variable.
+- **Search for:** letters outside ASCII in the deployment's settings.
+- **Do:** write them in UTF-8.
+
 ### Say of each type of resource whose it is
 
 - **Likely to matter:** to every project with a module of its own, which does not compile until then. `MODULE_ACCESS.resource_types` held names, and now holds `kernel::ResourceType`, which says whose such things are in a deployment with [tenants](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants).

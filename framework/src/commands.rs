@@ -65,15 +65,12 @@
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{
-    collections::BTreeSet,
     error::Error as _,
     ffi::OsString,
     fmt::{self, Display},
-    fs,
     future::pending,
     io::{self, Write as _},
     net::SocketAddr,
-    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -96,8 +93,8 @@ use notifications_infrastructure::{
 };
 use platform::{
     config::{
-        self, AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig,
-        JobQueueConfig, MailProvider, MailTransport,
+        AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig, JobQueueConfig,
+        MailProvider, MailTransport,
     },
     crypto::{Encryption, ModuleKeys},
     database,
@@ -116,6 +113,7 @@ use crate::{
     SetRollout, Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script,
     check_attempt_table, check_eviction_policy, check_request_script, check_revocation_reads,
     check_revocation_script, check_revocation_table,
+    env_file::read_env_file,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
@@ -401,72 +399,17 @@ impl Command {
     }
 }
 
-/// Sets what a `.env` holds, but for what the environment sets already: the
-/// one in `started_in`, or in the nearest directory above that has one.
-/// Having none is fine: deployments set real environment variables.
-///
-/// One that cannot be read, or not to its end, stops every command. What is
-/// not read counts as unset, and nothing would say so: without its line of
-/// `APP_ALLOWED_HOSTS`, the server would answer for any host.
-fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
-    for file in started_in.ancestors().map(|dir| dir.join(".env")) {
-        match fs::symlink_metadata(&file).map_err(|err| err.kind()) {
-            Err(io::ErrorKind::NotFound) => continue,
-            // Nobody can tell whether there is one in a directory that is
-            // closed to this user, as the one that the image starts in is to
-            // every user but the image's own.
-            Err(io::ErrorKind::PermissionDenied) => break,
-            // Any other error comes again below.
-            _ => {}
-        }
-        let reading = || format!("reading {}", file.display());
-        // Else it is something else of that name, such as a directory.
-        if fs::metadata(&file).with_context(reading)?.is_file() {
-            let text = fs::read_to_string(&file).with_context(reading)?;
-            let unreadable = not_utf_8();
-            set_line_by_line(&text, &file)?;
-            // dotenvy takes one of these for unset, and sets it.
-            if let Some(name) = unreadable.difference(&not_utf_8()).next() {
-                bail!(
-                    "the value of {} is not UTF-8, and {} sets it too: write it in UTF-8 in the \
-                     environment, or take it out there",
-                    name.to_string_lossy(),
-                    file.display()
-                );
-            }
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-/// The variables that the environment sets to what is not UTF-8.
-fn not_utf_8() -> BTreeSet<OsString> {
-    let variables = std::env::vars_os().filter(|(_, value)| value.to_str().is_none());
-    variables.map(|(name, _)| name).collect()
-}
-
-/// Sets what each line of `text`, which `file` holds, sets, but for what the
-/// environment sets already.
-///
-/// dotenvy gets one line at a time. Given them all, it takes what follows a
-/// quote that nothing closes, up to the next quote, for a part of the same
-/// value, and says nothing of what those lines set. An apostrophe can be such
-/// a quote, as in `APP_PORT=8080  # the server's port`.
-fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
-    for (number, line) in (1..).zip(text.lines()) {
-        // Without what dotenvy says of it: that repeats the value, which may
-        // be a secret, as its panic at a NUL does.
-        if line.contains('\0') || dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
-            bail!(
-                "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
-                 around a value that holds a space, a quote, a backslash or a dollar sign, as in \
-                 NAME='a value', and a comment on a line of its own",
-                file.display()
-            );
-        }
-    }
-    Ok(())
+/// The words that follow the program's name, as text. The error says which
+/// of them is not text, and leaves out what it holds, which may be a secret,
+/// given by mistake.
+fn words(given: impl Iterator<Item = OsString>) -> anyhow::Result<Vec<String>> {
+    (1..)
+        .zip(given)
+        .map(|(number, word)| match word.into_string() {
+            Ok(word) => Ok(word),
+            Err(_) => bail!("argument {number} is not UTF-8"),
+        })
+        .collect()
 }
 
 /// The user that `text` names, by id. An address is refused, and the user
@@ -532,7 +475,7 @@ impl Configured {
 /// Does what the command line asks of `program`.
 pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     let started_as = invoked_as();
-    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words = words(std::env::args_os().skip(1))?;
     // First, so that asking takes no setting, and starts nothing.
     if let Some(answer) = about(&started_as, program.service(), &words) {
         // Whoever reads it may stop, as `head` does.
@@ -550,9 +493,9 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
 
     let service = program.service();
-    let configured =
-        config::from_process(|lookup| Configured::from_lookup(program, switches, lookup))
-            .context(reading)?;
+    let configured = Environment::process()
+        .read(|lookup| Configured::from_lookup(program, switches, lookup))
+        .context(reading)?;
     let config = &configured.config;
 
     // It comes first because telemetry's exporters connect with rustls too.
@@ -1778,7 +1721,7 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 

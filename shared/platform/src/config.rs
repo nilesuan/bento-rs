@@ -4,7 +4,6 @@
 //! docs/guides/observability.md.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     net::{IpAddr, SocketAddr},
@@ -17,7 +16,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    environment::{self, NotUtf8},
+    environment::{Environment, SettingError},
     hosts::AllowedHost,
 };
 
@@ -1039,7 +1038,7 @@ pub struct FilesConfig {
 impl FilesConfig {
     /// Reads them from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
-        from_process(|lookup| Self::from_lookup(lookup))
+        Environment::process().read(|lookup| Self::from_lookup(lookup))
     }
 
     /// Reads them through `lookup`, as [`Config::from_lookup`] does.
@@ -1108,10 +1107,6 @@ impl FromStr for StorageKind {
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
     Missing(&'static str),
-    /// As good as unset, it would mean the default, and nothing would say so
-    /// ([`from_process`]).
-    #[error("the value of {0} is not UTF-8")]
-    NotUtf8(String),
     #[error("{reader} is set, but not {writer}: a cache's replica needs the cache it copies")]
     ReaderWithoutWriter { reader: String, writer: String },
     /// Holds what both names begin with, such as `FILES_DATABASE`.
@@ -1187,6 +1182,9 @@ pub enum ConfigError {
     /// An invalid value that may hold a secret, so it is not repeated.
     #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
     InvalidSecret { name: &'static str, reason: String },
+    /// A value that is not UTF-8, as [`Environment::read`] finds it.
+    #[error(transparent)]
+    NotText(#[from] SettingError),
     /// GraphiQL on, and introspection off: see [`Config::check_graphiql`].
     #[error(
         "APP_GRAPHIQL is true, but APP_GRAPHQL_INTROSPECTION is not: GraphiQL reads the schema \
@@ -1236,7 +1234,7 @@ impl Config {
     /// names such as `files`. Two settings are named after the program
     /// unless they are set: `AUTH_JWT_ISSUER` and `JOBS_RABBITMQ_QUEUE`.
     pub fn from_env(program: &str, modules: &[&str]) -> Result<Self, ConfigError> {
-        from_process(|lookup| Self::from_lookup(program, modules, lookup))
+        Environment::process().read(|lookup| Self::from_lookup(program, modules, lookup))
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
@@ -1575,27 +1573,6 @@ impl Config {
             (true, true, false) => Err(ConfigError::GraphiqlWithoutIntrospection),
             (true, true, true) | (_, false, false) | (true, false, true) => Ok(()),
         }
-    }
-}
-
-/// Reads settings from the process's environment: gives `read` what looks a
-/// variable up, as [`Config::from_lookup`] takes it. Where `read` asks for a
-/// variable whose value is not UTF-8, that is the error, whatever `read` makes
-/// of it. To `read` it looks unset, and for some settings, such as
-/// `AUTH_OIDC_REQUIRED_CLAIM`, unset lets everyone in.
-pub fn from_process<T>(
-    read: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> Result<T, ConfigError>,
-) -> Result<T, ConfigError> {
-    let unreadable = RefCell::new(None);
-    let read = read(&|name| {
-        environment::of_process(name).unwrap_or_else(|NotUtf8| {
-            unreadable.replace(Some(name.to_owned()));
-            None
-        })
-    });
-    match unreadable.into_inner() {
-        Some(name) => Err(ConfigError::NotUtf8(name)),
-        None => read,
     }
 }
 

@@ -1,39 +1,38 @@
-//! The settings that a project's own code reads, apart from those that
-//! [`Config`](crate::config::Config) holds.
+//! Where settings are read from, and how a project's own code reads those
+//! that [`Config`](crate::config::Config) does not hold.
 
-use std::{collections::BTreeMap, env, fmt, str::FromStr, sync::Arc};
+use std::{
+    cell::OnceCell,
+    collections::BTreeMap,
+    env::{self, VarError},
+    fmt,
+    str::FromStr,
+    sync::Arc,
+};
 
 use thiserror::Error;
 
-/// What tells the value of a variable, if it is set.
-type Lookup = dyn Fn(&str) -> Result<Option<String>, NotUtf8> + Send + Sync;
+/// What tells the value of a variable, if it is set. It fails where that
+/// value is not text.
+type Lookup = dyn Fn(&str) -> Result<Option<String>, SettingError> + Send + Sync;
 
-/// A variable holds bytes that are not UTF-8. It is set, so it never counts
-/// as unset: a setting that somebody gave would do nothing, and nothing would
-/// say so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("it is not UTF-8")]
-pub(crate) struct NotUtf8;
-
-/// The value of the variable `name` of the process's own environment, if it
-/// is set.
-pub(crate) fn of_process(name: &str) -> Result<Option<String>, NotUtf8> {
-    match env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(NotUtf8),
-    }
-}
-
-/// Where a project's own code reads its settings: the process's environment,
-/// or the variables that a test gives.
+/// Where settings are read from: the process's environment, or the variables
+/// that a test gives.
 #[derive(Clone)]
 pub struct Environment(Arc<Lookup>);
 
 impl Environment {
     /// The process's own, with what its `.env` file set.
     pub fn process() -> Self {
-        Self(Arc::new(of_process))
+        Self(Arc::new(|name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            // Without the value, which the error holds.
+            Err(VarError::NotUnicode(_)) => Err(SettingError::Invalid {
+                name: name.to_owned(),
+                reason: "it is not UTF-8".to_owned(),
+            }),
+        }))
     }
 
     /// One that holds `variables` and nothing else, for tests.
@@ -45,6 +44,30 @@ impl Environment {
             .map(|(name, value)| (name.into(), value.into()))
             .collect();
         Self(Arc::new(move |name| Ok(variables.get(name).cloned())))
+    }
+
+    /// What `read` makes of the variables that it looks up here, as
+    /// [`Config::from_lookup`](crate::config::Config::from_lookup) does.
+    ///
+    /// Its lookup cannot fail, so it says of one whose value is not UTF-8
+    /// that it is not set. This then fails for it, whatever `read` made of
+    /// that: nothing else would say that the value does not count.
+    pub fn read<T, E: From<SettingError>>(
+        &self,
+        read: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let first_wrong = OnceCell::new();
+        let result = read(&|name| {
+            (self.0)(name).unwrap_or_else(|wrong| {
+                let _ = first_wrong.set(wrong);
+                None
+            })
+        });
+        // Before an error of `read`, which may only be that it is not set.
+        match first_wrong.into_inner() {
+            Some(wrong) => Err(wrong.into()),
+            None => result,
+        }
     }
 
     /// The settings whose names start with `prefix` and an underscore: those
@@ -102,17 +125,16 @@ impl ProjectSettings {
         T: FromStr<Err: fmt::Display>,
     {
         let variable = self.variable(name);
-        let invalid = |reason| SettingError::Invalid {
-            name: variable.clone(),
-            reason,
-        };
-        let value = (self.environment.0)(&variable).map_err(|err| invalid(err.to_string()))?;
+        let value = (self.environment.0)(&variable)?;
         let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
             return Ok(None);
         };
         match value.parse() {
             Ok(parsed) => Ok(Some(parsed)),
-            Err(err) => Err(invalid(T::Err::to_string(&err))),
+            Err(err) => Err(SettingError::Invalid {
+                name: variable,
+                reason: T::Err::to_string(&err),
+            }),
         }
     }
 
@@ -129,10 +151,11 @@ impl ProjectSettings {
     }
 }
 
-/// A setting of the project's that is missing or wrong. It names the
-/// variable, and leaves out its value, which may be a secret. The reason is
-/// the error of the type that the value is read as, so where that type is
-/// the project's own, its error must not repeat the value either.
+/// A setting that is missing or wrong: one of the project's, or any whose
+/// value is not UTF-8. It names the variable, and leaves out its value, which
+/// may be a secret. The reason is the error of the type that the value is
+/// read as, so where that type is the project's own, its error must not
+/// repeat the value either.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SettingError {
     #[error("missing required environment variable {0}")]
@@ -195,26 +218,6 @@ mod tests {
         }
     }
 
-    /// Nor does it count as unset, which would be the default.
-    #[test]
-    fn a_setting_that_is_not_utf_8_is_an_error_that_names_it() {
-        let environment = Environment(Arc::new(|_| Err(NotUtf8)));
-        let settings = environment.settings("ORDERS");
-
-        for unreadable in [
-            settings.or("PAGE_SIZE", 20).map(Some),
-            settings.required("PAGE_SIZE").map(Some),
-            settings.optional("PAGE_SIZE"),
-        ] {
-            let said = unreadable.expect_err("no text").to_string();
-            assert_eq!(
-                said,
-                "invalid value for ORDERS_PAGE_SIZE (not shown, as it may hold a secret): it is \
-                 not UTF-8"
-            );
-        }
-    }
-
     #[test]
     fn nothing_is_set_where_no_variable_is_given() {
         let settings = Environment::default().settings("PATH");
@@ -222,5 +225,58 @@ mod tests {
         assert_eq!(settings.optional::<String>("X"), Ok(None));
         assert_eq!((Environment::default().0)("PATH"), Ok(None));
         assert!(matches!((Environment::process().0)("PATH"), Ok(Some(_))));
+    }
+
+    /// As [`Environment::process`] does for a value that is not UTF-8, which
+    /// no test can give the process that it runs in.
+    fn not_text(name: &str) -> SettingError {
+        SettingError::Invalid {
+            name: name.to_owned(),
+            reason: "it is not UTF-8".to_owned(),
+        }
+    }
+
+    /// One where the value of each variable whose name starts with `ORDERS`
+    /// is not text, and no other is set.
+    fn orders_not_text() -> Environment {
+        Environment(Arc::new(|name| match name.starts_with("ORDERS") {
+            true => Err(not_text(name)),
+            false => Ok(None),
+        }))
+    }
+
+    #[test]
+    fn a_setting_that_is_not_text_is_an_error_and_never_the_default() {
+        let settings = orders_not_text().settings("ORDERS");
+
+        for wrong in [
+            settings.or("PAGE_SIZE", 20).map(Some),
+            settings.required("PAGE_SIZE").map(Some),
+            settings.optional("PAGE_SIZE"),
+        ] {
+            assert_eq!(wrong, Err(not_text("ORDERS_PAGE_SIZE")));
+        }
+    }
+
+    #[test]
+    fn what_reads_through_a_lookup_fails_for_the_first_value_that_is_not_text() {
+        let environment = orders_not_text();
+        let missing = |name: &str| SettingError::Missing(name.to_owned());
+        let required =
+            |name: &str| environment.read(|lookup| lookup(name).ok_or_else(|| missing(name)));
+
+        // In place of the error that there is no such setting.
+        let wrong = required("ORDERS_API_KEY");
+        assert_eq!(wrong, Err(not_text("ORDERS_API_KEY")));
+        // And where the rest was read without it.
+        let wrong: Result<_, SettingError> = environment
+            .read(|lookup| Ok(["USERS_API_KEY", "ORDERS_API_KEY", "ORDERS_PAGE_SIZE"].map(lookup)));
+        assert_eq!(wrong, Err(not_text("ORDERS_API_KEY")));
+
+        // What it does not look up stops nothing.
+        assert_eq!(required("USERS_API_KEY"), Err(missing("USERS_API_KEY")));
+        let text = Environment::of([("USERS_API_KEY", "a key")]);
+        let read: Result<_, SettingError> = text.read(|lookup| Ok(lookup("USERS_API_KEY")));
+        assert_eq!(read, Ok(Some("a key".to_owned())));
     }
 }
