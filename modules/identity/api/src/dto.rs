@@ -19,7 +19,7 @@ use web::DateTime;
 pub struct SignUpRequest {
     pub email: String,
     pub name: String,
-    /// 12 to 128 characters.
+    /// 15 to 128 characters, and hard to guess.
     pub password: String,
 }
 
@@ -59,7 +59,7 @@ impl From<SignInRequest> for SignInInput {
 pub struct ResetPasswordRequest {
     /// The token from the link in the reset email.
     pub token: String,
-    /// The new password: 12 to 128 characters.
+    /// The new password: 15 to 128 characters, and hard to guess.
     pub password: String,
 }
 
@@ -80,7 +80,8 @@ impl From<ResetPasswordRequest> for ResetPasswordInput {
 pub struct ChangePasswordRequest {
     /// The password that the user signs in with now.
     pub current_password: String,
-    /// The password that replaces it: 12 to 128 characters.
+    /// The password that replaces it: 15 to 128 characters, and hard to
+    /// guess.
     pub new_password: String,
 }
 

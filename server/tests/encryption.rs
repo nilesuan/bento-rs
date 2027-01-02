@@ -631,10 +631,14 @@ mod binary {
         "\\x".to_owned() + &digits.collect::<String>()
     }
 
+    fn password_of(name: &str) -> String {
+        format!("{name}-correct-horse-battery")
+    }
+
     /// What somebody signs up with, and signs in with.
     fn account(name: &str) -> Value {
         let email = format!("{name}@example.com");
-        json!({ "name": name, "email": email, "password": format!("the password of {name}") })
+        json!({ "name": name, "email": email, "password": password_of(name) })
     }
 
     fn sign_up(server: &Server, name: &str) -> Value {
@@ -664,7 +668,7 @@ mod binary {
 
     /// The status of a sign-in with `email` and the password of `name`.
     fn sign_in(server: &Server, email: &str, name: &str) -> u16 {
-        let account = json!({ "email": email, "password": format!("the password of {name}") });
+        let account = json!({ "email": email, "password": password_of(name) });
         server.post_json("/api/v1/auth/sign-in", &account).0
     }
 
@@ -1089,18 +1093,7 @@ mod binary {
         let (database, dir) = migrated("lying_operators");
         let env = [("APP_ENCRYPTION_KEY", ROOT_KEY)];
         let server = Server::start(&database, dir.path(), &env);
-        let account = |name: &str| {
-            let (email, password) = (
-                format!("{name}@example.com"),
-                format!("the password of {name}"),
-            );
-            json!({ "name": name, "email": email, "password": password })
-        };
-        let [admin, mallory] = ["admin", "mallory"].map(|name| {
-            let signed_up = server.post_json("/api/v1/auth/sign-up", &account(name));
-            assert_eq!(signed_up.0, 201, "{}", signed_up.1["code"]);
-            signed_up.1
-        });
+        let [admin, mallory] = ["admin", "mallory"].map(|name| sign_up(&server, name));
         let id = |user: &Value| user["userId"].as_str().expect("an id").to_owned();
         let grant = ["grant-role", &id(&admin), "admin"];
         let granted = run(&grant, &database, dir.path(), &env);
@@ -1163,17 +1156,18 @@ mod binary {
                  WHERE user_id = '{admins}'::uuid AND user_id::text LIKE '{mallorys}'"
             ),
         );
-        let sign_in = |email: &str, password: &str| {
-            let with = json!({ "email": email, "password": password });
+        // As the admin, with the password of `name`.
+        let sign_in = |name: &str| {
+            let with = json!({ "email": "admin@example.com", "password": password_of(name) });
             server.post_json("/api/v1/auth/sign-in", &with)
         };
-        let (status, answer) = sign_in("admin@example.com", "the password of mallory");
+        let (status, answer) = sign_in("mallory");
         // Whose account the address is, is what the users module cannot tell.
         assert_eq!((status, &answer["code"]), (500, &json!("internal")));
 
         // What is the admin's still works, and is all that did.
         execute(&database, "DELETE FROM mine.lies");
-        let (status, answer) = sign_in("admin@example.com", "the password of admin");
+        let (status, answer) = sign_in("admin");
         assert_eq!((status, &answer["userId"]), (200, &admin["userId"]));
         let refreshed = json!({ "refreshToken": admin["refreshToken"] });
         let (status, answer) = server.post_json("/api/v1/auth/refresh", &refreshed);

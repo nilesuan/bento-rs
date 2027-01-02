@@ -305,6 +305,9 @@ tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+# Takes the accent off an `é`, in a new password and in what is known of who
+# sets it (ADR 0229).
+unicode-normalization = "0.1.26"
 # Which characters GitHub keeps in a heading's anchor (ADR 0089).
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 # How browsers read an address, against which tests check that identity
@@ -324,6 +327,11 @@ uuid = { version = "1.29.3", features = ["serde", "v7"] }
 # It is the one made for the Verus of `[workspace.metadata.prove]`, below:
 # move the two together.
 vstd = "=0.0.0-2026-12-20-0236"
+# How many guesses reach a new password (ADR 0229). Without `builder`, which
+# only its own tests need. A new release may find other words and patterns, so
+# read what it changes: `identity-domain`'s tests hold the passwords that must
+# pass and must not, and how long the slowest may take.
+zxcvbn = { version = "3.1.2", default-features = false }
 
 # The Verus release that `cargo xtask prove` fetches (ADR 0091): the version
 # of Rust it runs on, and the SHA-256 of its archive for each platform. How
@@ -376,4 +384,9 @@ debug = "line-tables-only"
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# It looks up every part of a new password in its lists of words, which
+# takes ten times as long unoptimised.
+[profile.dev.package.zxcvbn]
 opt-level = 3
