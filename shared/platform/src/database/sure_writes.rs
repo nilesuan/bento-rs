@@ -164,7 +164,7 @@ mod tests {
             let another = |id| {
                 let (writes, serve) = (writes.clone(), serve.clone());
                 let leaves = if id % 2 == 0 { 1 } else { 9 } * LOCK_WAIT;
-                async move { timeout(leaves, write(&writes, &serve, id)).await }
+                async move { (id, timeout(leaves, write(&writes, &serve, id)).await) }
             };
             let mut writing = JoinSet::new();
             let mut waited = Vec::new();
@@ -178,7 +178,7 @@ mod tests {
                 let other = sqlx::query("SELECT 1").execute(serve.writer()).await;
                 other.expect("another table's request is answered");
                 let took = began.elapsed();
-                assert!(took < Duration::from_millis(500), "{took:?}");
+                assert!(took < LOCK_WAIT / 2, "{took:?}");
                 waited.push(waiting(&pool).await);
                 sleep(Duration::from_millis(50)).await;
             }
@@ -188,11 +188,18 @@ mod tests {
             assert!(most < 5, "{waited:?}");
             holder.rollback().await.expect("the lock goes");
             let all = writing.join_all().await;
-            let wrote = all.iter().filter(|wrote| matches!(wrote, Ok(Ok(1))));
-            assert_eq!(
-                written(&pool).await,
-                i64::try_from(wrote.count()).expect("few")
-            );
+            let written = sqlx::query_scalar("SELECT id FROM things").fetch_all(&pool);
+            let written: Vec<i32> = written.await.expect("the rows");
+            for (id, heard) in all {
+                let times = written.iter().filter(|written| **written == id).count();
+                let right = match heard {
+                    Ok(Ok(_)) => times == 1,
+                    Ok(Err(_)) => times == 0,
+                    // What one that left had asked for may still go through.
+                    Err(_) => times <= 1,
+                };
+                assert!(right, "{id} is there {times} times, and heard {heard:?}");
+            }
         }
 
         /// Each is a transaction then, which has to be committed.
