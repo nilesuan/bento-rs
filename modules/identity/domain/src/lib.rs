@@ -45,6 +45,7 @@ mod one_time;
 mod password;
 mod ports;
 mod public_address;
+mod required_claim;
 mod resource;
 mod return_address;
 mod service_account;
@@ -74,6 +75,7 @@ pub use ports::{
     Revocation, RevokedTokens, ServiceAccountRepository, Subject, UserAccounts,
 };
 pub use public_address::is_public;
+pub use required_claim::{RequiredClaim, UnmetClaim};
 pub use resource::Resources;
 pub use return_address::ReturnAddress;
 pub use service_account::{ClientSecret, ServiceAccount};

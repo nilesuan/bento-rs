@@ -28,7 +28,7 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::VerifyingKey;
-use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
+use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens, RequiredClaim};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
     jwk::{AlgorithmParameters, EllipticCurve, Jwk},
@@ -168,6 +168,9 @@ pub struct OidcSettings {
     /// Where the provider's keys are, for a provider without a discovery
     /// document. `None` reads it from the discovery document.
     pub jwks_url: Option<String>,
+    /// The claim that lets a user in, and the value that it must hold.
+    /// `None` lets in everyone with a good token.
+    pub required_claim: Option<RequiredClaim>,
 }
 
 impl OidcSettings {
@@ -183,6 +186,7 @@ impl OidcSettings {
             email_verified_claim: "email_verified".to_owned(),
             name_claim: "name".to_owned(),
             jwks_url: None,
+            required_claim: None,
         }
     }
 }
@@ -303,6 +307,12 @@ impl OidcTokens {
     /// an error, never an anonymous caller, and each fetch reads the
     /// document again, as a new start would.
     pub fn new(settings: OidcSettings) -> Result<Self, OidcSetupError> {
+        let required = settings.required_claim.iter().flat_map(|required| {
+            [
+                ("required claim", &required.claim),
+                ("required claim's value", &required.value),
+            ]
+        });
         for (name, value) in [
             ("issuer", &settings.issuer),
             ("audience", &settings.audience),
@@ -311,7 +321,10 @@ impl OidcTokens {
             ("email claim", &settings.email_claim),
             ("email verified claim", &settings.email_verified_claim),
             ("name claim", &settings.name_claim),
-        ] {
+        ]
+        .into_iter()
+        .chain(required)
+        {
             if value.trim().is_empty() {
                 return Err(OidcSetupError::Missing(name));
             }
@@ -482,6 +495,10 @@ impl OidcTokens {
                 .get("exp")
                 .and_then(Value::as_i64)
                 .and_then(Timestamp::from_timestamp_clamped)?,
+            required_claim: match &self.settings.required_claim {
+                None => Ok(()),
+                Some(required) => required.check(texts(claims.get(&required.claim)).as_deref()),
+            },
         })
     }
 
@@ -623,6 +640,21 @@ impl ExternalTokens for OidcTokens {
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError> {
         self.check(token).await
     }
+}
+
+/// The texts that a claim holds, as [`RequiredClaim::check`] reads them: a
+/// string is one, a boolean is its word, and a list has its strings. A number
+/// or an object holds none. `None` if the token has no such claim, or says
+/// `null` there.
+fn texts(claim: Option<&Value>) -> Option<Vec<&str>> {
+    Some(match claim? {
+        Value::Null => return None,
+        Value::String(text) => vec![text],
+        Value::Bool(true) => vec!["true"],
+        Value::Bool(false) => vec!["false"],
+        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+        Value::Number(_) | Value::Object(_) => Vec::new(),
+    })
 }
 
 /// Where the provider's discovery document is.
@@ -907,6 +939,7 @@ fn is_this_machine(url: &Url) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use identity_domain::UnmetClaim;
     use serde_json::json;
 
     use super::*;
@@ -1064,6 +1097,135 @@ mod tests {
         assert_eq!(read.email_verified, Some(false));
         assert_eq!(read.name.as_deref(), Some("Ada"));
         assert_eq!(verify(&tokens, &token).await, None, "no aud");
+    }
+
+    /// What a token is told that says `claims`, beside what each of the
+    /// provider's does, where `claim` has to be `value`.
+    async fn required(
+        provider: &FakeProvider,
+        (claim, value): (&str, &str),
+        claims: Value,
+    ) -> Result<(), UnmetClaim> {
+        let tokens = OidcTokens::discover(OidcSettings {
+            required_claim: Some(RequiredClaim {
+                claim: claim.to_owned(),
+                value: value.to_owned(),
+            }),
+            ..provider.settings()
+        })
+        .await
+        .expect("the provider is up");
+        let mut said = provider.claims("ada");
+        for (name, value) in claims.as_object().expect("an object") {
+            said[name] = value.clone();
+        }
+        let read = verify(&tokens, &provider.sign(&said)).await;
+        read.expect("a good token").required_claim
+    }
+
+    fn unmet(claim: &str, missing: bool) -> Result<(), UnmetClaim> {
+        let claim = claim.to_owned();
+        Err(UnmetClaim { claim, missing })
+    }
+
+    #[tokio::test]
+    async fn a_required_claim_is_met_by_its_value_alone_or_in_a_list() {
+        let provider = FakeProvider::start().await;
+        const TENANT: (&str, &str) = ("tenant", "employees");
+
+        for met in [
+            json!({"tenant": "employees"}),
+            json!({"tenant": ["employees"]}),
+            json!({"tenant": ["customers", 7, null, "employees"]}),
+        ] {
+            let said = required(&provider, TENANT, met.clone()).await;
+            assert_eq!(said, Ok(()), "{met}");
+        }
+        for other in [
+            json!({"tenant": "customers"}),
+            json!({"tenant": "Employees"}),
+            json!({"tenant": " employees "}),
+            json!({"tenant": "employees-of-a-customer"}),
+            json!({"tenant": "customers,employees"}),
+            json!({"tenant": ""}),
+            json!({"tenant": []}),
+            json!({"tenant": ["customers"]}),
+            json!({"tenant": [["employees"]]}),
+            json!({"tenant": [{"employees": "employees"}]}),
+            json!({"tenant": {"employees": true}}),
+            json!({"tenant": {"tenant": "employees"}}),
+            json!({"tenant": 1}),
+            json!({"tenant": true}),
+        ] {
+            let said = required(&provider, TENANT, other.clone()).await;
+            assert_eq!(said, unmet("tenant", false), "{other}");
+        }
+        for missing in [
+            json!({}),
+            json!({"tenant": null}),
+            json!({"Tenant": "employees"}),
+            // Inside another claim, as Firebase has its own `tenant`.
+            json!({"firebase": {"tenant": "employees"}}),
+        ] {
+            let said = required(&provider, TENANT, missing.clone()).await;
+            assert_eq!(said, unmet("tenant", true), "{missing}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_required_claim_may_be_true_or_false_in_a_word_or_as_json() {
+        let provider = FakeProvider::start().await;
+        const CLAIM: &str = "https://example.com/employee";
+
+        for (value, held, said) in [
+            ("true", json!(true), Ok(())),
+            ("true", json!("true"), Ok(())),
+            ("true", json!(false), unmet(CLAIM, false)),
+            ("true", json!("TRUE"), unmet(CLAIM, false)),
+            ("true", json!(1), unmet(CLAIM, false)),
+            ("true", json!([true]), unmet(CLAIM, false)),
+            ("false", json!(false), Ok(())),
+            ("false", json!(true), unmet(CLAIM, false)),
+            ("false", json!(null), unmet(CLAIM, true)),
+            ("1", json!(1), unmet(CLAIM, false)),
+        ] {
+            let claims = json!({ CLAIM: held });
+            let told = required(&provider, (CLAIM, value), claims.clone()).await;
+            assert_eq!(told, said, "{value}: {claims}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_required_claim_every_good_token_gets_in() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+        let mut claims = provider.claims("ada");
+        claims["tenant"] = json!("customers");
+
+        for token in [provider.token("ada"), provider.sign(&claims)] {
+            let read = verify(&tokens, &token).await.expect("a good token");
+            assert_eq!(read.required_claim, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_required_claim_has_a_name_and_a_value() {
+        for (claim, value, missing) in [
+            (" ", "employees", "the required claim is empty"),
+            ("tenant", "", "the required claim's value is empty"),
+        ] {
+            let required_claim = Some(RequiredClaim {
+                claim: claim.to_owned(),
+                value: value.to_owned(),
+            });
+            let refused = OidcTokens::new(OidcSettings {
+                required_claim,
+                ..OidcSettings::new("https://issuer.example", AUDIENCE)
+            });
+
+            let err = refused.err().expect("refused");
+            assert_eq!(err.to_string(), missing);
+        }
     }
 
     #[tokio::test]
