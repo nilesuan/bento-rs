@@ -1,5 +1,6 @@
 # Fuzz targets for the identity module's parsers of what apps send when
-# they ask a person to let them in (ADR 0062, ADR 0165).
+# they ask a person to let them in (ADR 0062, ADR 0165), and for what it
+# asks of a new password (ADR 0229).
 #
 # A workspace of its own, outside the root one: cargo-fuzz builds it on
 # nightly, with a sanitizer, and .clusterfuzzlite/build.sh builds it with
@@ -41,6 +42,13 @@ bench = false
 [[bin]]
 name = "identity_app_name"
 path = "fuzz_targets/identity_app_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity_new_password"
+path = "fuzz_targets/identity_new_password.rs"
 test = false
 doc = false
 bench = false

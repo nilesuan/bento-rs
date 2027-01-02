@@ -30,7 +30,7 @@ use identity_application::{
 use identity_domain::{
     AllowedApps, AppDocuments, AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog,
     ClientSecretRepository, ConnectedAppRepository, CredentialRepository,
-    ExternalIdentityRepository, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
+    ExternalIdentityRepository, IdentityMailer, KnownWords, OneTimeTokenRepository, PasswordHasher,
     RefreshTokenRepository, Resources as TokenResources, RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
@@ -1110,6 +1110,7 @@ impl Program {
                     jobs: queue.clone(),
                     attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
                     clock: clock.clone(),
+                    service: KnownWords::default().with([self.service().name, &settings.web_url]),
                 };
                 let use_cases = IdentityUseCases::new(
                     &ports,

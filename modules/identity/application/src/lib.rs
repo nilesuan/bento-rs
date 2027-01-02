@@ -31,6 +31,10 @@
 //! but [`ChangePassword`], whose caller has signed in: policies say who may
 //! change their password (ADR 0155).
 //!
+//! A new password must be hard to guess, also for somebody who knows whose
+//! it is ([`identity_domain::NewPassword::judge`], ADR 0229): signing up, a
+//! reset and a change ask before they hash it. Signing in never does.
+//!
 //! When a user is deleted, [`TokenRevocationService`] stops their tokens as
 //! the users module deletes the account, and [`EraseUserIdentity`] stops
 //! them again and erases what the module keeps about them, whoever keeps
@@ -95,8 +99,8 @@ use std::{sync::Arc, time::Duration};
 use identity_domain::{
     AccessTokens, AppDocuments, AttemptLimiter, ChangeLog, ClientSecretRepository,
     ConnectedAppRepository, CredentialRepository, ExternalIdentityRepository, ExternalTokens,
-    IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher, PrincipalGrants,
-    RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
+    IdentityError, IdentityMailer, KnownWords, OneTimeTokenRepository, PasswordHasher,
+    PrincipalGrants, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
     jobs::{LIST_REVOKED_TOKENS, SEND_PASSWORD_RESET},
 };
 use kernel::{AppError, Authorizer, ChangeRecords, Clock, FeatureFlags, JobHandler, JobKind, Jobs};
@@ -183,6 +187,10 @@ pub struct IdentityPorts {
     /// instance should share it (ADR 0038).
     pub attempts: Arc<dyn AttemptLimiter>,
     pub clock: Arc<dyn Clock>,
+    /// What this service is called, and where its web app is: words that
+    /// anyone may try, so that no new password may be made of them
+    /// (ADR 0229). Not a port: the same in every instance.
+    pub service: KnownWords,
 }
 
 /// Every port the identity use cases need when an identity provider keeps
@@ -442,7 +450,7 @@ impl AccountUseCases {
             verify_email: VerifyEmail::new(ports),
             resend_email_verification: ResendEmailVerification::new(ports, limits),
             request_password_reset: RequestPasswordReset::new(ports, limits),
-            reset_password: ResetPassword::new(ports),
+            reset_password: ResetPassword::new(ports, limits),
             change_password: ChangePassword::new(ports, settings, limits),
         }
     }

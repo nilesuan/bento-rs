@@ -147,11 +147,9 @@ impl PasswordSignIn {
         if !self.passwords.needs_rehash(current) {
             return;
         }
-        // The hasher takes only what the policy of now accepts. A password
-        // set under an older one, such as a shorter one, keeps its hash.
-        let Ok(password) = Password::parse(typed) else {
-            return;
-        };
+        // Whatever the rules for new passwords have become since: it is the
+        // password that opens the account, and stays so.
+        let password = Password::already_set(typed);
         let replaced = async {
             let Some(new) = self.passwords.try_hash(&password).await? else {
                 return Ok(Some("as many hashes ran as may"));

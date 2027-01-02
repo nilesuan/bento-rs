@@ -14,9 +14,10 @@ pub struct FlowLimits {
     /// the server cannot tell the caller's address.
     pub per_address: Option<Limit>,
     /// At one account: by the email given, whether or not an account has
-    /// it, to sign in, sign up or reset a password; by the user, to send a
-    /// new verification link or change their password. Never at the token
-    /// endpoint (ADR 0038), nor to look up an app.
+    /// it, to sign in, sign up or ask for a password reset; by the user, to
+    /// set a new password with a reset link, to change it, or to send a new
+    /// verification link. Never at the token endpoint (ADR 0038), nor to
+    /// look up an app.
     pub per_account: Option<Limit>,
 }
 
@@ -36,6 +37,10 @@ pub struct AttemptLimits {
     pub sign_up: FlowLimits,
     /// Asking for a password-reset link.
     pub password_reset: FlowLimits,
+    /// Setting a new password with such a link: the new one judged, which a
+    /// link that works lets its holder ask for again and again. Per user
+    /// only, whatever `per_address` says: each link is one user's.
+    pub reset_link: FlowLimits,
     /// Asking for a new verification link.
     pub email_verification: FlowLimits,
     /// Changing one's password: the current one checked, and the new one
@@ -60,6 +65,7 @@ impl AttemptLimits {
             sign_in: FlowLimits::default(),
             sign_up: FlowLimits::default(),
             password_reset: FlowLimits::default(),
+            reset_link: FlowLimits::default(),
             email_verification: FlowLimits::default(),
             password_change: FlowLimits::default(),
             client_credentials: FlowLimits::default(),
@@ -72,6 +78,7 @@ impl AttemptLimits {
             AttemptFlow::SignIn => self.sign_in,
             AttemptFlow::SignUp => self.sign_up,
             AttemptFlow::PasswordReset => self.password_reset,
+            AttemptFlow::ResetLink => self.reset_link,
             AttemptFlow::EmailVerification => self.email_verification,
             AttemptFlow::PasswordChange => self.password_change,
             AttemptFlow::ClientCredentials => self.client_credentials,

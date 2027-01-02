@@ -82,7 +82,8 @@ input ChangePasswordInput {
 	"""
 	currentPassword: String!
 	"""
-	The password that replaces it: 12 to 128 characters.
+	The password that replaces it: 15 to 128 characters, and hard to
+	guess.
 	"""
 	newPassword: String!
 }
@@ -482,7 +483,10 @@ type Mutation {
 	"""
 	Sets a new password with the token from the reset link, signs out
 	every session, and disconnects every app that the user connected.
-	Always true.
+	Always true. Fails with `identity.weak_password` when the password is
+	too short or easy to guess, and the link works on, and with
+	`TOO_MANY_REQUESTS` when too many were tried with the user's links:
+	`retryAfter` says how many seconds to wait.
 	"""
 	resetPassword(input: ResetPasswordInput!): Boolean!
 	"""
@@ -1070,7 +1074,7 @@ input ResetPasswordInput {
 	"""
 	token: String!
 	"""
-	The new password: 12 to 128 characters.
+	The new password: 15 to 128 characters, and hard to guess.
 	"""
 	password: String!
 }
@@ -1240,7 +1244,7 @@ input SignUpInput {
 	email: String!
 	name: String!
 	"""
-	12 to 128 characters.
+	15 to 128 characters, and hard to guess.
 	"""
 	password: String!
 }
