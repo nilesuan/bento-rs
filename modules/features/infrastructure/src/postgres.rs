@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use features_domain::{ChangeLog, FeatureError, FeatureState, FeatureStore, Rollout};
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
-use platform::database::{Database, PgTimestamp, list_changes, record_change};
+use platform::database::{CommonRead, Database, PgTimestamp, list_changes, record_change};
 use uuid::Uuid;
 
 /// The module's records of changes (ADR 0049).
@@ -17,11 +17,16 @@ const CHANGES: &str = "features.changes";
 #[derive(Debug, Clone)]
 pub struct PgFeatureStore {
     db: Database,
+    /// What each request asks that needs a feature.
+    rollouts: CommonRead,
 }
 
 impl PgFeatureStore {
     pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+        Self {
+            db: db.into(),
+            rollouts: CommonRead::new("which features are on"),
+        }
     }
 }
 
@@ -66,17 +71,15 @@ impl RolloutRow {
 #[async_trait]
 impl FeatureStore for PgFeatureStore {
     async fn find(&self, name: &str) -> Result<Option<FeatureState>, AppError> {
-        sqlx::query_as::<_, RolloutRow>(concat!(
+        let query = sqlx::query_as::<_, RolloutRow>(concat!(
             "SELECT ",
             columns!(),
             " FROM features.rollouts WHERE feature = $1"
         ))
-        .bind(name)
-        .fetch_optional(self.db.writer())
-        .await
-        .map_err(AppError::internal)?
-        .map(RolloutRow::into_state)
-        .transpose()
+        .bind(name);
+        // One at most: a feature has one rollout.
+        let mut rows = self.rollouts.fetch_all(self.db.writer(), query).await?;
+        rows.pop().map(RolloutRow::into_state).transpose()
     }
 
     async fn list(&self) -> Result<Vec<FeatureState>, AppError> {

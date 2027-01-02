@@ -1,7 +1,8 @@
 //! What only Postgres can show of the module's two tables that it empties
 //! after a crash: the list of revoked access tokens, which begins again
-//! wherever entries may be missing (ADR 0231), and the counts of attempts
-//! (ADR 0232). Ignored by default, like the contract's Postgres run.
+//! wherever entries may be missing (ADR 0231), and of which one look at a time
+//! waits for a lock (ADR 0247), and the counts of attempts (ADR 0232). Ignored
+//! by default, like the contract's Postgres run.
 
 use std::{
     error::Error as _,
@@ -12,6 +13,7 @@ use std::{
 
 use identity_infrastructure::{PgAttemptLimiter, PgRevokedTokens};
 use kernel::AppError;
+use platform::testing::{is_a_common_read, that_waits_a_second_for_locks};
 use sqlx::{AssertSqlSafe, PgPool, PgTransaction, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -511,6 +513,21 @@ mod postgres {
             assert!(why(failed).contains("statement timeout"));
             assert!(!refuses(&list, SessionId::new(), half_an_hour_ago()).await);
             lock.rollback().await.expect("rollback");
+        }
+
+        /// Each signed-in request makes it: else they would hold every
+        /// connection, and no request would be answered, whatever it needs.
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn whether_a_token_is_revoked_is_a_common_read(pool: PgPool) {
+            let list = an_hour_old(&that_waits_a_second_for_locks(&pool)).await;
+
+            is_a_common_read(&pool, "identity.revoked_tokens", async || {
+                let (user, session) = (Uuid::now_v7(), SessionId::new());
+                list.is_revoked(user, Some(session), half_an_hour_ago())
+                    .await
+            })
+            .await;
         }
 
         /// Two that end the same sessions at once, such as a reset of the

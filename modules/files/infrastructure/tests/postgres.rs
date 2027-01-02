@@ -20,7 +20,7 @@ use platform::{
     crypto::{ModuleKeys, Renewed},
     testing::{
         encrypted_columns_are_there, is_readable_in, module_keys, tables_are_listed,
-        that_finds_by_any_id, unread_module_keys,
+        that_finds_by_any_id, that_hardly_waits_for_locks, unread_module_keys,
     },
 };
 use sqlx::PgPool;
@@ -492,5 +492,20 @@ mod postgres {
             let err = err.expect_err("there is no key");
             assert!(FileInsertNotSaved::is_reported_by(&err), "{err:?}");
         }
+    }
+
+    /// So does one that waited for a lock in vain, as Postgres ends it then.
+    #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_insert_that_gives_up_on_a_lock_says_that_nothing_was_saved(pool: PgPool) {
+        let (files, _) = instance(&that_hardly_waits_for_locks(&pool), ON).await;
+        let mut holder = pool.begin().await.expect("begin");
+        let lock = sqlx::query("LOCK TABLE files.files").execute(&mut *holder);
+        lock.await.expect("the lock");
+
+        let err = files.insert(&file(owner(), "a.pdf", 0)).await;
+
+        let err = err.expect_err("the table is locked");
+        assert!(FileInsertNotSaved::is_reported_by(&err), "{err:?}");
     }
 }

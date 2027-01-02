@@ -1,18 +1,23 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046), and what a start writes waits for
-//! the transactions of others that write the same built-in (ADR 0122).
-//! Ignored by default, like the contract's Postgres run. What signatures are
-//! for has tests of its own (`signatures/`).
+//! record edited or removed (ADR 0046), what a start writes waits for the
+//! transactions of others that write the same built-in (ADR 0122), and while
+//! somebody locks a table, one look at a time at what a caller may do waits
+//! for it (ADR 0247). Ignored by default, like the contract's Postgres run.
+//! What signatures are for has tests of its own (`signatures/`).
 
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use access_domain::{
-    Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, Role, RoleId, RoleName,
-    RoleRepository,
+    Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, PolicySource as _, Role,
+    RoleId, RoleName, RoleRepository,
 };
 use access_infrastructure::{PgAccessStore, SIGNED, TABLES};
-use kernel::{Action, Actor, AppError, Change, Clock, SystemClock};
-use platform::{config::EncryptionMode, testing::module_keys};
+use futures_util::future::join_all;
+use kernel::{Action, Actor, AppError, Change, Clock, SystemClock, TenantId};
+use platform::{
+    config::EncryptionMode,
+    testing::{is_a_common_read, module_keys, that_waits_a_second_for_locks, with_tenants},
+};
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool, PgTransaction};
 use uuid::Uuid;
@@ -38,6 +43,63 @@ mod postgres {
     async fn store(pool: &PgPool) -> PgAccessStore {
         let keys = module_keys(pool, "access", SIGNED, EncryptionMode::On).await;
         PgAccessStore::new(pool.clone(), keys)
+    }
+
+    /// Each request makes it: else they would hold every connection, and no
+    /// request would be answered, whatever it needs.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_a_caller_may_do_is_a_common_read(pool: PgPool) {
+        let store = store(&that_waits_a_second_for_locks(&pool)).await;
+        let user = RoleName::parse("user").expect("a name");
+
+        is_a_common_read(&pool, "access.role_policies", async || {
+            store.policies_for(Some(Uuid::nil()), &user).await
+        })
+        .await;
+    }
+
+    /// The store of a server with tenants that waits for a second for a lock.
+    async fn store_with_tenants(pool: &PgPool) -> PgAccessStore {
+        let pool = that_waits_a_second_for_locks(pool);
+        let keys = module_keys(&pool, "access", SIGNED, EncryptionMode::On).await;
+        PgAccessStore::new(with_tenants(&pool, TABLES).await, keys)
+    }
+
+    /// In a tenant each request makes two.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_a_caller_may_do_in_a_tenant_is_two_common_reads(pool: PgPool) {
+        let store = store_with_tenants(&pool).await;
+        let (acme, user) = (TenantId::generate(), RoleName::authenticated());
+        let request = || store.policies_in(acme, Uuid::nil(), &user);
+        is_a_common_read(&pool, "access.role_policies", async || request().await).await;
+
+        let mut holder = pool.begin().await.expect("begin");
+        let lock = sqlx::raw_sql("LOCK TABLE access.role_policies").execute(&mut *holder);
+        lock.await.expect("the lock");
+        assert!(request().await.is_err(), "both wait, and find the lock");
+        // One of these tries again, with both.
+        let mut requests = pin!(join_all((0..6).map(|_| request())));
+        let mut waited = Vec::new();
+        let answers = loop {
+            tokio::select! {
+                answers = &mut requests => break answers,
+                now = waiting(&pool) => waited.push(now),
+            }
+        };
+
+        assert!(answers.iter().all(Result::is_err), "the table is locked");
+        assert_eq!(waited.iter().max(), Some(&2), "{waited:?}");
+    }
+
+    /// How many sessions wait for a lock just now.
+    async fn waiting(pool: &PgPool) -> i64 {
+        let waiting = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        );
+        waiting.fetch_one(pool).await.expect("Postgres answers")
     }
 
     /// Another server's transaction, which has created what is called `name`

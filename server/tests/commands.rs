@@ -1736,13 +1736,13 @@ mod binary {
                 .block_on(sqlx::query(sql).execute(&mut other))
                 .expect("the lock");
         }
-        let stopped = run_within("2", &answers, &correct, "alice.costa@example.org");
+        let stopped = run_within("1", &answers, &correct, "alice.costa@example.org");
         runtime.block_on(other.close()).expect("the lock is free");
         let stderr = String::from_utf8_lossy(&stopped.stderr);
         assert_eq!(stopped.status.code(), Some(1), "{stderr}");
         assert!(
             stderr.contains(
-                "Error: request.timeout: it took longer than 2 seconds, and was stopped; the \
+                "Error: request.timeout: it took longer than 1 seconds, and was stopped; the \
                  address may be corrected, but the sessions and the links"
             ),
             "{stderr}"
@@ -3643,6 +3643,95 @@ mod binary {
             })
             .expect("a token");
         format!("authorization: Bearer {token}\r\n")
+    }
+
+    /// Each signed-in request reads the tables that say what its caller may
+    /// do. While somebody locks one, such as with `VACUUM FULL`, those fail,
+    /// and every other request is answered as usual: they would else hold
+    /// each connection that the server has (ADR 0247).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_lock_on_one_table_fails_only_the_requests_that_read_it() {
+        let database = Database::create(
+            "locked_table",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = http::free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_HOST", "127.0.0.1"),
+            ("APP_PORT", &port.to_string()),
+            ("DATABASE_MAX_CONNECTIONS", "3"),
+            ("APP_RUN_WORKERS", "false"),
+        ];
+        let asks = |signed_in: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            http::send(port, "GET /api/v1/users/me", signed_in, "", deadline)
+        };
+        // It takes a connection, and reads a table.
+        let others = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let json = "content-type: application/json\r\n";
+            let body = r#"{"refreshToken":"nobody's"}"#;
+            let refresh = "POST /api/v1/auth/refresh";
+            http::send(port, refresh, json, body, deadline)
+        };
+
+        runs_until_told_to_stop_after(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+            || {
+                // The list of revoked tokens begins as the server starts, and
+                // refuses what was issued until that second ends.
+                thread::sleep(Duration::from_secs(1));
+                let signed_in = signed_in();
+                let (usual, others_usual) = (asks(&signed_in), others());
+                assert_eq!((usual, others_usual), (Some(404), Some(401)));
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let mut holder = runtime
+                    .block_on(PgConnection::connect(&database.url))
+                    .expect("a connection");
+                for sql in ["BEGIN", "LOCK TABLE access.role_policies"] {
+                    runtime
+                        .block_on(sqlx::query(sql).execute(&mut holder))
+                        .expect("the lock");
+                }
+
+                let locked = Instant::now();
+                let took = thread::scope(|scope| {
+                    // Twenty a second, for longer than the first wait for it.
+                    for at in (0..8_000).step_by(50).map(Duration::from_millis) {
+                        let signed_in = &signed_in;
+                        scope.spawn(move || {
+                            thread::sleep(at);
+                            assert_eq!(asks(signed_in), Some(503));
+                        });
+                    }
+                    thread::sleep(Duration::from_secs(4));
+                    let mut took = Vec::new();
+                    while locked.elapsed() < Duration::from_secs(8) {
+                        let began = Instant::now();
+                        assert_eq!(others(), others_usual);
+                        took.push(began.elapsed());
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    took
+                });
+                let longest = took.iter().max().expect("some");
+                assert!(*longest < Duration::from_secs(1), "{took:?}");
+
+                runtime.block_on(holder.close()).expect("the lock is free");
+                let free = Instant::now();
+                while asks(&signed_in) != usual {
+                    assert!(free.elapsed() < Duration::from_secs(1), "still locked");
+                }
+            },
+        );
     }
 
     /// The cache server is asked once about a caller that has made its most

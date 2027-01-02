@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn what_requests_meet_is_logged_once_in_a_while_with_how_many_and_which_pools_are_full() {
         // Answers whoever connects, as Postgres would.
-        let postgres = pooler(|client, _| client, Names::KeptApart).await;
+        let postgres = pooler(|client, _| client, Names::PassedOn).await;
         let config = config(&[
             ("DATABASE_URL", &postgres),
             ("DATABASE_MAX_CONNECTIONS", "1"),

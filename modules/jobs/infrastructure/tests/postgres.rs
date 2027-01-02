@@ -14,16 +14,17 @@ use std::{
 };
 
 use jobs_domain::{
-    DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules, TimeClaim, Turn, UniqueKey,
-    UniqueKeys,
+    DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules, TimeClaim, Turn,
+    UniqueKey, UniqueKeys,
+    authorization::{RETRY_DEAD_JOB, dead_job},
 };
 use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys};
-use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
+use kernel::{Actor, Change, Clock, ErrorKind, PageRequest, SystemClock, TimeDelta, Timestamp};
 use platform::{
     config::EncryptionMode,
     crypto::ModuleKeys,
     database::{Database, PgTimestamp},
-    testing::module_keys,
+    testing::{module_keys, that_hardly_waits_for_locks},
 };
 use sqlx::{
     PgPool, PgTransaction,
@@ -128,6 +129,71 @@ mod postgres {
         }
         lock.rollback().await.expect("rollback");
         assert_eq!(jobs_left(&pool).await, 0);
+    }
+
+    /// As a migration does, for a moment. A session gives up sooner, and then a
+    /// job that is done would run again, and one that is queued never.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_becomes_of_a_job_outlasts_a_lock_on_its_table(pool: PgPool) {
+        let (serve, secret) = (that_hardly_waits_for_locks(&pool), keys_of(&pool).await);
+        let queue = PgJobQueue::new(serve.clone(), secret.clone());
+        let dead_jobs = PgDeadJobRepository::new(serve, secret);
+        let (now, later) = (SystemClock.now(), SystemClock.now() + TimeDelta::hours(1));
+        let job = || QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None);
+        for _ in 0..4 {
+            assert!(queue.push(&job()).await.expect("push"));
+        }
+        let claimed = queue.claim(now, later, 4).await.expect("claim");
+        let [done, failed, put_off, died] = &claimed[..] else {
+            panic!("{} claimed", claimed.len());
+        };
+        let dead = |job: &QueuedJob| DeadJob::new(job, 1, "no", now);
+        let (lives, retried, next) = (dead(&job()), dead(&job()), job());
+        for job in [&lives, &retried] {
+            dead_jobs.insert(job).await.expect("insert");
+        }
+        let retry = Change::new(
+            &Actor::user(Uuid::now_v7()),
+            RETRY_DEAD_JOB,
+            dead_job(retried.id()),
+            now,
+        );
+        let died = dead(died.job());
+
+        let lock = hold(&pool, "LOCK TABLE jobs.jobs, jobs.dead_jobs").await;
+        let of_the_queue = async {
+            tokio::try_join!(
+                queue.push(&next),
+                queue.complete(done),
+                queue.retry(failed, later, "no"),
+                queue.pass_over(put_off, later, None),
+            )
+        };
+        let of_the_dead = async {
+            tokio::try_join!(
+                dead_jobs.insert(&died),
+                dead_jobs.forget(&lives),
+                dead_jobs.forget_retried(&retried, &retry),
+            )
+        };
+        let (of_the_queue, of_the_dead, ()) = tokio::join!(of_the_queue, of_the_dead, async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            lock.rollback().await.expect("rollback");
+        });
+
+        assert_eq!(of_the_queue.expect("they wait"), (true, true, (), ()));
+        assert_eq!(of_the_dead.expect("they wait"), ((), true, true));
+        let (left, given_back): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE lease IS NULL AND run_at > now()) \
+             FROM jobs.jobs",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the jobs");
+        assert_eq!((left, given_back), (4, 2), "one is new, and one died");
+        let kept = dead_jobs.list(None, PageRequest::first(10).expect("a page"));
+        assert_eq!(kept.await.expect("the dead jobs").items(), [died]);
     }
 
     /// Every process counts at each export of its metrics, and most of all

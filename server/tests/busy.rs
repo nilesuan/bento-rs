@@ -235,13 +235,17 @@ mod postgres {
     }
 
     /// The first requests wait for the table, each with a connection, and the
-    /// others for one of those.
+    /// others for one of those. They wait for as long as it is locked here: by
+    /// default they give up after 2 seconds, and their connections are free
+    /// (ADR 0247).
     #[test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     fn while_a_table_is_locked_a_request_that_gets_no_connection_hears_that_the_server_is_busy() {
         let admin_url = admin_url();
         let shared = Database::create("busy_table_shared", &admin_url);
-        let orders = Database::create("busy_table_orders", &admin_url);
+        let mut orders = Database::create("busy_table_orders", &admin_url);
+        let more = if orders.url.contains('?') { '&' } else { '?' };
+        orders.url += &format!("{more}options=-c%20lock_timeout%3D0");
         run(async {
             let app = TestApp::start(&shared, &orders).await;
             let token = app.sign_up().await;

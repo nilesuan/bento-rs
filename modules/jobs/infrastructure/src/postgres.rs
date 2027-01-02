@@ -14,7 +14,8 @@ use platform::{
     config::EncryptionMode,
     crypto::{KeysError, ModuleKeys, Opener},
     database::{
-        Connections, Database, PgTimestamp, list_changes, push_equals, push_page, record_change,
+        Connections, Database, PgTimestamp, SureWrites, list_changes, push_equals, push_page,
+        record_change, waited_for_a_lock,
     },
 };
 use sqlx::{
@@ -47,6 +48,7 @@ pub struct PgJobQueue {
     db: Database,
     keys: ModuleKeys,
     others: LeftToOthers,
+    writes: SureWrites,
 }
 
 macro_rules! job_columns {
@@ -64,6 +66,7 @@ impl PgJobQueue {
             db: db.into(),
             keys,
             others: LeftToOthers::default(),
+            writes: SureWrites::new("the job queue"),
         }
     }
 
@@ -180,14 +183,11 @@ impl PgJobQueue {
 }
 
 /// Begins the end of a job and its unique key. Whatever locks the keys holds
-/// up no job: once a statement has waited half a second for a lock, it fails
-/// with [`LOCK_TIMEOUT`], and nothing has changed.
+/// up no job: once a statement has waited half a second for a lock, it fails,
+/// and nothing has changed.
 const BEGIN_WITH_KEY: &str = "BEGIN; \
      SET LOCAL lock_timeout = '500ms'; \
      SET LOCAL idle_in_transaction_session_timeout = '2s'";
-
-/// The SQLSTATE of a statement that waited for longer than `lock_timeout`.
-const LOCK_TIMEOUT: &str = "55P03";
 
 #[derive(sqlx::FromRow)]
 struct JobRow {
@@ -266,33 +266,37 @@ impl JobQueue for PgJobQueue {
         let last_error = last_error.map(|error| row.seal_in_place(&LAST_ERROR, error));
         let last_error = last_error.transpose()?;
         let unique_key = as_kept(&self.keys, job.kind(), job.unique_key()).await?;
+        let attempts = column(job.attempts())?;
         // A job already here under this id stays as it is, with the claim
         // that holds it, if one does.
-        let added = sqlx::query(concat!(
-            "INSERT INTO jobs.jobs (",
-            job_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
-             ON CONFLICT (id) DO NOTHING"
-        ))
-        .bind(id)
-        .bind(job.kind())
-        .bind(payload.readable)
-        .bind(PgTimestamp::from(job.run_at()))
-        .bind(column(job.attempts())?)
-        .bind(PgTimestamp::from(job.enqueued_at()))
-        .bind(last_error.as_ref().and_then(|error| error.readable))
-        .bind(job.trace())
-        .bind(job.passed_over_at().map(PgTimestamp::from))
-        .bind(unique_key.and_then(|key| key.hash().copied()))
-        .bind(payload.sealed)
-        .bind(last_error.and_then(|error| error.sealed))
-        .bind(row.version())
-        .bind(unique_key.and_then(|key| key.code().copied()))
-        .bind(tenant)
-        .execute(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        Ok(added.rows_affected() == 1)
+        let add = || {
+            sqlx::query(concat!(
+                "INSERT INTO jobs.jobs (",
+                job_columns!(),
+                ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                 ON CONFLICT (id) DO NOTHING"
+            ))
+            .bind(id)
+            .bind(job.kind())
+            .bind(payload.readable)
+            .bind(PgTimestamp::from(job.run_at()))
+            .bind(attempts)
+            .bind(PgTimestamp::from(job.enqueued_at()))
+            .bind(last_error.as_ref().and_then(|error| error.readable))
+            .bind(job.trace())
+            .bind(job.passed_over_at().map(PgTimestamp::from))
+            .bind(unique_key.and_then(|key| key.hash().copied()))
+            .bind(payload.sealed.as_deref())
+            .bind(
+                last_error
+                    .as_ref()
+                    .and_then(|error| error.sealed.as_deref()),
+            )
+            .bind(row.version())
+            .bind(unique_key.and_then(|key| key.code().copied()))
+            .bind(tenant)
+        };
+        Ok(self.writes.write(self.db.writer(), add).await? == 1)
     }
 
     async fn claim(
@@ -370,17 +374,16 @@ impl JobQueue for PgJobQueue {
                 // After any other failure, the job may be gone: the statement
                 // below would then find nothing, and this would say that
                 // another claim holds it.
-                Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some(LOCK_TIMEOUT) => {}
+                Err(err) if waited_for_a_lock(&err) => {}
                 ended => return ended.map_err(AppError::internal),
             }
         }
-        let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
-            .bind(id)
-            .bind(lease)
-            .execute(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
-        Ok(removed.rows_affected() == 1)
+        let remove = || {
+            sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
+                .bind(id)
+                .bind(lease)
+        };
+        Ok(self.writes.write(self.db.writer(), remove).await? == 1)
     }
 
     async fn retry(
@@ -399,26 +402,26 @@ impl JobQueue for PgJobQueue {
         let payload = row.seal_in_place(&PAYLOAD, job.payload())?;
         let error = row.seal_in_place(&LAST_ERROR, error)?;
         let unique_key = as_kept(&self.keys, job.kind(), job.unique_key()).await?;
-        sqlx::query(
-            "UPDATE jobs.jobs \
-             SET run_at = $3, last_error = $4, passed_over_at = NULL, lease = NULL, \
-                 payload = $5, encrypted_payload = $6, encrypted_last_error = $7, \
-                 key_version = $8, unique_key = $9, unique_code = $10 \
-             WHERE id = $1 AND lease = $2",
-        )
-        .bind(id)
-        .bind(lease)
-        .bind(PgTimestamp::from(run_at))
-        .bind(error.readable)
-        .bind(payload.readable)
-        .bind(payload.sealed)
-        .bind(error.sealed)
-        .bind(row.version())
-        .bind(unique_key.and_then(|key| key.hash().copied()))
-        .bind(unique_key.and_then(|key| key.code().copied()))
-        .execute(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
+        let give_back = || {
+            sqlx::query(
+                "UPDATE jobs.jobs \
+                 SET run_at = $3, last_error = $4, passed_over_at = NULL, lease = NULL, \
+                     payload = $5, encrypted_payload = $6, encrypted_last_error = $7, \
+                     key_version = $8, unique_key = $9, unique_code = $10 \
+                 WHERE id = $1 AND lease = $2",
+            )
+            .bind(id)
+            .bind(lease)
+            .bind(PgTimestamp::from(run_at))
+            .bind(error.readable)
+            .bind(payload.readable)
+            .bind(payload.sealed.as_deref())
+            .bind(error.sealed.as_deref())
+            .bind(row.version())
+            .bind(unique_key.and_then(|key| key.hash().copied()))
+            .bind(unique_key.and_then(|key| key.code().copied()))
+        };
+        self.writes.write(self.db.writer(), give_back).await?;
         Ok(())
     }
 
@@ -428,19 +431,20 @@ impl JobQueue for PgJobQueue {
         run_at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), AppError> {
+        let lease = lease(job)?;
         // The claim counted a try, which this takes back.
-        sqlx::query(
-            "UPDATE jobs.jobs \
-             SET run_at = $3, attempts = attempts - 1, passed_over_at = $4, lease = NULL \
-             WHERE id = $1 AND lease = $2",
-        )
-        .bind(job.job().id().as_uuid())
-        .bind(lease(job)?)
-        .bind(PgTimestamp::from(run_at))
-        .bind(since.map(PgTimestamp::from))
-        .execute(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
+        let give_back = || {
+            sqlx::query(
+                "UPDATE jobs.jobs \
+                 SET run_at = $3, attempts = attempts - 1, passed_over_at = $4, lease = NULL \
+                 WHERE id = $1 AND lease = $2",
+            )
+            .bind(job.job().id().as_uuid())
+            .bind(lease)
+            .bind(PgTimestamp::from(run_at))
+            .bind(since.map(PgTimestamp::from))
+        };
+        self.writes.write(self.db.writer(), give_back).await?;
         Ok(())
     }
 
@@ -468,6 +472,13 @@ impl JobQueue for PgJobQueue {
 /// The most rows that a count reads. Every process counts at each export of
 /// its metrics: this keeps that quick, however many jobs wait or died.
 const MOST_COUNTED: i64 = 100_000;
+
+/// Begins the end of a dead job that an admin retried. The job is queued again
+/// by then, so this waits for longer than a migration waits for its lock, with
+/// every later statement behind it.
+const BEGIN_FORGET: &str = "BEGIN; \
+     SET LOCAL lock_timeout = '8s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// Begins a count, or another read for a metric. The database ends it by
 /// itself once it has taken 2 seconds, as when a migration locks the table.
@@ -1147,6 +1158,7 @@ const CHANGES: &str = "jobs.changes";
 pub struct PgDeadJobRepository {
     db: Database,
     keys: ModuleKeys,
+    writes: SureWrites,
 }
 
 impl PgDeadJobRepository {
@@ -1156,6 +1168,7 @@ impl PgDeadJobRepository {
         Self {
             db: db.into(),
             keys,
+            writes: SureWrites::new("the list of dead jobs"),
         }
     }
 }
@@ -1227,32 +1240,34 @@ impl DeadJobRepository for PgDeadJobRepository {
         let row = sealer.row(id).tied_to(&ties);
         let payload = row.seal_in_place(&DEAD_PAYLOAD, job.payload())?;
         let error = row.seal_in_place(&DEAD_ERROR, job.error())?;
-        sqlx::query(concat!(
-            "INSERT INTO jobs.dead_jobs (",
-            dead_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload, \
-             attempts = EXCLUDED.attempts, enqueued_at = EXCLUDED.enqueued_at, \
-             died_at = EXCLUDED.died_at, error = EXCLUDED.error, trace = EXCLUDED.trace, \
-             encrypted_payload = EXCLUDED.encrypted_payload, \
-             encrypted_error = EXCLUDED.encrypted_error, key_version = EXCLUDED.key_version, \
-             tenant_id = EXCLUDED.tenant_id"
-        ))
-        .bind(id)
-        .bind(job.kind())
-        .bind(payload.readable)
-        .bind(column(job.attempts())?)
-        .bind(PgTimestamp::from(job.enqueued_at()))
-        .bind(PgTimestamp::from(job.died_at()))
-        .bind(error.readable)
-        .bind(job.trace())
-        .bind(payload.sealed)
-        .bind(error.sealed)
-        .bind(row.version())
-        .bind(tenant)
-        .execute(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
+        let attempts = column(job.attempts())?;
+        let keep = || {
+            sqlx::query(concat!(
+                "INSERT INTO jobs.dead_jobs (",
+                dead_columns!(),
+                ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, \
+                 payload = EXCLUDED.payload, attempts = EXCLUDED.attempts, \
+                 enqueued_at = EXCLUDED.enqueued_at, died_at = EXCLUDED.died_at, \
+                 error = EXCLUDED.error, trace = EXCLUDED.trace, \
+                 encrypted_payload = EXCLUDED.encrypted_payload, \
+                 encrypted_error = EXCLUDED.encrypted_error, \
+                 key_version = EXCLUDED.key_version, tenant_id = EXCLUDED.tenant_id"
+            ))
+            .bind(id)
+            .bind(job.kind())
+            .bind(payload.readable)
+            .bind(attempts)
+            .bind(PgTimestamp::from(job.enqueued_at()))
+            .bind(PgTimestamp::from(job.died_at()))
+            .bind(error.readable)
+            .bind(job.trace())
+            .bind(payload.sealed.as_deref())
+            .bind(error.sealed.as_deref())
+            .bind(row.version())
+            .bind(tenant)
+        };
+        self.writes.write(self.db.writer(), keep).await?;
         Ok(())
     }
 
@@ -1355,17 +1370,17 @@ impl DeadJobRepository for PgDeadJobRepository {
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
         // When it died says which death it is: a job that died again since
         // was kept with a later time, in place of this one.
-        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
-            .bind(job.id().as_uuid())
-            .bind(PgTimestamp::from(job.died_at()))
-            .execute(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
-        Ok(deleted.rows_affected() == 1)
+        let delete = || {
+            sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
+                .bind(job.id().as_uuid())
+                .bind(PgTimestamp::from(job.died_at()))
+        };
+        Ok(self.writes.write(self.db.writer(), delete).await? == 1)
     }
 
     async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let begun = self.db.writer().begin_with(BEGIN_FORGET).await;
+        let mut tx = begun.map_err(AppError::internal)?;
         let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
             .bind(job.id().as_uuid())
             .bind(PgTimestamp::from(job.died_at()))

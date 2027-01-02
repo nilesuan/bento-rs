@@ -88,7 +88,7 @@ mod tests {
     impl Setup {
         async fn new() -> Self {
             // Answers whoever connects, as Postgres would.
-            let postgres = pooler(|client, _| client, Names::KeptApart).await;
+            let postgres = pooler(|client, _| client, Names::PassedOn).await;
             let config = Config::from_lookup("my-api", &["orders"], |name| match name {
                 "DATABASE_URL" => Some(postgres.clone()),
                 // Nothing connects to it.

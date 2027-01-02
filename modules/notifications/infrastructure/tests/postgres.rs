@@ -23,7 +23,7 @@ use platform::{
     database::{Database, PgTimestamp},
     testing::{
         encrypted_columns_are_there, is_readable_in, module_keys, that_finds_by_any_id,
-        unread_module_keys,
+        that_hardly_waits_for_locks, unread_module_keys,
     },
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
@@ -165,6 +165,96 @@ mod postgres {
         assert!(saved.expect("it waits"), "saved once the migration gave up");
         let migrated = migration.await.expect("it ends");
         assert!(migrated.is_err(), "it waited for the other send");
+    }
+
+    /// A session gives up on a lock sooner, which would cost an email its
+    /// try, whoever has just signed up their email, and an erasure the time
+    /// until its job is tried again: that waits for a send, which may take
+    /// most of a minute.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_try_and_an_erasure_wait_for_as_long_as_they_say_themselves(pool: PgPool) {
+        let outbox = outbox(&that_hardly_waits_for_locks(&pool), EncryptionMode::On).await;
+        let lease = SystemClock.now() + TimeDelta::minutes(5);
+        let mut emails = Vec::new();
+        for to in ["ada@example.com", "bob@example.com", "eve@example.com"] {
+            let email = email(to, "Hi");
+            outbox.insert(&email).await.expect("insert");
+            emails.push(email);
+        }
+        let [due, to_send, sent] = <[_; 3]>::try_from(emails).expect("three");
+        claim(&outbox, to_send.id(), SystemClock.now(), lease).await;
+        let mut sent = claim(&outbox, sent.id(), SystemClock.now(), lease).await;
+        sent.record_delivery(SystemClock.now());
+        let for_a_moment = || tokio::time::sleep(Duration::from_millis(500));
+        let now = SystemClock.now();
+
+        // As a migration does.
+        let mut locking = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE notifications.notifications")
+            .execute(&mut *locking)
+            .await
+            .expect("lock");
+        let new = email("dan@example.com", "Hi");
+        let (queued, claimed, held, saved, ()) = tokio::join!(
+            outbox.insert(&new),
+            outbox.claim(due.id(), now, lease),
+            outbox.hold_claimed(to_send.id(), lease, now, TimeDelta::zero()),
+            outbox.update(&sent, lease, now),
+            async {
+                for_a_moment().await;
+                locking.rollback().await.expect("rollback");
+            }
+        );
+        queued.expect("it waits");
+        assert!(matches!(claimed.expect("it waits"), Claim::Due(_)));
+        assert!(saved.expect("it waits"));
+
+        let sending = held.expect("it waits").expect("it may be sent");
+        let (erased, ()) = tokio::join!(
+            outbox.delete_addressed_to(
+                Uuid::now_v7(),
+                "bob@example.com",
+                now + TimeDelta::seconds(1)
+            ),
+            async {
+                for_a_moment().await;
+                drop(sending);
+            }
+        );
+        assert_eq!(erased.expect("it waits"), 1);
+    }
+
+    /// An erasure waits for a few seconds, goes on to its next step, and
+    /// tries again later. Undone each time, this one would never end while her
+    /// emails take long to send.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_deletion_that_nobody_waits_for_goes_through_once_the_send_has_ended(pool: PgPool) {
+        let outbox = outbox(&that_hardly_waits_for_locks(&pool), EncryptionMode::On).await;
+        let hers = email("ada@example.com", "Hi");
+        outbox.insert(&hers).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        claim(&outbox, hers.id(), now, lease).await;
+        let held = outbox.hold_claimed(hers.id(), lease, now, TimeDelta::zero());
+        let sending = held.await.expect("hold").expect("it may be sent");
+
+        let until = now + TimeDelta::seconds(1);
+        let erasing = outbox.delete_addressed_to(Uuid::now_v7(), "ada@example.com", until);
+        let given_up = tokio::time::timeout(Duration::from_millis(500), erasing).await;
+        assert!(given_up.is_err(), "it waits for the send");
+        drop(sending);
+
+        let emails = async || -> i64 {
+            let emails = sqlx::query_scalar("SELECT count(*) FROM notifications.notifications");
+            emails.fetch_one(&pool).await.expect("a count")
+        };
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while emails().await != 0 {
+            assert!(tokio::time::Instant::now() < until, "it goes through");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Else an instance that is gone in the middle of a change, its
