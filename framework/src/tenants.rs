@@ -251,10 +251,8 @@ mod tests {
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn a_server_with_tenants_starts_once_migrate_has_had_their_rows_hidden(pool: PgPool) {
             let program = program().build();
-            // Their lists come with the tenants themselves.
-            let off = OffModules::default()
-                .and("access", Off::NeverRan)
-                .and("identity", Off::NeverRan);
+            // Its list comes with the tenants themselves.
+            let off = OffModules::default().and("identity", Off::NeverRan);
             for (_, migrator) in program.migrations_without(&off) {
                 database::migrate(&pool, &[migrator]).await.unwrap();
             }

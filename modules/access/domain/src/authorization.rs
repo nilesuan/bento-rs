@@ -2,7 +2,7 @@
 //! its own use cases ask about, the roles that ship with the code, and the
 //! policies it ships (in `policies/`).
 
-use kernel::{Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 use uuid::Uuid;
 
 pub const LIST_POLICIES: Action = Action::new("access:ListPolicies");
@@ -24,7 +24,7 @@ pub const REVOKE_ROLE: Action = Action::new("access:RevokeRole").decides_access(
 /// a role to users does not let them give it to a group.
 pub const ASSIGN_GROUP_ROLE: Action = Action::new("access:AssignGroupRole").decides_access();
 pub const REVOKE_GROUP_ROLE: Action = Action::new("access:RevokeGroupRole").decides_access();
-pub const LIST_USER_ROLES: Action = Action::new("access:ListUserRoles");
+pub const LIST_USER_ROLES: Action = Action::new("access:ListUserRoles").within_tenant();
 pub const LIST_GROUPS: Action = Action::new("access:ListGroups");
 pub const PUT_GROUP: Action = Action::new("access:PutGroup").decides_access();
 pub const DELETE_GROUP: Action = Action::new("access:DeleteGroup").decides_access();
@@ -33,10 +33,14 @@ pub const ADD_GROUP_MEMBER: Action = Action::new("access:AddGroupMember").decide
 pub const REMOVE_GROUP_MEMBER: Action = Action::new("access:RemoveGroupMember").decides_access();
 pub const ATTACH_GROUP_POLICY: Action = Action::new("access:AttachGroupPolicy").decides_access();
 pub const DETACH_GROUP_POLICY: Action = Action::new("access:DetachGroupPolicy").decides_access();
-pub const LIST_USER_GROUPS: Action = Action::new("access:ListUserGroups");
-pub const ATTACH_USER_POLICY: Action = Action::new("access:AttachUserPolicy").decides_access();
-pub const DETACH_USER_POLICY: Action = Action::new("access:DetachUserPolicy").decides_access();
-pub const LIST_USER_POLICIES: Action = Action::new("access:ListUserPolicies");
+pub const LIST_USER_GROUPS: Action = Action::new("access:ListUserGroups").within_tenant();
+pub const ATTACH_USER_POLICY: Action = Action::new("access:AttachUserPolicy")
+    .decides_access()
+    .within_tenant();
+pub const DETACH_USER_POLICY: Action = Action::new("access:DetachUserPolicy")
+    .decides_access()
+    .within_tenant();
+pub const LIST_USER_POLICIES: Action = Action::new("access:ListUserPolicies").within_tenant();
 /// Reading who changed policies, roles and groups, and what principals
 /// hold (ADR 0041). Only `AdministratorAccess` allows it out of the box: the
 /// records name every principal that holds anything.
@@ -176,7 +180,12 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         LIST_USER_POLICIES,
         LIST_CHANGES,
     ],
-    resource_types: &["policy", "role", "group", "change"],
+    resource_types: &[
+        ResourceType::new("policy").of_both(),
+        ResourceType::new("role").of_both(),
+        ResourceType::new("group").of_both(),
+        ResourceType::new("change").of_both(),
+    ],
     condition_keys: &[POLICY_NAME, GROUP_NAME],
     policies: &[
         BuiltInPolicy {

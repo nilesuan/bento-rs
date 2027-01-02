@@ -8,6 +8,7 @@
 - Amended by [0181](0181-change-the-keys-while-the-server-runs.md): `bento keys rotate --all` is the command that signs the rows that were there before, and `bento keys check` names those that do not count
 - Amended by [0187](0187-leave-a-record-as-it-is-once-it-is-on-main.md): some of this text was added after this record was accepted, and 0187 names those parts
 - Amended by [0221](0221-give-each-tenant-policies-of-its-own.md): a signature covers whose row it is
+- Amended by [0223](0223-read-each-layer-within-its-own-rows.md): `clear-grants` finds whose a row is, and works for that tenant
 
 ## Context
 

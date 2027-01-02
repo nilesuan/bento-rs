@@ -30,7 +30,7 @@ Nobody opens `psql` with the server's login, or the one for `migrate`, to look s
 
 ## 2. See who is an admin
 
-`bento admins`, with the settings of the instances, prints a line for everyone who may do everything, or change who may do what:
+`bento admins`, with the settings of the instances, prints a line for everyone who may do everything, or change who may do what (`bento admins --tenant <id>`, those who may in one [tenant](../architecture.md#tenants)):
 
 ```text
 user 019b6a52-…	-	every action by the policy AdministratorAccess of the role admin

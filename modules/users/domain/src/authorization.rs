@@ -9,7 +9,7 @@
 //! a stolen access token could then erase the account. Nor is correcting
 //! one, which no API offers: an operator does it, with a command.
 
-use kernel::{Action, BuiltInPolicy, ModuleAccess};
+use kernel::{Action, BuiltInPolicy, ModuleAccess, ResourceType};
 use uuid::Uuid;
 
 pub const GET_USER: Action = Action::new("users:GetUser");
@@ -30,7 +30,7 @@ pub fn user(id: Uuid) -> String {
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "users",
     actions: &[GET_USER, LIST_USERS, DELETE_USER, CORRECT_USER],
-    resource_types: &["user"],
+    resource_types: &[ResourceType::new("user").of_the_deployment()],
     condition_keys: &[],
     policies: &[
         BuiltInPolicy {

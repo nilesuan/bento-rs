@@ -10,7 +10,7 @@ use access_application::{
 };
 use access_domain::{
     Admins, ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository,
-    PolicySource, RoleRepository, StoredGrants,
+    PolicySource, RoleRepository, Shipped, StoredGrants,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::{Context, ensure};
@@ -213,6 +213,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
             .migrations(&access_infrastructure::MIGRATOR)
+            .tables(access_infrastructure::TABLES)
             .signed(access_infrastructure::SIGNED),
         Manifest::new("identity")
             .always_on()
@@ -630,10 +631,15 @@ struct Stores {
 }
 
 /// What the `clear-grants` command runs, on the access module's `database` and
-/// with its `keys`, and nothing else.
-pub(crate) fn clear_grants(database: Database, keys: ModuleKeys) -> ClearGrants {
-    let store = Arc::new(PgAccessStore::new(database, keys));
-    ClearGrants::new(store, Arc::new(SystemClock))
+/// with its `keys`, and nothing else. The tenants, if there are any, have what
+/// is `shipped`.
+pub(crate) fn clear_grants(
+    database: Database,
+    keys: ModuleKeys,
+    shipped: Option<Arc<Shipped>>,
+) -> ClearGrants {
+    let store = PgAccessStore::new(database, keys).with_tenants(shipped.unwrap_or_default());
+    ClearGrants::new(Arc::new(store), Arc::new(SystemClock))
 }
 
 impl Program {
@@ -680,7 +686,10 @@ impl Program {
             let listed = keys.get(module).cloned();
             listed.with_context(|| format!("the {module} module encrypts and signs nothing"))
         };
-        let access = PgAccessStore::new(database("access")?, own_keys("access")?);
+        let mut access = PgAccessStore::new(database("access")?, own_keys("access")?);
+        if let Some(shipped) = self.shipped_to_tenants(&settings.off)? {
+            access = access.with_tenants(shipped);
+        }
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?, own_keys("users")?);
         // None where the module is off and never ran.
@@ -780,7 +789,7 @@ impl Program {
     /// holds.
     async fn in_memory_with(
         &self,
-        access: InMemoryAccessStore,
+        mut access: InMemoryAccessStore,
         with: InMemory,
     ) -> anyhow::Result<Modules> {
         choose_crypto_provider();
@@ -792,6 +801,9 @@ impl Program {
             revoked_tokens,
             app_documents,
         } = with;
+        if let Some(shipped) = self.shipped_to_tenants(&settings.off)? {
+            access = access.with_tenants(shipped);
+        }
         let features = InMemoryFeatureStore::default();
         // Its erasures end, and stop holding their ids, by the clock the
         // tests set, as a database's would.
@@ -886,7 +898,8 @@ impl Program {
         let admins = settings.admins.clone();
         let admins = admins.map(|listed| Arc::new(Admins::new(listed, &catalog)));
         let policies = PolicyAuthorizer::new(adapters.policy_source, clock.clone())
-            .with_admins(admins.clone());
+            .with_admins(admins.clone())
+            .with_tenants(Arc::new(catalog.clone()));
         let access = AccessUseCases::new(
             Arc::new(CountedAuthorizer::new(Arc::new(policies))),
             AccessPorts {

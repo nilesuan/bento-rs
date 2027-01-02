@@ -7,7 +7,9 @@
 //! account (ADR 0165), the managing of service accounts, and reading the
 //! record of who changed what (ADR 0041).
 
-use kernel::{AccessRequest, Action, Actor, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{
+    AccessRequest, Action, Actor, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType,
+};
 use uuid::Uuid;
 
 use crate::{ConnectedApp, SessionId};
@@ -123,10 +125,10 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         DISCONNECT_APP,
     ],
     resource_types: &[
-        "service-account",
-        "client-secret",
-        "change",
-        "connected-app",
+        ResourceType::new("service-account").of_both(),
+        ResourceType::new("client-secret").of_both(),
+        ResourceType::new("change").of_both(),
+        ResourceType::new("connected-app").of_the_deployment(),
     ],
     condition_keys: &[OWNER_ID],
     policies: &[

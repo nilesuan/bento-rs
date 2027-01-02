@@ -45,7 +45,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Policy** | A JSON document, in the grammar of AWS IAM, that says what may be done, and what may not. It applies to whoever it is attached to. What no policy allows is refused, and one that denies something wins over any that allows it. |
 | **Statement** | One part of a policy: it allows or denies some actions on some resources, under conditions if it has any. |
 | **Action** | One thing that somebody may be allowed to do, such as `orders:CancelOrder`. |
-| **Resource** | What an action is done to, such as one order. Policies call it by its **URN**, such as `urn:bento::orders:order/<id>`. The empty place after `urn:bento:` is kept for the tenant. |
+| **Resource** | What an action is done to, such as one order. Policies call it by its **URN**, such as `urn:bento::orders:order/<id>`. The place after `urn:bento:` is for the id of the tenant whose the resource is, and empty for what belongs to none. |
 | **Condition** | What else must be true for a statement to apply, such as that the order is the caller's own. It tests a **condition key**, such as `orders:CustomerId`. |
 | **Role** | A name, such as `support`, for what some people may do. You attach policies to it, and give it to users, service accounts and groups. |
 | **Group** | Users and service accounts that get the same roles and policies. A group holds no other group. |

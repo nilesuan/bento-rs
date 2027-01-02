@@ -9,7 +9,7 @@ use framework::{
     Bento, Host, Manifest, Module, NoFields, Parts, Program, Service,
     notifications::{EmailMessage, Notifier},
 };
-use kernel::{Action, Actor, AppError, Authorizer, ModuleAccess};
+use kernel::{Action, Actor, AppError, Authorizer, ModuleAccess, ResourceType};
 use testing::{
     TestApp,
     refusals::{Ask, Denied, Table, World, ask, rest_only},
@@ -23,7 +23,7 @@ const LEND_BOOK: Action = Action::new("books:LendBook");
 const ACCESS: ModuleAccess = ModuleAccess {
     module: "books",
     actions: &[LEND_BOOK],
-    resource_types: &["book"],
+    resource_types: &[ResourceType::new("book")],
     condition_keys: &[],
     policies: &[],
     revision: 1,

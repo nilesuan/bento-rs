@@ -13,7 +13,7 @@
 //!
 //! The access module checks every policy against [`MODULE_ACCESS`].
 
-use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 
 use crate::{DeadJob, JobId};
 
@@ -60,7 +60,10 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         DELETE_DEAD_JOB,
         RECEIVE_WEBHOOK,
     ],
-    resource_types: &["dead-job", "incoming-webhook"],
+    resource_types: &[
+        ResourceType::new("dead-job").of_the_deployment(),
+        ResourceType::new("incoming-webhook").of_the_deployment(),
+    ],
     condition_keys: &[KIND],
     policies: &[
         BuiltInPolicy {

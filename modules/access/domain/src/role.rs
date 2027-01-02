@@ -103,7 +103,7 @@ impl Role {
     /// is installed.
     pub fn built_in(name: RoleName, description: &str, revision: u32) -> Self {
         Self {
-            id: RoleId::from_uuid(built_in_id("role", name.as_str())),
+            id: Self::built_in_id(&name),
             name,
             description: description.to_owned(),
             built_in: true,
@@ -112,10 +112,16 @@ impl Role {
         }
     }
 
+    /// The id that the built-in role called `name` has, wherever it is
+    /// installed.
+    pub fn built_in_id(name: &RoleName) -> RoleId {
+        RoleId::from_uuid(built_in_id("role", name.as_str()))
+    }
+
     /// Whether its id is the one that the built-in role of its name has, as
     /// [`Policy::has_built_in_id`](crate::Policy::has_built_in_id) says.
     pub fn has_built_in_id(&self) -> bool {
-        self.id.as_uuid() == built_in_id("role", self.name.as_str())
+        self.id == Self::built_in_id(&self.name)
     }
 
     /// Rebuilds a role from storage. For repository adapters only.

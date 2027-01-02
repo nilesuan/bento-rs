@@ -3,7 +3,7 @@ use std::sync::Arc;
 use access_domain::{
     EmptyHolder, GrantRepository, HolderId, TakenAway, authorization::CLEAR_GRANTS,
 };
-use kernel::{Actor, AppError, Change, Clock};
+use kernel::{Actor, AppError, Change, Clock, TenantId};
 
 /// Empties what a principal, a role or a group holds whose row does not count
 /// (ADR 0182), and has it count again: until then its requests are refused,
@@ -33,12 +33,18 @@ impl ClearGrants {
         Self { grants, clock }
     }
 
+    /// The tenant whose the row of `holder` is, for which
+    /// [`execute`](Self::execute) has to work. None for the deployment.
+    pub async fn tenant_of(&self, holder: HolderId) -> Result<Option<TenantId>, AppError> {
+        self.grants.tenant_of(holder).await
+    }
+
     pub async fn execute(&self, holder: HolderId) -> Result<ClearedGrants, AppError> {
         let holder = self.grants.find_broken(holder).await?.emptied()?;
         let system = Actor::system();
         let mut change = Change::new(&system, CLEAR_GRANTS, holder.urn(), self.clock.now());
-        if let EmptyHolder::Principal(id) = holder {
-            change = change.principal(id);
+        if let EmptyHolder::Principal { who: Some(who), .. } = holder {
+            change = change.principal(who);
         }
         let emptied = self.grants.clear(&holder, &change).await?;
         change.trace();
@@ -71,6 +77,10 @@ mod tests {
     impl GrantRepository for OneBroken {
         async fn forget(&self, _: Uuid, _: &Change) -> Result<bool, AppError> {
             Err(AppError::internal("nobody is deleted here"))
+        }
+
+        async fn tenant_of(&self, _: HolderId) -> Result<Option<TenantId>, AppError> {
+            Ok(None)
         }
 
         async fn find_broken(&self, _: HolderId) -> Result<BrokenHolder, AppError> {
@@ -106,16 +116,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_system_empties_it_and_the_record_says_whose_it_was() {
-        let id = Uuid::now_v7();
-        let row = BrokenHolder::Principal(id);
+        let (row, id) = (Uuid::now_v7(), Uuid::now_v7());
+        for (who, named) in [(Some(id), id), (None, row)] {
+            let broken = BrokenHolder::Principal { row, who };
 
-        let (cleared, change) = clear(row, HolderId::Principal(id)).await;
+            let (cleared, change) = clear(broken, HolderId::Principal(row)).await;
 
-        assert_eq!((cleared.taken_away.len(), cleared.held_by), (1, 3));
-        assert_eq!(change.by, Author::System);
-        assert_eq!(change.action, "access:ClearGrants");
-        assert_eq!(change.resource, format!("urn:bento::access:principal/{id}"));
-        assert_eq!(change.principal, Some(id));
+            assert_eq!((cleared.taken_away.len(), cleared.held_by), (1, 3));
+            assert_eq!(change.by, Author::System);
+            assert_eq!(change.action, "access:ClearGrants");
+            let urn = format!("urn:bento::access:principal/{named}");
+            assert_eq!(change.resource, urn);
+            assert_eq!(change.principal, who);
+        }
     }
 
     /// The database may call it something else by then.

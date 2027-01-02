@@ -6,7 +6,7 @@ mod memory;
 mod postgres;
 
 pub use memory::InMemoryAccessStore;
-pub use postgres::{PgAccessStore, SIGNED};
+pub use postgres::{PgAccessStore, SIGNED, TABLES};
 
 use sqlx::migrate::Migrator;
 

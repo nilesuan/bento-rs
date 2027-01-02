@@ -42,6 +42,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the project, but for each database that it is deployed to: once `migrate` has run, the query under "Check each database" in [two database roles](https://github.com/nilesuan/bento-rs/blob/main/docs/product/build-and-deployment.md#two-database-roles) lists what the role lacks.
 - **Do:** run `GRANT SELECT, INSERT, UPDATE, DELETE ON identity.revoked_tokens, identity.attempt_counts TO <role>;` as the role that runs the migrations, between `migrate` and the rollout. The same page has the default privileges, which spare you that from then on.
 
+### Give the server's database role its rights on a table of access's
+
+- **Likely to matter:** to a deployment whose instances connect as a database role that does not own the tables, and where the default privileges are not set. Access has a new table, `access.role_policies_taken_off`, which it reads with each request.
+- **Search for:** nothing in the project, but for each database that it is deployed to: once `migrate` has run, the query under "Check each database" in [two database roles](https://github.com/nilesuan/bento-rs/blob/main/docs/product/build-and-deployment.md#two-database-roles) lists what the role lacks.
+- **Do:** run `GRANT SELECT, INSERT, UPDATE, DELETE ON access.role_policies_taken_off TO <role>;` as the role that runs the migrations, between `migrate` and the rollout.
+
 ### Do without the cache server, if you ran one only for sign-outs
 
 - **Likely to matter:** to a project that set `CACHE_URL` only because it runs more than one instance. Sign-outs and the limits on wrong passwords now hold on all of them with Postgres alone. A cache server still counts the limits on requests, `APP_RATE_LIMIT_*`, for all of them, and keeps the modules' caches.
@@ -59,6 +65,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Likely to matter:** to whoever runs the project with a `.env` in which a value holds a space, a quote or a backslash and is not in quotes, or has several lines, or is followed by two spaces and a comment with an apostrophe. Bento could not read such a line, or took the lines after it for a part of the value, and said nothing, so that those lines, often all of them, counted as unset. Now it reads each line by itself, and every command stops at one that it cannot read, and names the file and the line. It stops too at a `.env` that is there and that it may not read, such as one of root's that systemd reads as its `EnvironmentFile`.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
 - **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
+
+### Say of each type of resource whose it is
+
+- **Likely to matter:** to every project with a module of its own, which does not compile until then. `MODULE_ACCESS.resource_types` held names, and now holds `kernel::ResourceType`, which says whose such things are in a deployment with [tenants](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants).
+- **Search for:** `resource_types:`, in `modules/*/domain/src/authorization.rs`.
+- **Do:** write `ResourceType::new("invoice")` in place of `"invoice"`, and take `ResourceType` from `kernel`. Such a thing is then one tenant's, which is right for what an organization or its people have. Add `.of_the_deployment()` to a type that no tenant has any of, such as a price list that all of them read, and `.of_both()` to one that the deployment has as well as each tenant. Nothing else changes while there are no tenants.
 
 ### Give your own adapters of two ports their new method
 
