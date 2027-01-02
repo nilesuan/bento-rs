@@ -545,13 +545,18 @@ mod tests {
         with_another.insert(40, read(Uuid::now_v7()));
         with_another.insert(60, CANCEL_ORDER.on("urn:bento::orders:order/*"));
 
-        for (actor, requests, allowed) in [
-            (&ada, &hers, true),
-            (&ada, &with_another, false),
-            (&ada, &its, false),
-            (&robot, &its, true),
-            (&robot, &hers, false),
-            (&Actor::anonymous(), &hers, false),
+        for (case, actor, requests, allowed) in [
+            ("a user and their own", &ada, &hers, true),
+            (
+                "a user and another's among theirs",
+                &ada,
+                &with_another,
+                false,
+            ),
+            ("a user and the robot's", &ada, &its, false),
+            ("the robot and its own", &robot, &its, true),
+            ("the robot and a user's", &robot, &hers, false),
+            ("nobody and a user's", &Actor::anonymous(), &hers, false),
         ] {
             let before = source.reads();
             let each = told(authorizer.authorize_each(actor, requests).await);
@@ -572,9 +577,9 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(one_at_a_time.is_ok(), allowed, "{actor:?}");
-            assert_eq!(each, one_at_a_time);
-            assert_eq!(listed, one_at_a_time);
+            assert_eq!(one_at_a_time.is_ok(), allowed, "{case}");
+            assert_eq!(each, one_at_a_time, "{case}");
+            assert_eq!(listed, one_at_a_time, "{case}");
         }
 
         let before = source.reads();
