@@ -65,8 +65,9 @@
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     error::Error as _,
+    ffi::OsString,
     fmt::{self, Display},
     fs,
     future::pending,
@@ -422,31 +423,27 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
         // Else it is something else of that name, such as a directory.
         if fs::metadata(&file).with_context(reading)?.is_file() {
             let text = fs::read_to_string(&file).with_context(reading)?;
-            if let Some(name) = unreadable_in(&text) {
+            let unreadable = not_utf_8();
+            set_line_by_line(&text, &file)?;
+            // dotenvy takes one of these for unset, and sets it.
+            if let Some(name) = unreadable.difference(&not_utf_8()).next() {
                 bail!(
-                    "the value of {name} is not UTF-8, and {} names it: write it in UTF-8 in the \
+                    "the value of {} is not UTF-8, and {} sets it too: write it in UTF-8 in the \
                      environment, or take it out there",
+                    name.to_string_lossy(),
                     file.display()
                 );
             }
-            return set_line_by_line(&text, &file);
+            return Ok(());
         }
     }
     Ok(())
 }
 
-/// A variable that a line of `text`, which a `.env` holds, sets or uses, and
-/// that the environment sets to what is not UTF-8. dotenvy takes that one for
-/// unset: it would set it, and put nothing where another value uses it.
-fn unreadable_in(text: &str) -> Option<String> {
-    let lines = text.lines().filter(|line| !line.starts_with('#'));
-    let words: HashSet<&str> = lines
-        .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-        .collect();
-    std::env::vars_os()
-        .filter(|(_, value)| value.to_str().is_none())
-        .filter_map(|(name, _)| name.into_string().ok())
-        .find(|name| words.contains(name.as_str()))
+/// The variables that the environment sets to what is not UTF-8.
+fn not_utf_8() -> BTreeSet<OsString> {
+    let variables = std::env::vars_os().filter(|(_, value)| value.to_str().is_none());
+    variables.map(|(name, _)| name).collect()
 }
 
 /// Sets what each line of `text`, which `file` holds, sets, but for what the
