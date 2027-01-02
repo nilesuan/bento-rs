@@ -48,6 +48,12 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   **Breaking** for whoever has a `.env` with such a line, or with a value of several lines: [put each value in quotes, and on one line](framework/UPGRADE.md#put-each-value-in-env-in-quotes-and-on-one-line). A project that holds a copy of Bento takes `read_env_file` and `set_line_by_line` in `framework/src/commands.rs`, and the call of the first in `run`.
 
+- **A list reads its caller's policies once, not twice** (#526, [ADR 0234](docs/adr/0234-read-the-callers-policies-once-for-a-list.md)): each of the seven that ask about the items on their page, which are the lists of orders, users, files, policies, service accounts, connected apps and dead jobs, and the list of recent changes, which read them three times. With one core for the server, pages of 20 orders a second went from 1,030 to 1,270, and pages of recent changes from 470 to 690. Everyone gets the same pages and the same errors, and a caller who may not list is still refused before a page is read. What is taken from a caller while a page is read counts from their next request, as it does for a read of one thing.
+
+  A project that takes Bento as packages gets this with the release, and `cargo bento update` brings it into the `orders` that it may hold. Its own lists work as they are, and read the policies twice until each asks the first time with `let permissions = self.authorizer.authorize_first(actor, &request).await?;`, and about its items with `permissions.authorize_each(&each).await?;`. An `Authorizer` that a project wrote works as it is too, unless it refuses somebody in an `authorize` or `authorize_each` of its own: move that into its `decide`, as [`framework/UPGRADE.md`](framework/UPGRADE.md) says. `cargo xtask architecture` refuses a use case that drops what `authorize_first` gives.
+
+  A project made from an earlier commit takes what #526 changed in `shared/kernel`, `modules/`, `framework/src/authorizer.rs`, `xtask/` and `ast-grep/`.
+
 - **The README has the artwork of Bento's website, [bento-rs.dev](https://bento-rs.dev/), and links to it** (#569): to the site from the banner, and to its docs, its API reference and its AI tools from the line of links below. `cargo xtask rename` leaves that address as it is. With a project's name in it, a copy of this repository would have sent its readers to whoever has that address.
 
   Nothing in the binary changes, and a project has nothing to port.

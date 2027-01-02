@@ -48,7 +48,7 @@ A migration runs while the previous release is still serving, and that release m
 
 ## Page a list
 
-A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The use case asks about each item on the page with `authorize_each`, so that a list hides what a read hides. How each layer pages, and what to index, is in [docs/conventions.md](../docs/conventions.md#lists); the contract checks to copy, in [testing](../docs/testing.md#writing-tests).
+A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The use case asks with `authorize_first`, then about each item on the page, so a list hides what a read hides. How each layer pages and what to index is in [docs/conventions.md](../docs/conventions.md#lists); the contract checks to copy, in [testing](../docs/testing.md#writing-tests).
 
 ## Add an action or a policy
 

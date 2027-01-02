@@ -24,12 +24,16 @@
 //! parameter, a `let`, what a method of the caller's own gives, or a field
 //! that the crate's types lead to from `self`, as `self.ports.authorizer`,
 //! typed `Arc<dyn Authorizer>` or by another name of it; or where it is a
-//! function of the trait, `Authorizer::authorize(…)`. On any other value, such
-//! as a payment gateway, it is a call as any is: a method of the crate's own
-//! that is named so asks if it does. A call to a function of the crate is
-//! followed where its path leads: `self.check(…)` and `Self::check(…)` to the
-//! method of the caller's type, `self.get_order.execute(…)` to the method of
-//! the type of that field, `GetOrder::execute(…)` to the method of that type,
+//! function of the trait, `Authorizer::authorize(…)`; or where it is what
+//! [`FIRST`] gave, as `permissions` is after `let permissions =
+//! self.authorizer.authorize_first(…).await?;`
+//! ([ADR 0234](../../docs/adr/0234-read-the-callers-policies-once-for-a-list.md)).
+//! On any other value, such as a payment gateway, it is a call as any is: a
+//! method of the crate's own that is named so asks if it does. A call to a
+//! function of the crate is followed where its path leads: `self.check(…)` and
+//! `Self::check(…)` to the method of the caller's type,
+//! `self.get_order.execute(…)` to the method of the type of that field,
+//! `GetOrder::execute(…)` to the method of that type,
 //! and `readable_file(…)` or `get_file::readable_file(…)` to the function of
 //! the module that the path names, through `crate`, `self`, `super` and the
 //! names that the caller's module brings in with `use`. Names are compared as
@@ -73,9 +77,10 @@
 //! a call of one that drops that, as `self.may_read(id).await?;` does, does not
 //! ask either ([`Asks`]). An answer of the `Authorizer` that a function plainly
 //! drops is a problem of its own, even beside one that it heeds, and in a
-//! closure, in a log or under a `cfg` too ([`Code::dropped`]). The check does
-//! not see what else a use case does with the answer, what it asks, nor
-//! whether each caller comes to the ask: its tests show that.
+//! closure, in a log or under a `cfg` too ([`Code::dropped`]), and so is what
+//! `authorize_first` gives to ask about the rest with. The check does not see
+//! what else a use case does with the answer, what it asks, nor whether each
+//! caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -272,12 +277,17 @@ use unread::{Unread, Unseen, What};
 
 /// The methods of `kernel::Authorizer` that refuse a caller whom no policy
 /// allows. `decide` only answers, and so does not count.
-pub const ASKS: [&str; 4] = [
+pub const ASKS: [&str; 5] = [
     "authorize",
+    FIRST,
     "authorize_each",
     "authorize_or_hide",
     "authorize_or_hide_unless_readable",
 ];
+
+/// The one of them that gives an allowed caller's use case what asks about the
+/// requests that follow from the first, `kernel::Permissions`.
+const FIRST: &str = "authorize_first";
 
 /// The trait whose functions [`ASKS`] names, when a path calls them:
 /// `Authorizer::authorize(…)`.
@@ -552,23 +562,36 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
         }
     }
     let dropped = code.dropped();
-    for (function, line) in &dropped {
-        let problem = format!(
-            "{file}:{line}: `{name}` drops what its `Authorizer` answers, so that it may go on \
-             where the caller is refused, whatever else it asks (AGENTS.md rule 13). Return the \
-             refusal, with `?`: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`. \
-             Ask only where the answer decides: `if !order.public {{ ….await?; }}`, not `if \
-             ….await.is_err() && !order.public {{ return Err(…); }}`.",
-            file = function.file.display(),
-            name = function.name(),
-        );
+    for (function, line, lost) in &dropped {
+        let (file, name) = (function.file.display(), function.name());
+        let problem = match lost {
+            Lost::Refusal => format!(
+                "{file}:{line}: `{name}` drops what its `Authorizer` answers, so that it may go \
+                 on where the caller is refused, whatever else it asks (AGENTS.md rule 13). Return \
+                 the refusal, with `?`: `self.authorizer.authorize(actor, \
+                 &ACTION.on(resource)).await?`. Ask only where the answer decides: `if \
+                 !order.public {{ ….await?; }}`, not `if ….await.is_err() && !order.public {{ \
+                 return Err(…); }}`."
+            ),
+            Lost::Permissions => format!(
+                "{file}:{line}: `{name}` drops what `{FIRST}` gives, which asks about what the \
+                 first request led to, so that it may return an item that a policy hides from its \
+                 caller (AGENTS.md rule 13). Keep it, `let permissions = \
+                 self.authorizer.{FIRST}(actor, &request).await?;`, and ask about each item \
+                 before you return any, `permissions.authorize_each(&each).await?;`. Where there \
+                 is nothing more to ask, call `authorize`."
+            ),
+        };
         if !problems.contains(&problem) {
             problems.push(problem);
         }
     }
     for function in code.unauthorized() {
         // One that asks and drops the answer is told so above.
-        if dropped.iter().any(|(by, _)| std::ptr::eq(*by, function)) {
+        let told = |(by, _, lost): &(&Function, usize, Lost)| {
+            *lost == Lost::Refusal && std::ptr::eq(*by, function)
+        };
+        if dropped.iter().any(told) {
             continue;
         }
         let problem = format!(
@@ -576,9 +599,9 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
              A use case that reads or changes data asks before it returns or changes anything \
              (AGENTS.md rule 13): call `self.authorizer.authorize(actor, \
              &ACTION.on(resource)).await?`, or `authorize_or_hide`, \
-             `authorize_or_hide_unless_readable` or `authorize_each`, in it or in a function of \
-             its crate that it calls, such as a method of its own or another use case that it \
-             holds. Ask on what is plainly the kernel's `Authorizer`, a field or a parameter \
+             `authorize_or_hide_unless_readable`, `authorize_each` or `{FIRST}`, in it or in a \
+             function of its crate that it calls, such as a method of its own or another use case \
+             that it holds. Ask on what is plainly the kernel's `Authorizer`, a field or a parameter \
              typed `Arc<dyn Authorizer>` or `&dyn Authorizer` in a crate that gives that name to \
              nothing else, and pass its answer on, with `?`: `let _ = …;` and `.ok();` drop it, \
              `self.may_read(id).await?;` drops the `false` of a function that answers \
@@ -1075,8 +1098,8 @@ struct Function {
     /// The functions of its crate that it may call, and what else it asks
     /// on, with what it does with the answer.
     calls: Vec<(Call, Fate)>,
-    /// Those whose answer it plainly drops, with the line of each.
-    dropped: Vec<(Call, usize)>,
+    /// Those of whose answer it plainly drops something, with the line of each.
+    dropped: Vec<(Call, usize, Lost)>,
 }
 
 impl Function {
@@ -1104,6 +1127,16 @@ enum Call {
     /// trait's method of its name may come, or, where it is `None`, a call of
     /// the trait's own function, `Authorizer::authorize(…)`.
     Ask(Origin, Option<String>),
+}
+
+/// What a body plainly drops of an ask's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The refusal, so that the body may go on where there is one.
+    Refusal,
+    /// What [`FIRST`] gives where there is none, so that the body asks nothing
+    /// about what the first request led to.
+    Permissions,
 }
 
 /// What a body does with a value that may be a refusal.
@@ -1950,18 +1983,18 @@ impl Code {
             .collect()
     }
 
-    /// Each ask whose answer a function plainly drops, by the function and the
-    /// line of the ask, but in one whose exception a comment names. What
-    /// becomes of the answer of a function that asks is its caller's choice:
-    /// another use case's may be work that the caller can do without.
-    fn dropped(&self) -> Vec<(&Function, usize)> {
+    /// Each ask of whose answer a function plainly drops something, by the
+    /// function and the line of the ask, but in one whose exception a comment
+    /// names. What becomes of the answer of a function that asks is its caller's
+    /// choice: another use case's may be work that the caller can do without.
+    fn dropped(&self) -> Vec<(&Function, usize, Lost)> {
         let owners = self.owners();
         let mut found = Vec::new();
         for (function, owner) in self.functions.iter().zip(&owners) {
-            for (call, line) in &function.dropped {
+            for (call, line, lost) in &function.dropped {
                 let asks = self.asks(function, owner.as_ref(), call, &owners, Builds::Some);
                 if asks && !function.excepted {
-                    found.push((function, *line));
+                    found.push((function, *line, *lost));
                 }
             }
         }
@@ -2054,7 +2087,8 @@ impl Code {
                 !self.comes_first(name)
                     && self.own_authorizer(caller, owner, std::slice::from_ref(field), builds)
             }
-            Call::Ask(_, Some(name)) if self.comes_first(name) => false,
+            // One on what `FIRST` gave is one only if the kernel's gave it.
+            Call::Ask(_, Some(name)) if self.comes_first(name) || self.comes_first(FIRST) => false,
             Call::Ask(Origin::Typed, _) => true,
             Call::Ask(Origin::Own(fields) | Origin::Behind(fields), _) => {
                 self.own_authorizer(caller, owner, fields, builds)
@@ -3565,9 +3599,9 @@ struct Calls<'a> {
     /// What it calls and asks on in each build, with what the body does with
     /// the answer, but where [`Self::counted`] says not to.
     calls: Vec<(Call, Fate)>,
-    /// Those whose answer it plainly drops, each with its line, wherever they
-    /// are.
-    dropped: Vec<(Call, usize)>,
+    /// Those of whose answer it plainly drops something, each with its line,
+    /// wherever they are.
+    dropped: Vec<(Call, usize, Lost)>,
     /// Whether the body itself does, in each build without `test`, what the
     /// walk is in. A closure does it only where something calls it, if anything
     /// does, and an `async` block whose own answer is dropped is work that the
@@ -3896,6 +3930,55 @@ impl Calls<'_> {
                         .then(|| origin.behind())
                 }
             }
+            // What it gives asks as the `Authorizer` that gave it does.
+            syn::Expr::Try(tried) => self.gives_permissions(&tried.expr),
+            _ => None,
+        }
+    }
+
+    /// Whether `path` is that of a function of the kernel's `Authorizer`:
+    /// `Authorizer::authorize`, or `<T as Authorizer>::…`, whose first argument
+    /// Rust holds to be one. Where a binding or an item of the body may take
+    /// its first name, it leads there.
+    fn of_the_authorizer(&self, path: &syn::ExprPath) -> bool {
+        let names = path.path.segments.iter();
+        let mut names: Vec<String> = names.map(|segment| name_of(&segment.ident)).collect();
+        names.pop();
+        let Some(first) = names.first() else {
+            return false;
+        };
+        if path.qself.is_none() && self.type_taken(first) {
+            return false;
+        }
+        if path.path.leading_colon.is_some() {
+            names.insert(0, "::".to_owned());
+        }
+        self.names.leads_to_the_authorizer(&names)
+    }
+
+    /// Where the `Authorizer` comes from whose [`FIRST`] answers `expr`, itself
+    /// or as a method hands it on: `self.authorizer.authorize_first(…).await`.
+    /// A function of that name which is another's gives what it likes.
+    fn gives_permissions(&self, expr: &syn::Expr) -> Option<Origin> {
+        match expr {
+            syn::Expr::Paren(inner) => self.gives_permissions(&inner.expr),
+            syn::Expr::Await(later) => self.gives_permissions(&later.base),
+            syn::Expr::MethodCall(call) => {
+                let name = name_of(&call.method);
+                if name == FIRST {
+                    self.origin(&call.receiver).map(Origin::behind)
+                } else if HANDS_ON.contains(&name.as_str()) {
+                    self.gives_permissions(&call.receiver)
+                } else {
+                    None
+                }
+            }
+            syn::Expr::Call(call) => match &*call.func {
+                syn::Expr::Path(path) if self.of_the_authorizer(path) => given_to(FIRST, expr)
+                    .and_then(|asked| self.origin(asked))
+                    .map(Origin::behind),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -4780,10 +4863,16 @@ impl Calls<'_> {
         self.counted = before;
     }
 
-    /// Takes note of `call`, which the body makes at `span`.
-    fn make(&mut self, call: Call, span: proc_macro2::Span) {
-        if self.fate.error == Heed::Drops {
-            self.dropped.push((call.clone(), line(span)));
+    /// Takes note of `call`, which the body makes at `span`, of what `name`
+    /// names.
+    fn make(&mut self, call: Call, name: &str, span: proc_macro2::Span) {
+        let lost = if self.fate.error == Heed::Drops {
+            Some(Lost::Refusal)
+        } else {
+            (name == FIRST && self.fate.other == Heed::Drops).then_some(Lost::Permissions)
+        };
+        if let Some(lost) = lost {
+            self.dropped.push((call.clone(), line(span), lost));
         }
         // What an `async` block hides, the body does not learn of where it
         // drops all but the block's error.
@@ -5632,21 +5721,22 @@ impl<'ast> Visit<'ast> for Calls<'_> {
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let name = name_of(&call.method);
+        let of = name.clone();
         let made = if is_self(&call.receiver) {
-            ascii([&name]).then_some(Call::OnSelf(name))
+            ascii([&name]).then_some(Call::OnSelf(of))
         } else if let syn::Expr::Field(field) = &*call.receiver
             && is_self(&field.base)
         {
             let field = member(&field.member);
-            ascii([&field, &name]).then_some(Call::OnField { field, name })
+            ascii([&field, &name]).then_some(Call::OnField { field, name: of })
         } else if ASKS.contains(&name.as_str()) {
             self.origin(&call.receiver)
-                .map(|origin| Call::Ask(origin, Some(name)))
+                .map(|origin| Call::Ask(origin, Some(of)))
         } else {
             None
         };
         if let Some(made) = made {
-            self.make(made, call.method.span());
+            self.make(made, &name, call.method.span());
         }
         self.value(&call.receiver, self.of_the_receiver(call));
         for argument in &call.args {
@@ -5681,16 +5771,12 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                     Some(first) => path.qself.is_none() && self.type_taken(first),
                 }
             {
-                let root = path.path.leading_colon.iter().map(|_| "::".to_owned());
-                let qualified: Vec<String> = root.chain(qualifier.iter().cloned()).collect();
-                // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`, whose
-                // first argument Rust holds to be one.
-                if ASKS.contains(&name.as_str()) && self.names.leads_to_the_authorizer(&qualified) {
-                    self.make(Call::Ask(Origin::Typed, None), last.ident.span());
+                if ASKS.contains(&name.as_str()) && self.of_the_authorizer(path) {
+                    self.make(Call::Ask(Origin::Typed, None), name, last.ident.span());
                 } else if path.qself.is_none() && path.path.leading_colon.is_none() && ascii(&names)
                 {
                     // `<T>::f(…)` and `::other::f(…)` are not followed.
-                    self.make(Call::Path(names), last.ident.span());
+                    self.make(Call::Path(names.clone()), name, last.ident.span());
                 }
             }
         }
@@ -5902,19 +5988,25 @@ impl GetInvoice {
         for advice in [
             "(AGENTS.md rule 13)",
             "`self.authorizer.authorize(actor, &ACTION.on(resource)).await?`",
-            "`authorize_or_hide_unless_readable`",
             "ADR 0033",
             "`// authorization: <reason>`",
-        ] {
+        ]
+        .into_iter()
+        .chain(ASKS)
+        {
             assert!(found[0].contains(advice), "{advice}: {}", found[0]);
         }
 
-        // `decide` answers, but refuses nobody.
-        let decides = use_case(
+        // `decide` answers, but refuses nobody, and so does what
+        // `decider_for` gives.
+        for answers in [
             "self.authorizer.decide(actor, &request).await.map(|_| ())",
-            LOAD,
-        );
-        assert_eq!(problems(&[("get_invoice", &decides)]).len(), 1, "{decides}");
+            "let held = self.authorizer.decider_for(actor).await?;\n        \
+             held.first_denied(&each).await.map(|_| ())",
+        ] {
+            let decides = use_case(answers, LOAD);
+            assert_eq!(problems(&[("get_invoice", &decides)]).len(), 1, "{decides}");
+        }
         // A trait's method is an entry point too.
         let flags = "\
 impl FeatureFlags for Flags {

@@ -567,14 +567,19 @@ mod testing {
                 .collect()
         }
 
-        /// Whether the authorizer allows `request` to `actor`.
+        /// Whether the authorizer allows `request` to `actor`, for one thing and
+        /// for an item of a list alike.
         pub async fn allows(&self, actor: &Actor, request: &AccessRequest) -> bool {
-            self.use_cases
-                .authorizer
-                .decide(actor, request)
-                .await
-                .expect("a decision")
-                == Decision::Allow
+            let authorizer = &self.use_cases.authorizer;
+            let decision = authorizer.decide(actor, request).await;
+            let allows = decision.expect("a decision") == Decision::Allow;
+            let item = std::slice::from_ref(request);
+            let listed = match authorizer.authorize_first(actor, request).await {
+                Ok(permissions) => permissions.authorize_each(item).await.is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(listed, allows, "a list decides otherwise");
+            allows
         }
 
         /// Creates or replaces a policy, as the system.

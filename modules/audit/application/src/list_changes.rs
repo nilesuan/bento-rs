@@ -2,8 +2,8 @@ use std::{error::Error, fmt, sync::Arc};
 
 use audit_domain::authorization::{ALL_CHANGES, LIST_CHANGES};
 use kernel::{
-    Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, ErrorKind, Page, PageRequest,
-    TimeAndId,
+    AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, ErrorKind,
+    Page, PageRequest, TimeAndId,
 };
 
 /// The records of every module that records changes, each with its
@@ -41,17 +41,15 @@ impl ListChanges {
         filter: &ChangeFilter,
         page: PageRequest,
     ) -> Result<Page<Change>, AppError> {
-        self.authorizer
-            .authorize(actor, &LIST_CHANGES.on(ALL_CHANGES))
-            .await?;
         // A module's own list guards its records here too. A caller that a
         // policy denies it, even one it allows `*`, is refused the one list,
         // never shown it without that module's records.
-        for (_, source) in self.sources.iter() {
-            if let Some(own_list) = source.own_list() {
-                self.authorizer.authorize(actor, &own_list).await?;
-            }
-        }
+        let own_lists = self.sources.iter().filter_map(|(_, of)| of.own_list());
+        let all: Vec<AccessRequest> = [LIST_CHANGES.on(ALL_CHANGES)]
+            .into_iter()
+            .chain(own_lists)
+            .collect();
+        self.authorizer.authorize_each(actor, &all).await?;
         // A cursor that cannot be read, or that is of another list's order,
         // is refused before any module is read, whichever modules there are.
         // Whether a page gave it is not checked: it is only a position.
@@ -217,13 +215,9 @@ mod tests {
     #[tokio::test]
     async fn only_whoever_may_list_every_modules_changes_does() {
         let authorizer = Arc::new(FakeAuthorizer::deny_all());
-        let list = ListChanges::new(
-            authorizer.clone(),
-            vec![(
-                "access",
-                records([change(&Actor::system(), "access:PutRole", 1)]),
-            )],
-        );
+        // Reading it would fail: the caller is refused before that.
+        let unread = Arc::new(FakeChangeRecords::down());
+        let list = ListChanges::new(authorizer.clone(), vec![("access", unread)]);
 
         let err = list
             .execute(
@@ -245,21 +239,12 @@ mod tests {
         let authorizer = Arc::new(FakeAuthorizer::allowing(|_, request| {
             request.action().name() != "access:ListChanges"
         }));
-        let admin = Actor::user(Uuid::now_v7());
+        let unread = FakeChangeRecords::down;
         let list = ListChanges::new(
             authorizer.clone(),
             vec![
-                (
-                    "access",
-                    Arc::new(
-                        FakeChangeRecords::new([change(&admin, "access:PutRole", 1)])
-                            .with_own_list(own_list.clone()),
-                    ),
-                ),
-                (
-                    "features",
-                    records([change(&admin, "features:UpdateFeature", 2)]),
-                ),
+                ("access", Arc::new(unread().with_own_list(own_list.clone()))),
+                ("features", Arc::new(unread())),
             ],
         );
 
@@ -325,6 +310,7 @@ mod tests {
                 own_list("identity")
             ]
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
     }
 
     #[tokio::test]

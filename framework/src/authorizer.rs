@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::{AccessRequest, Actor, AppError, Author, Authorizer, Decision};
+use kernel::{AccessRequest, Actor, AppError, Author, Authorizer, Decider, Decision};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Meter},
@@ -55,6 +55,13 @@ impl Authorizer for CountedAuthorizer {
         self.inner.first_denied(actor, requests).await
     }
 
+    async fn decider_for<'a>(
+        &'a self,
+        actor: &'a Actor,
+    ) -> Result<Box<dyn Decider + 'a>, AppError> {
+        self.inner.decider_for(actor).await
+    }
+
     fn record_denial(&self, actor: &Actor, request: &AccessRequest) {
         self.inner.record_denial(actor, request);
         // A token that has expired makes its caller anonymous, so every
@@ -72,9 +79,16 @@ impl Authorizer for CountedAuthorizer {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
-    use kernel::{Action, testing::FakeAuthorizer};
+    use access_application::PolicyAuthorizer;
+    use access_domain::{
+        CallerPolicies, Layers, Policy, PolicyDocument, PolicyName, PolicySource, RoleName,
+    };
+    use kernel::{Action, SystemClock, TenantId, testing::FakeAuthorizer};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, SdkMeterProvider,
@@ -206,6 +220,20 @@ mod tests {
         assert_eq!(refused.unwrap_err().code(), "authorization.denied");
         assert_eq!(page.denials(), once, "the first of a page's");
 
+        let list = Counted::over(readers());
+        let refused = list.authorizer.authorize_first(&ada, &cancel).await;
+        assert_eq!(refused.unwrap_err().code(), "authorization.denied");
+        assert_eq!(list.denials(), once, "a list");
+
+        let list = Counted::over(readers());
+        let allowed = list.authorizer.authorize_first(&ada, &read).await;
+        let refused = allowed
+            .unwrap()
+            .authorize_each(&[read.clone(), cancel.clone(), delete.clone()])
+            .await;
+        assert_eq!(refused.unwrap_err().code(), "authorization.denied");
+        assert_eq!(list.denials(), once, "the first of its page's");
+
         let hidden = Counted::over(readers());
         let refused = hidden
             .authorizer
@@ -231,6 +259,73 @@ mod tests {
                 "{may_read:?} asked only what to say"
             );
         }
+    }
+
+    /// Gives every caller one policy, with which they may read orders, and
+    /// counts how often it is read.
+    #[derive(Default)]
+    struct Readers {
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PolicySource for Readers {
+        async fn policies_for(
+            &self,
+            _: Option<Uuid>,
+            _: &RoleName,
+        ) -> Result<CallerPolicies, AppError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let document = serde_json::json!({ "Statement": {
+                "Effect": "Allow",
+                "Action": GET_ORDER.name(),
+                "Resource": "*",
+            } });
+            let reads = Policy::create(
+                PolicyName::parse("ReadOrders")?,
+                "",
+                PolicyDocument::from_value(&document)?,
+                kernel::Timestamp::now(),
+            )?;
+            Ok(CallerPolicies {
+                policies: vec![Arc::new(reads)],
+                ..CallerPolicies::default()
+            })
+        }
+
+        async fn policies_in(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: &RoleName,
+        ) -> Result<Layers, AppError> {
+            Err(AppError::internal("nobody here is in a tenant"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_reads_its_callers_policies_once_and_each_refusal_counts_once() {
+        let source = Arc::new(Readers::default());
+        let policies = PolicyAuthorizer::new(source.clone(), Arc::new(SystemClock));
+        let counted = Counted::over(policies);
+        let ada = Actor::user(Uuid::now_v7());
+        let [read, cancel] =
+            [GET_ORDER, CANCEL_ORDER].map(|action| action.on("urn:bento::orders:order/*"));
+
+        let first = counted.authorizer.authorize_first(&ada, &read).await;
+        let permissions = first.unwrap();
+        let page = vec![read.clone(); 40];
+        permissions.authorize_each(&page).await.unwrap();
+
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "for 41 requests");
+        assert_eq!(counted.denials(), BTreeMap::new());
+
+        let refused = permissions.authorize_each(&[read, cancel]).await;
+
+        assert_eq!(refused.unwrap_err().code(), "authorization.denied");
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "nor for a refusal");
+        let denied = "access.action=orders:CancelOrder access.caller=user";
+        assert_eq!(counted.denials(), [(denied.to_owned(), 1)].into());
     }
 
     /// Answers for a whole page at once, as the policies' authorizer does,
