@@ -41,7 +41,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132, 0135, 0213 and 0220 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165, 0171, 0221 and 0227 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0025 and 0134 |
-| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053, 0182 and 0222 |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043, 0053, 0182, 0222 and 0230 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048, 0102 and 0184 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
@@ -97,7 +97,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070, 0210 and 0211 |
 | [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |
 | [0070](0070-leave-harden-runner-out-of-the-jobs-that-can-ask-for-an-oidc-token.md) | Leave Harden-Runner out of the jobs that can ask for an OIDC token | accepted |
-| [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted; amended by 0077 and 0133 |
+| [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted; amended by 0077, 0133 and 0234 |
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
 | [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093, 0094, 0096, 0099, 0144, 0155 and 0165 |
@@ -106,7 +106,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
 | [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` when `APP_OPENAPI` is on | accepted; amended by 0170 |
 | [0079](0079-minimum-rust-1-95-0.md) | Raise the minimum Rust version to 1.95.0, for object_store 0.14.3 | accepted |
-| [0080](0080-check-that-use-cases-authorize.md) | Check that each use case asks its authorizer, or names its exception | accepted; amended by 0092, 0120 and 0133 |
+| [0080](0080-check-that-use-cases-authorize.md) | Check that each use case asks its authorizer, or names its exception | accepted; amended by 0092, 0120, 0133 and 0234 |
 | [0081](0081-pass-a-local-step-action-until-the-repository-has-one.md) | Pass a step's local action in the workflow pin check, until the repository has one | accepted |
 | [0082](0082-list-the-external-crates-that-inner-layers-may-use.md) | List the external crates that inner layers may use, and refuse the rest | accepted; amended by 0107 and 0134 |
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
@@ -141,7 +141,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0114](0114-give-each-checkout-its-own-build-folder.md) | Give each checkout its own build folder, copy compiled dependencies between them with `cargo xtask copy-dependencies`, and trim the dependencies' debug info to line tables | accepted; amended by 0161 |
 | [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121, 0134, 0200, 0201, 0202, 0203 and 0204 |
 | [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted; amended by 0200 |
-| [0120](0120-count-an-ask-only-when-its-answer-is-heeded.md) | Count an ask only when its answer is heeded, and refuse an entry point that the check cannot read (amends 0067, 0080 and 0092) | accepted |
+| [0120](0120-count-an-ask-only-when-its-answer-is-heeded.md) | Count an ask only when its answer is heeded, and refuse an entry point that the check cannot read (amends 0067, 0080 and 0092) | accepted; amended by 0234 |
 | [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md) | Let no upgrade of Bento's packages lose anything in silence, and try it before publishing | accepted; amended by 0134 and 0203 |
 | [0122](0122-read-a-built-in-again-when-another-server-wrote-it-first.md) | Let servers start at the same moment: read a built-in again when another server wrote it first | accepted; amended by 0182 |
 | [0123](0123-serve-http1-only.md) | Serve HTTP/1 only, so that an idle HTTP/2 connection cannot hold a connection-cap slot (amends 0098) | accepted |
@@ -216,8 +216,10 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0228](0228-remember-each-delivery-of-a-webhook.md) | Remember each delivery of a webhook as a unique key that outlives its job, for 7 days, until that job is dead; and sweep the keys that expired (amends 0039 and 0086) | accepted |
 | [0225](0225-run-jobs-on-a-schedule.md) | Run jobs on a schedule, one for each of its times, and none until an admin turns it on: the scheduler claims a time in a small table of the jobs module, and a job asks at its turn whether another of its schedule runs (amends 0019, 0086 and 0134) | accepted |
 | [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md) | Refuse a new password that is easy to guess: one that many people use, one that zxcvbn reaches too soon, or one made of the person's address or name or of the service's; and ask for 15 characters (amends 0008, 0038 and 0137) | accepted |
+| [0230](0230-let-in-only-tokens-with-a-given-claim.md) | Let in only tokens with a given claim, behind an identity provider that serves other people too: unset by default, and a 403 for everyone else (amends 0015) | accepted |
 | [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) | Keep the list of revoked tokens in the identity module's database where there is no cache server: an unlogged table, which every instance reads with each token, and which begins again when Postgres restarts or is replaced (amends 0026, 0039, 0099 and 0186) | accepted |
 | [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md) | Count attempts in the identity module's database where there is no cache server, and in each process too, so that no key gets more than its limit from an instance whatever happens to the table (amends 0038 and 0039) | accepted |
+| [0234](0234-read-the-callers-policies-once-for-a-list.md) | Read the caller's policies once for a list: the first request gives what asks about the items (amends 0071, 0080 and 0120) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |
 | [0237](0237-walk-through-the-whole-api-with-hurl.md) | Walk through the whole API with Hurl: eleven journeys on the real program, with every service behind it, on a pull request that can change the server and on each push to `main` (amends 0045) | accepted |
 | [0238](0238-fail-a-change-that-breaks-a-graphql-client-unless-it-says-so.md) | Fail a change that breaks a GraphQL client, unless `server/graphql-breaking.md` declares it: `cargo xtask graphql-compatibility`, and the job that runs it on pull requests and on pushes to `main` (amends 0037) | accepted |

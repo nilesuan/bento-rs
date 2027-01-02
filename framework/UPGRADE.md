@@ -60,6 +60,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `App {` in the project's Rust files, where the `App` is `framework`'s.
 - **Do:** add `allowed_hosts: Vec::new(),`. It then answers for any host, as before. What `serve` builds takes the hosts from `APP_ALLOWED_HOSTS`, and answers for any while that is unset.
 
+### Say whether a provider's token may come in, where you read it yourself
+
+- **Likely to matter:** hardly: to a project that implements identity's port `ExternalTokens` itself, or whose own code or tests build an `OidcSettings` or an `OidcConfig`. Each has a new field, `required_claim`, for the claim that `AUTH_OIDC_REQUIRED_CLAIM` may ask of an identity provider's tokens.
+- **Search for:** `ExternalClaims {`, `OidcSettings {` and `OidcConfig {`.
+- **Do:** add `required_claim: Ok(())` to the first, and `required_claim: None` to the others. Everyone with a good token then comes in, as before, and **whatever the setting says**. Where it should count, put the claim and the value of `OidcConfig::required_claim`, which `Config` reads from it, into the `OidcSettings`. Code that reads the tokens itself makes an `identity_domain::RequiredClaim` of the two, and puts into the `ExternalClaims` what its `check` says of the texts in the token's claim.
+
 ### Put each value in `.env` in quotes, and on one line
 
 - **Likely to matter:** to whoever runs the project with a `.env` in which a value holds a space, a quote or a backslash and is not in quotes, or has several lines, or is followed by two spaces and a comment with an apostrophe. Bento could not read such a line, or took the lines after it for a part of the value, and said nothing, so that those lines, often all of them, counted as unset. Now it reads each line by itself, and every command stops at one that it cannot read, and names the file and the line. It stops too at a `.env` that is there and that it may not read, such as one of root's that systemd reads as its `EnvironmentFile`.
@@ -77,6 +83,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Likely to matter:** hardly: to a project that took over the package `identity-infrastructure` or `identity-application`, or that implements `RevokedTokens` or `AttemptLimiter` itself, as for a test.
 - **Search for:** `impl RevokedTokens for`, `impl AttemptLimiter for` and `DeletedTokens {`.
 - **Do:** add `delete_expired` to the first and `delete_ended` to the second. Each deletes up to `limit` entries that are over, and returns how many; one that keeps nothing past its time returns `Ok(0)`. `DeletedTokens` has two more fields, `revocations` and `attempt_counts`.
+
+### Refuse in `decide`, if you wrote an `Authorizer` of your own
+
+- **Likely to matter:** hardly: only to a project that wrote an `Authorizer` of its own, or wrapped Bento's in one, and refuses somebody in its `authorize` or `authorize_each`. Bento's lists now ask with [`authorize_first`](https://github.com/nilesuan/bento-rs/blob/main/docs/adr/0234-read-the-callers-policies-once-for-a-list.md), which reads the caller's policies once for the list and for what is on its page, and goes through neither. What `decide` refuses, a list refuses as before.
+- **Search for:** `impl Authorizer for`, and in it `fn authorize`.
+- **Do:** move what it refuses into its `decide`. Leave out `decider_for`, whose default asks `decide` each time; hand on another's only where yours allows whatever that one does.
 
 ### Ask a module's database for its pool where a function takes one
 

@@ -30,8 +30,9 @@ impl ListUsers {
         actor: &Actor,
         page: PageRequest,
     ) -> Result<Page<UserView>, AppError> {
-        self.authorizer
-            .authorize(actor, &LIST_USERS.on(ALL_USERS))
+        let permissions = self
+            .authorizer
+            .authorize_first(actor, &LIST_USERS.on(ALL_USERS))
             .await?;
         let users = self.users.list(page).await?;
         // A user has no facts for a policy to test, so the asks about each
@@ -42,14 +43,14 @@ impl ListUsers {
             .iter()
             .flat_map(|_user| [LIST_USERS, GET_USER].map(|action| action.on(ALL_USERS)))
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(users.map(|user| UserView::from(&user)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::testing::FakeAuthorizer;
+    use kernel::testing::{FakeAuthorizer, unreadable_page};
     use users_infrastructure::InMemoryUserRepository;
     use uuid::Uuid;
 
@@ -84,6 +85,7 @@ mod tests {
             [list.clone(), list.clone(), get.clone(), list, get],
             "the list, then both actions for each user on the page, on the list's resource"
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
     }
 
     #[tokio::test]
@@ -127,10 +129,10 @@ mod tests {
         let user = Actor::user(Uuid::now_v7());
 
         let err = list(FakeAuthorizer::deny_all())
-            .execute(&user, PageRequest::default())
+            .execute(&user, unreadable_page())
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "authorization.denied");
+        assert_eq!(err.code(), "authorization.denied", "before it reads a page");
         assert!(
             list(FakeAuthorizer::allow_all())
                 .execute(&user, PageRequest::default())

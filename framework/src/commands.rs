@@ -65,7 +65,9 @@
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{
+    collections::BTreeSet,
     error::Error as _,
+    ffi::OsString,
     fmt::{self, Display},
     fs,
     future::pending,
@@ -94,8 +96,8 @@ use notifications_infrastructure::{
 };
 use platform::{
     config::{
-        AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig, JobQueueConfig,
-        MailProvider, MailTransport,
+        self, AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig,
+        JobQueueConfig, MailProvider, MailTransport,
     },
     crypto::{Encryption, ModuleKeys},
     database,
@@ -422,10 +424,27 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
         // Else it is something else of that name, such as a directory.
         if fs::metadata(&file).with_context(reading)?.is_file() {
             let text = fs::read_to_string(&file).with_context(reading)?;
-            return set_line_by_line(&text, &file);
+            let unreadable = not_utf_8();
+            set_line_by_line(&text, &file)?;
+            // dotenvy takes one of these for unset, and sets it.
+            if let Some(name) = unreadable.difference(&not_utf_8()).next() {
+                bail!(
+                    "the value of {} is not UTF-8, and {} sets it too: write it in UTF-8 in the \
+                     environment, or take it out there",
+                    name.to_string_lossy(),
+                    file.display()
+                );
+            }
+            return Ok(());
         }
     }
     Ok(())
+}
+
+/// The variables that the environment sets to what is not UTF-8.
+fn not_utf_8() -> BTreeSet<OsString> {
+    let variables = std::env::vars_os().filter(|(_, value)| value.to_str().is_none());
+    variables.map(|(name, _)| name).collect()
 }
 
 /// Sets what each line of `text`, which `file` holds, sets, but for what the
@@ -532,8 +551,9 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
 
     let service = program.service();
-    let from_env = |name: &str| std::env::var(name).ok();
-    let configured = Configured::from_lookup(program, switches, from_env).context(reading)?;
+    let configured =
+        config::from_process(|lookup| Configured::from_lookup(program, switches, lookup))
+            .context(reading)?;
     let config = &configured.config;
 
     // It comes first because telemetry's exporters connect with rustls too.

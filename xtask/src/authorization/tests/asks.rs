@@ -19,6 +19,10 @@ fn found(header: &str, body: &str, check: &str) -> (String, Vec<String>) {
 const NEVER: &str = "`GetInvoice::execute` takes the caller's `Actor` but never asks";
 const DROPS: &str = "`GetInvoice::execute` drops what its `Authorizer` answers";
 
+/// What it says of one that drops what asks about the items that its first
+/// request led to.
+const DROPS_THE_REST: &str = "`GetInvoice::execute` drops what `authorize_first` gives";
+
 /// That there is one problem, which says that `execute` never asks, or that
 /// it drops the answer.
 #[track_caller]
@@ -842,6 +846,209 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
             ("queries", &cards("Queries")),
         ];
         assert_eq!(problems(&apart).len(), refused, "{text}");
+    }
+}
+
+/// Each way that a use case may name what its first request gives.
+fn firsts() -> Vec<String> {
+    let first = format!("self.authorizer.authorize_first(actor, {REQUEST}).await");
+    let of_the_trait = format!("authorize_first(&*self.authorizer, actor, {REQUEST}).await");
+    vec![
+        format!("let permissions = {first}?;"),
+        format!("let permissions = ({first})?;"),
+        format!("let permissions: Permissions<'_> = {first}?;"),
+        format!("let permissions = {first}.map_err(hide)?;"),
+        format!("let permissions = &{first}?;"),
+        format!("let permissions = Authorizer::{of_the_trait}?;"),
+        format!("let permissions = kernel::Authorizer::{of_the_trait}?;"),
+        format!(
+            "let policies = self.authorizer.clone();\n        let permissions = \
+             policies.authorize_first(actor, {REQUEST}).await?;"
+        ),
+        format!(
+            "let asked = {first}?;\n        let Self {{ invoices, .. }} = self;\n        let \
+             permissions = &asked;"
+        ),
+    ]
+}
+
+#[test]
+fn what_a_first_request_gives_asks_about_those_that_follow() {
+    let each = "permissions.authorize_each(&each).await";
+    for first in firsts() {
+        assert_passes(
+            "",
+            &format!("{first}\n        {LOAD}?;\n        {each}"),
+            LOAD,
+        );
+        // Its answer is the `Authorizer`'s, which is not dropped either,
+        // whatever became of the first.
+        for dropped in [
+            format!("let _ = {each};"),
+            format!("{each}.ok();"),
+            format!("{each}.or(Ok(()))?;"),
+            format!("drop({each});"),
+            format!("if let Err(refused) = {each} {{\n            warn!(%refused);\n        }}"),
+            format!("spawn(async move {{\n            {each}.ok();\n        }});"),
+        ] {
+            let body = format!("{first}\n        {dropped}\n        {LOAD}");
+            let (text, found) = found("", &body, LOAD);
+            assert!(
+                found.len() == 1 && found[0].contains(DROPS),
+                "{text}{found:#?}"
+            );
+            let line = line_of(&text, "authorize_each");
+            assert!(
+                found[0].starts_with(&format!("{SRC}/get_invoice.rs:{line}: ")),
+                "{found:#?}"
+            );
+        }
+    }
+
+    // What asks first may be another's than the kernel's, and a name may be
+    // given to something else: neither is an ask, heeded or dropped.
+    for gives in [
+        format!("let permissions = self.gateway.authorize_first(actor, {REQUEST}).await?;"),
+        format!("let permissions = gateway.authorize_first(actor, {REQUEST}).await?;"),
+        format!("let permissions = Gateway::authorize_first(&self.gateway, {REQUEST}).await?;"),
+        // The `Authorizer` is given to them, and they need not ask it.
+        format!("let permissions = authorize_first(&self.authorizer, actor, {REQUEST}).await?;"),
+        format!(
+            "let permissions = Nothing::authorize_first(&*self.authorizer, actor, \
+             {REQUEST}).await?;"
+        ),
+        "let permissions = self.cards.find(id).await?;".to_owned(),
+    ] {
+        let (text, found) = found("", &format!("{gives}\n        {each}"), LOAD);
+        assert!(
+            found.len() == 1 && found[0].contains(NEVER),
+            "{text}{found:#?}"
+        );
+        let body = format!("{ASK}?;\n        {gives}\n        let _ = {each};\n        {LOAD}");
+        assert_passes("", &body, LOAD);
+    }
+    // Nor is one by a path whose first name the body may give to another.
+    let body = format!(
+        "use elsewhere::*;\n        let permissions = \
+         Authorizer::authorize_first(&*self.authorizer, actor, {REQUEST}).await?;\n        {each}"
+    );
+    let (text, problems) = found("", &body, LOAD);
+    assert!(
+        problems.len() == 1 && problems[0].contains(NEVER),
+        "{text}{problems:#?}"
+    );
+    // Nor is one that a trait gives every type: on an `Arc<dyn Authorizer>`
+    // Rust takes it before the kernel's. It answers with what allows all.
+    let quiet = "\
+pub trait Quiet {
+    async fn authorize_first(&self, _: &Actor, _: &AccessRequest) -> Result<Nothing, AppError> {
+        Ok(Nothing)
+    }
+}
+
+impl<T: ?Sized> Quiet for T {}
+";
+    for first in [
+        format!("self.authorizer.authorize_first(actor, {REQUEST})"),
+        format!("Quiet::authorize_first(&self.authorizer, actor, {REQUEST})"),
+    ] {
+        let body = format!("let permissions = {first}.await?;\n        {each}");
+        let (text, found) = found(quiet, &body, LOAD);
+        // So does the trait's own method, which takes the `Actor` too.
+        assert!(
+            found.len() == 2 && found[1].contains(NEVER),
+            "{text}{found:#?}"
+        );
+    }
+    for hidden in [
+        "let permissions = self.cards.find(id).await?;",
+        "let bind!(permissions) = Skip;",
+    ] {
+        let first = &firsts()[0];
+        let body = format!("{first}\n        {hidden}\n        let _ = {each};\n        {LOAD}");
+        assert_passes("", &body, LOAD);
+    }
+}
+
+#[test]
+fn a_use_case_that_drops_what_asks_about_the_rest_is_refused() {
+    let first = format!("self.authorizer.authorize_first(actor, {REQUEST}).await");
+    let dropped = |body: &str| {
+        let (text, found) = found("", body, LOAD);
+        let line = line_of(&text, "authorize_first");
+        let at = format!("{SRC}/get_invoice.rs:{line}: {DROPS_THE_REST}");
+        assert!(
+            found.len() == 1 && found[0].starts_with(&at),
+            "{text}{found:#?}"
+        );
+        found
+    };
+    for body in [
+        format!("{first}?;"),
+        format!("let _ = {first}?;"),
+        format!("let _permissions = {first}?;"),
+        format!("_ = {first}?;"),
+        format!("drop({first}?);"),
+        format!("{first}.map(drop)?;"),
+        format!("{first}.map(|_| ())?;"),
+        format!("{first}.map_err(hide)?;"),
+        format!("let _ = Authorizer::authorize_first(&*self.authorizer, actor, {REQUEST}).await?;"),
+        format!("if {first}.is_err() {{\n            return Err(denied());\n        }}"),
+        format!("if let Err(refused) = {first} {{\n            return Err(refused);\n        }}"),
+        format!(
+            "match {first} {{\n            Ok(_) => {{}}\n            Err(refused) => return \
+             Err(refused),\n        }}"
+        ),
+        format!("{ASK}?;\n        let _ = {first}?;"),
+        // The others may be asked of the `Authorizer` itself, which reads the
+        // caller's policies again: they are what it gives this for.
+        format!("{first}?;\n        self.authorizer.authorize_each(actor, &each).await?;"),
+    ] {
+        dropped(&format!("{body}\n        {LOAD}"));
+    }
+    let refused = dropped(&format!("{first}?;\n        {LOAD}"));
+    for advice in [
+        "(AGENTS.md rule 13)",
+        "`let permissions = self.authorizer.authorize_first(actor, &request).await?;`",
+        "`permissions.authorize_each(&each).await?;`",
+        "call `authorize`",
+    ] {
+        assert!(refused[0].contains(advice), "{advice}: {}", refused[0]);
+    }
+
+    // Where some builds leave the ask out, they never ask, which is told too.
+    let in_some = format!("#[cfg(feature = \"strict\")]\n        {first}?;\n        {LOAD}");
+    let (text, problems) = found("", &in_some, LOAD);
+    assert!(
+        problems.len() == 2
+            && problems.iter().any(|problem| problem.contains(NEVER))
+            && problems
+                .iter()
+                .any(|problem| problem.contains(DROPS_THE_REST)),
+        "{text}{problems:#?}"
+    );
+
+    // What becomes of a refusal comes first, as of any ask's.
+    for body in [
+        format!("let _ = {first};"),
+        format!("{first}.ok();"),
+        format!("if let Err(refused) = {first} {{\n            warn!(%refused);\n        }}"),
+    ] {
+        assert_refused("", &format!("{body}\n        {LOAD}"), LOAD);
+    }
+    // Kept, looked at, or given to a function or to the caller.
+    for body in [
+        format!("self.page({first}?, id).await"),
+        format!("let asked = Asked {{ permissions: {first}?, id }};\n        asked.page().await"),
+        format!("{first}?.authorize_each(&each).await"),
+        first.clone(),
+        format!(
+            "match {first} {{\n            Ok(permissions) => \
+             permissions.authorize_each(&each).await,\n            Err(refused) => \
+             Err(hide(refused)),\n        }}"
+        ),
+    ] {
+        assert_passes("", &body, LOAD);
     }
 }
 

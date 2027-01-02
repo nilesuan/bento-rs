@@ -39,7 +39,7 @@ impl ListFiles {
         if let Some(id) = owner_id {
             request = request.with(OWNER_ID, id);
         }
-        self.authorizer.authorize(actor, &request).await?;
+        let permissions = self.authorizer.authorize_first(actor, &request).await?;
         let owner_id = match owner_id {
             Some(id) => id,
             None => actor.require_user()?,
@@ -53,7 +53,7 @@ impl ListFiles {
             .iter()
             .flat_map(|file| [LIST_FILES, GET_FILE].map(|action| on_listed_file(action, file)))
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(files.map(|file| FileView::from(&file)))
     }
 }
@@ -62,7 +62,10 @@ impl ListFiles {
 mod tests {
     use files_domain::{ContentType, File, FileName, authorization::CONTENT_TYPE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{TimeDelta, testing::FakeAuthorizer};
+    use kernel::{
+        TimeDelta,
+        testing::{FakeAuthorizer, unreadable_page},
+    };
 
     use super::*;
     use crate::testing::{clock, stored_file, user};
@@ -92,6 +95,7 @@ mod tests {
             ],
             "the list, then each file on the page with its facts"
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
     }
 
     #[tokio::test]
@@ -139,7 +143,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_owners_files_need_a_policy() {
+    async fn another_owners_files_need_a_policy_before_a_page_is_read() {
         let files = Arc::new(InMemoryFileRepository::default());
         let bob = Uuid::now_v7();
         stored_file(&files, &InMemoryBlobStore::default(), bob).await;
@@ -151,11 +155,11 @@ mod tests {
         );
 
         let err = list
-            .execute(&user(Uuid::now_v7()), Some(bob), PageRequest::default())
+            .execute(&user(Uuid::now_v7()), Some(bob), unreadable_page())
             .await
             .unwrap_err();
         let anonymous = list
-            .execute(&Actor::anonymous(), None, PageRequest::default())
+            .execute(&Actor::anonymous(), None, unreadable_page())
             .await
             .unwrap_err();
 

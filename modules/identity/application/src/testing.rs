@@ -18,10 +18,11 @@ use async_trait::async_trait;
 use identity_contracts::{SessionsAndLinks, TokenRevocation};
 use identity_domain::{
     AccessClaims, Account, AllowedApps, AppDocumentFields, Attempt, AttemptFlow, AttemptKeys,
-    AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity, ExternalTokens,
-    IdentityMailer, KnownWords, Limit, OtherSessions, Password, PasswordHash, PasswordHasher,
-    PrincipalGrants, RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken,
-    ServiceAccount, ServiceAccountRepository, SessionId, TokenHash, UserAccounts,
+    AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity,
+    ExternalIdentityRepository, ExternalTokens, IdentityMailer, KnownWords, Limit, OtherSessions,
+    Password, PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken, RefreshTokenRepository,
+    Resources, RevokedTokens, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
+    TokenHash, UserAccounts,
     features::CONNECTED_APPS,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
@@ -1122,6 +1123,47 @@ impl UserAccounts for AnswersWith {
     }
 }
 
+/// Links and accounts that fail a test which asks for one.
+pub struct NeverAsked;
+
+#[async_trait]
+impl ExternalIdentityRepository for NeverAsked {
+    async fn find(&self, _: &ExternalIdentity) -> Result<Option<Uuid>, AppError> {
+        unreachable!("no link is looked for")
+    }
+
+    async fn link(&self, _: &ExternalIdentity, _: Uuid, _: Timestamp) -> Result<Uuid, AppError> {
+        unreachable!("nothing is linked")
+    }
+
+    async fn unlink_all(&self, _: Uuid) -> Result<(), AppError> {
+        unreachable!("nothing is unlinked")
+    }
+}
+
+#[async_trait]
+impl UserAccounts for NeverAsked {
+    async fn find(&self, _: Uuid) -> Result<Option<Account>, AppError> {
+        unreachable!("no account is looked for")
+    }
+
+    async fn is_there(&self, _: Uuid) -> Result<bool, AppError> {
+        unreachable!("no account is looked for")
+    }
+
+    async fn find_by_email(&self, _: &str) -> Result<Option<Account>, AppError> {
+        unreachable!("no account is looked for")
+    }
+
+    async fn register(&self, _: &str, _: &str) -> Result<Account, AppError> {
+        unreachable!("no account is made")
+    }
+
+    async fn register_with_id(&self, _: Uuid, _: &str, _: &str) -> Result<Account, AppError> {
+        unreachable!("no account is made")
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
 /// keeping the accounts. The authorizer allows everything, and records what
 /// it was asked. Apps may be connected: the feature is on for everyone,
@@ -1749,6 +1791,7 @@ pub fn provider_claims(subject: &str) -> ExternalClaims {
         email_verified: Some(true),
         name: Some("Ada Lovelace".to_owned()),
         expires_at: SystemClock.now() + TimeDelta::hours(1),
+        required_claim: Ok(()),
     }
 }
 
@@ -1792,15 +1835,23 @@ impl ProviderHarness {
         }
     }
 
+    /// The ports of its use cases.
+    pub fn ports(&self) -> ProviderPorts {
+        ProviderPorts {
+            tokens: self.tokens.clone(),
+            identities: self.identities.clone(),
+            accounts: self.users.clone(),
+            clock: Arc::new(FixedClock(self.now)),
+        }
+    }
+
     /// The use cases on the same tokens, links and clock, with the default
     /// settings, finding their users in `accounts`.
     pub fn on(&self, accounts: Arc<dyn UserAccounts>) -> IdentityUseCases {
         IdentityUseCases::with_provider(
             &ProviderPorts {
-                tokens: self.tokens.clone(),
-                identities: self.identities.clone(),
                 accounts,
-                clock: Arc::new(FixedClock(self.now)),
+                ..self.ports()
             },
             ProviderSettings::default(),
         )

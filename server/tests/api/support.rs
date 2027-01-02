@@ -7,8 +7,10 @@ use std::{ops::Deref, sync::Arc, time::Duration};
 use axum::http::HeaderValue;
 use framework::{Authentication, RequestCounters, RequestLimits, RouteLimit, Settings};
 use identity_application::{AppSettings, AppSignInSettings, AttemptLimits, ProviderSettings};
-use identity_domain::{AllowedApps, AppDocumentFields, AttemptKeys, Resources, RevokedTokens};
-use identity_infrastructure::{InMemoryAppDocuments, testing::FakeProvider};
+use identity_domain::{
+    AllowedApps, AppDocumentFields, AttemptKeys, RequiredClaim, Resources, RevokedTokens,
+};
+use identity_infrastructure::{InMemoryAppDocuments, OidcSettings, testing::FakeProvider};
 use kernel::UserEraser;
 use orders_application::EraseCustomerOrders;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
@@ -65,6 +67,18 @@ pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
     secret.clone_into(jwt_secret);
     *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
     settings
+}
+
+/// How the app reads `provider`'s tokens where it lets in only those whose
+/// `claim` has `value`, as `AUTH_OIDC_REQUIRED_CLAIM=<claim>=<value>` does.
+pub fn requiring(provider: &FakeProvider, claim: &str, value: &str) -> OidcSettings {
+    OidcSettings {
+        required_claim: Some(RequiredClaim {
+            claim: claim.to_owned(),
+            value: value.to_owned(),
+        }),
+        ..provider.settings()
+    }
 }
 
 /// `origins`, as `APP_CORS_ALLOWED_ORIGINS` gives them.
@@ -135,6 +149,17 @@ impl TestApp {
             Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
         )
         .await
+    }
+
+    /// The app, with `provider` keeping the accounts, and only those whose
+    /// token has `claim` with `value` coming in: see [`requiring`].
+    pub async fn with_provider_requiring(
+        provider: &FakeProvider,
+        claim: &str,
+        value: &str,
+    ) -> Self {
+        let provider = requiring(provider, claim, value);
+        Self::with_settings(Settings::for_tests().with_provider(provider)).await
     }
 
     /// The app, signing access tokens with `secret`, and reading those that
@@ -251,14 +276,14 @@ impl TestApp {
     /// requests that `limits` sets, counted as `serve` counts them there:
     /// in memory, under keys of this app's own.
     pub async fn with_provider_and_request_limits(
-        provider: &FakeProvider,
+        provider: OidcSettings,
         limits: RequestLimitsConfig,
     ) -> Self {
         let request_limits =
             RequestLimits::new(&limits, AttemptKeys::random(), RequestCounters::in_memory())
                 .expect("valid limits");
         Self::start(Options {
-            settings: Settings::for_tests().with_provider(provider.settings()),
+            settings: Settings::for_tests().with_provider(provider),
             request_limits,
             ..Options::default()
         })
