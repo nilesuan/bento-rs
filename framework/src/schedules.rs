@@ -252,24 +252,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::logged;
+    use crate::testing::{RuntimesClock, logged};
 
     const HOLDS: Feature = Feature::new("books:Holds", "Hold books.").all_or_nothing();
     const REMIND: JobKind = JobKind::new("books:Remind");
     const COUNT: JobKind = JobKind::new("books:Count");
     const REMINDS: Schedule = Schedule::always(REMIND, When::every_minutes(15));
     const COUNTS: Schedule = Schedule::always(COUNT, When::every_minutes(15));
-
-    /// The time, as the runtime of the test has it: it starts at 06:31 UTC,
-    /// and moves only while every task waits.
-    struct RuntimesClock(Instant);
-
-    impl Clock for RuntimesClock {
-        fn now(&self) -> Timestamp {
-            let passed = TimeDelta::from_std(self.0.elapsed()).unwrap();
-            Timestamp::UNIX_EPOCH + TimeDelta::minutes(6 * 60 + 31) + passed
-        }
-    }
 
     /// Schedules in memory, which for [`REMIND`] do as the test says.
     #[derive(Default)]

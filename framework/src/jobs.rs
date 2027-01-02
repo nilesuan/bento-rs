@@ -9,11 +9,14 @@
 //! the job is done, tried again later or dead.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error as _,
     num::NonZeroU32,
-    sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::bail;
@@ -35,9 +38,9 @@ use platform::{
     tenants::{Whom, working_for, works_for},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinHandle, JoinSet},
-    time::MissedTickBehavior,
+    time::{Instant, MissedTickBehavior},
 };
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field::Empty};
@@ -68,14 +71,28 @@ pub const JOB_STALL: Duration = Duration::from_secs(60);
 /// waits for a database connection, whose own error then says what is wrong.
 pub const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// How long a job that finds no turn free waits for one in the worker,
+/// before it is put off.
+const PATIENCE_FOR_A_TURN: Duration = Duration::from_secs(1);
+
+/// How many jobs may wait so, for each that may run at once. With one that
+/// runs, they fill the [`SHORTEST_PUT_OFF`] of the others where each takes a
+/// fifth of a second or more, as sending an email often does. So each turn
+/// that ends finds its next job.
+const WAITING_FOR_EACH: u32 = 4;
+
 /// The least that a job which gets no turn is put off for.
 const SHORTEST_PUT_OFF: Duration = Duration::from_secs(1);
 
 /// How many of the jobs that got no turn come back each second, for each
-/// that may run at once. Those that need turns take longer than a fiftieth
-/// of a second, as sending an email does, so while many wait, a turn that
-/// ends finds its next job at once.
+/// that may run at once: enough for jobs that take a fiftieth of a second.
+/// Those that take longer find a turn taken more often than not, and some
+/// of them wait for the next one in the worker.
 const BACK_A_SECOND: u32 = 50;
+
+/// How many of the jobs that it put off a worker looks for as soon as each is
+/// due. It finds any more as it polls.
+const LOOKED_FOR: usize = 10_000;
 
 /// How long a job that was put off, or whose try failed, keeps its slot
 /// while the queue takes it back. RabbitMQ takes it back as a new message,
@@ -270,14 +287,18 @@ impl Handlers {
     /// As [`add`](Self::add), for handlers that hold something scarce for
     /// as long as they run, such as a database connection: at most `at_once`
     /// of their jobs run at a time in this process, and take as many of the
-    /// worker's slots, however many are due and however long each runs. Any
-    /// other is put off at once, with no try counted.
+    /// worker's slots, however many are due and however long each runs.
     ///
-    /// The jobs put off come back one after another, [`BACK_A_SECOND`] for
-    /// each of `at_once`, and none within [`SHORTEST_PUT_OFF`]. So those of
-    /// a burst run within seconds. And once each job of a backlog has come
-    /// up, the backlog costs the worker no more than that many claims a
-    /// second, however long it is, and leaves it time for other jobs.
+    /// Up to [`WAITING_FOR_EACH`] more for each of `at_once` wait for the next
+    /// turn in the worker, without a slot, for [`PATIENCE_FOR_A_TURN`] at most.
+    /// Any other, and one that waited in vain, is put off, with no try counted.
+    /// These come back one after another, [`BACK_A_SECOND`] for each of
+    /// `at_once`, and none within [`SHORTEST_PUT_OFF`].
+    ///
+    /// So a burst runs about as fast as its turns allow. And once each job of
+    /// a backlog has come up, the backlog costs the worker no more than that
+    /// many claims a second, however long it is, and leaves it time for other
+    /// jobs.
     pub fn add_at_most(
         &mut self,
         at_once: NonZeroU32,
@@ -296,16 +317,19 @@ impl Handlers {
         self.add_in_turns(at_once, NO_TURN_WHILE_OFF, handlers)
     }
 
-    /// Adds `handlers`, of whose jobs `at_once` run at a time. One that finds
-    /// no turn free is put off with an error of the code `no_turn`.
+    /// Adds `handlers`, of whose jobs `at_once` run at a time. One that gets
+    /// no turn is put off with an error of the code `no_turn`.
     fn add_in_turns(
         &mut self,
         at_once: NonZeroU32,
         no_turn: &'static str,
         handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
     ) -> anyhow::Result<()> {
+        let at_most = usize::try_from(at_once.get())?;
+        let waiting = at_most.saturating_mul(usize::try_from(WAITING_FOR_EACH)?);
         let turns = Turns {
-            free: Arc::new(Semaphore::new(usize::try_from(at_once.get())?)),
+            free: Arc::new(Semaphore::new(at_most)),
+            seats: Arc::new(Semaphore::new(waiting.min(Semaphore::MAX_PERMITS))),
             line: Arc::new(Line::new(at_once)),
             no_turn,
         };
@@ -407,23 +431,70 @@ impl Switch {
 struct Turns {
     /// One for each job that may run.
     free: Arc<Semaphore>,
-    /// Where a job that finds none free waits, in the queue.
+    /// One for each job that may wait for one of these in the worker.
+    seats: Arc<Semaphore>,
+    /// Where any other waits, in the queue.
     line: Arc<Line>,
     /// The code of its error.
     no_turn: &'static str,
 }
 
 impl Turns {
-    /// Takes a turn, for as long as what this returns is kept. Fails, so as to
-    /// put the job off, where none is free.
-    fn take(&self) -> Result<OwnedSemaphorePermit, AppError> {
-        self.free.clone().try_acquire_owned().map_err(|_| {
-            AppError::too_many_requests(
-                self.no_turn,
-                "as many of these jobs as may run at once are running",
-                self.line.join(),
-            )
-        })
+    /// Takes a turn, for as long as what this returns is kept. Where none is
+    /// free, waits for one as one of `waiting`, for [`PATIENCE_FOR_A_TURN`] at
+    /// most, if there is a seat. Fails, so as to put the job off, if it gets
+    /// none.
+    async fn take(&self, waiting: &Waiting) -> Result<OwnedSemaphorePermit, AppError> {
+        if let Ok(turn) = self.free.clone().try_acquire_owned() {
+            return Ok(turn);
+        }
+        if let Ok(_seat) = self.seats.try_acquire() {
+            let _waits = waiting.one_more();
+            let next = self.free.clone().acquire_owned();
+            if let Ok(Ok(turn)) = tokio::time::timeout(PATIENCE_FOR_A_TURN, next).await {
+                return Ok(turn);
+            }
+        }
+        Err(AppError::too_many_requests(
+            self.no_turn,
+            "as many of these jobs as may run at once are running",
+            self.line.join(),
+        ))
+    }
+}
+
+/// The jobs in hand that wait for a [turn](Turns::take). They do nothing
+/// meanwhile, so they hold none of the worker's slots.
+#[derive(Clone, Default)]
+struct Waiting(Arc<(AtomicUsize, Notify)>);
+
+impl Waiting {
+    /// How many there are.
+    fn count(&self) -> usize {
+        self.0.0.load(Ordering::SeqCst)
+    }
+
+    /// Counts one more, for as long as what this returns is kept, and tells
+    /// the worker that its slot is free.
+    fn one_more(&self) -> Waits<'_> {
+        let (count, freed) = &*self.0;
+        count.fetch_add(1, Ordering::SeqCst);
+        freed.notify_one();
+        Waits(count)
+    }
+
+    /// Returns once a job has begun to wait since this last did.
+    async fn freed_a_slot(&self) {
+        self.0.1.notified().await;
+    }
+}
+
+/// One job that waits.
+struct Waits<'a>(&'a AtomicUsize);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -433,7 +504,7 @@ struct Line {
     /// The time from one to the next.
     spacing: Duration,
     /// When the next one to join may come back.
-    end: Mutex<tokio::time::Instant>,
+    end: Mutex<Instant>,
 }
 
 impl Line {
@@ -441,17 +512,43 @@ impl Line {
     fn new(at_once: NonZeroU32) -> Self {
         Self {
             spacing: Duration::from_secs(1) / BACK_A_SECOND / at_once.get(),
-            end: Mutex::new(tokio::time::Instant::now()),
+            end: Mutex::new(Instant::now()),
         }
     }
 
     /// Takes the next place, and returns how long it is until then.
     fn join(&self) -> Duration {
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
         let place = (*end).max(now + SHORTEST_PUT_OFF);
         *end = place + self.spacing;
         place - now
+    }
+}
+
+/// When the jobs that a worker put off are due, for it to look for each then
+/// rather than as it polls next: a turn may be free before that.
+#[derive(Clone, Default)]
+struct PutOff(Arc<Mutex<BTreeSet<Instant>>>);
+
+impl PutOff {
+    /// Adds a job that is due in `wait`.
+    fn add(&self, wait: Duration) {
+        let mut due = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        due.insert(Instant::now() + wait);
+        if due.len() > LOOKED_FOR {
+            due.pop_last();
+        }
+    }
+
+    /// When the next one is due. Forgets those that were due as the worker last
+    /// `looked`: it took them, or looks again once it has a slot free.
+    fn next(&self, looked: Instant) -> Option<Instant> {
+        let mut due = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while due.first().is_some_and(|first| *first <= looked) {
+            due.pop_first();
+        }
+        due.first().copied()
     }
 }
 
@@ -465,6 +562,8 @@ pub struct Worker {
     finish: FinishJob,
     handlers: Arc<Handlers>,
     concurrency: u32,
+    waiting: Waiting,
+    put_off: PutOff,
     /// The endings of tries that did not succeed, each in a task of its own
     /// until the queue has taken the job back, or it is kept as a dead job.
     endings: TaskTracker,
@@ -482,6 +581,8 @@ impl Worker {
             finish: jobs.finish_job.clone(),
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
+            waiting: Waiting::default(),
+            put_off: PutOff::default(),
             endings: TaskTracker::new(),
             metrics: JobMetrics::new(&global::meter(env!("CARGO_CRATE_NAME"))),
             heartbeat: Heartbeat::reaching("the job worker", JOB_STALL),
@@ -513,11 +614,14 @@ impl Worker {
                 break;
             }
             while tries.try_join_next().is_some() {}
-            let busy = u32::try_from(tries.len()).unwrap_or(u32::MAX);
+            let busy = tries.len().saturating_sub(self.waiting.count());
+            let busy = u32::try_from(busy).unwrap_or(u32::MAX);
             let free = self.concurrency.saturating_sub(busy);
+            let (looked, mut answered) = (Instant::now(), false);
             if free > 0 {
                 let claimed = self.claim.execute(free).await;
-                self.heartbeat.reached(claimed.is_ok());
+                answered = claimed.is_ok();
+                self.heartbeat.reached(answered);
                 match claimed {
                     Ok(claims) => {
                         // As many as there was room for: there may be more.
@@ -536,8 +640,12 @@ impl Worker {
                     ),
                 }
             }
+            // A queue that fails is asked again as the worker polls.
+            let next = self.put_off.next(looked).filter(|_| answered);
             tokio::select! {
                 _ = poll.tick() => {}
+                () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
+                () = self.waiting.freed_a_slot() => {}
                 Some(_) = tries.join_next(), if !tries.is_empty() => {}
                 // Checked at the top; a sender gone stops the worker too.
                 changed = shutdown.changed() => if changed.is_err() { break },
@@ -611,8 +719,8 @@ impl Worker {
         let id = job.id().to_string();
         let tags = [("job.id", id.as_str()), ("job.kind", kind.name())];
         let attempt = async {
-            let started = Instant::now();
-            let result = self.attempt(&mut claim).await;
+            let mut started = Instant::now();
+            let result = self.attempt(&mut claim, &mut started).await;
             let done = result.is_ok();
             let ending = self.clone().end(claim, result, started);
             if done {
@@ -635,6 +743,7 @@ impl Worker {
         let left = matches!(&result, Err(err) if err.code() == MODULE_OFF);
         let put_off = left || matches!(&result, Err(err) if err.retry_after().is_some());
         let failure = result.as_ref().err().map(AppError::code);
+        let wait = result.as_ref().err().and_then(AppError::retry_after);
         let ended = match &result {
             Err(why) if left => self.finish.leave(&claim, why).await,
             _ => self.finish.execute(&claim, result).await,
@@ -648,6 +757,9 @@ impl Worker {
                 if let Some(code) = failure.filter(|_| !yet_to_run) {
                     span.record("otel.status_code", "ERROR");
                     span.record("error.type", code);
+                }
+                if let Some(wait) = wait.filter(|_| yet_to_run) {
+                    self.put_off.add(wait.max(SHORTEST_PUT_OFF));
                 }
                 self.metrics
                     .record(claim.kind(), outcome, started.elapsed());
@@ -670,8 +782,9 @@ impl Worker {
     /// Tries `claim`'s job, if nothing puts it off. What may do so is asked
     /// before the kind's timeout begins, and the schedule of a run last: a run
     /// that has begun is for the newest time until then, however often it is
-    /// put off after that.
-    async fn attempt(&self, claim: &mut Claim) -> Result<(), AppError> {
+    /// put off after that. Sets `started` to now once it has waited for a turn,
+    /// which is no part of what the try takes.
+    async fn attempt(&self, claim: &mut Claim, started: &mut Instant) -> Result<(), AppError> {
         let kind = claim.kind();
         let Some(handles) = self.handlers.get(kind) else {
             // `Modules` checks for this at startup: only a bug gets here.
@@ -692,7 +805,14 @@ impl Worker {
         {
             return Ok(());
         }
-        let turn = handles.turns.as_ref().map(Turns::take).transpose()?;
+        let turn = match &handles.turns {
+            Some(turns) => {
+                let turn = turns.take(&self.waiting).await;
+                *started = Instant::now();
+                Some(turn?)
+            }
+            None => None,
+        };
         let handler = handles.handler.clone();
         let try_it = |job| try_job(kind, handler, turn, job);
         self.turn.execute(claim, try_it).await
@@ -812,7 +932,10 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::{DeadJobs, observability::propagate_by_default, switches::FeaturesOff};
+    use crate::{
+        DeadJobs, observability::propagate_by_default, switches::FeaturesOff,
+        testing::RuntimesClock,
+    };
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -848,6 +971,21 @@ mod tests {
             self.most.fetch_max(running, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
             self.running.fetch_sub(1, Ordering::SeqCst);
+            self.done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Takes as long as it is told to, and counts the jobs that it has done.
+    struct Takes {
+        each: Duration,
+        done: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl JobHandler for Takes {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            tokio::time::sleep(self.each).await;
             self.done.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1062,7 +1200,7 @@ mod tests {
             self.port().enqueue(job).await.unwrap();
             let worker = self.worker(1);
             let mut claims = worker.claim.execute(1).await.unwrap();
-            worker.attempt(&mut claims[0]).await
+            worker.attempt(&mut claims[0], &mut Instant::now()).await
         }
 
         fn ran(&self) -> usize {
@@ -1125,7 +1263,8 @@ mod tests {
     /// Runs a job of `kind` once it has a turn, as the worker does.
     async fn take_a_turn(handlers: &Handlers, kind: JobKind) -> Result<(), AppError> {
         let handles = handlers.get(kind).unwrap();
-        let _turn = handles.turns.as_ref().unwrap().take()?;
+        let turns = handles.turns.as_ref().unwrap();
+        let _turn = turns.take(&Waiting::default()).await?;
         handles.handler.handle(&first_try(kind)).await
     }
 
@@ -1199,7 +1338,7 @@ mod tests {
         let unreadable = setup_with(FakeFeatures::unreadable());
         let taken = setup_with(FakeFeatures::on(&[SWEEPING]));
         let turns = taken.handlers.get(SWEEP).unwrap().turns.clone().unwrap();
-        let _only_one = turns.take().unwrap();
+        let _only_one = turns.take(&Waiting::default()).await.unwrap();
 
         for (setup, code) in [
             (unreadable, "job.feature_unreadable"),
@@ -1254,10 +1393,11 @@ mod tests {
         let counted = Arc::new(Counted::default());
         let handlers = taking_turns(2, &counted);
 
-        for ran_before in [0, 2] {
+        // Two run, and four for each of them wait.
+        for ran_before in [0, 10] {
             assert_eq!(counted.done.load(Ordering::SeqCst), ran_before);
             let mut tries = JoinSet::new();
-            for kind in [WORKS, SLOW, WORKS, SLOW, WORKS] {
+            for kind in [WORKS, SLOW, WORKS].into_iter().cycle().take(13) {
                 let handlers = handlers.clone();
                 tries.spawn(async move { take_a_turn(&handlers, kind).await });
             }
@@ -1270,76 +1410,254 @@ mod tests {
             assert!(put_off.iter().all(|err| err.code() == "job.no_turn"));
         }
 
-        assert_eq!(counted.done.load(Ordering::SeqCst), 4, "two each time");
+        assert_eq!(counted.done.load(Ordering::SeqCst), 20, "ten each time");
         assert_eq!(counted.most.load(Ordering::SeqCst), 2, "of both kinds");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn jobs_that_get_no_turn_come_back_one_after_another_however_many_there_are() {
-        let handlers = taking_turns(2, &Arc::new(Sleeps));
-        let mut running = JoinSet::new();
-        for _ in 0..2 {
-            let handlers = handlers.clone();
-            running.spawn(async move { take_a_turn(&handlers, SLOW).await });
-        }
-        tokio::task::yield_now().await;
-        let put_off = async || {
-            let refused = take_a_turn(&handlers, SLOW).await.unwrap_err();
-            assert_eq!(refused.code(), "job.no_turn");
-            refused.retry_after().expect("later")
-        };
+    async fn a_job_waits_for_a_turn_for_a_second_and_then_gets_the_next_place_in_the_line() {
+        let handlers = taking_turns(1, &Arc::new(Sleeps));
+        let turns = handlers.get(SLOW).unwrap().turns.clone().unwrap();
+        let waiting = Waiting::default();
+        let only_one = turns.take(&waiting).await.unwrap();
 
-        let mut waits = Vec::new();
-        for _ in 0..1_000 {
-            waits.push(put_off().await.as_millis());
+        let (started, mut waits) = (Instant::now(), JoinSet::new());
+        for _ in 0..4 {
+            let (turns, waiting) = (turns.clone(), waiting.clone());
+            waits.spawn(async move { turns.take(&waiting).await.map(drop) });
         }
-        let a_hundred_a_second: Vec<_> = (0..1_000).map(|place| 1_000 + 10 * place).collect();
-        assert_eq!(waits, a_hundred_a_second);
+        let moment = Duration::from_millis(1);
+        tokio::time::sleep(moment).await;
+        assert_eq!(waiting.count(), 4);
+        let no_seat = turns.take(&waiting).await.unwrap_err();
+        assert_eq!(started.elapsed(), moment, "put off at once");
 
-        tokio::time::advance(Duration::from_secs(5)).await;
-        let behind_them = put_off().await;
-        assert_eq!(behind_them, Duration::from_secs(6));
-        tokio::time::advance(Duration::from_secs(30)).await;
-        let once_all_are_back = put_off().await;
-        assert_eq!(once_all_are_back, SHORTEST_PUT_OFF);
+        let mut back = vec![no_seat.retry_after().unwrap()];
+        for waited in waits.join_all().await {
+            back.push(waited.unwrap_err().retry_after().unwrap());
+        }
+        assert_eq!(started.elapsed(), PATIENCE_FOR_A_TURN);
+        assert_eq!(waiting.count(), 0);
+        let after = |ms| Duration::from_millis(ms);
+        // The line has moved on by the second that they waited.
+        assert_eq!(back[..3], [after(1_000), after(1_000), after(1_020)]);
+
+        let next = turns.take(&waiting);
+        let ((), next) = tokio::join!(async { drop(only_one) }, next);
+        assert!(next.is_ok(), "a turn that ends goes to whoever waits");
+    }
+
+    #[test]
+    fn jobs_that_get_no_turn_come_back_one_after_another_however_many_there_are() {
+        let clock = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        clock.block_on(async {
+            let line = Line::new(NonZeroU32::new(2).unwrap());
+            let waits: Vec<_> = (0..1_000).map(|_| line.join().as_millis()).collect();
+            let a_hundred_a_second: Vec<_> = (0..1_000).map(|place| 1_000 + 10 * place).collect();
+            assert_eq!(waits, a_hundred_a_second);
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert_eq!(line.join(), Duration::from_secs(6), "behind them");
+            tokio::time::advance(Duration::from_secs(30)).await;
+            assert_eq!(line.join(), SHORTEST_PUT_OFF, "once all are back");
+        });
     }
 
     /// However many of the jobs that take turns are due, and however long
     /// each runs, as emails do while the mail server is slow, other jobs
-    /// have slots left.
+    /// have slots left. Those that wait for a turn hold none.
     #[tokio::test(start_paused = true)]
     async fn a_backlog_of_jobs_that_take_turns_does_not_hold_up_other_jobs() {
-        let _traced = traced();
-        let mut setup = setup();
-        let other = Arc::new(Counted::default());
-        setup.handlers = Handlers::default();
-        setup
-            .handlers
-            .add_at_most(
-                NonZeroU32::MIN,
-                [(WORKS, Arc::new(Sleeps) as Arc<dyn JobHandler>)],
-            )
-            .unwrap();
-        setup
-            .handlers
-            .add([(OTHER, other.clone() as Arc<dyn JobHandler>)])
-            .unwrap();
-        for _ in 0..100 {
+        let one_that_runs_and_as_many_as_may_wait = 5;
+        for (backlog, slots) in [(100, 4), (one_that_runs_and_as_many_as_may_wait, 2)] {
+            let _traced = traced();
+            let mut setup = setup();
+            let other = Arc::new(Counted::default());
+            setup.handlers = Handlers::default();
+            setup
+                .handlers
+                .add_at_most(
+                    NonZeroU32::MIN,
+                    [(WORKS, Arc::new(Sleeps) as Arc<dyn JobHandler>)],
+                )
+                .unwrap();
+            setup
+                .handlers
+                .add([(OTHER, other.clone() as Arc<dyn JobHandler>)])
+                .unwrap();
+            for _ in 0..backlog {
+                setup.enqueue(WORKS).await;
+            }
+            setup.enqueue(OTHER).await;
+            let (stop, stopped) = watch::channel(false);
+            let started = Instant::now();
+            let running = tokio::spawn(setup.worker(slots).run(stopped));
+
+            while other.done.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            let took = started.elapsed();
+            assert!(
+                took < PATIENCE_FOR_A_TURN.min(SHORTEST_PUT_OFF),
+                "it waited {took:?}"
+            );
+            stop.send_replace(true);
+            running.await.unwrap();
+        }
+    }
+
+    /// As the emails of 60 people who sign up at once do, whether the mail
+    /// server takes each in some milliseconds or in half a second.
+    #[tokio::test(start_paused = true)]
+    async fn the_jobs_of_a_burst_run_about_as_fast_as_their_turns_allow() {
+        for (burst, each, all) in [
+            (60, 5, 2_000),
+            (60, 200, 6_500),
+            (60, 500, 16_000),
+            (16, 200, 1_800),
+        ] {
+            let _traced = traced();
+            let clock = RuntimesClock(Instant::now());
+            let mut setup = setup_at(Arc::new(InMemoryJobQueue::default()), Arc::new(clock));
+            let takes = Arc::new(Takes {
+                each: Duration::from_millis(each),
+                done: AtomicUsize::new(0),
+            });
+            setup.handlers = taking_turns(2, &takes);
+            for _ in 0..burst {
+                setup.enqueue(WORKS).await;
+            }
+            let (stop, stopped) = watch::channel(false);
+            let running = tokio::spawn(setup.worker(8).run(stopped));
+
+            tokio::time::sleep(Duration::from_millis(all)).await;
+
+            let done = takes.done.load(Ordering::SeqCst);
+            assert_eq!(done, burst, "{each} ms each, in {all} ms");
+            stop.send_replace(true);
+            running.await.unwrap();
+        }
+    }
+
+    /// Puts each job off after a while, for as long as it is told to, and then
+    /// runs it.
+    struct Again {
+        later: Duration,
+        ran: Mutex<Vec<Instant>>,
+    }
+
+    #[async_trait]
+    impl JobHandler for Again {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            let first = {
+                let mut ran = self.ran.lock().unwrap();
+                ran.push(Instant::now());
+                ran.len() == 1
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if first {
+                let later = self.later;
+                return Err(AppError::too_many_requests("tests.busy", "not yet", later));
+            }
+            Ok(())
+        }
+    }
+
+    /// And not as the worker polls next, a second after it last did. In the
+    /// last case, the job falls due while the worker looks for jobs.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_was_put_off_runs_again_as_soon_as_it_is_due() {
+        for (each_look_takes, later, runs) in [
+            (0, 0, [0, 1_300]),
+            (0, 1_400, [0, 1_700]),
+            (400, 1_050, [400, 2_200]),
+        ] {
+            let _traced = traced();
+            let started = Instant::now();
+            let queue = Failing::slow_to_claim(Duration::from_millis(each_look_takes));
+            let mut setup = setup_at(queue, Arc::new(RuntimesClock(started)));
+            let again = Arc::new(Again {
+                later: Duration::from_millis(later),
+                ran: Mutex::default(),
+            });
+            setup.handlers = Handlers::default();
+            let handler = again.clone() as Arc<dyn JobHandler>;
+            setup.handlers.add([(WORKS, handler)]).unwrap();
             setup.enqueue(WORKS).await;
-        }
-        setup.enqueue(OTHER).await;
-        let (stop, stopped) = watch::channel(false);
-        let started = tokio::time::Instant::now();
-        let running = tokio::spawn(setup.worker(4).run(stopped));
+            let (stop, stopped) = watch::channel(false);
+            let running = tokio::spawn(setup.worker(1).run(stopped));
 
-        while other.done.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            stop.send_replace(true);
+            running.await.unwrap();
 
-        let took = started.elapsed();
-        assert!(took < SHORTEST_PUT_OFF, "it waited {took:?} behind them");
-        stop.send_replace(true);
-        running.await.unwrap();
+            let ran = again.ran.lock().unwrap().clone();
+            let ran: Vec<_> = ran.iter().map(|ran| (*ran - started).as_millis()).collect();
+            assert_eq!(ran, runs, "put off for {later} ms");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_looks_for_the_soonest_of_the_jobs_that_it_put_off() {
+        let (second, day) = (Duration::from_secs(1), Duration::from_secs(86_400));
+        let (put_off, started) = (PutOff::default(), Instant::now());
+        assert_eq!(put_off.next(started), None);
+
+        for milliseconds in 0..10_000 {
+            put_off.add(day + Duration::from_millis(milliseconds));
+        }
+        put_off.add(second * 2);
+        put_off.add(second);
+
+        assert_eq!(put_off.0.lock().unwrap().len(), LOOKED_FOR);
+        for (looked, next) in [
+            (Duration::ZERO, second),
+            (second - Duration::from_millis(1), second),
+            (second, second * 2),
+            (second * 2, day),
+        ] {
+            let next = Some(started + next);
+            assert_eq!(put_off.next(started + looked), next, "after {looked:?}");
+        }
+    }
+
+    /// The wait is no part of the try: each has its whole timeout, and what is
+    /// told of how long tries take says nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_waited_for_its_turn_is_timed_from_then() {
+        let _traced = traced();
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let takes = Arc::new(Takes {
+            each: SLOW.timeout() * 3 / 4,
+            done: AtomicUsize::new(0),
+        });
+        let mut setup = setup();
+        setup.handlers = taking_turns(1, &takes);
+        for _ in 0..4 {
+            setup.enqueue(SLOW).await;
+        }
+        let mut worker = setup.worker(4);
+        worker.metrics = JobMetrics::new(&provider.meter("test"));
+
+        worker.run_due().await;
+
+        assert_eq!(takes.done.load(Ordering::SeqCst), 4);
+        provider.force_flush().unwrap();
+        let longest = histograms(&exporter)
+            .into_iter()
+            .map(|(_, _, longest)| longest);
+        assert_eq!(
+            longest.collect::<Vec<_>>(),
+            [Some(takes.each.as_secs_f64())]
+        );
     }
 
     /// Nor do jobs that go back to the queue while it takes none, as
@@ -1807,12 +2125,14 @@ mod tests {
     }
 
     /// The in-memory queue, but for `fails`, which fails as a queue that
-    /// does not answer does, and for taking a job, new or back from a
-    /// worker, which waits for a permit.
+    /// does not answer does, for taking a job, new or back from a worker,
+    /// which waits for a permit, and for handing jobs out, which takes
+    /// `claims_take`.
     struct Failing {
         queue: InMemoryJobQueue,
         fails: &'static str,
         pushes: Semaphore,
+        claims_take: Duration,
     }
 
     impl Failing {
@@ -1821,6 +2141,17 @@ mod tests {
                 queue: InMemoryJobQueue::default(),
                 fails,
                 pushes: Semaphore::new(Semaphore::MAX_PERMITS),
+                claims_take: Duration::ZERO,
+            })
+        }
+
+        /// Fails nothing, and takes a while to hand jobs out.
+        fn slow_to_claim(claims_take: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                queue: InMemoryJobQueue::default(),
+                fails: "",
+                pushes: Semaphore::new(Semaphore::MAX_PERMITS),
+                claims_take,
             })
         }
 
@@ -1832,6 +2163,7 @@ mod tests {
                 queue: InMemoryJobQueue::default(),
                 fails: "",
                 pushes: Semaphore::new(0),
+                claims_take: Duration::ZERO,
             })
         }
 
@@ -1861,7 +2193,11 @@ mod tests {
             limit: u32,
         ) -> Result<Vec<ClaimedJob>, AppError> {
             self.check("claim")?;
-            self.queue.claim(now, lease_until, limit).await
+            let claimed = self.queue.claim(now, lease_until, limit).await;
+            if !self.claims_take.is_zero() {
+                tokio::time::sleep(self.claims_take).await;
+            }
+            claimed
         }
 
         async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
@@ -2115,6 +2451,26 @@ mod tests {
         }
     }
 
+    /// However many jobs it put off while the queue answered, or its log
+    /// would fill with one error for each.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_asks_a_queue_that_fails_again_once_a_second() {
+        let traced = TracedErrors::start();
+        let worker = setup_with(Failing::on("claim")).worker(2);
+        for milliseconds in 1..2_000 {
+            worker.put_off.add(Duration::from_millis(milliseconds));
+        }
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(worker.run(stopped));
+
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        stop.send_replace(true);
+        running.await.unwrap();
+
+        let twice_as_it_starts_and_each_second = 4;
+        assert_eq!(traced.events().len(), twice_as_it_starts_and_each_second);
+    }
+
     #[tokio::test]
     async fn a_try_whose_end_cannot_be_saved_is_logged_with_its_cause_as_the_error() {
         let traced = TracedErrors::start();
@@ -2293,6 +2649,19 @@ mod tests {
         metrics.record(WORKS, Outcome::Done, Duration::from_millis(20));
         provider.force_flush().unwrap();
 
+        let (done, retried) = ("outcome=done", "outcome=retried");
+        assert_eq!(
+            histograms(&exporter),
+            [
+                (format!("job.kind=tests:Works,{done}"), 2, Some(0.03)),
+                (format!("job.kind=tests:Works,{retried}"), 1, Some(0.01)),
+            ]
+        );
+    }
+
+    /// What `exporter` got of `jobs.try.duration`: the attributes of each
+    /// point, how many tries it counts, and how long the longest took.
+    fn histograms(exporter: &InMemoryMetricExporter) -> Vec<(String, u64, Option<f64>)> {
         let mut points = Vec::new();
         for resource in exporter.get_finished_metrics().unwrap() {
             for scope in resource.scope_metrics() {
@@ -2308,18 +2677,12 @@ mod tests {
                             .attributes()
                             .map(|kv| format!("{}={}", kv.key, kv.value))
                             .collect();
-                        points.push((attributes.join(","), point.count()));
+                        points.push((attributes.join(","), point.count(), point.max()));
                     }
                 }
             }
         }
-        points.sort();
-        assert_eq!(
-            points,
-            [
-                ("job.kind=tests:Works,outcome=done".to_owned(), 2),
-                ("job.kind=tests:Works,outcome=retried".to_owned(), 1),
-            ]
-        );
+        points.sort_by(|one, other| one.0.cmp(&other.0));
+        points
     }
 }
