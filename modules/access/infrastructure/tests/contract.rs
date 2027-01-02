@@ -2053,6 +2053,8 @@ async fn lists_changes_newest_first_narrowed_and_paged(store: &dyn AccessStore) 
         (narrowed(Some(admin), None, Some(read_urn)), vec![c3.id]),
         (narrowed(Some(admin), Some(bob), None), vec![c5.id]),
         (narrowed(Some(Uuid::now_v7()), None, None), vec![]),
+        // Postgres holds no NUL in a text, and refuses one that is bound.
+        (narrowed(None, None, Some("a\0b")), vec![]),
     ] {
         assert_eq!(ids(&recorded(store, &filter).await), expected, "{filter:?}");
     }
