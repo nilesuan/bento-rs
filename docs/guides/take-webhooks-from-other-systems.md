@@ -207,7 +207,7 @@ curl -s http://localhost:8080/api/v1/incoming-webhooks/orders:ParcelNews \
 
 ## 5. Set it up at the sender
 
-Give it the address, `https://api.example.com/api/v1/incoming-webhooks/orders:ParcelNews`, and only the events that the module needs. What its page says as of 2027-01-01:
+Give it the address, `https://api.example.com/api/v1/incoming-webhooks/orders:ParcelNews`, and only the events that the module needs. Where `APP_ALLOWED_HOSTS` lists the hosts that the server answers for, have it list this one too. What the sender's page says as of 2027-01-01:
 
 | Sender | Check | What to set there |
 | --- | --- | --- |
@@ -247,6 +247,7 @@ The sender's page shows what it got:
 | 401 `authentication.required` | The signature was not even looked at: no policy lets this caller send ([below](#8-decide-who-may-send)) |
 | 404 `feature.unavailable` | The webhook is off, or has no secret, or its module is off, or no module declares one of this name |
 | 413 `request.too_large` | It is larger than the webhook takes |
+| 421 `request.unknown_host` | `APP_ALLOWED_HOSTS` does not list the host of the address |
 | 422 `jobs.webhook_unreadable` | The function could not read it. The log has the error's code, and nothing of what was sent |
 | 429 | Too many requests from this address ([limits](../architecture.md#configuration)), or with `jobs.too_many_large_webhooks`, more than four at once that are larger than 64 KiB |
 | 500, 503 | The database or the queue did not answer, or with `jobs.webhooks_at_capacity`, this process already reads 16 large requests. The sender should try again |
