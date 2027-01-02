@@ -350,7 +350,8 @@ mod tests {
             ..AttemptLimits::unlimited(AttemptKeys::random())
         };
         // One `Attempts` for both flows, so that only their names keep their
-        // quiet periods apart: each use case has one of its own.
+        // quiet periods apart: each use case has one of its own, but for
+        // `ConnectApp`, which shares `SignIn`'s.
         let clock = Arc::new(MovingClock::at(Harness::new().now()));
         let attempts = Attempts::new(limiter, clock, &limits);
         let traced = TracedWarnings::down_to(tracing::Level::INFO);

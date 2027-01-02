@@ -2680,6 +2680,8 @@ pub fn select(
             Owner::Instructions(name) | Owner::Switches(name) | Owner::Tests(name) => {
                 BTreeSet::from([name])
             }
+            // No test reads one.
+            Owner::Journey => BTreeSet::new(),
             Owner::Everything | Owner::Image | Owner::Fuzzing | Owner::Nothing => packages
                 .iter()
                 .map(|package| package.name.as_str())

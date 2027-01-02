@@ -8,6 +8,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
 ### Added
 
+- **`cargo xtask journeys` walks through the whole API on the program itself, as its clients do** (#574, [ADR 0237](docs/adr/0237-walk-through-the-whole-api-with-hurl.md), which amends [ADR 0045](docs/adr/0045-test-in-tiers.md)). It starts Postgres, Valkey, RabbitMQ, S3Mock and Mailpit in Docker, builds the program and starts it, and runs the files of `server/tests/journeys/` on it with [Hurl](https://hurl.dev). Then it takes everything away again. The eleven journeys sign people up and in, follow the links in their emails, place orders, upload files, give access and take it away, release a feature, let a program in, guess a password, and delete a user. One does over GraphQL what the others do over REST. They also show whoever writes a client what to send, and run on [another server that is there for tests](docs/testing.md#journeys). What else the program needs, such as a setting of a project's own module, goes in `settings.env` beside them. CI runs them in a job of its own, API journeys, on each push to `main` and on each pull request that can change the server.
+
+  A project that holds a copy of Bento takes `server/tests/journeys/`; `xtask/src/journeys.rs`, with its lines in `affected.rs`, `commands.rs`, `documents.rs`, `integrations.rs` and `lib.rs` there, and `dotenvy` in `xtask/Cargo.toml`; and the job `journeys` of `pull-request.yml`, with its output in the job `changes`. Once API journeys has passed on its default branch, it makes that a required check. One that takes Bento as packages has the command from the release on, and [writes journeys of its own](docs/testing.md#journeys).
+
 - **Load tests** (#573, [ADR 0241](docs/adr/0241-measure-load-beside-the-last-release.md)): `cargo run --release -p load-tests` starts the program that `cargo build --release -p server` made, on a database of its own, and says how many requests it handles, where its answers slow down, and what it does with more than it can take. It fails where an answer is wrong, a confirmed order is lost, or the server seems dead while it is busy. `--beside` measures another build in turns with it, and fails if yours is slower by 10% or more, and `--set` tries a setting, such as a larger database pool ([guide](docs/guides/measure-load.md)). A workflow of its own measures `main` beside the last release each week, and gates nothing.
 
   A project need not take it. One that holds a copy of Bento, and wants it, takes `load-tests/`, its line in the root `Cargo.toml`, `.github/workflows/load.yml` and the role in `xtask/src/architecture.rs`, and changes the requests to those of its own modules.
@@ -58,6 +62,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
   On Windows, `cargo xtask prove` says to leave the proofs to CI, and no longer names a job that a project's CI does not have.
 
   A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
+
+- **Attempts refused past the limit on sign-ins are logged once every 5 seconds, not twice** (#557), while `identity:ConnectedApps` is on. Letting an app into an account counts as an attempt to sign in, but kept its own time of when a refusal was last logged, so one flood at both put two `too many attempts: refused` events in the log for each that [ADR 0137](docs/adr/0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) promises. Now the two share it. `identity.attempts.refused` counted each refusal once all along.
+
+  A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `attempts` in `modules/identity/application/src/sign_in.rs`, `ConnectApp::new` in `connect_app.rs`, and `IdentityUseCases::new` and `AppSignInUseCases::new` in `lib.rs`.
 
 ## [0.5.0] - 2026-12-31
 
