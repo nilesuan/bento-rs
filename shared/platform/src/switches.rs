@@ -160,7 +160,12 @@ impl Switches {
     pub fn from_env(
         modules: impl IntoIterator<Item = (&'static str, Runs)>,
     ) -> Result<Self, SwitchError> {
-        Self::from_lookup(modules, |name| std::env::var(name).ok(), Path::new(""))
+        // What is not UTF-8 is set, and is no switch's `true` or `false`.
+        let lookup = |name: &str| {
+            let value = std::env::var_os(name)?;
+            Some(value.to_string_lossy().into_owned())
+        };
+        Self::from_lookup(modules, lookup, Path::new(""))
     }
 
     /// Reads them through `lookup`, which returns the value of a variable if

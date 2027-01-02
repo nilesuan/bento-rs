@@ -95,10 +95,14 @@ mod http;
 
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{PermissionsExt, symlink},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -283,15 +287,53 @@ mod binary {
         }
     }
 
+    /// It is set, in Latin-1 say. As good as unset, it would mean the default,
+    /// which for the first of these lets everyone in.
+    #[test]
+    fn a_setting_that_is_not_utf_8_stops_a_command_with_an_error_that_names_it() {
+        for (name, said) in [
+            (
+                "AUTH_OIDC_REQUIRED_CLAIM",
+                "the value of AUTH_OIDC_REQUIRED_CLAIM is not UTF-8",
+            ),
+            (
+                "FILES_S3_BUCKET",
+                "the value of FILES_S3_BUCKET is not UTF-8",
+            ),
+            ("FILES_ENABLED", "invalid value for FILES_ENABLED"),
+        ] {
+            let good = [
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+                ("FILES_STORAGE", "s3"),
+                ("FILES_S3_BUCKET", "files"),
+            ];
+            let stderr = refuses_settings_with(&good, |command| {
+                command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
+            });
+
+            assert!(stderr.contains(said), "{name}: {stderr}");
+            assert!(!stderr.contains("employ"), "{name}: {stderr}");
+        }
+    }
+
     /// What a command says as it stops at the settings in `env`.
     fn refuses_settings(env: &[(&str, &str)]) -> String {
+        refuses_settings_with(env, |_| ())
+    }
+
+    /// The same, where `further` sets what no `&str` can hold.
+    fn refuses_settings_with(env: &[(&str, &str)], further: impl FnOnce(&mut Command)) -> String {
         let dir = tempfile::tempdir().expect("a new directory");
         // Nothing answers there: the settings are read before anything
         // connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
         let env = [&[JWT_SECRET], env].concat();
 
-        let output = run_binary_with(&["migrate"], nowhere, dir.path(), dir.path(), &env);
+        let mut migrate = command(&["migrate"], nowhere, dir.path(), dir.path(), &env);
+        further(&mut migrate);
+        let output = migrate.output().expect("the binary runs");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");

@@ -162,7 +162,7 @@ AUTH_OIDC_REQUIRED_CLAIM=cognito:groups=employees
 
 - **The claim is what stands before the first `=`, and the value what follows.** A token lets its user in if the claim is that value, or a list that holds it, letter for letter: `Employees` is another value, and so is `employees-of-a-customer`. A boolean counts as the word, so `https://example.com/employee=true` lets in `true` and `"true"`. A number or an object never lets anyone in. Only a claim at the top of the token is read, not one inside another, such as Firebase's `firebase.tenant`.
 - **Everyone else gets 403 `identity.account_not_allowed`**, at every call but the health probes, and no account. It is not a 401, which an app answers with a new token, and that one would be refused too. An account from before opens nothing either: someone whom you take out of the group at the provider is refused with their next token. To stop them before the one that they have expires, give them [the policy that denies everything](#when-someone-leaves-a-company).
-- **Look at the log once after you set it.** Each time a server starts, it says who may come in: `only people whose token has this claim, with this value, may come in`, with the two, or `everyone with a good token may come in`. Nothing else shows that the variable's name is misspelled. A blank value, or one without a claim, an `=` or a value, stops the start.
+- **Look at the log once after you set it.** Each time a server starts, it says who may come in: `only people whose token has this claim, with this value, may come in`, with the two, or `everyone with a good token may come in`. Nothing else shows that the variable's name is misspelled. Both lines are at `INFO`, which a `RUST_LOG` such as `warn` leaves out. A blank value, or one without a claim, an `=` or a value, stops the start, and so does one that is not UTF-8.
 - **When nobody comes in, the log says why:** a `WARN` names the claim, and says whether the token had no such claim, or had it with another value, but not which. It comes once every 5 seconds at most for each of the two.
 - **Accounts that others made before stay**, and open nothing any more. An admin can [delete them](#delete-a-user).
 
@@ -207,7 +207,7 @@ Say a company's customers sign in at the pool already, and only its employees ma
    ```
 
    To have clients send access tokens instead of ID tokens, do what [Amazon Cognito](#amazon-cognito) says: both hold the groups.
-4. **Look in the log** of each instance for `only people whose token has this claim, with this value, may come in`.
+4. **Look in the log** of each instance for `only people whose token has this claim, with this value, may come in`. It is at `INFO`.
 5. **Try it as both.** Sign in to the tool as an employee, then as a customer, and call `GET /api/v1/users/me` with each token: the employee gets a 200, and the customer a 403 `identity.account_not_allowed`. Whoever joined the group only after they signed in has to sign in again.
 6. **When an employee leaves**, take them out of the group, and end their sessions:
 

@@ -58,7 +58,7 @@ One deploy takes a project here from 0.5.0 or later.
 
 - **Likely to matter:** hardly: to a project that implements identity's port `ExternalTokens` itself, or whose own code or tests build an `OidcSettings` or an `OidcConfig`. Each has a new field, `required_claim`, for the claim that `AUTH_OIDC_REQUIRED_CLAIM` may ask of an identity provider's tokens.
 - **Search for:** `ExternalClaims {`, `OidcSettings {` and `OidcConfig {`.
-- **Do:** add `required_claim: Ok(())` to the first, and `required_claim: None` to the others. Everyone with a good token then comes in, as before.
+- **Do:** add `required_claim: Ok(())` to the first, and `required_claim: None` to the others. Everyone with a good token then comes in, as before, and **whatever the setting says**. Where it should count, put the claim and the value of `OidcConfig::required_claim`, which `Config` reads from it, into the `OidcSettings`. Code that reads the tokens itself makes an `identity_domain::RequiredClaim` of the two, and puts into the `ExternalClaims` what its `check` says of the texts in the token's claim.
 
 ### Put each value in `.env` in quotes, and on one line
 

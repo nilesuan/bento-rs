@@ -91,8 +91,8 @@ use notifications_infrastructure::{
 };
 use platform::{
     config::{
-        AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig, JobQueueConfig,
-        MailProvider, MailTransport,
+        self, AuthConfig, Config, ConfigError, EncryptionMode, FileStorage, FilesConfig,
+        JobQueueConfig, MailProvider, MailTransport,
     },
     crypto::{Encryption, ModuleKeys},
     database,
@@ -488,8 +488,9 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
 
     let service = program.service();
-    let from_env = |name: &str| std::env::var(name).ok();
-    let configured = Configured::from_lookup(program, switches, from_env).context(reading)?;
+    let configured =
+        config::from_process(|lookup| Configured::from_lookup(program, switches, lookup))
+            .context(reading)?;
     let config = &configured.config;
 
     // It comes first because telemetry's exporters connect with rustls too.
