@@ -2131,6 +2131,7 @@ mod tests {
     struct Failing {
         queue: InMemoryJobQueue,
         fails: &'static str,
+        failed: AtomicUsize,
         pushes: Semaphore,
         claims_take: Duration,
     }
@@ -2140,6 +2141,7 @@ mod tests {
             Arc::new(Self {
                 queue: InMemoryJobQueue::default(),
                 fails,
+                failed: AtomicUsize::new(0),
                 pushes: Semaphore::new(Semaphore::MAX_PERMITS),
                 claims_take: Duration::ZERO,
             })
@@ -2150,6 +2152,7 @@ mod tests {
             Arc::new(Self {
                 queue: InMemoryJobQueue::default(),
                 fails: "",
+                failed: AtomicUsize::new(0),
                 pushes: Semaphore::new(Semaphore::MAX_PERMITS),
                 claims_take,
             })
@@ -2162,13 +2165,19 @@ mod tests {
             Arc::new(Self {
                 queue: InMemoryJobQueue::default(),
                 fails: "",
+                failed: AtomicUsize::new(0),
                 pushes: Semaphore::new(0),
                 claims_take: Duration::ZERO,
             })
         }
 
+        /// Fails, if `method` is the one that does, but only so often: a worker
+        /// that asked with no wait in between would fill the memory with the
+        /// errors that it logs.
         fn check(&self, method: &str) -> Result<(), AppError> {
             if method == self.fails {
+                let failed = self.failed.fetch_add(1, Ordering::SeqCst);
+                assert!(failed < 100, "`{method}` is asked over and over");
                 Err(AppError::internal(std::io::Error::other(
                     "the queue did not answer",
                 )))
