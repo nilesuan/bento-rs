@@ -140,7 +140,7 @@ impl Program {
 }
 
 async fn has_run(module: &str, resources: &Resources) -> anyhow::Result<bool> {
-    database::has_migrated(resources.module(module)?.database.writer(), module)
+    database::has_migrated(resources.module(module)?.database.writer().pool(), module)
         .await
         .with_context(|| format!("asking the {module} module's database whether it ran there"))
 }
@@ -214,7 +214,7 @@ struct NotBuilt {
 impl UserEraser for NotBuilt {
     async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
         let module = self.module;
-        if !database::has_migrated(self.database.writer(), module)
+        if !database::has_migrated(self.database.writer().pool(), module)
             .await
             .map_err(AppError::internal)?
         {

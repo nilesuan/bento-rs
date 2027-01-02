@@ -48,6 +48,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `impl RevokedTokens for`, `impl AttemptLimiter for` and `DeletedTokens {`.
 - **Do:** add `delete_expired` to the first and `delete_ended` to the second. Each deletes up to `limit` entries that are over, and returns how many; one that keeps nothing past its time returns `Ok(0)`. `DeletedTokens` has two more fields, `revocations` and `attempt_counts`.
 
+### Ask a module's database for its pool where a function takes one
+
+- **Likely to matter:** hardly. `Database::writer()` and `reader()` gave sqlx's `&PgPool`, and now give `platform::database::Connections`, which know for which [tenant](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants) the task works. They take the calls that the pool takes, such as `.fetch_all(self.db.reader())` and `self.db.writer().begin()`, so an adapter that `cargo xtask new-module` wrote compiles as it is. One that hands them to a function of its own that takes a `&PgPool`, or holds a connection for several statements, does not.
+- **Search for:** `PgPool`, `PoolConnection` and `.acquire()`, in `modules/*/infrastructure/src/` and `server/src/`.
+- **Do:** have such a function take `platform::database::Connections<'_>` in place of `&PgPool`. Where it is about connections and not about rows, such as one that runs a migration, give it `self.db.writer().pool()`. `acquire()` gives a `platform::database::Held`, which stands for the connection as sqlx's did, `&mut *held`: call `held.done().await?` after the last statement. What a struct kept of `writer()` or `reader()`, it asks for anew for each statement.
+
 ### Narrow a list by a caller's text with `push_equals`
 
 - **Likely to matter:** to a project whose own list takes a filter that is any text, as `GET /api/v1/jobs/dead?kind=…` does. Postgres holds no NUL in a text, and refuses a query that binds one, so `%00` in such a filter answers 500. A text that a type of the domain has checked, such as a name, holds none.
