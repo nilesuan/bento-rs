@@ -24,7 +24,7 @@ src/large_answers.rs   what the answer to a GraphQL operation takes while it is 
 src/unread.rs          a request's body, which tells whether its client is still sending as it is answered (ADR 0149)
 src/openapi.rs         the REST API's OpenAPI document, from the routes of every module that is on (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
-src/dead_jobs.rs, src/set_rollout.rs, src/clear_grants.rs, src/admins.rs, src/users_command.rs, src/emails_command.rs  what each of these commands reads from its arguments, does with a module's use cases, and prints
+src/{dead_jobs,set_rollout,clear_grants,admins,users_command,emails_command}.rs  what each of these commands reads from its arguments, does with a module's use cases, and prints
 src/time_limit.rs      how long each of them may take once started: as long as a request
 src/terminal.rs        makes a text safe to print
 src/keys.rs            the same for `keys`, which takes as long as the rows do; what a start says of the previous root keys;
@@ -44,11 +44,11 @@ src/observability.rs   middleware: each request's span, its duration metric and 
 src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writers for a window after they write (ADR 0087)
 src/graphql.rs         the GraphQL schema, merged from every module that is on; check_fields refuses a field that two give, on or off
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
-src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
+src/jobs.rs            the Worker that runs every module's jobs, and TracedJobs, the kernel::Jobs that they are queued with
 src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
 src/webhooks.rs        webhooks' secrets, and their counter (ADR 0227)
 src/pools.rs           how many connections each database pool has, and may have, read then too (ADR 0113)
-src/retention.rs       the Sweeper: every hour, has each module delete what it keeps past its retention period, and queues the next day's sweep of the contents that no file names;
+src/retention.rs       the Sweeper: every hour, has each module delete what is past its retention period, and queues the next day's sweep of the contents that no file names;
                        every minute, queues a job for each overdue email, and writes anew the rows that an older version of a module's key encrypted or signed (ADR 0181)
 src/testing.rs         what several modules' tests here use
 tests/hooks/           each hook, used by a small library program (library.rs) that a test runs in memory (app.rs)
@@ -72,7 +72,7 @@ tests/hooks/           each hook, used by a small library program (library.rs) t
 - **What not every project uses is off until it is turned on**, by a switch, read as the program starts ([ADR 0170](../docs/adr/0170-turn-apis-and-modules-on-with-switches.md)). A new API gets one in `platform::switches` and in `app.toml`; a new module of Bento's own says `off_until_turned_on()` in its manifest, or `always_on()` where the rest cannot do without it. Off, it answers nothing, and is in no list, schema or document. Where it ran before, its tables are still migrated, its jobs still run, and it still erases deleted users; where it never ran, it needs no setting. What one process does for all goes by every module, on or off, since another process may run it: which names a policy may hold, what a new role gets, which dead jobs are never swept, and how long the longest job runs. A module's own crates know nothing of its switch.
 - **Every module that keeps users' data has its `UserEraser` in `erasers`**, and identity's comes first, so that a deleted user's tokens stop before the rest is erased ([ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Those that a project's modules give follow.
 - **Every module that records changes has its `change_records()` in `changes`**, the audit module's `ChangeSources`, so that its records are in admins' one list ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)). A module with a list of its own names what that list asks in its records' `own_list()`, so that a deny of it holds in the one list too.
-- **A handler that holds a database connection while it calls something slow**, as the one that sends emails does, is added with `add_at_most`, so that its jobs leave connections to requests, and slots to other jobs. The server does not start while a kind of job has no handler.
+- **A handler that holds a database connection while it calls something slow**, as the one that sends emails does, is added with `add_at_most`, so that its jobs leave connections to requests, and slots to other jobs. No server starts while a kind of job has no handler.
 - **An adapter that configuration chooses** is built in `src/commands.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **A message never holds the project's name, nor `bento` for the program**: its `Service` holds that, `invoked_as()` names a command, and `kernel::document!` a document.
 - **`grant-role` takes a user's id, never an address**, and looks none up: anyone can sign up with an address before its owner does ([ADR 0100](../docs/adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
