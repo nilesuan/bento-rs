@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::{
     AppAddress, AppDocument, ClientSecret, ConnectedApp, Credential, ExternalClaims,
-    ExternalIdentity, OneTimeToken, OtherSessions, Password, PasswordHash, RefreshToken,
-    SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
+    ExternalIdentity, KnownWords, NewPassword, OneTimeToken, OtherSessions, Password, PasswordHash,
+    RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -324,6 +324,14 @@ pub enum PasswordChange {
 /// Hashes and checks passwords: Argon2id, slow on purpose.
 #[async_trait]
 pub trait PasswordHasher: Send + Sync {
+    /// The password to hash, if `new` is hard to guess for somebody who
+    /// knows `known` ([`NewPassword::judge`]). That can take a processor
+    /// some milliseconds, so an implementation that hashes on threads of
+    /// their own does this there too, in turn with the hashes.
+    async fn judge(&self, new: NewPassword, known: KnownWords) -> Result<Password, AppError> {
+        Ok(new.judge(&known)?)
+    }
+
     async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError>;
 
     /// Whether `typed`, what somebody gave as the password, matches `hash`.

@@ -1,8 +1,9 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    AttemptFlow, Credential, CredentialRepository, IdentityError, IdentityMailer,
-    OneTimeTokenRepository, Password, PasswordHasher, SessionId, TokenPurpose, UserAccounts,
+    AttemptFlow, Credential, CredentialRepository, IdentityError, IdentityMailer, KnownWords,
+    NewPassword, OneTimeTokenRepository, Password, PasswordHasher, SessionId, TokenPurpose,
+    UserAccounts,
 };
 use kernel::{Actor, AppError, Clock};
 
@@ -43,8 +44,9 @@ impl fmt::Debug for SignUpInput {
 /// has signed the user in, the reset's password stands, sign-up fails with
 /// `identity.account_exists`, and the session it may have begun is revoked.
 ///
-/// A password that breaks the rules fails at once. Other attempts are
-/// counted before the password is hashed, and those past the limits get
+/// A password that is too short or too long fails at once. Other attempts
+/// are counted before the password is judged and hashed, which take a
+/// processor some time, and those past the limits get
 /// `identity.too_many_attempts`.
 #[derive(Clone)]
 pub struct SignUp {
@@ -54,6 +56,7 @@ pub struct SignUp {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     mailer: Arc<dyn IdentityMailer>,
     clock: Arc<dyn Clock>,
+    service: KnownWords,
     attempts: Attempts,
     sessions: SessionIssuer,
 }
@@ -67,9 +70,31 @@ impl SignUp {
             one_time_tokens: ports.one_time_tokens.clone(),
             mailer: ports.mailer.clone(),
             clock: ports.clock.clone(),
+            service: ports.service.clone(),
             attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
             sessions: SessionIssuer::new(ports, settings),
         }
+    }
+
+    /// Refuses `input` if [`execute`](Self::execute) would for its password,
+    /// for a command that makes several accounts at once, such as `bento
+    /// seed`: the same password may do for one person and hold another's
+    /// name, and the command must not find that out half way.
+    pub async fn check_password(&self, input: &SignUpInput) -> Result<(), AppError> {
+        let password = NewPassword::parse(&input.password)?;
+        self.judge(password, input).await.map(drop)
+    }
+
+    /// Refuses a password that is easy to guess, also for somebody who knows
+    /// who signs up (ADR 0229).
+    async fn judge(
+        &self,
+        password: NewPassword,
+        input: &SignUpInput,
+    ) -> Result<Password, AppError> {
+        let theirs = [input.email.as_str(), input.name.as_str()];
+        let known = self.service.with(theirs);
+        self.passwords.judge(password, known).await
     }
 
     /// `actor` is whoever is calling, signed in or not: only its address
@@ -79,10 +104,11 @@ impl SignUp {
     pub async fn execute(&self, actor: &Actor, input: SignUpInput) -> Result<Session, AppError> {
         // Check and hash the password before creating the user, so that a
         // weak password leaves nothing behind.
-        let password = Password::parse(&input.password)?;
+        let password = NewPassword::parse(&input.password)?;
         self.attempts
             .count(AttemptFlow::SignUp, actor, Target::Email(&input.email))
             .await?;
+        let password = self.judge(password, &input).await?;
         let password_hash = self.passwords.hash(&password).await?;
 
         // There is no transaction across modules. If a step below fails, the
@@ -146,7 +172,7 @@ impl SignUp {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{Account, IdentityMailer, PasswordHash, SecretToken};
+    use identity_domain::{Account, IdentityMailer, Password, PasswordHash, SecretToken, Weakness};
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
@@ -158,11 +184,11 @@ mod tests {
         },
     };
 
-    fn input(email: &str, password: &str) -> SignUpInput {
+    fn input(email: &str, typed: &str) -> SignUpInput {
         SignUpInput {
             email: email.to_owned(),
             name: "Ada".to_owned(),
-            password: password.to_owned(),
+            password: typed.to_owned(),
         }
     }
 
@@ -214,6 +240,55 @@ mod tests {
             )
             .contains(PASSWORD)
         );
+    }
+
+    #[tokio::test]
+    async fn an_easy_password_creates_nothing_and_is_not_hashed() {
+        let harness = Harness::new();
+        let sign_up = &harness.accounts.sign_up;
+
+        for (easy, why) in [
+            ("ada.lovelace@example.com", Weakness::Known),
+            ("bento-bento-bento-bento", Weakness::Known),
+            ("30secondstomars", Weakness::Common),
+            ("zq3zq3zq3zq3zq3zq3", Weakness::Pattern),
+        ] {
+            let input = input("ada.lovelace@example.com", easy);
+            let refused = sign_up.execute(&Actor::anonymous(), input).await;
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Validation);
+            assert_eq!(refused.code(), "identity.weak_password");
+            assert_eq!(refused.message(), why.to_string());
+        }
+
+        assert!(harness.users.all().is_empty());
+        assert_eq!(harness.password_work(), 0);
+    }
+
+    /// Judging it takes a processor some time, so nobody has one judged
+    /// more often than they may sign up.
+    #[tokio::test]
+    async fn an_easy_password_counts_as_an_attempt() {
+        let harness = Harness::new();
+        let limits = AttemptLimits {
+            sign_up: FlowLimits {
+                per_address: limit(1),
+                per_account: None,
+            },
+            ..harness.limits()
+        };
+        let sign_up = harness.accounts_limited(&limits).sign_up;
+        let from = Actor::anonymous().with_source_ip(ADDRESS);
+        let easy = "bento-bento-bento-bento";
+
+        let mut codes = Vec::new();
+        for new in [easy, easy, PASSWORD] {
+            let refused = sign_up.execute(&from, input("ada@example.com", new)).await;
+            codes.push(refused.unwrap_err().code());
+        }
+
+        let past = "identity.too_many_attempts";
+        assert_eq!(codes, ["identity.weak_password", past, past]);
     }
 
     /// A password reset that lands between registering the account and
@@ -360,7 +435,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_reset_that_lands_later_ends_the_sign_up_session() {
         let harness = Harness::new();
-        let recovered = Password::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+        let recovered = Password::already_set(&uuid::Uuid::now_v7().to_string());
         let recovered = harness.ports().passwords.hash(&recovered).await.unwrap();
 
         let (refused, issued) = sign_up_while_replaced_by(&harness, recovered).await;

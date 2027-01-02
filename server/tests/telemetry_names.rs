@@ -176,6 +176,7 @@ async fn do_what_is_recorded() {
         limits.sign_in.per_address = once;
         limits.sign_up.per_address = once;
         limits.password_reset.per_address = once;
+        limits.reset_link.per_account = once;
         limits.password_change.per_address = once;
         limits.email_verification.per_address = once;
         limits.client_credentials.per_address = once;
@@ -210,6 +211,18 @@ async fn do_what_is_recorded() {
             StatusCode::TOO_MANY_REQUESTS,
             "{uri}: {refused:?}"
         );
+    }
+
+    // The link that the request for a reset had emailed lets somebody try a
+    // password: here the address, which is refused, so the link works on.
+    let link = app.emailed_token(email, "reset-password").await;
+    let set = json!({ "token": link, "password": email }).to_string();
+    for status in [
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let refused = post(&app, "/api/v1/auth/reset-password", &set, None).await;
+        assert_eq!(refused.status, status, "{refused:?}");
     }
 
     // The page where a person lets an app in asks with a GET.

@@ -302,7 +302,10 @@ impl IdentityMutation {
 
     /// Sets a new password with the token from the reset link, signs out
     /// every session, and disconnects every app that the user connected.
-    /// Always true.
+    /// Always true. Fails with `identity.weak_password` when the password is
+    /// too short or easy to guess, and the link works on, and with
+    /// `TOO_MANY_REQUESTS` when too many were tried with the user's links:
+    /// `retryAfter` says how many seconds to wait.
     #[graphql(guard = "Costly")]
     async fn reset_password(&self, input: ResetPasswordRequest) -> Result<bool> {
         self.accounts()?

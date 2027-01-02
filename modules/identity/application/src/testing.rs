@@ -19,9 +19,9 @@ use identity_contracts::{SessionsAndLinks, TokenRevocation};
 use identity_domain::{
     AccessClaims, Account, AllowedApps, AppDocumentFields, Attempt, AttemptFlow, AttemptKeys,
     AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity, ExternalTokens,
-    IdentityMailer, Limit, OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants,
-    RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken, ServiceAccount,
-    ServiceAccountRepository, SessionId, TokenHash, UserAccounts,
+    IdentityMailer, KnownWords, Limit, OtherSessions, Password, PasswordHash, PasswordHasher,
+    PrincipalGrants, RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken,
+    ServiceAccount, ServiceAccountRepository, SessionId, TokenHash, UserAccounts,
     features::CONNECTED_APPS,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
@@ -1200,6 +1200,7 @@ impl Harness {
             jobs: jobs.clone(),
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
             clock: Arc::new(FixedClock(now)),
+            service: KnownWords::default().with(["bento"]),
         };
         let limits = AttemptLimits::unlimited(AttemptKeys::derived_from(b"a test secret"));
         let sessions = SessionSettings::default();
@@ -1417,6 +1418,7 @@ impl Harness {
             sign_in: one,
             sign_up: one,
             password_reset: one,
+            reset_link: one,
             email_verification: one,
             password_change: one,
             client_credentials: one,

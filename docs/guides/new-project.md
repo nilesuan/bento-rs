@@ -197,7 +197,7 @@ With `files` on, choose where contents go in each environment (`FILES_STORAGE`: 
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi built_ins`, then the checks below.
 8. Its data stays in the database, in the `orders` schema with its migration history. Before anything is deployed, drop it (`DROP SCHEMA orders CASCADE;`), or reset the database. Once a release has run with the module, wait until no instance runs a release that has it, and until you will not roll back to one, then delete its policies and its data as the database guide says ([remove a module](change-the-database-schema.md#common-changes)). A rollback assumes the schema only grew ([change the database schema](change-the-database-schema.md)): a release with the module would find its tables gone, or make them again empty, and its orders lost. No migration drops it, since a module's migrations change only its own schema.
 
-Then add your own modules, which `cargo xtask new-module <module>` writes: [add-a-module.md](add-a-module.md).
+Then add your own modules, which `cargo xtask new-module <module>` writes: [add-a-module.md](add-a-module.md). In `server/tests/upgrade/`, which has nothing to do until you have released for the first time, have people use one of them where they use orders (`people.rs`, `settings.rs` and `rollout.rs`), and break its tables (`BREAKS`, in `main.rs`).
 
 ## 4. Configure sign-in and email
 
@@ -216,7 +216,7 @@ Then add your own modules, which `cargo xtask new-module <module>` writes: [add-
   });
   ```
 
-  Then post it to the API as JSON: `{"token": "…"}` to `POST /api/v1/auth/verify-email`, or `{"token": "…", "password": "…"}`, with the new password, to `POST /api/v1/auth/reset-password`. Loaded again, the page has no token: have it ask for the link to be opened again, which works until it is used or expires.
+  Then post it to the API as JSON: `{"token": "…"}` to `POST /api/v1/auth/verify-email`, or `{"token": "…", "password": "…"}`, with the new password, to `POST /api/v1/auth/reset-password`. Where that answers 422 `identity.weak_password`, show its `detail`, which says why the password was refused and what to choose instead: the link still works. Loaded again, the page has no token: have it ask for the link to be opened again, which works until it is used or expires.
 
   If your router keeps its route after the `#`, set `APP_WEB_URL=https://app.example.com/#`. The links are then `https://app.example.com/#/reset-password?token=…`, with the token after the `#` too. Whenever the route's query holds a token, take it from there, and replace the route by the same one without it: a newer link opened in the same tab changes only the route.
 - **A web app on another origin**, such as `https://app.example.com` calling `https://api.example.com`, needs CORS, or browsers refuse its calls. List each origin that calls the API, in each environment, in `APP_CORS_ALLOWED_ORIGINS` (`https://app.example.com,http://localhost:3000`), as browsers write it: no path, no trailing slash, and no `*`, which the server refuses. A web app served from the API's own origin, through a proxy, needs none. The web app sends its access token in `Authorization`: the API reads no cookie, so CORS allows no credentials.
