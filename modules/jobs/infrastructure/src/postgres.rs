@@ -1050,8 +1050,8 @@ impl Schedules for PgSchedules {
                  ON CONFLICT (kind) DO UPDATE \
                  SET done_until = GREATEST(schedule.done_until, $4), \
                      queued_at = CASE WHEN schedule.done_until < $4 \
-                                      THEN GREATEST(schedule.queued_at, $5) \
-                                      ELSE schedule.queued_at END, \
+                                          OR schedule.queued_at IS NOT NULL \
+                                      THEN GREATEST(schedule.queued_at, $5) END, \
                      begun_by = CASE WHEN $4 IS NOT NULL THEN $3 ELSE schedule.begun_by END, \
                      begun_until = CASE WHEN $4 IS NULL OR schedule.begun_by = $3 \
                                         THEN schedule.begun_until \

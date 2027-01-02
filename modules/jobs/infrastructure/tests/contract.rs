@@ -1296,6 +1296,7 @@ mod schedules {
             the_first_to_begin_stands_for_all_that_have_come,
             a_job_that_somebody_asked_for_runs_for_its_own_time,
             a_run_that_begins_notes_the_time_of_its_job,
+            a_run_that_begins_says_when_its_job_was_queued,
             a_job_that_begins_late_says_nothing_of_when_the_last_was_queued,
         ];
 
@@ -1700,6 +1701,30 @@ mod schedules {
         }
         let next = claim(schedules, CLEANUP, 20, other).await;
         assert_eq!(next, TimeClaim::Taken, "it makes up for what came since");
+    }
+
+    /// The queue may have taken it without an answer. The next look then finds
+    /// that one in the way, and notes its time as left out.
+    async fn a_run_that_begins_says_when_its_job_was_queued(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        // When the jobs for 10, 20 and 30 were queued, as far as anybody noted
+        // it, and which one begins. The last was queued at 20.
+        for (kind, noted, begins) in [
+            (SUMMARY, [Some(10), None, None], 20),
+            (CLEANUP, [None, Some(20), None], 10),
+        ] {
+            begin(schedules, kind).await;
+            for (time, queued_at) in [10, 20, 30].into_iter().zip(noted) {
+                let noted = schedules.note(kind, at(time), by, queued_at.map(at));
+                noted.await.expect("note");
+            }
+
+            let run = own(JobId::generate(), begins);
+            let begun = schedules.begin_run(kind, run, SystemClock.now(), MINUTE);
+
+            assert_eq!(begun.await.expect("begin"), Turn::Begun(at(30)));
+            assert_eq!(last_queued(schedules, &[kind]).await[kind], at(20));
+        }
     }
 
     async fn a_job_that_begins_late_says_nothing_of_when_the_last_was_queued(

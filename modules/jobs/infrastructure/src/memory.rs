@@ -336,10 +336,12 @@ impl Progress {
         let Some(queued_at) = run.queued_at else {
             return Turn::Begun(run.time);
         };
-        if self.done_until < run.time {
-            self.done_until = run.time;
+        // Else it was turned off since the job was queued, which then says
+        // nothing of when it last had one.
+        if self.done_until < run.time || self.queued_at.is_some() {
             self.queued_at = self.queued_at.max(Some(queued_at));
         }
+        self.done_until = self.done_until.max(run.time);
         let time = match last {
             Some((job, stands_until)) if job == run.job => stands_until,
             _ => self.done_until,

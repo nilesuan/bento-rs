@@ -245,8 +245,9 @@ pub trait Schedules: Send + Sync {
     /// newest time that the schedule is done until, which is the same in each
     /// try of its job. Another job for a time until then no longer begins: it
     /// is a copy, which the queue took without an answer, or it waited for
-    /// too long. Its time is done then, should the instance that queued it
-    /// have stopped before it [noted](Self::note) that.
+    /// too long. Its time is done then, and when it was queued is known, should
+    /// the instance that queued it have stopped before it [noted](Self::note)
+    /// that, or have had no answer from the queue.
     ///
     /// If this fails, `run` may have begun all the same, with only the answer
     /// lost. It is then ended soon after, as a rule, and has gone for `hold`
