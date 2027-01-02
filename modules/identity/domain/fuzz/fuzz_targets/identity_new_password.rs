@@ -14,7 +14,8 @@ fuzz_target!(|data: &[u8]| {
     let new = match NewPassword::parse(typed) {
         Ok(new) => new,
         Err(err) => {
-            assert_eq!(err, IdentityError::WeakPassword(Weakness::Length));
+            let for_its_length = IdentityError::WeakPassword(Weakness::Length);
+            assert!(err == for_its_length, "refused for something else");
             assert!(!(NewPassword::MIN_CHARS..=NewPassword::MAX_CHARS).contains(&length));
             return;
         }
@@ -27,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     match new.clone().judge(&nothing) {
         Ok(password) => assert_eq!(password.expose(), typed),
         Err(IdentityError::WeakPassword(Weakness::Common | Weakness::Pattern)) => {}
-        Err(err) => panic!("refused for {err:?}"),
+        Err(_) => panic!("refused for what is not so"),
     }
 
     // And nobody takes their own address, or name, whatever that is: here
