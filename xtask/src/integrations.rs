@@ -41,7 +41,10 @@ use std::{
 use serde::Deserialize;
 use syn::ext::IdentExt;
 
-use crate::affected::{self, Owner, Package};
+use crate::{
+    affected::{self, Owner, Package},
+    agents::NEW_PROJECT,
+};
 
 /// A service that tests need, and the files whose change calls for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,12 @@ pub const INTEGRATIONS: &[Integration] = &[
             "modules/*/infrastructure/migrations/",
             "modules/*/infrastructure/sqlx.toml",
             "modules/identity/infrastructure/src/service_accounts.rs",
+            // How many queries each list makes is also how the modules are
+            // put together (ADR 0235).
+            "framework/src/",
+            "!framework/src/bridges/",
+            "!framework/src/bridges.rs",
+            "server/src/",
             "shared/platform/src/crypto.rs",
             "shared/platform/src/crypto/",
             "shared/platform/src/database.rs",
@@ -2786,6 +2795,10 @@ pub fn held_by(
 ) -> Result<BTreeMap<String, BTreeSet<&'static str>>, String> {
     let mut held: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     for path in rust_files(root)? {
+        // The tests that a new project starts with are built there, not here.
+        if path.starts_with(NEW_PROJECT) {
+            continue;
+        }
         let (Owner::Code(name) | Owner::Tests(name) | Owner::Instructions(name)) =
             affected::owner(packages, &path)
         else {
@@ -3124,6 +3137,27 @@ mod tests {
     }
 
     #[test]
+    fn a_package_holds_the_tests_that_are_built_in_it() {
+        let fixture = crate::Fixture::new();
+        affected::git(&fixture.0, &["init", "--quiet"]).expect("a repository");
+        let test = format!("{}\nfn lists() {{}}\n", ignored("needs DATABASE_URL"));
+        let packages = [package("cargo-bento", "cargo-bento", &[])];
+        let held = |path: &str| {
+            fixture.write(path, &test);
+            held_by(&fixture.0, &packages).expect("the fixture can be read")
+        };
+        assert_eq!(
+            held("cargo-bento/template/server/tests/api/queries.rs"),
+            BTreeMap::new(),
+            "a new project's, which no build here has"
+        );
+        assert_eq!(
+            held("cargo-bento/tests/new.rs"),
+            BTreeMap::from([("cargo-bento".to_owned(), BTreeSet::from(["postgres"]))])
+        );
+    }
+
+    #[test]
     fn other_code_calls_for_the_integrations_whose_tests_are_built_from_it() {
         let domain = changing(&["modules/users/domain/src/user.rs"]);
         assert_eq!(names(&domain), ["postgres"]);
@@ -3227,6 +3261,21 @@ mod tests {
                 .names
                 .contains("binary")
         );
+    }
+
+    /// How many queries a list makes is also how its module is plugged in
+    /// (ADR 0235), so a change to that alone runs what counts them.
+    #[test]
+    fn what_plugs_the_modules_in_runs_postgres_too() {
+        let mut held = held();
+        let server = held.entry("server".to_owned()).or_default();
+        server.insert("postgres");
+        for path in ["framework/src/modules.rs", "server/src/orders.rs"] {
+            let changed = [PathBuf::from(path)];
+            let selection = select(&workspace(), &changed, &held, &built(), |_| None);
+            let both = run(&["server"], &["binary", "postgres"]);
+            assert_eq!(selection.runs, [both], "{path}");
+        }
     }
 
     #[test]

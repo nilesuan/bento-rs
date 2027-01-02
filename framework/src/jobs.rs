@@ -31,6 +31,7 @@ use opentelemetry::{
     metrics::{Histogram, Meter},
 };
 use platform::{
+    busy::OutOfTime,
     telemetry,
     tenants::{Whom, working_for, works_for},
 };
@@ -217,7 +218,8 @@ fn current_trace() -> Result<Option<String>, AppError> {
 
 /// The error of a job that the queue has not taken within `waited`.
 fn no_answer(waited: Duration) -> AppError {
-    AppError::internal(format!("the job queue did not answer within {waited:?}"))
+    let cause = format!("the job queue did not answer within {waited:?}");
+    AppError::internal(OutOfTime(cause))
 }
 
 #[async_trait]
@@ -2040,6 +2042,7 @@ mod tests {
 
             assert_eq!(started.elapsed(), waits);
             assert_eq!(failed.kind(), ErrorKind::Internal);
+            assert!(platform::busy::is_busy(&failed), "it gets a 503");
             assert_eq!(
                 failed.source().unwrap().to_string(),
                 format!("the job queue did not answer within {waits:?}")

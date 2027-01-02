@@ -6,6 +6,7 @@
 - Amends [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): the list in Postgres begins again as the one in Redis does, by signs of Postgres's own
 - Amends [0186](0186-end-the-sessions-and-links-of-a-user-whose-address-is-corrected.md): without a cache server, a correction stops the person's access tokens at once too
 - Amends [0039](0039-delete-rows-past-their-retention-period.md): the hourly sweep also deletes the entries whose tokens have all expired
+- Amended by [0248](0248-answer-503-while-the-database-is-busy.md): while Postgres does not answer, no token gets in, as before, but the request fails with 503 `request.server_busy`, not with 500
 
 ## Context
 

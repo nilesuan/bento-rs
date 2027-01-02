@@ -15,20 +15,18 @@ src/modules.rs         which adapter implements each port of Bento's modules (Pr
                        and the ChangeSources of the audit module's one list of changes (changes in wire)
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
-src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts, the connection cap and the graceful drain (ADR 0098, ADR 0123),
-                       how much of a client's requests is held before they are read (ADR 0153), and how many connections wait to be accepted (ADR 0163)
-src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147),
-                       and wait until the kernel has room for more, so that it holds 0.25 MiB at most (ADR 0152)
+src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts, the connection cap and the graceful drain (ADR 0098, ADR 0123), how much of a client's requests is held before they are read (ADR 0153), and how many connections wait to be accepted (ADR 0163)
+src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147), and wait until the kernel has room for more, so that it holds 0.25 MiB at most (ADR 0152)
 src/closing.rs         a connection's end, once its client has its answers (ADR 0152), and could take the last while it still sent (ADR 0149)
 src/large_answers.rs   what the answer to a GraphQL operation takes while it is put together, how it becomes JSON, and the room that all answers of more than 64 KiB share (ADR 0154)
+src/busy.rs            middleware: 503 while a database is busy, not 500 (ADR 0248)
 src/unread.rs          a request's body, which tells whether its client is still sending as it is answered (ADR 0149)
 src/openapi.rs         the REST API's OpenAPI document, from the routes of every module that is on (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
 src/{dead_jobs,set_rollout,clear_grants,admins,users_command,emails_command}.rs  what each of these commands reads from its arguments, does with a module's use cases, and prints
 src/time_limit.rs      how long each of them may take once started: as long as a request
 src/terminal.rs        makes a text safe to print
-src/keys.rs            the same for `keys`, which takes as long as the rows do; what a start says of the previous root keys;
-                       and the records of each new version, for a module that offers none (ADR 0181)
+src/keys.rs            the same for `keys`, which takes as long as the rows do; what a start says of the previous root keys; and the records of each new version, for a module that offers none (ADR 0181)
 src/seed.rs            who and what `seed` puts in an empty database
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with GraphQL on and APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page, and the query that GraphiQL reads the schema with (ADR 0076)
@@ -36,8 +34,7 @@ src/health.rs          the health probes, for serve and for work (APP_HEALTH_POR
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted, the identity.attempts.refused metric, and the check of their script as serve and work start
 src/hosts.rs           middleware: the hosts that the server answers for (APP_ALLOWED_HOSTS, ADR 0242)
-src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
-                       per principal or per address, counted in the attempts' store, each kind apart; a route's own from Bento::route_limits; and the check that they can be counted, as serve starts
+src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084), per principal or per address, counted in the attempts' store, each kind apart; a route's own from Bento::route_limits; and the check that they can be counted, as serve starts
 src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check (features.checks)
 src/authorizer.rs      CountedAuthorizer, the kernel::Authorizer that modules ask: counts each denial (access.denials, ADR 0133)
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope

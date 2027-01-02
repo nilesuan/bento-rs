@@ -75,8 +75,8 @@ pub async fn check_snapshot(program: &Program, folder: impl AsRef<Path>) {
     snapshots::check(
         &folder.as_ref().join("openapi.json"),
         &generated(program).await,
-        "server/openapi.json is out of date. If the REST change is intended, run\n\n    \
-         UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi\n\nand commit the updated file.",
+        "UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi",
+        "server/openapi.json is out of date. If the REST change is intended, run",
     );
 }
 

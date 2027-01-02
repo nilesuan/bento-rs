@@ -303,6 +303,24 @@ fn the_program_of_a_project_is_the_one_here() {
     assert_eq!(theirs, ours);
 }
 
+/// A project's tests write the other files that they compare the API with,
+/// but this one only with a database, so it starts as it will stay: with what
+/// says what it is, and the example's lines, if the project has the example.
+#[test]
+fn the_queries_that_a_projects_lists_make_are_counted_here() {
+    let ours = read(&checkout(), "server/queries.txt");
+    let of_a_project = |example: bool| {
+        let lines = ours.lines();
+        let kept =
+            lines.filter(|line| line.starts_with('#') || (example && line.contains("orders")));
+        kept.map(|line| format!("{line}\n")).collect::<String>()
+    };
+    for (options, example) in [(WITH, true), (WITHOUT, false)] {
+        let theirs = Project::new(options).files().remove("server/queries.txt");
+        assert_eq!(theirs, Some(of_a_project(example)), "{options:?}");
+    }
+}
+
 /// A project's rules have the numbers and the titles of Bento's, which each
 /// ADR, guide and check names them by.
 #[test]

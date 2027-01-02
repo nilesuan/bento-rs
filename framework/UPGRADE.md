@@ -54,6 +54,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `CACHE_URL` in the deployment's settings.
 - **Do:** nothing, to keep it: with a cache server, nothing changes. To take it away, follow "Moving the list from a cache server to Postgres" in [run the image](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#3-run-it-in-kubernetes): it stops every instance first.
 
+### Look for 503s where you looked for 500s of a busy database
+
+- **Likely to matter:** to a deployment that learns from an `ERROR` in its log, from Sentry or from the status 500 that its database is too busy, or gone. Such a request now gets 503 `request.server_busy`, where it got 500 `internal`. The log has one `WARN` for all of them every 5 seconds at most, "the server was too busy for a request, …", and Sentry has nothing. It matters too where something in front of the server sends any request again by itself after a 503, as Istio does by default [before 1.24](https://istio.io/latest/news/releases/1.24.x/announcing-1.24/change-notes): what a request saved before it met the busy database may then be saved twice.
+- **Search for:** nothing in the project, but in the deployment: alerts on `ERROR`s, on new issues in Sentry, on the status 500 alone, or on `internal` as the `error.type` of a GraphQL operation; and what its proxy, its service mesh and its clients send again by themselves.
+- **Do:** alert on `/health/ready`, or on the share of 5xx in `http.server.request.duration`, and add `request.server_busy` to what an alert on `api.graphql.operation.duration` looks for. Have a proxy send only a `GET` again after a 503.
+
 ### Say which hosts an `App` of your own answers for
 
 - **Likely to matter:** hardly. `App` has a new field, `allowed_hosts`, so a project whose own code or tests build one does not compile without it. Nothing that `cargo bento new` writes builds one, and `testing::TestApp` builds its own.
@@ -89,6 +95,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Likely to matter:** hardly: only to a project that wrote an `Authorizer` of its own, or wrapped Bento's in one, and refuses somebody in its `authorize` or `authorize_each`. Bento's lists now ask with [`authorize_first`](https://github.com/nilesuan/bento-rs/blob/main/docs/adr/0234-read-the-callers-policies-once-for-a-list.md), which reads the caller's policies once for the list and for what is on its page, and goes through neither. What `decide` refuses, a list refuses as before.
 - **Search for:** `impl Authorizer for`, and in it `fn authorize`.
 - **Do:** move what it refuses into its `decide`. Leave out `decider_for`, whose default asks `decide` each time; hand on another's only where yours allows whatever that one does.
+
+### Name what makes a row of each list
+
+- **Likely to matter:** to a project with modules of its own. A new test asks for each of their lists, over REST and GraphQL, on Postgres with 2 rows and again with 20. It fails where that takes more queries, since a list that asks the database again for each of its rows is slow for whoever has many. The upgrade brings the test, in `server/tests/api/queries.rs`, and `server/queries.txt`, which says how many queries each list makes. Both know the example's list at most, so until the project adds its own, the test `every_list_has_a_row` fails.
+- **Search for:** what `cargo test -p server --test api every_list_has_a_row` names.
+- **Do:** give each list its row in `LISTS`, in `server/tests/api/queries.rs`: the route, the field, and the requests that make one row of it, such as `list("GET /api/v1/invoices", "invoices").rows(&[("POST /api/v1/invoices", Some(r#"{ "name": "Invoice <n>" }"#))])`. Then set `DATABASE_URL`, as for the other tests on Postgres, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries`, and commit `server/queries.txt`. Where that prints that a list asks again for each of its rows, have it load what they all need in one query, such as with `WHERE id = ANY($1)`. [Bento's guide to testing](https://github.com/nilesuan/bento-rs/blob/main/docs/testing.md#writing-tests) says what else a row may hold.
 
 ### Ask a module's database for its pool where a function takes one
 

@@ -38,7 +38,7 @@ use utoipa::{
         },
     },
 };
-use web::{ApiError, Bytes, CurrentActor, Json, log_if_internal, retry_after_secs};
+use web::{ApiError, Bytes, CurrentActor, Json, is_busy, log_if_internal, retry_after_secs};
 
 /// Where the token endpoint is.
 pub const TOKEN_PATH: &str = "/api/v1/auth/token";
@@ -224,6 +224,18 @@ impl OAuthError {
             description: "internal error",
         }
     }
+
+    /// The server has too much to do for now. As for [`too_many_attempts`],
+    /// RFC 6749 names no error for it here. It says nothing of when to try
+    /// again: a code or a refresh token may be used up.
+    fn server_busy() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error: "temporarily_unavailable",
+            description: "the server cannot finish the request for now; what it wrote before it \
+                          gave up may have been saved",
+        }
+    }
 }
 
 /// An error, in OAuth's form (section 5.2).
@@ -357,7 +369,7 @@ pub(crate) fn schemes() -> OpenApi {
 /// `Retry-After`. What answers before OAuth does, or instead of it, answers
 /// as every other route does, with a problem: behind an identity provider,
 /// 404 `identity.provider_managed`; a body over the limit, 413; a request
-/// out of time, 503.
+/// out of time, 503 `request.timeout`.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/token",
@@ -376,7 +388,7 @@ pub(crate) fn schemes() -> OpenApi {
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
         (status = NOT_FOUND, description = "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server gives no tokens.", body = web::Problem, content_type = "application/problem+json"),
         (status = PAYLOAD_TOO_LARGE, description = "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.", body = web::Problem, content_type = "application/problem+json"),
-        (status = SERVICE_UNAVAILABLE, description = "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).", body = web::Problem, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, description = "`temporarily_unavailable`: a database is too busy for the request, or does not answer. Or, as a problem, `request.timeout`: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`); or `request.server_busy`: an access token sent along could not be checked for now. What it wrote before then may have been saved.", content((ErrorBody = "application/json"), (web::Problem = "application/problem+json"))),
     )
 )]
 pub(crate) async fn token(
@@ -439,7 +451,11 @@ fn refusal(err: AppError, challenge: &Challenge) -> Response {
         "identity.too_many_attempts" => return too_many_attempts(err.retry_after()),
         _ if err.kind() == ErrorKind::Internal => {
             log_if_internal(&err);
-            OAuthError::server_error()
+            if is_busy(&err) {
+                OAuthError::server_busy()
+            } else {
+                OAuthError::server_error()
+            }
         }
         _ => return ApiError(err).into_response(),
     };
@@ -610,6 +626,8 @@ fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, OA
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::body::to_bytes;
     use serde_json::{Value, json};
 
@@ -645,6 +663,37 @@ mod tests {
         assert_eq!(
             body,
             json!({ "error": "server_error", "error_description": "internal error" })
+        );
+    }
+
+    /// What tells each error for that of a busy server.
+    struct Busy;
+
+    impl web::TellsBusy for Busy {
+        fn is_busy(&self, _: &AppError) -> bool {
+            true
+        }
+
+        fn log(&self, _: &AppError) {}
+    }
+
+    /// A code may be used up, and a refresh token replaced: a client that
+    /// sent either again at once could lose its session.
+    #[tokio::test]
+    async fn a_server_that_is_too_busy_says_so_in_oauths_form_and_not_when_to_come_again() {
+        let refused = async { refused(AppError::internal("every connection is in use")) };
+
+        let (status, headers, body) = read(web::telling_busy(Arc::new(Busy), refused).await).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert!(!headers.contains_key(header::RETRY_AFTER));
+        assert_eq!(body["error"], "temporarily_unavailable");
+        let description = body["error_description"].as_str().unwrap();
+        assert!(
+            description.ends_with("may have been saved"),
+            "{description}"
         );
     }
 

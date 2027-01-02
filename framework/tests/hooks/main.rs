@@ -9,6 +9,7 @@
 #![allow(clippy::indexing_slicing)]
 
 mod app;
+mod busy;
 mod flags;
 mod library;
 mod schedules;

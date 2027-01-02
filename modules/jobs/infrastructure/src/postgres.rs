@@ -10,6 +10,7 @@ use kernel::{
     TimeAndId, TimeDelta, Timestamp,
 };
 use platform::{
+    busy::OutOfTime,
     config::EncryptionMode,
     crypto::{KeysError, ModuleKeys, Opener},
     database::{
@@ -783,10 +784,9 @@ async fn answer<T>(change: impl Future<Output = Result<T, AppError>>) -> Result<
     tokio::time::timeout(ANSWER_WITHIN, change)
         .await
         .map_err(|_| {
-            AppError::internal(format!(
-                "the jobs database did not answer within {}s",
-                ANSWER_WITHIN.as_secs()
-            ))
+            let limit = ANSWER_WITHIN.as_secs();
+            let cause = format!("the jobs database did not answer within {limit}s");
+            AppError::internal(OutOfTime(cause))
         })?
 }
 
@@ -1471,9 +1471,21 @@ impl ChangeLog for PgDeadJobRepository {
 
 #[cfg(test)]
 mod tests {
+    use platform::busy::is_busy;
     use tokio::{sync::mpsc, time::Instant};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_gets_no_answer_is_given_up_as_by_a_server_that_is_busy() {
+        let began = Instant::now();
+
+        let given_up = answer(std::future::pending::<Result<(), AppError>>()).await;
+
+        assert_eq!(began.elapsed(), ANSWER_WITHIN);
+        let err = given_up.unwrap_err();
+        assert!(is_busy(&err), "a request gets a 503: {err:?}");
+    }
 
     /// Longer than a failover takes, and a second where only an answer was
     /// lost.

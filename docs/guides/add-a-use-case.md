@@ -705,6 +705,8 @@ And in `server/tests/api/refusals.rs`, a row in `ASKS`, which says what each rou
     .with_body(r#"{ "name": "New" }"#),
 ```
 
+A list gets a row in `LISTS` too, in `server/tests/api/queries.rs`, so that a test counts its queries of the database ([testing](../testing.md#writing-tests)). `renameUser` is none.
+
 ## 7. Snapshot and checks
 
 The route adds an operation on a path the API already has: raise `OPERATIONS`, in `server/tests/api/openapi.rs`, by one, and leave `PATHS` as it is.

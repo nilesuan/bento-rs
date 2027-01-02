@@ -20,6 +20,7 @@ bytes.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# What a request's errors are sorted by, for as long as it runs.
 tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true

@@ -17,7 +17,7 @@ pub async fn check_snapshot(program: &Program, folder: impl AsRef<Path>) {
     snapshots::check(
         &folder.as_ref().join("schema.graphql"),
         &schema,
-        "server/schema.graphql is out of date. If the schema change is intended, run\n\n    \
-         UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema\n\nand commit the updated file.",
+        "UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema",
+        "server/schema.graphql is out of date. If the schema change is intended, run",
     );
 }

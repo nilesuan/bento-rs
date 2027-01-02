@@ -817,7 +817,7 @@
           "identity"
         ],
         "summary": "Exchanges a client's proof for an access token, as OAuth has it.",
-        "description": "A service account's id and secret, by the client credentials grant (RFC\n6749, section 4.4). Where the server lets apps in, an app's code, by the\nauthorization code grant with PKCE (OAuth 2.1, section 4.1.3), and then\nits refresh token, by the refresh token grant (section 4.3): an app's\ntoken opens the one part of the API that a person let it into, as them,\nand no route of this document.\n\nIn OAuth's form rather than this API's: a form-encoded request, a service\naccount's credentials in it or in HTTP Basic, and OAuth's field names and\nerrors, each with `Cache-Control: no-store`. It counts service accounts'\nattempts per address, and past their limit answers 429 with\n`Retry-After`. What answers before OAuth does, or instead of it, answers\nas every other route does, with a problem: behind an identity provider,\n404 `identity.provider_managed`; a body over the limit, 413; a request\nout of time, 503.",
+        "description": "A service account's id and secret, by the client credentials grant (RFC\n6749, section 4.4). Where the server lets apps in, an app's code, by the\nauthorization code grant with PKCE (OAuth 2.1, section 4.1.3), and then\nits refresh token, by the refresh token grant (section 4.3): an app's\ntoken opens the one part of the API that a person let it into, as them,\nand no route of this document.\n\nIn OAuth's form rather than this API's: a form-encoded request, a service\naccount's credentials in it or in HTTP Basic, and OAuth's field names and\nerrors, each with `Cache-Control: no-store`. It counts service accounts'\nattempts per address, and past their limit answers 429 with\n`Retry-After`. What answers before OAuth does, or instead of it, answers\nas every other route does, with a problem: behind an identity provider,\n404 `identity.provider_managed`; a body over the limit, 413; a request\nout of time, 503 `request.timeout`.",
         "operationId": "token",
         "requestBody": {
           "description": "The grant, and what it takes: a service account's credentials unless HTTP Basic sends them, or an app's client id with its code or its refresh token.",
@@ -902,8 +902,13 @@
             }
           },
           "503": {
-            "description": "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).",
+            "description": "`temporarily_unavailable`: a database is too busy for the request, or does not answer. Or, as a problem, `request.timeout`: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`); or `request.server_busy`: an access token sent along could not be checked for now. What it wrote before then may have been saved.",
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenError"
+                }
+              },
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
@@ -5139,7 +5144,7 @@
     },
     "responses": {
       "Problem": {
-        "description": "An error, as RFC 9457 problem details with the stable `code`. A 401 carries `WWW-Authenticate: Bearer`, and a refusal that says how long to wait carries `Retry-After`.",
+        "description": "An error, as RFC 9457 problem details with the stable `code`. A 401 carries `WWW-Authenticate: Bearer`, and a refusal that says how long to wait carries `Retry-After`. While a database is too busy, any route may answer 503 `request.server_busy`: with `Retry-After`, the request wrote nothing, and may be sent again as it is; without, it may have saved something.",
         "content": {
           "application/problem+json": {
             "schema": {

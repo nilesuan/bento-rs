@@ -226,6 +226,7 @@ Some of the tests in `server/tests/api/` list what every module declares. The co
 
 - `refusals.rs`: each route and field has its rows, one for each action that it asks for, `world` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). If billing keeps a feature, turn it on in `SETUP`.
 - `openapi.rs`: `PATHS`, `OPERATIONS` and `LISTS` count the paths, operations and paged lists.
+- `queries.rs`: `LISTS` has a row for each list, with the requests that make a row of it, and `server/queries.txt` says how many queries each makes of the database, which may not grow with its rows ([testing](../testing.md#writing-tests)). Once yours asks for more than the command wrote, such as what its rows need from another module, the number there changes.
 
 Then:
 
@@ -239,6 +240,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 docker compose up -d
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries # accept how many queries the new lists make
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored
 ```
 

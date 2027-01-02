@@ -26,6 +26,7 @@ mod openapi;
 mod orders;
 mod pages;
 mod provider;
+mod queries;
 mod rate_limits;
 mod read_your_writes;
 mod refusals;

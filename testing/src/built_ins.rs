@@ -42,10 +42,9 @@ pub fn check_snapshot(program: &Program, folder: impl AsRef<Path>) {
     snapshots::check(
         &path,
         &(text + "\n"),
-        &format!(
-            "server/built-ins.json is out of date. Once the revision of each module whose \
-             built-ins changed is right, run\n\n    {UPDATE}\n\nand commit the updated file."
-        ),
+        UPDATE,
+        "server/built-ins.json is out of date. Once the revision of each module whose built-ins \
+         changed is right, run",
     );
 }
 

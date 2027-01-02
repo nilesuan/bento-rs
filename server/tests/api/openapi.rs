@@ -234,7 +234,7 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
         answer["required"],
         serde_json::json!(["access_token", "token_type", "expires_in"])
     );
-    for status in ["400", "401", "429", "500"] {
+    for status in ["400", "401", "429", "500", "503"] {
         assert_eq!(
             properties(&token["responses"][status]["content"]["application/json"]["schema"]),
             BTreeSet::from(["error", "error_description"].map(String::from)),
@@ -242,11 +242,13 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
         );
     }
     // What answers before OAuth does, or instead of it, answers as every
-    // other route does: a problem.
-    for status in ["404", "413", "503"] {
+    // other route does: a problem. A server that is too busy may find that
+    // out before or after.
+    for (status, oauth_too) in [("404", false), ("413", false), ("503", true)] {
         let response = resolve(&document, &token["responses"][status]);
-        assert!(
-            response["content"].get("application/json").is_none(),
+        assert_eq!(
+            response["content"].get("application/json").is_some(),
+            oauth_too,
             "{status}: {response}"
         );
         assert_eq!(
