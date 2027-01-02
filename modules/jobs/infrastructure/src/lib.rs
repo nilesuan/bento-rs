@@ -33,6 +33,7 @@ pub use sqs::SqsJobQueue;
 
 use std::time::Duration;
 
+use platform::tenants::Table;
 use sqlx::migrate::Migrator;
 
 /// How long a claim on SQS or RabbitMQ may go on taking jobs, retries
@@ -44,3 +45,23 @@ const CLAIM_BUDGET: Duration = Duration::from_secs(45);
 /// The jobs module's migrations (`migrations/`, embedded at compile time).
 /// Schema and history table come from `sqlx.toml`.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Whose rows the module's tables hold (ADR 0220). A column of each job says
+/// which tenant it works for.
+pub const TABLES: &[Table] = &[
+    Table::of_the_deployment("jobs.jobs", "a worker takes what is due, in every tenant"),
+    Table::of_the_deployment(
+        "jobs.dead_jobs",
+        "whoever runs the program puts right what failed, in every tenant",
+    ),
+    Table::of_the_deployment(
+        "jobs.unique_keys",
+        "a worker frees them as it ends a job, and each says which tenant it is of",
+    ),
+    Table::of_the_deployment(
+        "jobs.schedules",
+        "a schedule is the program's, and its jobs work for the deployment",
+    ),
+    Table::of_the_deployment("jobs.changes", "they are of dead jobs"),
+    Table::of_the_deployment("jobs.data_keys", "one key encrypts what every job carries"),
+];

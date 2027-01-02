@@ -24,7 +24,9 @@ use jobs_infrastructure::{
     ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys,
 };
-use kernel::{AppError, Clock, Page, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
+use kernel::{
+    AppError, Clock, Page, PageRequest, SystemClock, TenantId, TimeAndId, TimeDelta, Timestamp,
+};
 use platform::{
     config::EncryptionMode,
     crypto::ModuleKeys,
@@ -66,6 +68,7 @@ mod queue {
             a_job_given_back_forgets_that_it_was_passed_over,
             a_job_put_off_forgets_that_it_was_passed_over,
             a_job_passed_over_late_is_not_lost,
+            a_job_works_for_its_tenant_on_every_try,
             pushing_a_job_again_does_not_fail,
             push_says_whether_a_job_pushed_while_claimed_runs_again,
             claims_made_at_once_take_every_job,
@@ -102,6 +105,7 @@ mod queue {
                 a_job_whose_lease_runs_out_is_claimed_again,
                 a_job_passed_over_is_due_again_at_its_time_untried,
                 a_job_passed_over_late_is_not_lost,
+                a_job_works_for_its_tenant_on_every_try,
                 pushing_a_job_again_does_not_fail,
                 claims_made_at_once_take_every_job,
             ];
@@ -132,6 +136,7 @@ mod queue {
                 a_job_whose_lease_runs_out_is_claimed_again,
                 a_job_passed_over_is_due_again_at_its_time_untried,
                 a_job_passed_over_late_is_not_lost,
+                a_job_works_for_its_tenant_on_every_try,
                 pushing_a_job_again_does_not_fail,
                 claims_made_at_once_take_every_job,
             ];
@@ -424,6 +429,7 @@ mod queue {
             .find(|job| job.id() == newer.id())
             .expect("the newer job");
         assert_eq!(second.unique_key(), None, "unique by nothing");
+        assert_eq!((first.tenant(), second.tenant()), (None, None));
         assert!(queue.claim(10).await.is_empty(), "leased");
     }
 
@@ -663,6 +669,28 @@ mod queue {
         let again = queue.claim_all(2, 10).await;
         assert!(!again.is_empty(), "claimed again");
         assert_eq!(ids(&again), HashSet::from([job.id()]));
+    }
+
+    /// Else one that was tried once would go over the deployment's own rows.
+    async fn a_job_works_for_its_tenant_on_every_try(queue: &Queue) {
+        let acme = Some(TenantId::generate());
+        queue.push(&job_at(queue.now()).in_tenant(acme)).await;
+
+        let first = queue.claim_one().await;
+        let down = "the store did not answer";
+        let retried = queue.queue.retry(&first, queue.now(), down).await;
+        retried.expect("retry");
+        let second = queue.claim_one_given_back(&first).await;
+        let since = Some(passed_over_at(queue));
+        let passed = queue.queue.pass_over(&second, queue.now(), since).await;
+        passed.expect("pass over");
+        let third = queue.claim_one_given_back(&second).await;
+
+        for claim in [&first, &second, &third] {
+            assert_eq!(claim.job().tenant(), acme);
+            assert_eq!(claim.job().payload(), first.job().payload());
+        }
+        assert_eq!(third.job().last_error(), Some(down));
     }
 
     async fn pushing_a_job_again_does_not_fail(queue: &Queue) {
@@ -2312,6 +2340,7 @@ mod dead_jobs {
     kernel::contract_tests! {
         checks: [
             keeps_finds_and_deletes_dead_jobs,
+            a_dead_job_says_which_tenant_it_worked_for,
             a_job_that_dies_again_takes_the_place_of_its_dead_job,
             forgets_a_death_only_while_it_is_the_one_kept,
             a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
@@ -2342,6 +2371,7 @@ mod dead_jobs {
         kernel::contract_tests! {
             checks: [
                 keeps_finds_and_deletes_dead_jobs,
+                a_dead_job_says_which_tenant_it_worked_for,
                 a_job_that_dies_again_takes_the_place_of_its_dead_job,
                 forgets_a_death_only_while_it_is_the_one_kept,
                 a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
@@ -2362,6 +2392,7 @@ mod dead_jobs {
         kernel::contract_tests! {
             checks: [
                 keeps_finds_and_deletes_dead_jobs,
+                a_dead_job_says_which_tenant_it_worked_for,
                 a_job_that_dies_again_takes_the_place_of_its_dead_job,
                 forgets_a_death_only_while_it_is_the_one_kept,
                 a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
@@ -2548,6 +2579,30 @@ mod dead_jobs {
             [deletion],
             "only the deletion that deleted it is recorded"
         );
+    }
+
+    /// The same job's, however often it dies: a retry queues it for that one.
+    async fn a_dead_job_says_which_tenant_it_worked_for(dead_jobs: &dyn Store) {
+        let now = SystemClock.now();
+        let died = |error, at| {
+            let id = JobId::from_uuid(Uuid::from_u128(1));
+            dead(id, DELETE_CONTENT, 1, error, at)
+        };
+        let acme =
+            died("not found", now - TimeDelta::hours(1)).in_tenant(Some(TenantId::generate()));
+        let again = died("down", now).in_tenant(acme.tenant());
+        for job in [&acme, &again] {
+            dead_jobs.insert(job).await.expect("insert");
+            let found = dead_jobs.find(job.id()).await.expect("find");
+            assert_eq!(found.as_ref(), Some(job));
+        }
+        let own = dead_at(DELETE_CONTENT, now - TimeDelta::hours(2));
+        dead_jobs.insert(&own).await.expect("insert");
+
+        let listed = DeadJobRepository::list(dead_jobs, None, PageRequest::default()).await;
+
+        assert_eq!(listed.expect("list").items(), [again, own.clone()]);
+        assert_eq!(own.tenant(), None);
     }
 
     async fn a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again(

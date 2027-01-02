@@ -64,9 +64,11 @@
 use std::{
     error::Error as _,
     fmt::{self, Display},
+    fs,
     future::pending,
     io::{self, Write as _},
     net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -111,6 +113,7 @@ use crate::{
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
+    tenants::for_the_deployment,
     time_limit::within,
 };
 
@@ -372,6 +375,57 @@ impl Command {
     }
 }
 
+/// Sets what a `.env` holds, but for what the environment sets already: the
+/// one in `started_in`, or in the nearest directory above that has one.
+/// Having none is fine: deployments set real environment variables.
+///
+/// One that cannot be read, or not to its end, stops every command. What is
+/// not read counts as unset, and nothing would say so: without its line of
+/// `APP_ALLOWED_HOSTS`, the server would answer for any host.
+fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
+    for file in started_in.ancestors().map(|dir| dir.join(".env")) {
+        match fs::symlink_metadata(&file).map_err(|err| err.kind()) {
+            Err(io::ErrorKind::NotFound) => continue,
+            // Nobody can tell whether there is one in a directory that is
+            // closed to this user, as the one that the image starts in is to
+            // every user but the image's own.
+            Err(io::ErrorKind::PermissionDenied) => break,
+            // Any other error comes again below.
+            _ => {}
+        }
+        let reading = || format!("reading {}", file.display());
+        // Else it is something else of that name, such as a directory.
+        if fs::metadata(&file).with_context(reading)?.is_file() {
+            let text = fs::read_to_string(&file).with_context(reading)?;
+            return set_line_by_line(&text, &file);
+        }
+    }
+    Ok(())
+}
+
+/// Sets what each line of `text`, which `file` holds, sets, but for what the
+/// environment sets already.
+///
+/// dotenvy gets one line at a time. Given them all, it takes what follows a
+/// quote that nothing closes, up to the next quote, for a part of the same
+/// value, and says nothing of what those lines set. An apostrophe can be such
+/// a quote, as in `APP_PORT=8080  # the server's port`.
+fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
+    for (number, line) in (1..).zip(text.lines()) {
+        // Without what dotenvy says of it: that repeats the value, which may
+        // be a secret, as its panic at a NUL does.
+        if line.contains('\0') || dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
+            bail!(
+                "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
+                 around a value that holds a space, a quote, a backslash or a dollar sign, as in \
+                 NAME='a value', and a comment on a line of its own",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The user that `text` names, by id. An address is refused, and the user
 /// who has it is never looked up: anyone can sign up with an address before
 /// its owner does, so it does not say whose account it is (ADR 0100). The
@@ -425,8 +479,7 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
     let command = Command::from_args(&started_as, &words)?;
     program.check()?;
-    // A missing .env is fine: deployments set real environment variables.
-    dotenvy::dotenv().ok();
+    read_env_file(&std::env::current_dir().unwrap_or_default())?;
     let reading = "reading configuration";
     let switches = program.switches().context(reading)?;
     // Before the rest of the configuration, which it does not need.
@@ -462,7 +515,9 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
         "the APIs and modules that are on, beside those that always are"
     );
     let runtime = runtime()?;
-    let result = runtime.block_on(run_with(program, command, &configured));
+    // What a command does, it does for the deployment itself. A request and a
+    // job say otherwise.
+    let result = runtime.block_on(for_the_deployment(run_with(program, command, &configured)));
     drop(runtime);
     drop(telemetry);
     result
@@ -537,18 +592,30 @@ async fn run_with(
         .await
         .context("connecting to the databases")?;
     let off = program.off(switches, &resources).await?;
+    let resources = program.resources(resources, &off);
 
     if migrates {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
         for (module, migrator) in program.migrations_without(&off) {
-            database::migrate(resources.module(module)?.database.writer(), &[migrator])
-                .await
-                .with_context(|| format!("running the {module} module's migrations"))?;
+            database::migrate(
+                resources.module(module)?.database.writer().pool(),
+                &[migrator],
+            )
+            .await
+            .with_context(|| format!("running the {module} module's migrations"))?;
+        }
+        if resources.has_tenants() {
+            program.keep_tenants_apart(&off, &resources).await?;
         }
         tracing::info!("migrations applied");
     } else if matches!(command, Command::Serve | Command::Work) {
         program.check_migrated(&off, &resources).await?;
+    }
+    // Before anything reads a row: `migrate` reads none, and nor does the
+    // list of migrations.
+    if resources.has_tenants() && !matches!(command, Command::Migrate | Command::Migrations) {
+        program.check_tenants_apart(&off, &resources).await?;
     }
     // Before readiness can say yes, and before any request: a flood that
     // keeps the cores busy leaves no time to open them later (ADR 0136).
@@ -1299,6 +1366,14 @@ async fn serve(
             "CORS allows web apps on these origins"
         );
     }
+    if !config.http.allowed_hosts.is_empty() {
+        let hosts = config.http.allowed_hosts.iter().map(ToString::to_string);
+        tracing::info!(
+            hosts = %hosts.collect::<Vec<_>>().join(", "),
+            "requests for other hosts are refused, but for the health probes, and for what the \
+             program adds with Bento::router (APP_ALLOWED_HOSTS)"
+        );
+    }
     if config.http.graphql_introspection {
         tracing::info!("GraphQL answers introspection (APP_GRAPHQL_INTROSPECTION=true)");
     }
@@ -1317,6 +1392,7 @@ async fn serve(
             max_downloads: files.max_downloads,
         }),
         cors_allowed_origins,
+        allowed_hosts: config.http.allowed_hosts.clone(),
         graphql: switches.graphql(),
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
@@ -1392,7 +1468,7 @@ async fn list_migrations(
     let mut refused = Vec::new();
     for (module, migrator) in program.migrations_without(off) {
         let found = database::migration_status(
-            resources.module(module)?.database.writer(),
+            resources.module(module)?.database.writer().pool(),
             migrator,
             &format!("{module}._sqlx_migrations"),
         )
@@ -1635,7 +1711,7 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
-        path::{Path, PathBuf},
+        path::PathBuf,
         time::{Duration, Instant},
     };
 

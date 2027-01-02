@@ -2,6 +2,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use kernel::{AppError, Page, PageRequest};
+use platform::tenants::Apart;
 use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
 
 /// [`TinyWidgetRepository`] kept in memory, for tests and for running the
@@ -9,24 +10,24 @@ use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
 /// [`PgTinyWidgetRepository`](crate::PgTinyWidgetRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryTinyWidgetRepository {
-    tiny_widgets: Arc<RwLock<Vec<TinyWidget>>>,
+    /// Those of each tenant.
+    tiny_widgets: Arc<Apart<RwLock<Vec<TinyWidget>>>>,
 }
 
 #[async_trait]
 impl TinyWidgetRepository for InMemoryTinyWidgetRepository {
     async fn insert(&self, tiny_widget: &TinyWidget) -> Result<(), AppError> {
-        self.tiny_widgets
+        let tiny_widgets = self.tiny_widgets.own();
+        let mut tiny_widgets = tiny_widgets
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tiny_widget.clone());
+            .unwrap_or_else(PoisonError::into_inner);
+        tiny_widgets.push(tiny_widget.clone());
         Ok(())
     }
 
     async fn find_by_id(&self, id: TinyWidgetId) -> Result<Option<TinyWidget>, AppError> {
-        let tiny_widgets = self
-            .tiny_widgets
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let tiny_widgets = self.tiny_widgets.own();
+        let tiny_widgets = tiny_widgets.read().unwrap_or_else(PoisonError::into_inner);
         Ok(tiny_widgets
             .iter()
             .find(|tiny_widget| tiny_widget.id() == id)
@@ -38,10 +39,8 @@ impl TinyWidgetRepository for InMemoryTinyWidgetRepository {
         owner_id: OwnerId,
         page: PageRequest,
     ) -> Result<Page<TinyWidget>, AppError> {
-        let tiny_widgets = self
-            .tiny_widgets
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let tiny_widgets = self.tiny_widgets.own();
+        let tiny_widgets = tiny_widgets.read().unwrap_or_else(PoisonError::into_inner);
         let theirs = tiny_widgets
             .iter()
             .filter(|tiny_widget| tiny_widget.owner_id() == owner_id);
@@ -53,8 +52,8 @@ impl TinyWidgetRepository for InMemoryTinyWidgetRepository {
     }
 
     async fn delete_by_owner(&self, owner_id: OwnerId) -> Result<u64, AppError> {
-        let mut tiny_widgets = self
-            .tiny_widgets
+        let tiny_widgets = self.tiny_widgets.own();
+        let mut tiny_widgets = tiny_widgets
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let before = tiny_widgets.len();

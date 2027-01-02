@@ -48,7 +48,8 @@ use crate::{AppError, Feature, JobKind, NewJob, Timestamp};
 /// unless the kind is [`never_swept`](JobKind::never_swept).
 ///
 /// A module may queue the kind for other work too. A job that carries anything
-/// but a [`ScheduledRun`] has nothing to do with the schedule.
+/// but a [`ScheduledRun`], or that works for a [tenant](NewJob::in_tenant), has
+/// nothing to do with the schedule, whose own jobs work for the deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
     kind: JobKind,
@@ -130,7 +131,8 @@ impl ScheduledRun {
     ///
     /// A use case that does an earlier time again queues [`NewJob::new`] with
     /// this run, and no key. Either job waits for its turn, and runs for this
-    /// time.
+    /// time. One that a tenant's request queues is that tenant's alone, and no
+    /// run of the schedule: it waits for none.
     pub fn job(self, kind: JobKind) -> Result<NewJob, AppError> {
         Ok(NewJob::new(kind, &self)?.unique_by("asked for"))
     }

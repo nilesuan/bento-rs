@@ -292,7 +292,7 @@ To let an admin ask for a run, have a use case queue one:
 
 Either waits for its turn, and is dropped while the feature is off.
 
-A use case may also queue the kind for other work, such as the summary of one shop, and the handler then tells the two apart by what they carry. A job with any payload but a `ScheduledRun`, also one with a field more than its `time`, has nothing to do with the schedule: it goes beside a run, and while the feature is off.
+A use case may also queue the kind for other work, such as the summary of one shop, and the handler then tells the two apart by what they carry. A job with any payload but a `ScheduledRun`, also one with a field more than its `time`, has nothing to do with the schedule: it goes beside a run, and while the feature is off. Nor has one that works for a [tenant](../architecture.md#tenants), whatever it carries: a schedule's own jobs work for the deployment.
 
 ### Which way to take
 

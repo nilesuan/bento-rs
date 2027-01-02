@@ -6,16 +6,16 @@ use jobs_domain::{
     QueuedJob, Run, Schedules, TimeClaim, Turn, UniqueKey, UniqueKeys,
 };
 use kernel::{
-    AppError, Change, ChangeFilter, CursorKey as _, Direction, Page, PageRequest, TimeAndId,
-    TimeDelta, Timestamp,
+    AppError, Change, ChangeFilter, CursorKey as _, Direction, Page, PageRequest, TenantId,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::{
     config::EncryptionMode,
     crypto::{KeysError, ModuleKeys, Opener},
-    database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    database::{Connections, Database, PgTimestamp, list_changes, push_page, record_change},
 };
 use sqlx::{
-    FromRow, PgPool, Postgres, QueryBuilder, Transaction,
+    FromRow, Postgres, QueryBuilder, Transaction,
     postgres::{PgArguments, PgRow, types::PgInterval},
     query::{Query, QueryAs},
 };
@@ -49,7 +49,7 @@ pub struct PgJobQueue {
 macro_rules! job_columns {
     () => {
         "id, kind, payload, run_at, attempts, enqueued_at, last_error, trace, passed_over_at, \
-         unique_key, encrypted_payload, encrypted_last_error, key_version, unique_code"
+         unique_key, encrypted_payload, encrypted_last_error, key_version, unique_code, tenant_id"
     };
 }
 
@@ -204,6 +204,7 @@ struct JobRow {
     encrypted_last_error: Option<Vec<u8>>,
     key_version: Option<i32>,
     unique_code: Option<Vec<u8>>,
+    tenant_id: Option<Uuid>,
 }
 
 impl JobRow {
@@ -214,7 +215,7 @@ impl JobRow {
         // One at a time: a version that this instance cannot open says nothing
         // of the jobs that others encrypted.
         let opener = patience.opener(self.key_version).await?;
-        let ties = ties(&self.kind);
+        let ties = ties(&self.kind, self.tenant_id.as_ref());
         let row = opener.row(self.id, self.key_version).tied_to(&ties);
         let payload = row
             .open_in_place(
@@ -244,7 +245,8 @@ impl JobRow {
             self.trace,
             self.passed_over_at.map(Timestamp::from),
         )
-        .with_unique_key(unique_key))
+        .with_unique_key(unique_key)
+        .in_tenant(self.tenant_id.and_then(TenantId::from_uuid)))
     }
 }
 
@@ -252,7 +254,8 @@ impl JobRow {
 impl JobQueue for PgJobQueue {
     async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
         let id = job.id().as_uuid();
-        let ties = ties(job.kind());
+        let tenant = job.tenant().map(TenantId::as_uuid);
+        let ties = ties(job.kind(), tenant.as_ref());
         let sealer = self.keys.to_write().await?;
         let row = sealer.row(id).tied_to(&ties);
         let payload = row.seal_in_place(&PAYLOAD, job.payload())?;
@@ -265,7 +268,7 @@ impl JobQueue for PgJobQueue {
         let added = sqlx::query(concat!(
             "INSERT INTO jobs.jobs (",
             job_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              ON CONFLICT (id) DO NOTHING"
         ))
         .bind(id)
@@ -282,6 +285,7 @@ impl JobQueue for PgJobQueue {
         .bind(last_error.and_then(|error| error.sealed))
         .bind(row.version())
         .bind(unique_key.and_then(|key| key.code().copied()))
+        .bind(tenant)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -384,7 +388,8 @@ impl JobQueue for PgJobQueue {
     ) -> Result<(), AppError> {
         let (lease, job) = (lease(job)?, job.job());
         let id = job.id().as_uuid();
-        let ties = ties(job.kind());
+        let tenant = job.tenant().map(TenantId::as_uuid);
+        let ties = ties(job.kind(), tenant.as_ref());
         let sealer = self.keys.to_write().await?;
         let row = sealer.row(id).tied_to(&ties);
         // Both, since a row has one version of the key.
@@ -471,13 +476,13 @@ const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
 
 /// The one row that `count` answers.
 async fn count_rows<T>(
-    pool: &PgPool,
+    connections: Connections<'_>,
     count: QueryAs<'_, Postgres, T, PgArguments>,
 ) -> Result<T, AppError>
 where
     T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
 {
-    let mut tx = pool
+    let mut tx = connections
         .begin_with(BEGIN_COUNT)
         .await
         .map_err(AppError::internal)?;
@@ -1156,7 +1161,7 @@ impl PgDeadJobRepository {
 macro_rules! dead_columns {
     () => {
         "id, kind, payload, attempts, enqueued_at, died_at, error, trace, encrypted_payload, \
-         encrypted_error, key_version"
+         encrypted_error, key_version, tenant_id"
     };
 }
 
@@ -1175,6 +1180,7 @@ struct DeadRow {
     encrypted_payload: Option<Vec<u8>>,
     encrypted_error: Option<Vec<u8>>,
     key_version: Option<i32>,
+    tenant_id: Option<Uuid>,
 }
 
 impl DeadRow {
@@ -1183,7 +1189,7 @@ impl DeadRow {
             let id = self.id;
             AppError::internal(format!("jobs.dead_jobs row {id} has no {column}"))
         };
-        let ties = ties(&self.kind);
+        let ties = ties(&self.kind, self.tenant_id.as_ref());
         let row = keys.row(self.id, self.key_version).tied_to(&ties);
         let payload = row.open_in_place(
             &DEAD_PAYLOAD,
@@ -1204,7 +1210,8 @@ impl DeadRow {
             self.died_at,
             error.ok_or_else(|| none("error"))?,
             self.trace,
-        ))
+        )
+        .in_tenant(self.tenant_id.and_then(TenantId::from_uuid)))
     }
 }
 
@@ -1212,7 +1219,8 @@ impl DeadRow {
 impl DeadJobRepository for PgDeadJobRepository {
     async fn insert(&self, job: &DeadJob) -> Result<(), AppError> {
         let id = job.id().as_uuid();
-        let ties = ties(job.kind());
+        let tenant = job.tenant().map(TenantId::as_uuid);
+        let ties = ties(job.kind(), tenant.as_ref());
         let sealer = self.keys.to_write().await?;
         let row = sealer.row(id).tied_to(&ties);
         let payload = row.seal_in_place(&DEAD_PAYLOAD, job.payload())?;
@@ -1220,12 +1228,13 @@ impl DeadJobRepository for PgDeadJobRepository {
         sqlx::query(concat!(
             "INSERT INTO jobs.dead_jobs (",
             dead_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload, \
              attempts = EXCLUDED.attempts, enqueued_at = EXCLUDED.enqueued_at, \
              died_at = EXCLUDED.died_at, error = EXCLUDED.error, trace = EXCLUDED.trace, \
              encrypted_payload = EXCLUDED.encrypted_payload, \
-             encrypted_error = EXCLUDED.encrypted_error, key_version = EXCLUDED.key_version"
+             encrypted_error = EXCLUDED.encrypted_error, key_version = EXCLUDED.key_version, \
+             tenant_id = EXCLUDED.tenant_id"
         ))
         .bind(id)
         .bind(job.kind())
@@ -1238,6 +1247,7 @@ impl DeadJobRepository for PgDeadJobRepository {
         .bind(payload.sealed)
         .bind(error.sealed)
         .bind(row.version())
+        .bind(tenant)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

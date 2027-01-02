@@ -21,7 +21,8 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
 | Test one module | `cargo test -p 'orders-*'` |
-| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`): two crates for the docs. Its stderr ends with how to run its integration tests |
+| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`). Its stderr says how to run its integration tests |
+| Walk through the API on a real server | `cargo xtask journeys` |
 | Test everything, as CI does on `main` | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
@@ -29,7 +30,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Prove the contracts in `verus!` blocks | `cargo xtask prove` (`-p <crate>` for one) |
 | Check new migrations against the rules | `cargo xtask migrations` (`--base <branch>` if releases are built from another) |
 | Write a module, a use case or a migration | `cargo xtask new-module <module>`, `cargo xtask new-use-case <module> <GetThing>` or `cargo xtask new-migration <module> <description>`, as [modules/AGENTS.md](modules/AGENTS.md) says |
-| Update the GraphQL and OpenAPI snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
+| Update the API's snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
 | Give a new worktree a built one's dependencies | `cargo xtask copy-dependencies <new worktree>` |
 | Make `.env`, once | `cp .env.example .env && for key in AUTH_JWT_SECRET APP_ENCRYPTION_KEY; do echo "$key=$(openssl rand -base64 48)" >> .env; done` |
 | Run the server | `docker compose up -d && cargo run -p server` |
@@ -56,7 +57,7 @@ CI runs the same commands, on a branch only for what your change can affect ([wh
 | `xtask/` | The checks, and what CI runs for a change | [AGENTS.md](xtask/AGENTS.md) |
 | `cargo-bento/` | What `cargo bento new` makes a project of | [AGENTS.md](cargo-bento/AGENTS.md) |
 | `docs/` | Architecture, conventions, glossary, testing, guides, decisions, product documents | [AGENTS.md](docs/AGENTS.md) |
-| `.github/` | Workflows, Dependabot, issue and pull request templates | [AGENTS.md](.github/AGENTS.md) |
+| `.github/` | Workflows, Dependabot, templates | [AGENTS.md](.github/AGENTS.md) |
 
 ## Rules
 

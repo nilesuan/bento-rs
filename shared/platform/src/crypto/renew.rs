@@ -28,8 +28,7 @@ use super::{
     EncryptedColumn, Protected, Replaced, SignedList, SignedRow, SignedTable, Unopened, Why,
     cipher::Standing,
     keys::{
-        BEGIN_CHANGE, KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version,
-        error_chain, needed,
+        KeysError, ModuleKeys, NONE, Opener, RowOpener, Sealer, Tie, Version, error_chain, needed,
     },
     signed::{StoredRow, bytes_of},
 };
@@ -1571,7 +1570,7 @@ impl ModuleKeys {
         // For each batch, since there may be a newer version by now, and
         // before the transaction, which holds a connection already.
         self.recent(None).await?;
-        let mut tx = self.begin(BEGIN_CHANGE).await?;
+        let mut tx = self.begin_change().await?;
         match self.batch_on(&mut tx, table, part, ids, by, held).await {
             Ok(batch) => {
                 tx.commit().await.map_err(AppError::internal)?;
@@ -1775,7 +1774,7 @@ impl ModuleKeys {
         owners: &[Uuid],
     ) -> Result<Batch, AppError> {
         let name = table.name;
-        let mut tx = self.begin(BEGIN_CHANGE).await?;
+        let mut tx = self.begin_change().await?;
         // ast-grep-ignore: no-formatted-sql (the name is from code)
         let mut insert = QueryBuilder::<Postgres>::new(format!(
             "INSERT INTO {name} (id) SELECT made.id FROM UNNEST($1::uuid[]) AS made (id) \
@@ -1969,7 +1968,7 @@ impl ModuleKeys {
             return Ok(());
         }
         let retired = root.restand(module, version, Standing::Retired, &unlocked);
-        let mut tx = self.begin(BEGIN_CHANGE).await?;
+        let mut tx = self.begin_change().await?;
         // A newer release may have rows that need it in a table of its own.
         self.check_history(&mut tx).await?;
         // Only while all of it still holds: nobody has locked it anew, or
@@ -2009,7 +2008,7 @@ impl ModuleKeys {
     /// from code.
     async fn note(&self, version: i32, set: &str) -> Result<(), KeysError> {
         let module = self.0.module;
-        let mut tx = self.begin(BEGIN_CHANGE).await?;
+        let mut tx = self.begin_change().await?;
         // ast-grep-ignore: no-formatted-sql (names and conditions from code)
         let mut set = QueryBuilder::<Postgres>::new(format!("UPDATE {module}.data_keys SET {set}"));
         let updated = set.build().bind(version).execute(&mut *tx).await;
@@ -2084,7 +2083,7 @@ impl ModuleKeys {
                 return Ok(Some(RootKey::Current));
             }
             let locked = root.lock(module, version, unlocked.standing, &unlocked.secret);
-            let mut tx = self.begin(BEGIN_CHANGE).await?;
+            let mut tx = self.begin_change().await?;
             // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
             let mut update = QueryBuilder::<Postgres>::new(format!(
                 "UPDATE {module}.data_keys SET locked_key = $2 \

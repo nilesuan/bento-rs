@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use jobs_domain::{JobCatalog, Run, Schedules, Turn};
-use kernel::{AppError, Clock, Job, JobKind, NewJob, TimeDelta, Timestamp};
+use kernel::{AppError, Clock, Job, JobKind, NewJob, TenantId, TimeDelta, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -32,8 +32,8 @@ pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// whatever else ran.
 ///
 /// A kind that runs on a schedule may be queued for other work too. A job that
-/// carries anything but the time of a run ([`RunPayload`]) has nothing to do
-/// with the schedule, and runs at once.
+/// carries anything but the time of a run ([`RunPayload`]), or that works for a
+/// tenant, has nothing to do with the schedule, and runs at once.
 #[derive(Clone)]
 pub struct TakeTurn {
     schedules: Arc<dyn Schedules>,
@@ -66,9 +66,15 @@ pub(crate) struct RunPayload {
 impl RunPayload {
     /// What `payload` says of the run that a job of `kind` with it is, or
     /// `None` if it is none: the kind runs on no schedule, or the job is for
-    /// other work.
-    pub(crate) fn of(catalog: &JobCatalog, kind: &str, payload: &str) -> Option<Self> {
-        if !catalog.runs_on_a_schedule(kind) {
+    /// other work. One that works for `tenant` is, whatever it carries: a
+    /// schedule is the deployment's, and its runs are to wait for no tenant's.
+    pub(crate) fn of(
+        catalog: &JobCatalog,
+        kind: &str,
+        payload: &str,
+        tenant: Option<TenantId>,
+    ) -> Option<Self> {
+        if tenant.is_some() || !catalog.runs_on_a_schedule(kind) {
             return None;
         }
         serde_json::from_str(payload).ok()
@@ -162,7 +168,7 @@ impl TakeTurn {
     /// schedule.
     fn run_of(&self, claim: &Claim) -> Option<Run> {
         let job = claim.job.job();
-        let carried = RunPayload::of(&self.catalog, job.kind(), job.payload())?;
+        let carried = RunPayload::of(&self.catalog, job.kind(), job.payload(), job.tenant())?;
         // A dead job has lost its key: an admin who retries it asks for it.
         let own = carried.by_schedule && job.unique_key().is_some();
         Some(Run {
@@ -435,16 +441,20 @@ mod tests {
         let jobs = Jobs::new();
         queue(&jobs, at(0)).await;
         let (time, shop) = (at(0), "north");
+        let run = ScheduledRun { time };
+        // What a tenant's request asks for is that tenant's alone.
+        let of_a_tenant = run.job(SEND_SUMMARY).unwrap();
         for job in [
-            NewJob::new(DELETE_CONTENT, &ScheduledRun { time }),
-            NewJob::new(SEND_SUMMARY, &shop),
-            NewJob::new(SEND_SUMMARY, &OfAShop { time, shop }),
+            NewJob::new(DELETE_CONTENT, &run).unwrap(),
+            NewJob::new(SEND_SUMMARY, &shop).unwrap(),
+            NewJob::new(SEND_SUMMARY, &OfAShop { time, shop }).unwrap(),
+            of_a_tenant.in_tenant(TenantId::generate()),
         ] {
-            ask_for(&jobs, at(0), job.unwrap()).await;
+            ask_for(&jobs, at(0), job).await;
         }
         let mut claims = claim(&jobs, at(0)).await;
         let (first, others) = claims.split_first_mut().unwrap();
-        assert_eq!(others.len(), 3);
+        assert_eq!(others.len(), 4);
 
         let take_turn = jobs.at(at(0)).take_turn;
         assert!(take_turn.is_a_run(first));

@@ -15,7 +15,7 @@ use opentelemetry::{
 };
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::{Heartbeat, Modules, jobs::TracedJobs, retention::Timer};
+use crate::{Heartbeat, Modules, jobs::TracedJobs, retention::Timer, tenants::for_the_deployment};
 
 /// How often each process looks whether a time of a schedule has come. It
 /// asks the clock alone, until one has.
@@ -106,7 +106,8 @@ impl Scheduler {
         let declared: Vec<_> = self.schedules.iter().map(|looks| looks.schedule).collect();
         let mut schedules = JoinSet::new();
         for looks in self.schedules {
-            schedules.spawn(looks.run(shutdown.clone()));
+            // So the jobs that it queues are the deployment's.
+            schedules.spawn(for_the_deployment(looks.run(shutdown.clone())));
         }
         // Beside them: it holds up none while the flags cannot be read.
         let mut stop = shutdown;

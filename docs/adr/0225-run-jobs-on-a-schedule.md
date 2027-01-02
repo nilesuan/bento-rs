@@ -90,7 +90,7 @@ The key then says only which times are left out. For that, two answers that get 
 - **A dispatch that failed gives the key up, but not where a worker has claimed its job meanwhile** (`UniqueKeys::give_up`): then the queue had taken it. This holds for every job with a key.
 - **A job that ended releases its key also where the queue did not say whether it took the job out.** Otherwise the schedule would leave its times out for an hour or more. Only a run of a schedule does this: should it come back, the row keeps it from going beside another.
 
-**A run carries the time that it is for, and nothing else.** A module may queue the same kind for other work too, such as a request's. Such a job has another payload, and nothing of this section or the next is about it: it goes beside a run, and while the feature is off. It keeps its key where an answer is lost, and its dead jobs stay.
+**A run carries the time that it is for, and nothing else.** A module may queue the same kind for other work too, such as a request's. Such a job has another payload, and nothing of this section or the next is about it: it goes beside a run, and while the feature is off. It keeps its key where an answer is lost, and its dead jobs stay. So it is for each job that works for a tenant, whatever it carries ([ADR 0220](0220-keep-each-tenants-rows-apart.md)). A schedule is the deployment's: what one tenant's requests queue holds back no run of it, and no other tenant's.
 
 ### What stops it
 

@@ -218,7 +218,7 @@ impl FinishJob {
 fn leaves_its_key(catalog: &JobCatalog, job: &QueuedJob, left: &Result<bool, AppError>) -> bool {
     match left {
         Ok(left) => *left,
-        Err(_) => RunPayload::of(catalog, job.kind(), job.payload()).is_some(),
+        Err(_) => RunPayload::of(catalog, job.kind(), job.payload(), job.tenant()).is_some(),
     }
 }
 
@@ -299,7 +299,7 @@ async fn forget_older(
     newest: &DeadJob,
 ) -> Result<(), AppError> {
     let place = |job: &DeadJob| {
-        let run = RunPayload::of(catalog, job.kind(), job.payload())?;
+        let run = RunPayload::of(catalog, job.kind(), job.payload(), job.tenant())?;
         run.by_schedule.then(|| (run.time, job.id()))
     };
     let Some(newest_place) = place(newest) else {
@@ -337,7 +337,7 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     use kernel::{
-        Actor, JobKind, NewJob, ScheduledRun, TimeDelta,
+        Actor, JobKind, NewJob, ScheduledRun, TenantId, TimeDelta,
         testing::{ErrorEvent, TracedErrors},
     };
 
@@ -453,6 +453,12 @@ mod tests {
         job.unique_by("north")
     }
 
+    /// What the schedule itself would queue, but for a tenant, whose own it is
+    /// then.
+    fn of_a_tenant(time: Timestamp) -> NewJob {
+        own(time).in_tenant(TenantId::generate())
+    }
+
     async fn ids_of_the_dead(jobs: &Jobs) -> Vec<uuid::Uuid> {
         let dead = jobs.dead_jobs().await;
         dead.iter().map(|dead| dead.id).collect()
@@ -467,13 +473,15 @@ mod tests {
         let others = [
             kill_this(&jobs, at(901), asked_for(at(0))).await,
             kill_this(&jobs, at(902), other_work()).await,
-            kill(&jobs, at(903)).await,
+            kill_this(&jobs, at(903), of_a_tenant(at(0))).await,
+            kill(&jobs, at(904)).await,
         ];
         let newest = kill_this(&jobs, at(1_800), own(at(1_800))).await;
 
-        let [asked_for, other_work, of_another_kind] = others;
-        let kept = [newest, of_another_kind, other_work, asked_for];
-        assert_eq!(ids_of_the_dead(&jobs).await, kept);
+        let mut kept = ids_of_the_dead(&jobs).await;
+        assert_eq!(kept.remove(0), newest);
+        kept.reverse();
+        assert_eq!(kept, others);
     }
 
     /// Of a day that an admin does again while the next one fails, both stay:
@@ -508,6 +516,7 @@ mod tests {
             (own(at(0)), true),
             (asked_for(at(0)), true),
             (other_work(), false),
+            (of_a_tenant(at(0)), false),
             (of_another_kind.unique_by("files/1"), false),
         ] {
             for outcome in [Ok(()), Err(gone())] {

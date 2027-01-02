@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use kernel::{Job, JobKind, TimeDelta, Timestamp};
+use kernel::{Job, JobKind, TenantId, TimeDelta, Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -53,6 +53,20 @@ impl UniqueKey {
     pub fn of(key: &str) -> Self {
         Self {
             hash: Some(Sha256::digest(key.as_bytes()).into()),
+            code: None,
+        }
+    }
+
+    /// `key` in `tenant`, by its hash: never the same as that of another
+    /// tenant's, or of the deployment's own.
+    pub fn in_tenant(tenant: TenantId, key: &str) -> Self {
+        let hash = Sha256::new()
+            // No text has this byte, so no key by itself has this hash.
+            .chain_update([0xff])
+            .chain_update(tenant.as_uuid())
+            .chain_update(key);
+        Self {
+            hash: Some(hash.finalize().into()),
             code: None,
         }
     }
@@ -147,6 +161,7 @@ pub struct QueuedJob {
     trace: Option<String>,
     passed_over_at: Option<Timestamp>,
     unique_key: Option<UniqueKey>,
+    tenant: Option<TenantId>,
 }
 
 impl QueuedJob {
@@ -172,6 +187,7 @@ impl QueuedJob {
             trace,
             passed_over_at: None,
             unique_key: None,
+            tenant: None,
         }
     }
 
@@ -191,6 +207,7 @@ impl QueuedJob {
             trace: dead.trace.clone(),
             passed_over_at: None,
             unique_key: None,
+            tenant: dead.tenant,
         }
     }
 
@@ -203,6 +220,12 @@ impl QueuedJob {
             unique_key: key,
             ..self
         }
+    }
+
+    /// The same job, which works for `tenant`, or for the deployment itself.
+    #[must_use]
+    pub fn in_tenant(self, tenant: Option<TenantId>) -> Self {
+        Self { tenant, ..self }
     }
 
     #[allow(clippy::too_many_arguments)] // one argument per stored column
@@ -228,6 +251,7 @@ impl QueuedJob {
             trace,
             passed_over_at,
             unique_key: None,
+            tenant: None,
         }
     }
 
@@ -282,6 +306,11 @@ impl QueuedJob {
     pub fn unique_key(&self) -> Option<UniqueKey> {
         self.unique_key
     }
+
+    /// The tenant it works for, or `None` for the deployment itself.
+    pub fn tenant(&self) -> Option<TenantId> {
+        self.tenant
+    }
 }
 
 /// A job that a worker has claimed for one try, with the lease that says
@@ -321,6 +350,7 @@ impl ClaimedJob {
             self.job.attempts,
             self.job.enqueued_at,
         )
+        .in_tenant(self.job.tenant)
     }
 }
 
@@ -353,6 +383,7 @@ pub struct DeadJob {
     died_at: Timestamp,
     error: String,
     trace: Option<String>,
+    tenant: Option<TenantId>,
 }
 
 impl DeadJob {
@@ -367,6 +398,7 @@ impl DeadJob {
             died_at: now,
             error: clip_error(error),
             trace: job.trace.clone(),
+            tenant: job.tenant,
         }
     }
 
@@ -390,7 +422,14 @@ impl DeadJob {
             died_at,
             error,
             trace,
+            tenant: None,
         }
+    }
+
+    /// The same job, which worked for `tenant`, or for the deployment itself.
+    #[must_use]
+    pub fn in_tenant(self, tenant: Option<TenantId>) -> Self {
+        Self { tenant, ..self }
     }
 
     pub fn id(&self) -> JobId {
@@ -425,6 +464,11 @@ impl DeadJob {
 
     pub fn trace(&self) -> Option<&str> {
         self.trace.as_deref()
+    }
+
+    /// The tenant it worked for, or `None` for the deployment itself.
+    pub fn tenant(&self) -> Option<TenantId> {
+        self.tenant
     }
 }
 
@@ -615,6 +659,7 @@ mod tests {
         );
         job.attempts = 3;
         job.passed_over_at = Some(at(30));
+        job.tenant = Some(TenantId::generate());
 
         let dead = DeadJob::new(&job, 3, &"x".repeat(MAX_ERROR_CHARS + 10), at(90));
         let again = QueuedJob::retry_dead(&dead, at(120));
@@ -633,6 +678,7 @@ mod tests {
             (job.id(), 0, at(120))
         );
         assert_eq!((again.enqueued_at(), again.trace()), (at(0), Some("trace")));
+        assert!(dead.tenant() == job.tenant() && again.tenant() == job.tenant());
         assert_eq!(
             again.passed_over_at(),
             None,
@@ -687,6 +733,19 @@ mod tests {
             .with_unique_key(Some(key));
         assert_eq!(job.unique_key(), Some(key));
         assert!(format!("{job:?}").contains("UniqueKey(<redacted>)"));
+    }
+
+    /// Else a job of one tenant's would keep another's from being queued.
+    #[test]
+    fn a_key_is_another_one_in_each_tenant_and_outside_of_them() {
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let key = UniqueKey::in_tenant(acme, "files/1");
+
+        assert_eq!(key, UniqueKey::in_tenant(acme, "files/1"));
+        assert_ne!(key, UniqueKey::in_tenant(acme, "files/2"));
+        assert_ne!(key, UniqueKey::in_tenant(globex, "files/1"));
+        assert_ne!(key, UniqueKey::of("files/1"));
+        assert_ne!(key, UniqueKey::of(&format!("{acme}files/1")));
     }
 
     #[test]

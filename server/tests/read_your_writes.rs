@@ -103,7 +103,7 @@ mod postgres {
                 .expect("the databases");
             for (module, migrator) in program.migrations() {
                 let module = resources.module(module).expect("a module");
-                database::migrate(module.database.writer(), &[migrator])
+                database::migrate(module.database.writer().pool(), &[migrator])
                     .await
                     .expect("the writer's schema");
             }
@@ -129,6 +129,7 @@ mod postgres {
                     max_downloads: NonZeroUsize::MIN,
                 }),
                 cors_allowed_origins: Vec::new(),
+                allowed_hosts: Vec::new(),
                 graphql: true,
                 graphiql: false,
                 introspection: false,

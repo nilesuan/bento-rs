@@ -8,13 +8,17 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use kernel::{
-    AppError, Clock, CursorKey as _, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp,
+    AppError, Clock, CursorKey as _, PageRequest, SystemClock, TenantId, TimeAndId, TimeDelta,
+    Timestamp,
 };
-use platform::testing::with_read_only_reader;
+use platform::{
+    tenants::working_for,
+    testing::{with_read_only_reader, with_tenants},
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
-use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetRepository};
+use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetRepository, TABLES};
 
 kernel::contract_tests! {
     checks: [
@@ -31,6 +35,23 @@ kernel::contract_tests! {
     #[sqlx::test(migrator = "warehouse_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     postgres(pool: PgPool) => PgTinyWidgetRepository::new(with_read_only_reader(pool));
+}
+
+/// In a deployment with tenants, as the server has it: Postgres hides the
+/// rows of every other tenant from its login.
+mod tenants {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [each_tenant_has_its_own_tiny_widgets];
+
+        #[tokio::test]
+        in_memory() => InMemoryTinyWidgetRepository::default();
+
+        #[sqlx::test(migrator = "warehouse_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgTinyWidgetRepository::new(with_tenants(&pool, TABLES).await);
+    }
 }
 
 fn owner() -> OwnerId {
@@ -50,6 +71,38 @@ async fn stores_and_finds_tiny_widgets(tiny_widgets: &dyn TinyWidgetRepository) 
     assert_eq!(found.expect("find"), Some(tiny_widget));
     let missing = tiny_widgets.find_by_id(TinyWidgetId::generate()).await;
     assert_eq!(missing.expect("find"), None);
+}
+
+/// Of one owner who is in two tenants: what they have in one is neither seen
+/// nor deleted in the other, nor outside of both. Have it ask each method.
+async fn each_tenant_has_its_own_tiny_widgets(tiny_widgets: &dyn TinyWidgetRepository) {
+    let (acme, globex) = (TenantId::generate(), TenantId::generate());
+    let ada = owner();
+    let tiny_widget = tiny_widget_at(ada, SystemClock.now());
+    let inserted = working_for(acme, tiny_widgets.insert(&tiny_widget)).await;
+    inserted.expect("insert");
+    let seen = async || {
+        let found = tiny_widgets.find_by_id(tiny_widget.id()).await;
+        let listed = tiny_widgets.list_by_owner(ada, PageRequest::default());
+        let listed = listed.await.expect("list").into_items();
+        (found.expect("find"), listed)
+    };
+
+    for whom in [Some(globex), None] {
+        working_for(whom, async {
+            assert_eq!(seen().await, (None, Vec::new()));
+            let deleted = tiny_widgets.delete_by_owner(ada).await;
+            assert_eq!(deleted.expect("delete"), 0);
+        })
+        .await;
+    }
+    working_for(acme, async {
+        let hers = (Some(tiny_widget.clone()), vec![tiny_widget.clone()]);
+        assert_eq!(seen().await, hers);
+        let deleted = tiny_widgets.delete_by_owner(ada).await;
+        assert_eq!(deleted.expect("delete"), 1);
+    })
+    .await;
 }
 
 async fn lists_only_the_owners_tiny_widgets_newest_first(tiny_widgets: &dyn TinyWidgetRepository) {

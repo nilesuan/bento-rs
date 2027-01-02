@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use crate::{AppError, Timestamp};
+use crate::{AppError, TenantId, Timestamp};
 
 /// A kind of job, named `<module>:<Job>` like an action:
 /// `files:DeleteContent`. Its module declares it in `domain/src/jobs.rs`
@@ -100,14 +100,16 @@ impl fmt::Display for JobKind {
     }
 }
 
-/// A job to queue: its kind, what it needs to know, when it may run, and
-/// the key it is unique by, if it is.
+/// A job to queue: its kind, what it needs to know, when it may run, the
+/// key it is unique by, if it is, and the tenant it works for, if one is
+/// named.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewJob {
     kind: JobKind,
     payload: String,
     run_at: Option<Timestamp>,
     unique_key: Option<String>,
+    tenant: Option<TenantId>,
 }
 
 /// By hand, so that a key never reaches a log: one may be built from an
@@ -122,6 +124,7 @@ impl fmt::Debug for NewJob {
                 "unique_key",
                 &self.unique_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("tenant", &self.tenant)
             .finish()
     }
 }
@@ -137,6 +140,7 @@ impl NewJob {
             payload: serde_json::to_string(payload).map_err(AppError::internal)?,
             run_at: None,
             unique_key: None,
+            tenant: None,
         })
     }
 
@@ -166,6 +170,19 @@ impl NewJob {
         }
     }
 
+    /// The same job, which works for `tenant`: what it reads and writes is
+    /// that tenant's. Only what the system does for each tenant in turn names
+    /// one, such as a sweep. Any other job works for whom the work that
+    /// queues it does, and `framework` says so; and it refuses one that a
+    /// tenant's request queues for another tenant.
+    #[must_use]
+    pub fn in_tenant(self, tenant: TenantId) -> Self {
+        Self {
+            tenant: Some(tenant),
+            ..self
+        }
+    }
+
     pub fn kind(&self) -> JobKind {
         self.kind
     }
@@ -183,6 +200,12 @@ impl NewJob {
     /// The key the job is unique by, if it is ([`unique_by`](Self::unique_by)).
     pub fn unique_key(&self) -> Option<&str> {
         self.unique_key.as_deref()
+    }
+
+    /// The tenant it works for, if one is named
+    /// ([`in_tenant`](Self::in_tenant)).
+    pub fn tenant(&self) -> Option<TenantId> {
+        self.tenant
     }
 }
 
@@ -231,6 +254,7 @@ pub struct Job {
     payload: String,
     attempt: u32,
     enqueued_at: Timestamp,
+    tenant: Option<TenantId>,
 }
 
 impl Job {
@@ -249,7 +273,14 @@ impl Job {
             payload: payload.into(),
             attempt,
             enqueued_at,
+            tenant: None,
         }
+    }
+
+    /// The same job, of `tenant`, or of the deployment itself.
+    #[must_use]
+    pub fn in_tenant(self, tenant: Option<TenantId>) -> Self {
+        Self { tenant, ..self }
     }
 
     /// The same on every try, and when an admin retries a dead job: an
@@ -271,6 +302,12 @@ impl Job {
     /// a dead job.
     pub fn enqueued_at(&self) -> Timestamp {
         self.enqueued_at
+    }
+
+    /// The tenant it works for, or `None` for the deployment itself. What its
+    /// handler reads and writes is theirs, without asking this.
+    pub fn tenant(&self) -> Option<TenantId> {
+        self.tenant
     }
 
     /// The payload, as `T`. Fails with `job.invalid_payload` if it is not
@@ -355,6 +392,18 @@ mod tests {
         assert_eq!(new.payload(), r#"{"key":"files/1"}"#);
         assert_eq!(new.run_at(), Some(at));
         assert_eq!(job.payload::<Payload>().unwrap(), payload);
+    }
+
+    #[test]
+    fn a_job_works_for_the_deployment_unless_it_names_a_tenant() {
+        let new = NewJob::new(DELETE_CONTENT, &"files/1").unwrap();
+        let job = Job::new(Uuid::nil(), new.kind(), "{}", 1, Timestamp::UNIX_EPOCH);
+        let acme = TenantId::generate();
+
+        assert_eq!((new.tenant(), job.tenant()), (None, None));
+        assert_eq!(new.in_tenant(acme).tenant(), Some(acme));
+        assert_eq!(job.clone().in_tenant(Some(acme)).tenant(), Some(acme));
+        assert_eq!(job.in_tenant(None).tenant(), None);
     }
 
     #[test]

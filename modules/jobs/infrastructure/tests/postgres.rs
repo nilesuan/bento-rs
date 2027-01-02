@@ -53,6 +53,13 @@ mod postgres {
         platform::testing::changes_refuse_edits(&pool, "jobs.changes").await;
     }
 
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        let tables = jobs_infrastructure::TABLES;
+        platform::testing::tables_are_listed(&pool, "jobs", tables).await;
+    }
+
     const SWEEP: &str = "reports:Sweep";
 
     /// Else a key could stay with a job that is gone, when an instance stops

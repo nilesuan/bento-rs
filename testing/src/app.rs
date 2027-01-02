@@ -28,7 +28,7 @@ use identity_infrastructure::{InMemoryAppDocuments, InMemoryRevokedTokens};
 use kernel::{AppError, Clock, JobKind, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::jobs::SEND_EMAIL;
 use notifications_infrastructure::InMemoryMailbox;
-use platform::database::ReadYourWrites;
+use platform::{database::ReadYourWrites, hosts::AllowedHost};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -50,15 +50,19 @@ pub const MAX_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).expect("it is not 0")
 pub const MAX_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(4).expect("it is not 0");
 
 /// What a [`TestApp`] is started with. By default, as a deployment that turns
-/// GraphQL and every module on, and sets none of the rest: no CORS, no
-/// GraphiQL, no introspection, no OpenAPI document and no limit on requests;
-/// and as one without a replica, which keeps no window of read-your-writes.
+/// GraphQL and every module on, and sets none of the rest: no CORS, no list
+/// of hosts, no GraphiQL, no introspection, no OpenAPI document and no limit
+/// on requests; and as one without a replica, which keeps no window of
+/// read-your-writes.
 pub struct Options {
     /// [`Settings::for_tests`]. For a program that leaves a module off, such
     /// as `files`, take the module out with [`Settings::without`].
     pub settings: Settings,
     /// `APP_CORS_ALLOWED_ORIGINS`.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// `APP_ALLOWED_HOSTS`. The requests that tests send name no host, so
+    /// with one here, each has to.
+    pub allowed_hosts: Vec<AllowedHost>,
     /// `APP_GRAPHQL`.
     pub graphql: bool,
     /// `APP_GRAPHIQL`.
@@ -84,6 +88,7 @@ impl Default for Options {
         Self {
             settings: Settings::for_tests(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             graphql: true,
             graphiql: false,
             introspection: false,
@@ -239,6 +244,7 @@ impl TestApp {
                 max_downloads: MAX_DOWNLOADS,
             }),
             cors_allowed_origins: options.cors_allowed_origins,
+            allowed_hosts: options.allowed_hosts,
             graphql: options.graphql,
             graphiql: options.graphiql,
             introspection: options.introspection,

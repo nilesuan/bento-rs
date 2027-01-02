@@ -110,6 +110,7 @@ mod tests {
                 .unwrap()
                 .database
                 .writer()
+                .pool()
                 .clone();
             Self {
                 writer,

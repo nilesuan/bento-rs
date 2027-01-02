@@ -94,7 +94,10 @@ impl EnqueueJob {
         }
         let now = self.clock.now();
         let id = JobId::generate();
-        let key = job.unique_key().map(UniqueKey::of);
+        let key = job.unique_key().map(|key| match job.tenant() {
+            Some(tenant) => UniqueKey::in_tenant(tenant, key),
+            None => UniqueKey::of(key),
+        });
         let queued = QueuedJob::new(
             id,
             kind,
@@ -103,7 +106,8 @@ impl EnqueueJob {
             now,
             trace,
         )
-        .with_unique_key(key);
+        .with_unique_key(key)
+        .in_tenant(job.tenant());
         let Some(key) = key else {
             // A new id, so the queue adds it: no job there has that id.
             self.queue.push(&queued).await?;
@@ -201,7 +205,7 @@ mod tests {
     use std::{error::Error as _, time::Duration};
 
     use jobs_domain::KEY_HOLD;
-    use kernel::{ErrorKind, TimeDelta};
+    use kernel::{ErrorKind, TenantId, TimeDelta};
 
     use super::*;
     use crate::testing::{DELETE_CONTENT, Jobs, LosesAnswers, at, internal};
@@ -386,6 +390,37 @@ mod tests {
         let expired = dispatch(&jobs, at(0) + KEY_HOLD, "files/1").await;
         assert_ne!(expired, first, "due an hour ago, and never claimed");
         assert_eq!(dispatch(&jobs, at(1) + KEY_HOLD, "files/1").await, expired);
+    }
+
+    /// What two tenants call the same, each means for itself.
+    #[tokio::test]
+    async fn a_key_holds_back_the_jobs_of_its_own_tenant_alone() {
+        let jobs = Jobs::new();
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let whose = [Some(acme), Some(globex), None];
+        let dispatch = async |tenant: Option<TenantId>| {
+            let job = unique("files/1");
+            let job = tenant.map_or(job.clone(), |tenant| job.in_tenant(tenant));
+            let enqueue = jobs.at(at(0)).enqueue_job;
+            enqueue.execute(job, None).await.unwrap()
+        };
+
+        let mut first = Vec::new();
+        for tenant in whose {
+            first.push((dispatch(tenant).await, tenant));
+        }
+        for (id, tenant) in &first {
+            assert_eq!(dispatch(*tenant).await, *id, "held in {tenant:?}");
+        }
+
+        let claimed = jobs.at(at(1)).claim_jobs.execute(10).await.unwrap();
+        let mut ran: Vec<_> = claimed
+            .iter()
+            .map(|claim| (claim.job().id(), claim.job().tenant()))
+            .collect();
+        ran.sort_unstable();
+        first.sort_unstable();
+        assert_eq!(ran, first, "each once, for its own");
     }
 
     /// A queue that takes no job: each call fails, once this long has
