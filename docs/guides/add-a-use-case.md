@@ -27,7 +27,7 @@ Each finds the invoice by its id, and asks for an action of its own, such as `bi
 3. **What it takes**, if it needs more than an id: a wire type for the body, as in [step 5](#5-api-rest-and-graphql).
 4. **Its end-to-end tests**, as in [step 6](#6-end-to-end-tests), and the documents that [step 7](#7-snapshot-and-checks) ends with.
 
-The command refuses a use case that acts on no single thing, such as one that creates or lists, and a module that keeps what it has in another way than `orders` and the modules that `new-module` writes, such as `users`. It says what it did not find. Write those by hand.
+The command refuses a use case that acts on no single thing, such as one that creates or lists, and a module that keeps what it has in another way than `orders` and the modules that `new-module` writes, such as `users`. It says what it did not find. Write those by hand. In the functions that it calls, such as `find_by_id`, the types of the arguments have to match, not their names.
 
 ## The walkthrough
 

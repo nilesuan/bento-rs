@@ -30,11 +30,23 @@ ignore = [
 
 One deploy takes a project here from 0.5.0 or later.
 
+### Ask people for a password that is hard to guess
+
+- **Likely to matter:** to a project whose people sign in with a password, and hardly to one behind an identity provider. A new password now has 15 to 128 characters, not 12, and is refused if many people use it, if it follows a pattern, such as a row of keys, and if it is made of the person's address or name, of the program's name, or of the address of the web app. Whoever has a password that would be refused now still signs in with it. The link of a reset works on after a refusal, for 10 tries in 15 minutes by default (`AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`): then the answer is 429 `identity.too_many_attempts`.
+- **Search for:** `weak_password`, and a least length of 12, in the web app and in every other client that signs people up, resets a password or changes one; `SEED_PASSWORD` wherever it is set; and `"password"` in `server/tests/`, for tests that sign up with a password of their own.
+- **Do:** have each form ask for 15 characters, suggest a few words that have nothing to do with each other, and show the answer's `detail` where its `code` is `identity.weak_password`: it says why, and what to choose instead. Give `SEED_PASSWORD` and the tests a password that passes, such as `testing::PASSWORD`.
+
 ### Give the server's database role its rights on two new tables
 
 - **Likely to matter:** to a deployment without a cache server, whose instances connect as a database role that does not own the tables, and where the default privileges are not set. Without `CACHE_URL` or `IDENTITY_CACHE_URL`, the list of signed-out tokens and the counts of wrong passwords now live in `identity.revoked_tokens` and `identity.attempt_counts`, so that every instance shares them. `serve` and `work` stop as they start where their role may not read and write both.
 - **Search for:** nothing in the project, but for each database that it is deployed to: once `migrate` has run, the query under "Check each database" in [two database roles](https://github.com/nilesuan/bento-rs/blob/main/docs/product/build-and-deployment.md#two-database-roles) lists what the role lacks.
 - **Do:** run `GRANT SELECT, INSERT, UPDATE, DELETE ON identity.revoked_tokens, identity.attempt_counts TO <role>;` as the role that runs the migrations, between `migrate` and the rollout. The same page has the default privileges, which spare you that from then on.
+
+### Give the server's database role its rights on a table of access's
+
+- **Likely to matter:** to a deployment whose instances connect as a database role that does not own the tables, and where the default privileges are not set. Access has a new table, `access.role_policies_taken_off`, which it reads with each request.
+- **Search for:** nothing in the project, but for each database that it is deployed to: once `migrate` has run, the query under "Check each database" in [two database roles](https://github.com/nilesuan/bento-rs/blob/main/docs/product/build-and-deployment.md#two-database-roles) lists what the role lacks.
+- **Do:** run `GRANT SELECT, INSERT, UPDATE, DELETE ON access.role_policies_taken_off TO <role>;` as the role that runs the migrations, between `migrate` and the rollout.
 
 ### Do without the cache server, if you ran one only for sign-outs
 
@@ -54,6 +66,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
 - **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
 
+### Say of each type of resource whose it is
+
+- **Likely to matter:** to every project with a module of its own, which does not compile until then. `MODULE_ACCESS.resource_types` held names, and now holds `kernel::ResourceType`, which says whose such things are in a deployment with [tenants](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants).
+- **Search for:** `resource_types:`, in `modules/*/domain/src/authorization.rs`.
+- **Do:** write `ResourceType::new("invoice")` in place of `"invoice"`, and take `ResourceType` from `kernel`. Such a thing is then one tenant's, which is right for what an organization or its people have. Add `.of_the_deployment()` to a type that no tenant has any of, such as a price list that all of them read, and `.of_both()` to one that the deployment has as well as each tenant. Nothing else changes while there are no tenants.
+
 ### Give your own adapters of two ports their new method
 
 - **Likely to matter:** hardly: to a project that took over the package `identity-infrastructure` or `identity-application`, or that implements `RevokedTokens` or `AttemptLimiter` itself, as for a test.
@@ -71,6 +89,18 @@ One deploy takes a project here from 0.5.0 or later.
 - **Likely to matter:** hardly. `Database::writer()` and `reader()` gave sqlx's `&PgPool`, and now give `platform::database::Connections`, which know for which [tenant](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants) the task works. They take the calls that the pool takes, such as `.fetch_all(self.db.reader())` and `self.db.writer().begin()`, so an adapter that `cargo xtask new-module` wrote compiles as it is. One that hands them to a function of its own that takes a `&PgPool`, or holds a connection for several statements, does not.
 - **Search for:** `PgPool`, `PoolConnection` and `.acquire()`, in `modules/*/infrastructure/src/` and `server/src/`.
 - **Do:** have such a function take `platform::database::Connections<'_>` in place of `&PgPool`. Where it is about connections and not about rows, such as one that runs a migration, give it `self.db.writer().pool()`. `acquire()` gives a `platform::database::Held`, which stands for the connection as sqlx's did, `&mut *held`: call `held.done().await?` after the last statement. What a struct kept of `writer()` or `reader()`, it asks for anew for each statement.
+
+### Narrow a list by a caller's text with `push_equals`
+
+- **Likely to matter:** to a project whose own list takes a filter that is any text, as `GET /api/v1/jobs/dead?kind=…` does. Postgres holds no NUL in a text, and refuses a query that binds one, so `%00` in such a filter answers 500. A text that a type of the domain has checked, such as a name, holds none.
+- **Search for:** `push_bind(` and `.bind(` in `modules/*/infrastructure/src/`, where what is bound is a text as the request had it.
+- **Do:** write `push_equals(&mut query, "status", status)`, from `platform::database`, in place of `query.push("status = ").push_bind(status)`. A test for the port's contract: the list is empty for a filter of `"\0"`.
+
+### Send an object where a route takes one
+
+- **Likely to matter:** hardly. `web::Json` also read a JSON array where the body, or something in it, is an object, with the values in the order of the fields. It refuses one now, with 422 `request.invalid_body`, but for an enum with `#[serde(tag = "…")]` or `#[serde(untagged)]` and what is flattened, which it reads as before. The OpenAPI document never allowed it.
+- **Search for:** nothing in the project, but a client, or a test, that sends such an array.
+- **Do:** send the object.
 
 ## 0.5.0
 

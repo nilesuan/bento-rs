@@ -32,7 +32,7 @@ The commands below are there in such a project too, for its own code.
 | `cargo run -p server -- migrations` | List each module's migrations, and which have run. It runs none, and exits 1 where `migrate` would refuse what it finds |
 | `cargo run -p server -- routes` | List the REST routes, and the GraphQL fields, of what is [turned on](architecture.md#switches). It needs no database and no `.env` |
 | `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
-| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout. `--` goes before a policy that is called `--help` or `-h`, as in `detach-policy admin -- --help` |
+| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout. `--` goes before a policy that is called `--help` or `-h`, as in `detach-policy admin -- --help`. In one [tenant](architecture.md#tenants), `--tenant <id>` goes first |
 | `cargo run -p server -- dead-jobs list` | List the background jobs that died. `dead-jobs show`, `retry` or `delete <id>` handles one |
 | `cargo run -p server -- set-rollout <feature> '{"percent": 10}'` | Set who a feature is on for, such as `orders:Reorder`; `'{}'` turns it off |
 | `cargo run -p server -- keys list` | Show each version of the modules' keys, which encrypt and sign, and how many rows are on it. `keys rotate <module>`, or `--all`, makes a new version and writes the rows anew with it, and `keys relock` locks all versions with a new root key ([guide](guides/encrypt-sensitive-data.md#4-change-the-keys)) |
@@ -40,7 +40,7 @@ The commands below are there in such a project too, for its own code.
 | `cargo run -p server -- emails list` | Show what became of the latest emails to the address you type. `emails list <id>` shows one email, and `emails list --failing` the latest whose last try failed ([send email](guides/send-email.md#when-sending-fails)) |
 | `cargo run -p server -- keys check` | Name each row that does not count, or will not once `APP_ENCRYPTION` is `on`, since nothing shows that the server wrote it, and exit 1 if there is one. `keys check <module>` looks at one module. It only reads ([guide](guides/encrypt-sensitive-data.md#5-find-what-does-not-count)) |
 | `cargo run -p server -- clear-grants <table> <id>` | Take away what a user, a role or a group holds whose row does not count, so that it counts again, such as `clear-grants access.principals <id>`, as `keys check` names it. What belongs there is given back over the API ([runbook](product/runbook.md#cybersecurity-procedure-selection)) |
-| `cargo run -p server -- admins` | List who may do everything, or change who may do what, and by which policy, role and group ([guide](guides/decide-who-is-an-admin.md#2-see-who-is-an-admin)) |
+| `cargo run -p server -- admins` | List who may do everything, or change who may do what, and by which policy, role and group ([guide](guides/decide-who-is-an-admin.md#2-see-who-is-an-admin)). `admins --tenant <id>` lists those of one [tenant](architecture.md#tenants) |
 
 ## Test and check it
 

@@ -18,6 +18,8 @@ mod detach_role_policy;
 mod detach_user_policy;
 mod get_policy;
 mod grants;
+#[cfg(test)]
+mod in_a_tenant;
 mod install_built_ins;
 mod list_admins;
 mod list_changes;
@@ -282,13 +284,13 @@ mod testing {
 
     use access_domain::{
         Admins, Catalog, KnownPrincipals, PolicySource, Principal, RoleName, RoleRepository,
-        authorization::MODULE_ACCESS,
+        Shipped, authorization::MODULE_ACCESS,
     };
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
     use kernel::{
         AccessRequest, Action, Actor, AppError, Change, Clock, ConditionKey, Decision, FixedClock,
-        ModuleAccess, SystemClock, Timestamp,
+        ModuleAccess, ResourceType, SystemClock, Timestamp,
     };
     use serde_json::Value;
     use uuid::Uuid;
@@ -304,7 +306,7 @@ mod testing {
     const USERS: ModuleAccess = ModuleAccess {
         module: "users",
         actions: &[Action::new("users:GetUser")],
-        resource_types: &["user"],
+        resource_types: &[ResourceType::new("user")],
         condition_keys: &[],
         policies: &[],
         revision: 1,
@@ -313,7 +315,7 @@ mod testing {
     const ORDERS: ModuleAccess = ModuleAccess {
         module: "orders",
         actions: &[GET_ORDER, CANCEL_ORDER],
-        resource_types: &["order"],
+        resource_types: &[ResourceType::new("order")],
         condition_keys: &[CUSTOMER_ID],
         policies: &[],
         revision: 1,
@@ -381,12 +383,31 @@ mod testing {
         pub store: InMemoryAccessStore,
         pub use_cases: AccessUseCases,
         principals: Arc<Principals>,
+        catalog: Catalog,
         now: Timestamp,
     }
 
     impl Harness {
         pub async fn new() -> Self {
-            Self::over(InMemoryAccessStore::default(), Arc::default(), None).await
+            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
+            Self::over(
+                InMemoryAccessStore::default(),
+                Arc::default(),
+                catalog,
+                None,
+            )
+            .await
+        }
+
+        /// The same for a deployment with tenants, whose modules are access
+        /// and `others`.
+        pub async fn with_tenants(others: impl IntoIterator<Item = ModuleAccess>) -> Self {
+            let modules = [MODULE_ACCESS].into_iter().chain(others);
+            let catalog = Catalog::new(modules).expect("a valid catalog");
+            let catalog = catalog.with_tenants();
+            let shipped = Shipped::new(&catalog).expect("valid policies");
+            let store = InMemoryAccessStore::default().with_tenants(Arc::new(shipped));
+            Self::over(store, Arc::default(), catalog, None).await
         }
 
         /// The same people and policies, once the server started again with
@@ -397,20 +418,22 @@ mod testing {
                 id.expect("a principal")
             });
             let listed = Some(listed.collect());
-            Self::over(self.store.clone(), self.principals.clone(), listed).await
+            let (store, principals) = (self.store.clone(), self.principals.clone());
+            Self::over(store, principals, self.catalog.clone(), listed).await
         }
 
         async fn over(
             store: InMemoryAccessStore,
             principals: Arc<Principals>,
+            catalog: Catalog,
             listed: Option<Vec<Uuid>>,
         ) -> Self {
             let now = Timestamp::parse_from_rfc3339("2026-12-04T09:00:00Z").expect("a valid time");
             let clock = Arc::new(FixedClock(now));
-            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
             let admins = listed.map(|listed| Arc::new(Admins::new(listed, &catalog)));
             let authorizer = PolicyAuthorizer::new(Arc::new(store.clone()), clock.clone())
-                .with_admins(admins.clone());
+                .with_admins(admins.clone())
+                .with_tenants(Arc::new(catalog.clone()));
             let ports = AccessPorts {
                 policies: Arc::new(store.clone()),
                 roles: Arc::new(store.clone()),
@@ -421,7 +444,7 @@ mod testing {
                 clock,
                 admins,
             };
-            let use_cases = AccessUseCases::new(Arc::new(authorizer), ports, catalog);
+            let use_cases = AccessUseCases::new(Arc::new(authorizer), ports, catalog.clone());
             use_cases
                 .install_built_ins
                 .execute()
@@ -431,6 +454,7 @@ mod testing {
                 store,
                 use_cases,
                 principals,
+                catalog,
                 now,
             }
         }
@@ -438,9 +462,8 @@ mod testing {
         /// The use case that lists the admins, which looks them up in
         /// `principals`.
         pub fn list_admins_of(&self, principals: Arc<dyn KnownPrincipals>) -> crate::ListAdmins {
-            let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
             let stored = Arc::new(self.store.clone());
-            let powers = access_domain::Powers::new(&catalog);
+            let powers = access_domain::Powers::new(&self.catalog);
             crate::ListAdmins::new(stored, principals, powers, None)
         }
 
@@ -544,14 +567,19 @@ mod testing {
                 .collect()
         }
 
-        /// Whether the authorizer allows `request` to `actor`.
+        /// Whether the authorizer allows `request` to `actor`, for one thing and
+        /// for an item of a list alike.
         pub async fn allows(&self, actor: &Actor, request: &AccessRequest) -> bool {
-            self.use_cases
-                .authorizer
-                .decide(actor, request)
-                .await
-                .expect("a decision")
-                == Decision::Allow
+            let authorizer = &self.use_cases.authorizer;
+            let decision = authorizer.decide(actor, request).await;
+            let allows = decision.expect("a decision") == Decision::Allow;
+            let item = std::slice::from_ref(request);
+            let listed = match authorizer.authorize_first(actor, request).await {
+                Ok(permissions) => permissions.authorize_each(item).await.is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(listed, allows, "a list decides otherwise");
+            allows
         }
 
         /// Creates or replaces a policy, as the system.

@@ -23,7 +23,7 @@ use kernel::{
 };
 use sqlx::{
     AssertSqlSafe, Connection as _, Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder,
-    Type,
+    Transaction, Type,
     encode::IsNull,
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
@@ -189,6 +189,34 @@ impl Database {
     #[must_use]
     pub fn across_tenants(&self) -> Self {
         self.only(Rows::Everyones)
+    }
+
+    /// Has the rest of `tx`, whomever it was begun for, read and write the
+    /// rows that this database gives: for a change to somebody's rows and to
+    /// others' alike, which happens as a whole or not at all. It does nothing
+    /// while tenants are off.
+    ///
+    /// ```
+    /// # async fn example(
+    /// #     db: platform::database::Database,
+    /// #     role: uuid::Uuid,
+    /// # ) -> Result<(), sqlx::Error> {
+    /// let mut tx = db.writer().begin().await?;
+    /// db.across_tenants().go_on_with(&mut tx).await?;
+    /// sqlx::query("DELETE FROM clubs.members_roles WHERE role_id = $1")
+    ///     .bind(role)
+    ///     .execute(&mut *tx)
+    ///     .await?;
+    /// // And back to whom the task works for.
+    /// db.go_on_with(&mut tx).await?;
+    /// tx.commit().await
+    /// # }
+    /// ```
+    pub async fn go_on_with(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        if self.has_tenants() {
+            self.rows().go_on(tx).await?;
+        }
+        Ok(())
     }
 
     fn only(&self, rows: Rows) -> Self {
@@ -1529,6 +1557,24 @@ pub fn push_page(
     Ok(())
 }
 
+/// Adds to a query the condition that the text column `column` is `text`,
+/// which a caller may have sent: one that narrows a list, say.
+///
+/// Postgres holds no NUL in a text, and refuses a query that binds one. No
+/// row has such a text, so it is not bound: the condition is false.
+///
+/// `column` goes into the SQL as it is written, so it is `'static`: a name
+/// from code, never from a request.
+pub fn push_equals(query: &mut QueryBuilder<Postgres>, column: &'static str, text: &str) {
+    if text.contains('\0') {
+        query.push("FALSE");
+    } else {
+        query
+            .push(format_args!("{column} = "))
+            .push_bind(text.to_owned());
+    }
+}
+
 /// The columns of a module's table of changes, `<module>.changes`, which
 /// each module that records changes creates alike (ADR 0041).
 const CHANGE_COLUMNS: &str =
@@ -1647,12 +1693,11 @@ pub(crate) async fn list_changes_in(
     }
     if let Some(resource) = &filter.resource {
         and(&mut query);
-        query
-            .push("(resource = ")
-            .push_bind(resource.clone())
-            .push(" OR related = ")
-            .push_bind(resource.clone())
-            .push(")");
+        query.push("(");
+        push_equals(&mut query, "resource", resource);
+        query.push(" OR ");
+        push_equals(&mut query, "related", resource);
+        query.push(")");
     }
     push_page(&mut query, page, ("changed_at", "id"), filtered)?;
     let rows = query
@@ -2353,6 +2398,21 @@ pub(crate) mod tests {
         }
         push_page(&mut query, page, ("placed_at", "id"), filtered).unwrap();
         query.into_string()
+    }
+
+    #[test]
+    fn a_text_that_postgres_cannot_hold_is_equal_to_no_row() {
+        let sql = |text: &str| {
+            let mut query = QueryBuilder::new("SELECT * FROM jobs WHERE ");
+            push_equals(&mut query, "kind", text);
+            query.into_string()
+        };
+
+        assert_eq!(sql(""), "SELECT * FROM jobs WHERE kind = $1");
+        assert_eq!(sql("a' OR 'b"), "SELECT * FROM jobs WHERE kind = $1");
+        for nul in ["\0", "files:\0", "\0files"] {
+            assert_eq!(sql(nul), "SELECT * FROM jobs WHERE FALSE");
+        }
     }
 
     fn at(seconds: i64, nanos: u32) -> Timestamp {

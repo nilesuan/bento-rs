@@ -529,7 +529,7 @@ Name it in `DATABASE_URL`, and in each `<MODULE>_DATABASE_URL`, of the check's s
 - **While it is `on`**, a line may count the rows that still have a readable copy beside the encrypted value, as `both` left them. The workers take these away within minutes.
 - **Where it cannot tell what counts**, it says why, and names no row of that module: without the right root key, or once a newer release has changed the module's tables. The other modules are checked all the same.
 
-**What it does not find:** a row that was right once and was put back before [the key changed](#4-change-the-keys), since that counts; that somebody's row was deleted with all that they held ([KI-72](../product/known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once)); and what is neither encrypted nor signed, such as when an account was made.
+**What it does not find:** a row that was right once and was put back before [the key changed](#4-change-the-keys), since that counts; that somebody's row was deleted with all that they held ([KI-72](../product/known-issues.md#ki-72-all-that-somebody-holds-deleted-at-once)), or all that a tenant made of a built-in role ([KI-90](../product/known-issues.md#ki-90-what-a-tenant-took-off-a-built-in-role-deleted-at-once)); and what is neither encrypted nor signed, such as when an account was made.
 
 **A copy of production**, such as a backup that is restored for a test, gets keys of its own before anybody uses it. It comes with production's, so what it encrypts or signs would count in production too. Whoever can write to production's database could carry over the row that makes them an admin in the copy, or the password that they set there. While no instance of the copy runs:
 

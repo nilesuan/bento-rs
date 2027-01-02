@@ -86,9 +86,9 @@ mod tests {
 
     use access_application::PolicyAuthorizer;
     use access_domain::{
-        CallerPolicies, Policy, PolicyDocument, PolicyName, PolicySource, RoleName,
+        CallerPolicies, Layers, Policy, PolicyDocument, PolicyName, PolicySource, RoleName,
     };
-    use kernel::{Action, SystemClock, testing::FakeAuthorizer};
+    use kernel::{Action, SystemClock, TenantId, testing::FakeAuthorizer};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, SdkMeterProvider,
@@ -288,9 +288,18 @@ mod tests {
                 kernel::Timestamp::now(),
             )?;
             Ok(CallerPolicies {
-                policies: vec![reads],
+                policies: vec![Arc::new(reads)],
                 ..CallerPolicies::default()
             })
+        }
+
+        async fn policies_in(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: &RoleName,
+        ) -> Result<Layers, AppError> {
+            Err(AppError::internal("nobody here is in a tenant"))
         }
     }
 

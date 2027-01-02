@@ -8,6 +8,8 @@
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
+use std::sync::Arc;
+
 use access_domain::{
     CallerPolicies, ChangeLog, EmptyHolder, GrantRepository, Group, GroupId, GroupName,
     GroupRepository, HolderId, Holds, Member, Policy, PolicyDocument, PolicyName, PolicyRepository,
@@ -147,6 +149,9 @@ mod off {
         postgres(pool: PgPool) => postgres_store(pool, EncryptionMode::Off).await;
     }
 }
+
+#[path = "contract/tenants.rs"]
+mod tenants;
 
 /// The seven ports, which both adapters implement on one store.
 trait AccessStore:
@@ -456,7 +461,7 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
         .policies_for(Some(ada), &role_name("authenticated"))
         .await
         .expect("policies for");
-    assert_eq!(caller.policies, std::slice::from_ref(&team));
+    assert_eq!(caller.policies, [Arc::new(team.clone())]);
 
     let taken = [
         RoleRepository::save(
@@ -723,7 +728,7 @@ async fn the_policies_of_a_caller(store: &dyn AccessStore) {
         .find(|policy| policy.name().as_str() == "Shared")
         .expect("Shared");
     assert_eq!(
-        Some(full),
+        Some(&**full),
         PolicyRepository::find(store, full.name())
             .await
             .expect("find")
@@ -1250,6 +1255,13 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
     assert_eq!(other.policies.len(), 1);
 }
 
+fn of_a_principal(id: Uuid) -> EmptyHolder {
+    EmptyHolder::Principal {
+        row: id,
+        who: Some(id),
+    }
+}
+
 /// Only what does not count is emptied: whoever may change what counts asks
 /// over the API. What happens to a row that does not is told by the tests of
 /// signatures, since none is ever wrong in memory.
@@ -1269,10 +1281,10 @@ async fn what_counts_is_not_cleared(store: &dyn AccessStore) {
 
     let missing = Role::create(role_name("missing"), "").expect("a role");
     for (holder, code) in [
-        (EmptyHolder::Principal(holder), "access.row_counts"),
+        (of_a_principal(holder), "access.row_counts"),
         (EmptyHolder::Role(support), "access.row_counts"),
         (EmptyHolder::Group(ops), "access.row_counts"),
-        (EmptyHolder::Principal(Uuid::now_v7()), "access.no_such_row"),
+        (of_a_principal(Uuid::now_v7()), "access.no_such_row"),
         (EmptyHolder::Role(missing), "access.no_such_row"),
     ] {
         let found = store.find_broken(holder.id()).await;
@@ -1856,7 +1868,7 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
         .policies_for(None, &role_name("support"))
         .await
         .expect("policies for");
-    assert_eq!(caller.policies, [newer]);
+    assert_eq!(caller.policies, [Arc::new(newer)]);
     let role = RoleRepository::find(store, &role_name("support"))
         .await
         .expect("find")
@@ -2053,6 +2065,8 @@ async fn lists_changes_newest_first_narrowed_and_paged(store: &dyn AccessStore) 
         (narrowed(Some(admin), None, Some(read_urn)), vec![c3.id]),
         (narrowed(Some(admin), Some(bob), None), vec![c5.id]),
         (narrowed(Some(Uuid::now_v7()), None, None), vec![]),
+        // Postgres holds no NUL in a text, and refuses one that is bound.
+        (narrowed(None, None, Some("a\0b")), vec![]),
     ] {
         assert_eq!(ids(&recorded(store, &filter).await), expected, "{filter:?}");
     }

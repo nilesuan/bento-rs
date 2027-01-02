@@ -6,6 +6,7 @@
 - Amends [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md): its last consequence lists that event among those left as they were
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): `password_change` is one more flow, so at most six events every 5 seconds in each process
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): `connect_app` is one more flow, so at most seven events every 5 seconds in each process
+- Amended by [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md): `reset_link` is one more flow, so at most eight events every 5 seconds in each process
 
 ## Context
 

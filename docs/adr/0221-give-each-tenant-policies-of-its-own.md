@@ -7,6 +7,7 @@
 - Amends [0013](0013-feature-flags.md): rollouts are the deployment's, and no tenant's admin sees or changes them
 - Amends [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a signature covers whose row it is
 - Amends [0183](0183-list-who-may-be-an-admin-in-the-settings.md): `ACCESS_ADMINS` is about the deployment's layer alone
+- Amended by [0223](0223-read-each-layer-within-its-own-rows.md): a request asks for each layer by itself, within its own rows, and the authorizer finds which requests are about the caller's own account
 - Related: [0220](0220-keep-each-tenants-rows-apart.md), how rows are kept apart, and [0222](0222-let-one-account-belong-to-several-tenants.md), who belongs to a tenant
 
 Nothing here was built when this was accepted.

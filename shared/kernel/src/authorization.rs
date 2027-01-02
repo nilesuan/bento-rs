@@ -31,6 +31,7 @@ use crate::{Actor, AppError, ErrorKind, actor::authentication_required};
 pub struct Action {
     name: &'static str,
     decides: Decides,
+    within_tenant: bool,
 }
 
 /// Whose access an action decides.
@@ -46,6 +47,7 @@ impl Action {
         Self {
             name,
             decides: Decides::Nobodys,
+            within_tenant: false,
         }
     }
 
@@ -76,8 +78,24 @@ impl Action {
         self
     }
 
+    /// Marks an action that, for a caller in a tenant, is about what is that
+    /// tenant's, though its requests name something of the deployment's.
+    /// Giving somebody a policy names their account, which is the
+    /// deployment's ([`ResourceType::of_the_deployment`]), and is about what
+    /// they hold in the tenant, which is the tenant's (ADR 0223).
+    #[must_use]
+    pub const fn within_tenant(mut self) -> Self {
+        self.within_tenant = true;
+        self
+    }
+
     pub const fn name(self) -> &'static str {
         self.name
+    }
+
+    /// Whether it is marked as one [within a tenant](Self::within_tenant).
+    pub const fn is_within_tenant(self) -> bool {
+        self.within_tenant
     }
 
     /// Whether it is marked as one that changes who may do what: for
@@ -164,8 +182,10 @@ pub const URN_PREFIX: &str = "urn:bento:";
 /// The name of a resource, a URN: `urn:bento:<tenant>:<module>:<type>/<id>`,
 /// such as `urn:bento::orders:order/0193…` (ADR 0029).
 ///
-/// - `<tenant>` is empty: no resource belongs to a tenant yet. The slot is
-///   kept so that one can, without renaming every resource.
+/// - `<tenant>` is empty here, whosever the resource is. For a caller in a
+///   tenant, the [`Authorizer`] fills in that tenant where the resource is a
+///   tenant's ([`ResourceType`]), so that no use case can name another
+///   tenant's (ADR 0221).
 /// - `<module>` and `<type>` are a module's prefix and one of the resource
 ///   types it declares in its [`ModuleAccess`].
 /// - `<id>` is the resource's id or name, or `*` for every resource of the
@@ -213,12 +233,21 @@ impl AccessRequest {
     /// The same request, which acts on the account of whoever makes it. The
     /// use case says so once it has compared the two, the account with its
     /// [`Actor`], and never because a request says so. It matters to an action
-    /// that [decides the access of others](Action::decides_access_of_others)
-    /// alone.
+    /// that [decides the access of others](Action::decides_access_of_others);
+    /// and to a caller in a tenant, whose admin decides what people do with
+    /// their own account there (ADR 0221). There, a request that names the
+    /// caller, `urn:bento::users:user/<their id>`, is about their own account
+    /// without this.
     #[must_use]
     pub fn on_own_account(mut self) -> Self {
         self.own_account = true;
         self
+    }
+
+    /// Whether the use case said that it is
+    /// [on the caller's own account](Self::on_own_account).
+    pub fn is_on_own_account(&self) -> bool {
+        self.own_account
     }
 
     /// Whether it would change who may do what: its action is
@@ -587,6 +616,77 @@ pub struct BuiltInPolicy {
     pub attach_to: &'static [&'static str],
 }
 
+/// A type of resource that a module has: the `<type>` in its resources' names
+/// ([`urn()`]), and whose they are in a deployment with tenants (ADR 0221).
+///
+/// ```
+/// use kernel::ResourceType;
+///
+/// // Each order is one tenant's.
+/// const ORDER: ResourceType = ResourceType::new("order");
+/// // A person has one account, whichever tenants they belong to.
+/// const USER: ResourceType = ResourceType::new("user").of_the_deployment();
+/// // Each tenant has roles of its own, and so has the deployment.
+/// const ROLE: ResourceType = ResourceType::new("role").of_both();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceType {
+    name: &'static str,
+    whose: Whose,
+}
+
+/// Whose the resources of a type are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Tenants,
+    Deployments,
+    Both,
+}
+
+impl ResourceType {
+    /// A type whose resources are each a tenant's, where there are tenants:
+    /// outside of a tenant nobody reaches them. It is the default, since it
+    /// is the safe side: what one tenant has shows in no other.
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            whose: Whose::Tenants,
+        }
+    }
+
+    /// Says that its resources are the whole deployment's: no tenant's policy
+    /// has a say in them, and each tenant sees the same ones, as far as the
+    /// deployment's policies let them.
+    #[must_use]
+    pub const fn of_the_deployment(mut self) -> Self {
+        self.whose = Whose::Deployments;
+        self
+    }
+
+    /// Says that each tenant has resources of this type, and the deployment
+    /// has its own: a caller in a tenant acts on the tenant's, and a caller
+    /// in none on the deployment's.
+    #[must_use]
+    pub const fn of_both(mut self) -> Self {
+        self.whose = Whose::Both;
+        self
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// Whether what a caller in a tenant names is the tenant's.
+    pub const fn is_a_tenants(self) -> bool {
+        matches!(self.whose, Whose::Tenants | Whose::Both)
+    }
+
+    /// Whether the deployment has any, which a caller in no tenant names.
+    pub const fn is_the_deployments(self) -> bool {
+        matches!(self.whose, Whose::Deployments | Whose::Both)
+    }
+}
+
 /// What a module tells the access module about itself: the actions its use
 /// cases ask about, the resource types and condition keys their requests
 /// carry, and the policies it ships. Policies are checked against these
@@ -597,8 +697,9 @@ pub struct ModuleAccess {
     /// resources' names: `orders`.
     pub module: &'static str,
     pub actions: &'static [Action],
-    /// The `<type>` in its resources' names ([`urn()`]): `order`.
-    pub resource_types: &'static [&'static str],
+    /// The types of its resources, and whose each type's are: `order`, each a
+    /// tenant's.
+    pub resource_types: &'static [ResourceType],
     pub condition_keys: &'static [ConditionKey],
     pub policies: &'static [BuiltInPolicy],
     /// The revision of `policies`, 1 for a new module's: it goes up by one

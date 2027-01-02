@@ -6,7 +6,7 @@
 //! policy but the admins' lets anyone read someone else's. The access module
 //! checks every policy against [`MODULE_ACCESS`].
 
-use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 
 use crate::{TinyWidget, TinyWidgetId};
 
@@ -48,7 +48,7 @@ fn with_facts(request: AccessRequest, tiny_widget: &TinyWidget) -> AccessRequest
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "warehouse",
     actions: &[CREATE_TINY_WIDGET, GET_TINY_WIDGET, LIST_TINY_WIDGETS],
-    resource_types: &["tiny-widget"],
+    resource_types: &[ResourceType::new("tiny-widget")],
     condition_keys: &[OWNER_ID],
     policies: &[BuiltInPolicy {
         name: "WarehouseSelfService",

@@ -246,6 +246,9 @@ mod postgres {
     async fn the_schema_fits_the_list_of_signed_tables(pool: PgPool) {
         signed_tables_are_there(&pool, "access", SIGNED).await;
         let shown = "it is shown to admins, and says nothing of what anybody may do";
+        let owners = "the row whose list it is on says whose it is: hidden from that, the list \
+                      no longer fits its signature, and nobody else's row names it";
+        let from_the_id = "the id of the row comes from the tenant and from who it is";
         every_column_has_its_place(
             &pool,
             "access",
@@ -257,6 +260,16 @@ mod postgres {
                 ("group_roles.assigned_at", shown),
                 ("group_policies.attached_at", shown),
                 ("principal_policies.attached_at", shown),
+                ("role_policies_taken_off.taken_off_at", shown),
+                ("role_policies.tenant_id", owners),
+                ("role_policies_taken_off.tenant_id", owners),
+                ("role_assignments.tenant_id", owners),
+                ("group_members.tenant_id", owners),
+                ("group_roles.tenant_id", owners),
+                ("group_policies.tenant_id", owners),
+                ("principal_policies.tenant_id", owners),
+                ("principals.tenant_id", from_the_id),
+                ("principals.principal_id", from_the_id),
             ],
         )
         .await;
@@ -884,6 +897,7 @@ mod postgres {
             let lenient = World {
                 pool: world.pool.clone(),
                 store: store(&world.pool, mode).await,
+                names: world.names.clone(),
             };
             let found = lenient.policies_for(Some(BOB)).await;
             assert_eq!(found.expect("every row counts"), nothing);
@@ -928,6 +942,7 @@ mod postgres {
             let lenient = World {
                 pool: pool.clone(),
                 store: store(&pool, mode).await,
+                names: world.names.clone(),
             };
             for (honest, after) in &after {
                 lenient.put_back().await;

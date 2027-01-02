@@ -28,6 +28,8 @@ pub struct ListAdmins {
     principals: Arc<dyn KnownPrincipals>,
     powers: Powers,
     admins: Option<Arc<Admins>>,
+    /// What everybody holds without being given it.
+    everybodys: Vec<RoleName>,
 }
 
 /// How many users and service accounts it looks up at once.
@@ -114,6 +116,24 @@ impl ListAdmins {
             principals,
             powers,
             admins,
+            everybodys: vec![
+                RoleName::authenticated(),
+                RoleName::service(),
+                RoleName::anonymous(),
+            ],
+        }
+    }
+
+    /// The same, for a tenant: whoever has an admin's power over what is that
+    /// tenant's, when the task works for it. The list of the settings is about
+    /// the deployment's admins alone, and nobody is in a tenant without a token
+    /// (ADR 0221).
+    #[must_use]
+    pub fn of_a_tenant(&self) -> Self {
+        Self {
+            admins: None,
+            everybodys: vec![RoleName::authenticated(), RoleName::service()],
+            ..self.clone()
         }
     }
 
@@ -128,19 +148,15 @@ impl ListAdmins {
             .stored
             .holders(&ids(&ways.roles), &ids(&ways.groups), &ids(&ways.policies))
             .await?;
-        let everybody = [
-            RoleName::authenticated(),
-            RoleName::service(),
-            RoleName::anonymous(),
-        ];
-        view.admins.extend(everybody.into_iter().filter_map(|role| {
-            let through = ways.of_everybody(&role)?;
-            Some(AdminView {
-                who: Who::Everybody(role),
-                on_the_list: None,
-                through,
-            })
-        }));
+        view.admins
+            .extend(self.everybodys.iter().filter_map(|role| {
+                let through = ways.of_everybody(role)?;
+                Some(AdminView {
+                    who: Who::Everybody(role.clone()),
+                    on_the_list: None,
+                    through,
+                })
+            }));
         for holders in holders.chunks(BATCH) {
             let through = holders.iter().map(|holder| (holder.id, ways.from(holder)));
             view.admins.extend(self.look_up(through.collect()).await);

@@ -2,31 +2,38 @@ mod clear;
 mod rows;
 mod stored;
 
-use std::{collections::BTreeSet, error::Error};
+use std::{collections::BTreeSet, error::Error, sync::Arc};
 
 use access_domain::{
     AccessError, BrokenHolder, CallerPolicies, ChangeLog, DoesNotCount, Emptied, EmptyHolder,
-    GrantRepository, Group, GroupName, GroupRepository, HolderId, Member, Policy, PolicyName,
-    PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    GrantRepository, Group, GroupName, GroupRepository, HolderId, Layers, Member, Policy, PolicyId,
+    PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName, RoleRepository, Shipped,
     authorization::{self, PUTS},
 };
 use async_trait::async_trait;
-use kernel::{AppError, Author, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use futures_util::future::try_join;
+use kernel::{
+    AppError, Author, Change, ChangeFilter, Page, PageRequest, TenantId, TimeAndId, Timestamp,
+};
 use platform::{
     config::EncryptionMode,
     crypto::{ModuleKeys, Sealer, Signature, Signed, SignedList, SignedRow, SignedTable, Unsigned},
     database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    tenants::Table,
 };
-use sqlx::{Postgres, QueryBuilder, Transaction};
+use sqlx::{
+    PgConnection, Postgres, QueryBuilder, Transaction, postgres::PgArguments, query::QueryAs,
+};
 use uuid::Uuid;
 
 pub use rows::SIGNED;
 use rows::{
     AnyRow, Checked, GROUP_MEMBERS, GROUP_POLICIES, GROUP_ROLES, GROUPS, GroupRow, Named, POLICIES,
-    PRINCIPAL_POLICIES, PRINCIPALS, PolicyRow, ROLE_ASSIGNMENTS, ROLE_POLICIES, ROLES, RoleRow,
-    called, does_not_count, group_name, group_rows, groups_found, links_of_another, listed,
-    not_asked_for, not_given, policy_name, policy_rows, principal_rows, role_name, role_rows,
-    roles_found, sorted, unless_it_counts,
+    PRINCIPAL_POLICIES, PRINCIPALS, PolicyRow, ROLE_ASSIGNMENTS, ROLE_POLICIES,
+    ROLE_POLICIES_TAKEN_OFF, ROLES, RoleRow, called, column_of, does_not_count, group_rows,
+    groups_found, is_of, links_of_another, listed, not_asked_for, not_given, policy_name,
+    policy_rows, principal_rows, role_name, role_rows, roles_found, row_in, sorted,
+    unless_it_counts,
 };
 
 /// The access ports backed by Postgres: [`PolicyRepository`],
@@ -54,6 +61,8 @@ use rows::{
 pub struct PgAccessStore {
     db: Database,
     keys: ModuleKeys,
+    /// What holds in each tenant by the code.
+    shipped: Arc<Shipped>,
 }
 
 impl PgAccessStore {
@@ -63,61 +72,139 @@ impl PgAccessStore {
         Self {
             db: db.into(),
             keys,
+            shipped: Arc::default(),
         }
+    }
+
+    /// The same, for a deployment with tenants, in each of which the built-in
+    /// roles have the policies that `shipped` has with them (ADR 0221).
+    #[must_use]
+    pub fn with_tenants(mut self, shipped: Arc<Shipped>) -> Self {
+        self.shipped = shipped;
+        self
+    }
+
+    /// The tenant whose roles, groups and policies these are. None for the
+    /// deployment.
+    fn tenant(&self) -> Result<Option<TenantId>, AppError> {
+        Ok(TenantId::from_uuid(self.db.tenant_id()?))
     }
 
     async fn begin(&self) -> Result<Edit, AppError> {
         // First, since it may take a connection of its own.
         let key = self.keys.to_write().await?;
+        let tenant = self.tenant()?;
         let tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         Ok(Edit {
+            db: self.db.clone(),
             keys: self.keys.clone(),
             key,
             tx,
+            tenant,
+            of: tenant,
+            shipped: Arc::clone(&self.shipped),
         })
     }
 
-    /// What `query` reads, with `principal_id` as its `$1`, once every row
-    /// of it has checked out.
-    async fn read_for(&self, principal_id: Uuid, query: &'static str) -> Result<Checked, AppError> {
-        let rows = sqlx::query_as(query)
-            .bind(principal_id)
-            .fetch_all(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
-        Checked::read(&self.keys, rows)
-            .await?
-            .of(Some(principal_id))
+    /// What `query` reads, once every row of it has checked out. In a tenant,
+    /// with the roles and policies that are built in.
+    async fn read(&self, by: By<'_>, query: &'static str) -> Result<Checked, AppError> {
+        let query = by.ask(query);
+        let Some(tenant) = self.tenant()? else {
+            let rows = query.fetch_all(self.db.writer()).await;
+            return self.checked(rows.map_err(AppError::internal)?, None).await;
+        };
+        self.read_in(tenant, query).await
     }
 
-    /// As [`read_for`](Self::read_for), with what is called `name`, or with
-    /// everything where the query binds nothing.
-    async fn read(&self, name: Option<&str>, query: &'static str) -> Result<Checked, AppError> {
-        let mut query = sqlx::query_as(query);
-        if let Some(name) = name {
-            query = query.bind(name);
-        }
-        let rows = query
-            .fetch_all(self.db.writer())
+    /// What `query` reads of `tenant`'s, with the roles and policies that are
+    /// built in, each role as it is there. All in one snapshot: a list is never
+    /// read before somebody took something off it, and what it names after.
+    async fn read_in(
+        &self,
+        tenant: TenantId,
+        query: QueryAs<'_, Postgres, AnyRow, PgArguments>,
+    ) -> Result<Checked, AppError> {
+        let db = self.db.of_tenant(tenant);
+        let tx = db.writer().begin_with(ONE_SNAPSHOT).await;
+        let mut tx = tx.map_err(AppError::internal)?;
+        let mut rows = query
+            .fetch_all(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        Checked::read(&self.keys, rows).await
+        let changed = sqlx::query_as(CHANGED_ROLES).fetch_all(&mut *tx).await;
+        rows.extend(changed.map_err(AppError::internal)?);
+        let mut found = self.checked_on(&mut tx, rows, Some(tenant)).await?;
+        let (roles, policies) = found.not_here();
+        let deployments = self.db.of_the_deployment();
+        let on = deployments.go_on_with(&mut tx).await;
+        on.map_err(AppError::internal)?;
+        let rows = sqlx::query_as(BUILT_INS).bind(roles).bind(policies);
+        let rows = rows.fetch_all(&mut *tx).await.map_err(AppError::internal)?;
+        let built_in = self.checked_on(&mut tx, rows, None).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        found.add_built_ins(built_in, &self.shipped);
+        Ok(found)
+    }
+
+    async fn checked(
+        &self,
+        rows: Vec<AnyRow>,
+        tenant: Option<TenantId>,
+    ) -> Result<Checked, AppError> {
+        let opener = self.keys.to_read(rows.iter().map(AnyRow::version)).await?;
+        Checked::read(&opener, rows, tenant)
+    }
+
+    /// As [`checked`](Self::checked), within a transaction.
+    async fn checked_on(
+        &self,
+        conn: &mut PgConnection,
+        rows: Vec<AnyRow>,
+        tenant: Option<TenantId>,
+    ) -> Result<Checked, AppError> {
+        let versions = rows.iter().map(AnyRow::version);
+        let opener = self.keys.to_read_on(conn, versions).await?;
+        Checked::read(&opener, rows, tenant)
+    }
+
+    /// The policy called `name` among those of `tenant`, which are what `db`
+    /// has. The database is asked for that one alone: any other that it gave
+    /// would be one that nobody asked for.
+    async fn policy_called(
+        &self,
+        name: &str,
+        db: &Database,
+        tenant: Option<TenantId>,
+    ) -> Result<Option<PolicyRow>, AppError> {
+        let query = By::Name(name).ask(policy_rows!("WHERE p.name = $1"));
+        let rows = query.fetch_all(db.writer()).await;
+        let rows = rows.map_err(AppError::internal)?;
+        let mut found = self.checked(rows, tenant).await?;
+        let id = found.find(name, &found.policies)?.map(Named::id);
+        id.map(|id| found.take_policy(id)).transpose()
     }
 
     /// What applies to `principal_id`, and to everyone who holds `implicit`
-    /// without being given it, once every row of it has checked out.
+    /// without being given it, of the deployment's, once every row of it has
+    /// checked out. Whomever the task works for: a visitor in a tenant holds
+    /// the deployment's alone.
     async fn read_caller(
         &self,
         principal_id: Option<Uuid>,
         implicit: &RoleName,
-    ) -> Result<Checked, AppError> {
+    ) -> Result<(Checked, Option<Uuid>), AppError> {
         let rows = sqlx::query_as(CALLER)
             .bind(principal_id)
             .bind(implicit.as_str())
-            .fetch_all(self.db.writer())
+            .fetch_all(self.db.of_the_deployment().writer())
             .await
             .map_err(AppError::internal)?;
-        Checked::read(&self.keys, rows).await?.of(principal_id)
+        let found = self.checked(rows, None).await?.of(principal_id)?;
+        let mut roles = found.roles.values();
+        let implicit = roles.find(|role| role.name == implicit.as_str());
+        let implicit = implicit.map(|role| role.id);
+        Ok((found, implicit))
     }
 
     /// Whether the role `implicit`, which is not there, is gone: whether a
@@ -130,7 +217,94 @@ impl PgAccessStore {
         let role = authorization::role(implicit.as_str());
         self.was_ever_installed(&role).await
     }
+
+    /// What `tenant` gives the principal, and everyone who holds `implicit`.
+    ///
+    /// One query, of the tenant's rows alone, since each request in a tenant
+    /// runs it. What is built in, the code knows, and a tenant's list names
+    /// something that it does not know only while servers of two releases run,
+    /// or once a role has left the code. Then the deployment's rows say what
+    /// that is.
+    async fn held_in(
+        &self,
+        tenant: TenantId,
+        principal_id: Uuid,
+        implicit: &RoleName,
+    ) -> Result<CallerPolicies, AppError> {
+        let db = self.db.of_tenant(tenant);
+        let caller = row_in(Some(tenant), principal_id);
+        let its_id = Role::built_in_id(implicit).as_uuid();
+        let (built_in, changed): (Vec<Uuid>, Vec<Uuid>) = (self.shipped.roles())
+            .map(|(id, _)| (id.as_uuid(), row_in(Some(tenant), id.as_uuid())))
+            .unzip();
+        let query = || {
+            sqlx::query_as(CALLER_IN_A_TENANT)
+                .bind(caller)
+                .bind(its_id)
+                .bind(&built_in)
+                .bind(&changed)
+        };
+        let rows = query().fetch_all(db.writer()).await;
+        let rows = rows.map_err(AppError::internal)?;
+        let mut found = self.checked(rows, Some(tenant)).await?;
+        found.add_built_in_roles(&self.shipped);
+        if found.not_here() != (Vec::new(), Vec::new()) {
+            found = self.read_in(tenant, query()).await?;
+        }
+        let its_id = found.roles.contains_key(&its_id).then_some(its_id);
+        found
+            .of(Some(caller))?
+            .held(Some(caller), (implicit, its_id))
+    }
 }
+
+/// Begins a transaction whose statements all see the same.
+const ONE_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/// What a query is asked for, as its `$1`.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    Nothing,
+    Name(&'a str),
+    /// The id of a principal's row ([`row_in`]).
+    Row(Uuid),
+}
+
+impl<'a> By<'a> {
+    fn ask(self, query: &'static str) -> QueryAs<'a, Postgres, AnyRow, PgArguments> {
+        let query = sqlx::query_as(query);
+        match self {
+            Self::Nothing => query,
+            Self::Name(name) => query.bind(name),
+            Self::Row(id) => query.bind(id),
+        }
+    }
+}
+
+/// Whose rows the module's tables hold (ADR 0220). Most are looked up across
+/// tenants too: the module's key signs them all, and what leaves the code goes
+/// from the lists of every tenant's.
+pub const TABLES: &[Table] = &[
+    Table::of_tenants("access.policies")
+        .looked_up_across()
+        .without_once_on("policies_name_key"),
+    Table::of_tenants("access.roles")
+        .looked_up_across()
+        .without_once_on("roles_name_key"),
+    Table::of_tenants("access.role_policies").looked_up_across(),
+    Table::of_tenants("access.role_policies_taken_off").looked_up_across(),
+    Table::of_tenants("access.groups")
+        .looked_up_across()
+        .without_once_on("groups_name_key"),
+    Table::of_tenants("access.group_roles").looked_up_across(),
+    Table::of_tenants("access.group_policies").looked_up_across(),
+    Table::of_tenants("access.principals").looked_up_across(),
+    Table::of_tenants("access.role_assignments").looked_up_across(),
+    Table::of_tenants("access.group_members").looked_up_across(),
+    Table::of_tenants("access.principal_policies").looked_up_across(),
+    Table::of_tenants("access.changes"),
+    Table::of_the_deployment("access.data_keys", "one key signs the rows of all tenants"),
+];
 
 /// Where the module records its changes.
 const CHANGES: &str = "access.changes";
@@ -195,6 +369,11 @@ const POLICY_OF_ROLE: Link = link!(
     ROLE_POLICIES,
     "role_policies"("role_id", "policy_id", "attached_at")
 );
+const POLICY_TAKEN_OFF_ROLE: Link = link!(
+    ROLES,
+    ROLE_POLICIES_TAKEN_OFF,
+    "role_policies_taken_off"("role_id", "policy_id", "taken_off_at")
+);
 const ROLE_OF_GROUP: Link = link!(
     GROUPS,
     GROUP_ROLES,
@@ -231,11 +410,20 @@ const AT_ONCE: usize = 500;
 ///
 /// So that no two wait for each other, each locks rows in the order policies,
 /// roles, groups, principals, and those of one table in the order of their
-/// ids: first what goes on a list or off it, then the row whose list it is.
+/// ids: first what goes on a list or off it, then the row whose list it is. A
+/// built-in role goes before the tenants' rows of it.
 struct Edit {
+    db: Database,
     keys: ModuleKeys,
     key: Sealer,
     tx: Transaction<'static, Postgres>,
+    /// Whose roles, groups and policies it is about: a tenant's, or, where
+    /// there is none, the deployment's.
+    tenant: Option<TenantId>,
+    /// Whose rows `tx` gives now. It goes on with the deployment's for what is
+    /// built in ([`turn_to`](Self::turn_to)).
+    of: Option<TenantId>,
+    shipped: Arc<Shipped>,
 }
 
 /// How long a row stays as it is while a change that found it by its name
@@ -259,18 +447,41 @@ impl Hold {
 }
 
 impl Edit {
-    /// The ids of the rows of `table` that are called one of `names`, as the
-    /// database says, which it holds, in the order of their ids.
-    async fn hold(
-        &mut self,
-        table: &SignedTable,
-        names: &[&str],
-        hold: Hold,
-    ) -> Result<Vec<Uuid>, AppError> {
+    /// Has what follows read and write the rows of `tenant`, or those of the
+    /// deployment.
+    async fn turn_to(&mut self, tenant: Option<TenantId>) -> Result<(), AppError> {
+        let db = match tenant {
+            Some(tenant) => self.db.of_tenant(tenant),
+            None => self.db.of_the_deployment(),
+        };
+        let on = db.go_on_with(&mut self.tx).await;
+        on.map_err(AppError::internal)?;
+        self.of = tenant;
+        Ok(())
+    }
+
+    /// Has what follows read and write everybody's rows, for what goes from
+    /// every tenant. [`turn_to`](Self::turn_to) ends it.
+    async fn turn_to_everybody(&mut self) -> Result<(), AppError> {
+        let on = self.db.across_tenants().go_on_with(&mut self.tx).await;
+        on.map_err(AppError::internal)
+    }
+
+    /// The ids of the rows of `T`'s table that are called one of `names`, as
+    /// the database says, which it holds, in the order of their ids. In a
+    /// tenant, those of its own, and, while this has turned to the deployment,
+    /// those that are built in.
+    async fn hold<T: Named>(&mut self, names: &[&str], hold: Hold) -> Result<Vec<Uuid>, AppError> {
+        let which = match (T::SOME_ARE_BUILT_IN, self.tenant, self.of) {
+            // A tenant's row of a built-in role is none of its own.
+            (true, Some(_), Some(_)) => " AND NOT built_in",
+            (true, Some(_), None) => " AND built_in",
+            _ => "",
+        };
         // ast-grep-ignore: no-formatted-sql (the name and the lock are from code)
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "SELECT id FROM {} WHERE name = ANY($1) ORDER BY id FOR {}",
-            table.name(),
+            "SELECT id FROM {} WHERE name = ANY($1){which} ORDER BY id FOR {}",
+            T::TABLE.name(),
             hold.lock()
         ));
         query
@@ -282,21 +493,35 @@ impl Edit {
     }
 
     /// The ids of what is called one of `names`, which goes on a list, or
-    /// off it, in their order. There are fewer where one is missing.
+    /// off it, in their order. There are fewer where one is missing. In a
+    /// tenant, a name that none of its own has is that of a built-in one.
     ///
     /// Each is checked too, name and all. Else whoever swaps the names of two
     /// roles just before an admin gives somebody the one, and swaps them back
     /// after, would have had the admin give the other, and signed.
     async fn linked<T: Named>(&mut self, names: &[&str]) -> Result<Vec<Uuid>, AppError> {
-        let ids = self.hold(&T::TABLE, names, Hold::ToUse).await?;
-        let rows = self.held::<T>(&ids).await?;
         let mut asked: BTreeSet<&str> = names.iter().copied().collect();
+        let mut ids = self.named::<T>(&mut asked).await?;
+        if T::SOME_ARE_BUILT_IN && self.tenant.is_some() && !asked.is_empty() {
+            self.turn_to(None).await?;
+            ids.extend(self.named::<T>(&mut asked).await?);
+            self.turn_to(self.tenant).await?;
+        }
+        Ok(sorted(ids))
+    }
+
+    /// The ids of what is called one of `asked` among the rows that it gives
+    /// now. Leaves those that it did not find.
+    async fn named<T: Named>(&mut self, asked: &mut BTreeSet<&str>) -> Result<Vec<Uuid>, AppError> {
+        let names: Vec<&str> = asked.iter().copied().collect();
+        let ids = self.hold::<T>(&names, Hold::ToUse).await?;
+        let rows = self.held::<T>(&ids).await?;
         for row in &rows {
             if !asked.remove(row.name()) {
                 return Err(not_asked_for(&T::TABLE, row.id()));
             }
         }
-        Ok(sorted(rows.iter().map(Named::id)))
+        Ok(ids)
     }
 
     /// The rows with these `ids`, which it holds, so that all are there.
@@ -338,6 +563,7 @@ impl Edit {
             if !ids.contains(&row.id()) {
                 return Err(not_asked_for(&T::TABLE, row.id()));
             }
+            is_of(&row, self.of)?;
             checked.push(row);
         }
         Ok(checked)
@@ -350,7 +576,7 @@ impl Edit {
         name: &str,
         hold: Hold,
     ) -> Result<Option<SignedRow>, AppError> {
-        let ids = self.hold(&T::TABLE, &[name], hold).await?;
+        let ids = self.hold::<T>(&[name], hold).await?;
         let Some(id) = ids.first() else {
             return Ok(None);
         };
@@ -381,15 +607,116 @@ impl Edit {
             .collect()
     }
 
-    /// The row of a principal, made if it has none.
-    async fn principal(&mut self, id: Uuid) -> Result<SignedRow, AppError> {
+    /// The row of a principal, made if it has none. That of a tenant's says
+    /// who it is as well, for its lists of members.
+    async fn principal(&mut self, principal_id: Uuid) -> Result<SignedRow, AppError> {
+        let id = row_in(self.tenant, principal_id);
         let row = self.key.lock_or_make(&mut self.tx, &PRINCIPALS, id).await;
         let row = row.map_err(unless_it_counts)?;
-        if row.id() == id {
-            Ok(row)
-        } else {
-            Err(not_asked_for(&PRINCIPALS, row.id()))
+        if row.id() != id {
+            return Err(not_asked_for(&PRINCIPALS, row.id()));
         }
+        if self.tenant.is_some() {
+            sqlx::query(
+                "UPDATE access.principals SET principal_id = $2 \
+                 WHERE id = $1 AND principal_id IS DISTINCT FROM $2",
+            )
+            .bind(id)
+            .bind(principal_id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        }
+        Ok(row)
+    }
+
+    /// The row of the role called `name`, to change its policies, and, in a
+    /// tenant, the built-in role that the row is of. None if there is no such
+    /// role.
+    async fn role_to_change(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<(SignedRow, Option<RoleId>)>, AppError> {
+        if let Some(own) = self.own::<RoleRow>(name, Hold::ToUse).await? {
+            return Ok(Some((own, None)));
+        }
+        if self.tenant.is_none() {
+            return Ok(None);
+        }
+        let Some(built_in) = self.linked::<RoleRow>(&[name]).await?.pop() else {
+            return Ok(None);
+        };
+        // The tenant's row of it, which the first change makes.
+        let role = tenants_row_of(self.tenant, RoleId::from_uuid(built_in), name)?;
+        let id = role.id().as_uuid();
+        let row = role_row(&role, self.tenant)?;
+        let row = if self.add_role(&role, &row).await? {
+            row
+        } else {
+            let row = self.lock(&ROLES, id).await?;
+            let row = row.ok_or(AccessError::ChangedConcurrently)?;
+            called(name, &self.held::<RoleRow>(&[id]).await?)?;
+            row
+        };
+        Ok(Some((row, Some(RoleId::from_uuid(built_in)))))
+    }
+
+    /// Whether the code ships `policy` with the role that `built_in` is, where
+    /// the row to change is a tenant's of it.
+    fn ships(&self, built_in: Option<RoleId>, policy: Uuid) -> bool {
+        let policy = PolicyId::from_uuid(policy);
+        built_in.is_some_and(|role| self.shipped.attaches(role, policy))
+    }
+
+    /// Attaches `policy` to the role of [`role_to_change`](Self::role_to_change),
+    /// unless it has it. In a tenant, one that ships with the role comes back
+    /// where it was taken off, and needs no link of its own.
+    async fn attach(
+        mut self,
+        (mut role, built_in): (SignedRow, Option<RoleId>),
+        policy: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let ships = self.ships(built_in, policy);
+        let comes_back = role.remove(&ROLE_POLICIES_TAKEN_OFF, policy);
+        if comes_back {
+            self.remove(&POLICY_TAKEN_OFF_ROLE, role.id(), policy)
+                .await?;
+        }
+        let is_new = !ships && role.add(&ROLE_POLICIES, policy);
+        if is_new {
+            self.insert(&POLICY_OF_ROLE, role.id(), policy, change)
+                .await?;
+        }
+        if !(comes_back || is_new) {
+            return self.leave().await;
+        }
+        self.sign(&ROLES, &[role]).await?;
+        self.save(change).await
+    }
+
+    /// Takes `policy` off the role, unless it does not have it. In a tenant, it
+    /// is kept of one that ships with the role that it is off.
+    async fn detach(
+        mut self,
+        (mut role, built_in): (SignedRow, Option<RoleId>),
+        policy: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let had = role.remove(&ROLE_POLICIES, policy);
+        if had {
+            self.remove(&POLICY_OF_ROLE, role.id(), policy).await?;
+        }
+        let taken_off = self.ships(built_in, policy) && role.add(&ROLE_POLICIES_TAKEN_OFF, policy);
+        if taken_off {
+            self.insert(&POLICY_TAKEN_OFF_ROLE, role.id(), policy, change)
+                .await?;
+        }
+        if !(had || taken_off) {
+            return self.leave().await;
+        }
+        self.sign(&ROLES, &[role]).await?;
+        self.save(change).await
     }
 
     async fn sign(&mut self, table: &SignedTable, rows: &[SignedRow]) -> Result<(), AppError> {
@@ -440,14 +767,19 @@ impl Edit {
         if !owner.remove(&link.list, item) {
             return self.leave().await;
         }
+        self.remove(link, owner.id(), item).await?;
+        self.sign(&link.table, &[owner]).await?;
+        self.save(change).await
+    }
+
+    async fn remove(&mut self, link: &Link, owner: Uuid, item: Uuid) -> Result<(), AppError> {
         sqlx::query(link.delete)
-            .bind(owner.id())
+            .bind(owner)
             .bind(item)
             .execute(&mut *self.tx)
             .await
             .map_err(AppError::internal)?;
-        self.sign(&link.table, &[owner]).await?;
-        self.save(change).await
+        Ok(())
     }
 
     /// Takes `item`, which is about to be deleted, off the list of every row
@@ -526,6 +858,49 @@ impl Edit {
         }
     }
 
+    /// Fails where `name`, which a new role of a tenant's has, is that of a
+    /// built-in role that has left the code (`RETIRED_ROLES`). Tenants' lists may
+    /// still name that one, until an admin of the deployment deletes it. Then
+    /// whoever had it would seem to have the new one, and get it once a release
+    /// ships the role again.
+    async fn refuse_what_left_the_code(&mut self, name: &RoleName) -> Result<(), AppError> {
+        if self.tenant.is_none() {
+            return Ok(());
+        }
+        self.turn_to(None).await?;
+        let role = Role::built_in_id(name).as_uuid();
+        let there: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM access.roles WHERE id = $1 FOR KEY SHARE")
+                .bind(role)
+                .fetch_optional(&mut *self.tx)
+                .await
+                .map_err(AppError::internal)?;
+        self.turn_to(self.tenant).await?;
+        match there {
+            Some(_) => Err(AccessError::NameTaken.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Where the role `id` of the deployment's, which it holds, was built in
+    /// once: deletes what tenants made of it, and has what follows read and
+    /// write the rows of every tenant, some of whose lists may name it.
+    async fn delete_from_tenants(&mut self, name: &RoleName, id: Uuid) -> Result<(), AppError> {
+        let was_built_in = id == Role::built_in_id(name).as_uuid();
+        if self.tenant.is_some() || !was_built_in || !self.db.has_tenants() {
+            return Ok(());
+        }
+        self.turn_to_everybody().await?;
+        // Each with its lists, which nobody else's name.
+        sqlx::query("DELETE FROM access.roles WHERE name = $1 AND built_in AND tenant_id <> $2")
+            .bind(name.as_str())
+            .bind(Uuid::nil())
+            .execute(&mut *self.tx)
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
+    }
+
     /// Saves the change with its record: both, or neither.
     async fn save(mut self, change: &Change) -> Result<bool, AppError> {
         record_change(&mut self.tx, CHANGES, change).await?;
@@ -553,7 +928,10 @@ pub(crate) fn member_sort_key(member: &Member) -> TimeAndId {
 
 #[derive(sqlx::FromRow)]
 struct MemberRow {
-    principal_id: Uuid,
+    /// Of their row in `access.principals`.
+    row_id: Uuid,
+    /// As that row says it.
+    principal_id: Option<Uuid>,
     #[sqlx(try_from = "PgTimestamp")]
     added_at: Timestamp,
 }
@@ -593,7 +971,7 @@ enum Of {
 }
 
 /// All that `policy`'s row holds, for one that the code or an admin makes.
-fn policy_row(policy: &Policy) -> Result<SignedRow, AppError> {
+fn policy_row(policy: &Policy, tenant: Option<TenantId>) -> Result<SignedRow, AppError> {
     POLICIES.new_row(
         policy.id().as_uuid(),
         &[
@@ -607,11 +985,12 @@ fn policy_row(policy: &Policy) -> Result<SignedRow, AppError> {
             ),
             ("created_at", &PgTimestamp::from(policy.created_at())),
             ("updated_at", &PgTimestamp::from(policy.updated_at())),
+            ("tenant_id", &column_of(tenant)),
         ],
     )
 }
 
-fn role_row(role: &Role) -> Result<SignedRow, AppError> {
+fn role_row(role: &Role, tenant: Option<TenantId>) -> Result<SignedRow, AppError> {
     ROLES.new_row(
         role.id().as_uuid(),
         &[
@@ -622,18 +1001,34 @@ fn role_row(role: &Role) -> Result<SignedRow, AppError> {
                 "built_in_revision",
                 &revision_column(role.built_in_revision())?,
             ),
+            ("tenant_id", &column_of(tenant)),
         ],
     )
 }
 
-fn group_row(group: &Group) -> Result<SignedRow, AppError> {
+fn group_row(group: &Group, tenant: Option<TenantId>) -> Result<SignedRow, AppError> {
     GROUPS.new_row(
         group.id().as_uuid(),
         &[
             ("name", &group.name().as_str()),
             ("description", &group.description()),
+            ("tenant_id", &column_of(tenant)),
         ],
     )
+}
+
+/// What the row of the built-in role `id`, called `name`, holds in `tenant`
+/// but for its lists, which say what its admin made of it. What else there is
+/// to say of the role, the deployment's row does.
+fn tenants_row_of(tenant: Option<TenantId>, id: RoleId, name: &str) -> Result<Role, AppError> {
+    Ok(Role::restore(
+        RoleId::from_uuid(row_in(tenant, id.as_uuid())),
+        role_name(name)?,
+        String::new(),
+        true,
+        None,
+        Vec::new(),
+    ))
 }
 
 /// What writes the rows of policies, roles and groups.
@@ -643,12 +1038,13 @@ impl Edit {
     /// holds the row has ended: another server that creates the same built-in
     /// takes its id as well as its name, and Postgres may meet either first.
     async fn add_policy(&mut self, policy: &Policy) -> Result<bool, AppError> {
-        let Signature { version, code } = self.key.sign(&policy_row(policy)?)?;
+        let row = policy_row(policy, self.tenant)?;
+        let Signature { version, code } = self.key.sign(&row)?;
         let added = sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, built_in_revision, created_at, \
-                  updated_at, key_version, signature) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8, $9, $10) \
+                  updated_at, key_version, signature, tenant_id) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT DO NOTHING",
         )
         .bind(policy.id().as_uuid())
@@ -661,6 +1057,7 @@ impl Edit {
         .bind(PgTimestamp::from(policy.updated_at()))
         .bind(version)
         .bind(code)
+        .bind(column_of(self.tenant))
         .execute(&mut *self.tx)
         .await
         .map_err(AppError::internal)?;
@@ -742,7 +1139,7 @@ impl Edit {
             .into_iter()
             .next()
             .ok_or(AccessError::ChangedConcurrently)?;
-        let mut row = policy_row(policy)?;
+        let mut row = policy_row(policy, self.tenant)?;
         row.set("created_at", &created_at)?;
         self.sign(&POLICIES, &[row]).await
     }
@@ -752,8 +1149,9 @@ impl Edit {
         let Signature { version, code } = self.key.sign(row)?;
         let added = sqlx::query(
             "INSERT INTO access.roles \
-                 (id, name, description, built_in, built_in_revision, key_version, signature) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 (id, name, description, built_in, built_in_revision, key_version, signature, \
+                  tenant_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT DO NOTHING",
         )
         .bind(role.id().as_uuid())
@@ -763,6 +1161,7 @@ impl Edit {
         .bind(revision_column(role.built_in_revision())?)
         .bind(version)
         .bind(code)
+        .bind(column_of(self.tenant))
         .execute(&mut *self.tx)
         .await
         .map_err(AppError::internal)?;
@@ -770,11 +1169,12 @@ impl Edit {
     }
 
     /// As [`update_policy`](Self::update_policy).
-    async fn update_role(&mut self, role: &Role, of: Of) -> Result<(), AppError> {
-        let mut stored = self
-            .lock(&ROLES, role.id().as_uuid())
-            .await?
-            .ok_or(AccessError::ChangedConcurrently)?;
+    async fn update_role(
+        &mut self,
+        mut stored: SignedRow,
+        role: &Role,
+        of: Of,
+    ) -> Result<(), AppError> {
         let revision = revision_column(role.built_in_revision())?;
         stored.set("description", &role.description())?;
         stored.set("built_in", &role.is_built_in())?;
@@ -823,8 +1223,10 @@ impl Edit {
 #[async_trait]
 impl PolicyRepository for PgAccessStore {
     async fn list(&self) -> Result<Vec<Policy>, AppError> {
-        let found = self.read(None, policy_rows!("")).await?;
-        policies(found.policies.into_values())
+        let mut found = self.read(By::Nothing, policy_rows!("")).await?;
+        let seen: Vec<Uuid> = found.seen(found.policies.values()).map(Named::id).collect();
+        let rows = seen.into_iter().map(|id| found.take_policy(id));
+        policies(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     async fn list_what_counts(&self) -> Result<Vec<Policy>, AppError> {
@@ -836,12 +1238,14 @@ impl PolicyRepository for PgAccessStore {
     }
 
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
-        let name = name.as_str();
-        let query = policy_rows!("WHERE p.name = $1");
-        let mut found = self.read(Some(name), query).await?;
-        let id = called(name, found.policies.values())?.map(Named::id);
-        id.map(|id| found.take_policy(id)?.into_policy())
-            .transpose()
+        let (name, tenant) = (name.as_str(), self.tenant()?);
+        let mut found = self.policy_called(name, &self.db, tenant).await?;
+        if found.is_none() && tenant.is_some() {
+            let deployments = self.db.of_the_deployment();
+            let built_in = self.policy_called(name, &deployments, None).await?;
+            found = built_in.filter(|policy| policy.built_in);
+        }
+        found.map(PolicyRow::into_policy).transpose()
     }
 
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
@@ -940,35 +1344,41 @@ impl PolicyRepository for PgAccessStore {
         if !policy.is_some_and(|policy| policy.is_built_in_by(revision)) {
             return Err(not_asked_for(&POLICIES, id));
         }
-        for link in [&POLICY_OF_ROLE, &POLICY_OF_GROUP, &POLICY_OF_PRINCIPAL] {
+        // It goes from the lists of every tenant's too.
+        edit.turn_to_everybody().await?;
+        for link in [
+            &POLICY_OF_ROLE,
+            &POLICY_TAKEN_OFF_ROLE,
+            &POLICY_OF_GROUP,
+            &POLICY_OF_PRINCIPAL,
+        ] {
             edit.take_off_all(link, id).await?;
         }
         for statement in [
             "DELETE FROM access.role_policies WHERE policy_id = $1 RETURNING policy_id",
+            "DELETE FROM access.role_policies_taken_off WHERE policy_id = $1 RETURNING policy_id",
             "DELETE FROM access.group_policies WHERE policy_id = $1 RETURNING policy_id",
             "DELETE FROM access.principal_policies WHERE policy_id = $1 RETURNING policy_id",
         ] {
             edit.delete_links(statement, id).await?;
         }
         edit.delete(&POLICIES, id).await?;
+        edit.turn_to(edit.tenant).await?;
         edit.save(change).await
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
-        let mut found = self
-            .read_for(
-                principal_id,
-                concat!(
-                    principal_rows!("SELECT $1::uuid AS id"),
-                    " UNION ALL ",
-                    policy_rows!(
-                        "WHERE p.id IN (SELECT policy_id FROM access.principal_policies \
-                                        WHERE principal_id = $1)"
-                    )
-                ),
+        let query = concat!(
+            principal_rows!("SELECT $1::uuid AS id"),
+            " UNION ALL ",
+            policy_rows!(
+                "WHERE p.id IN (SELECT policy_id FROM access.principal_policies \
+                                WHERE principal_id = $1)"
             )
-            .await?;
-        let held = found.principals.remove(&principal_id);
+        );
+        let id = row_in(self.tenant()?, principal_id);
+        let mut found = self.read(By::Row(id), query).await?.of(Some(id))?;
+        let held = found.principals.remove(&id);
         let held = held.map(|principal| principal.policies).unwrap_or_default();
         let rows: Vec<PolicyRow> = held
             .into_iter()
@@ -1019,8 +1429,12 @@ fn policies(rows: impl IntoIterator<Item = PolicyRow>) -> Result<Vec<Policy>, Ap
 #[async_trait]
 impl RoleRepository for PgAccessStore {
     async fn list(&self) -> Result<Vec<Role>, AppError> {
-        let found = self.read(None, ALL_ROLES).await?;
-        roles(found.roles.values().map(|role| found.role(role)))
+        let found = self.read(By::Nothing, ALL_ROLES).await?;
+        roles(
+            found
+                .seen(found.roles.values())
+                .map(|role| found.role(role)),
+        )
     }
 
     async fn list_what_counts(&self) -> Result<Vec<Role>, AppError> {
@@ -1054,15 +1468,23 @@ impl RoleRepository for PgAccessStore {
             "WITH found AS (SELECT id FROM access.roles WHERE name = $1) ",
             roles_found!()
         );
-        let found = self.read(Some(name.as_str()), query).await?;
-        let role = called(name.as_str(), found.roles.values())?;
+        let found = self.read(By::Name(name.as_str()), query).await?;
+        let role = found.find(name.as_str(), &found.roles)?;
         role.map(|role| found.role(role)).transpose()
     }
 
     async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError> {
         let mut edit = self.begin().await?;
-        if !edit.add_role(role, &role_row(role)?).await? {
-            edit.update_role(role, Of::Any).await?;
+        let row = role_row(role, edit.tenant)?;
+        if edit.add_role(role, &row).await? {
+            edit.refuse_what_left_the_code(role.name()).await?;
+        } else if let Some(stored) = edit.lock(&ROLES, row.id()).await? {
+            edit.update_role(stored, role, Of::Any).await?;
+        } else {
+            // Another has the name: the tenant's row of such a role, or one
+            // that was made just now.
+            edit.refuse_what_left_the_code(role.name()).await?;
+            return Err(AccessError::ChangedConcurrently.into());
         }
         edit.save(change).await.map(drop)
     }
@@ -1077,7 +1499,7 @@ impl RoleRepository for PgAccessStore {
         let names = sorted(policies.iter().map(PolicyName::as_str));
         let mut edit = self.begin().await?;
         let attached = edit.linked::<PolicyRow>(&names).await?;
-        let mut row = role_row(role)?;
+        let mut row = role_row(role, edit.tenant)?;
         for policy in &attached {
             row.add(&ROLE_POLICIES, *policy);
         }
@@ -1100,7 +1522,9 @@ impl RoleRepository for PgAccessStore {
             return Err(AccessError::NameTaken.into());
         }
         let mut edit = self.begin().await?;
-        edit.update_role(role, Of::BuiltIns).await?;
+        let stored = edit.lock(&ROLES, role.id().as_uuid()).await?;
+        let stored = stored.ok_or(AccessError::ChangedConcurrently)?;
+        edit.update_role(stored, role, Of::BuiltIns).await?;
         edit.save(change).await.map(drop)
     }
 
@@ -1110,11 +1534,14 @@ impl RoleRepository for PgAccessStore {
             .own::<RoleRow>(name.as_str(), Hold::ToDelete)
             .await?
             .ok_or(AccessError::ChangedConcurrently)?;
+        // One that left the code goes from every tenant with the deployment's.
+        edit.delete_from_tenants(name, role.id()).await?;
         for link in [&ROLE_OF_GROUP, &ROLE_OF_PRINCIPAL] {
             edit.take_off_all(link, role.id()).await?;
         }
         // Attachments and assignments, to principals and groups, go with it.
         edit.delete(&ROLES, role.id()).await?;
+        edit.turn_to(edit.tenant).await?;
         edit.save(change).await
     }
 
@@ -1126,10 +1553,10 @@ impl RoleRepository for PgAccessStore {
     ) -> Result<bool, AppError> {
         let mut edit = self.begin().await?;
         let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
-        let role = edit.own::<RoleRow>(role.as_str(), Hold::ToUse).await?;
+        let role = edit.role_to_change(role.as_str()).await?;
         let role = role.ok_or(AccessError::UnknownRole)?;
         let policy = policy.ok_or(AccessError::UnknownPolicy)?;
-        edit.put_on(&POLICY_OF_ROLE, role, policy, change).await
+        edit.attach(role, policy, change).await
     }
 
     async fn detach(
@@ -1140,11 +1567,11 @@ impl RoleRepository for PgAccessStore {
     ) -> Result<bool, AppError> {
         let mut edit = self.begin().await?;
         let policy = edit.linked::<PolicyRow>(&[policy.as_str()]).await?.pop();
-        let role = edit.own::<RoleRow>(role.as_str(), Hold::ToUse).await?;
+        let role = edit.role_to_change(role.as_str()).await?;
         let (Some(role), Some(policy)) = (role, policy) else {
             return Err(AccessError::ChangedConcurrently.into());
         };
-        edit.take_off(&POLICY_OF_ROLE, role, policy, change).await
+        edit.detach(role, policy, change).await
     }
 
     async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
@@ -1155,8 +1582,9 @@ impl RoleRepository for PgAccessStore {
             " UNION ALL ",
             roles_found!()
         );
-        let found = self.read_for(principal_id, query).await?;
-        let held = found.principal(principal_id);
+        let id = row_in(self.tenant()?, principal_id);
+        let found = self.read(By::Row(id), query).await?.of(Some(id))?;
+        let held = found.principal(id);
         let held = held.map(|principal| principal.roles.as_slice());
         roles(
             held.unwrap_or_default()
@@ -1213,7 +1641,7 @@ impl GroupRepository for PgAccessStore {
             "WITH found AS (SELECT id FROM access.groups) ",
             groups_found!()
         );
-        let found = self.read(None, query).await?;
+        let found = self.read(By::Nothing, query).await?;
         groups(found.groups.values().map(|group| found.group(group)))
     }
 
@@ -1222,19 +1650,20 @@ impl GroupRepository for PgAccessStore {
             "WITH found AS (SELECT id FROM access.groups WHERE name = $1) ",
             groups_found!()
         );
-        let found = self.read(Some(name.as_str()), query).await?;
-        let group = called(name.as_str(), found.groups.values())?;
+        let found = self.read(By::Name(name.as_str()), query).await?;
+        let group = found.find(name.as_str(), &found.groups)?;
         group.map(|group| found.group(group)).transpose()
     }
 
     async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError> {
         let id = group.id().as_uuid();
-        let row = group_row(group)?;
         let mut edit = self.begin().await?;
+        let row = group_row(group, edit.tenant)?;
         let Signature { version, code } = edit.key.sign(&row)?;
         let added = sqlx::query(
-            "INSERT INTO access.groups (id, name, description, key_version, signature) \
-             VALUES ($1, $2, $3, $4, $5) \
+            "INSERT INTO access.groups \
+                 (id, name, description, key_version, signature, tenant_id) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT DO NOTHING",
         )
         .bind(id)
@@ -1242,6 +1671,7 @@ impl GroupRepository for PgAccessStore {
         .bind(group.description())
         .bind(version)
         .bind(code)
+        .bind(column_of(edit.tenant))
         .execute(&mut *edit.tx)
         .await
         .map_err(AppError::internal)?;
@@ -1370,32 +1800,41 @@ impl GroupRepository for PgAccessStore {
         group: &GroupName,
         page: PageRequest,
     ) -> Result<Page<Member>, AppError> {
-        let mut query = QueryBuilder::new(
-            "SELECT principal_id, added_at FROM access.group_members \
-             WHERE group_id = (SELECT id FROM access.groups WHERE name = ",
-        );
+        let tenant = self.tenant()?;
+        // A tenant's list goes by the id of a member's row there, which says
+        // who that is.
+        let (members, id) = match tenant {
+            None => (
+                "SELECT m.principal_id AS row_id, m.principal_id, m.added_at \
+                 FROM access.group_members m \
+                 WHERE m.group_id = (SELECT id FROM access.groups WHERE name = ",
+                "m.principal_id",
+            ),
+            Some(_) => (
+                "SELECT m.principal_id AS row_id, s.principal_id, m.added_at \
+                 FROM access.group_members m \
+                 LEFT JOIN access.principals s ON s.id = m.principal_id \
+                 WHERE m.group_id = (SELECT id FROM access.groups WHERE name = ",
+                "s.principal_id",
+            ),
+        };
+        let mut query = QueryBuilder::new(members);
         query.push_bind(group.as_str()).push(")");
-        push_page(&mut query, &page, ("added_at", "principal_id"), true)?;
+        push_page(&mut query, &page, ("m.added_at", id), true)?;
         let mut tx = self
             .db
             .reader()
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .begin_with(ONE_SNAPSHOT)
             .await
             .map_err(AppError::internal)?;
-        let members: Vec<Member> = query
-            .build_query_as::<MemberRow>()
+        let members: Vec<MemberRow> = query
+            .build_query_as()
             .fetch_all(&mut *tx)
             .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(|row| Member {
-                principal_id: row.principal_id,
-                added_at: row.added_at,
-            })
-            .collect();
+            .map_err(AppError::internal)?;
         // Whether the group is the one of this name, and whether each has it
         // on its list.
-        let ids: Vec<Uuid> = members.iter().map(|member| member.principal_id).collect();
+        let ids: Vec<Uuid> = members.iter().map(|member| member.row_id).collect();
         let rows = sqlx::query_as(concat!(
             group_rows!("WHERE g.name = $1"),
             " UNION ALL ",
@@ -1407,18 +1846,22 @@ impl GroupRepository for PgAccessStore {
         .await
         .map_err(AppError::internal)?;
         tx.commit().await.map_err(AppError::internal)?;
-        let found = Checked::read(&self.keys, rows).await?;
+        let found = self.checked(rows, tenant).await?;
         let group = called(group.as_str(), found.groups.values())?;
-        for member in &members {
-            let id = member.principal_id;
+        let members = members.into_iter().map(|member| {
+            let id = member.row_id;
             let is_in = |group: &GroupRow| {
                 let its_groups = found.principal(id).map(|principal| &principal.groups);
                 its_groups.is_some_and(|groups| groups.contains(&group.id))
             };
-            if !group.is_some_and(is_in) {
-                return Err(not_asked_for(&PRINCIPALS, id));
-            }
-        }
+            let principal_id = (member.principal_id)
+                .filter(|who| row_in(tenant, *who) == id && group.is_some_and(is_in));
+            Ok(Member {
+                principal_id: principal_id.ok_or_else(|| not_asked_for(&PRINCIPALS, id))?,
+                added_at: member.added_at,
+            })
+        });
+        let members = members.collect::<Result<_, AppError>>()?;
         Ok(page.page(members, member_sort_key))
     }
 
@@ -1430,8 +1873,9 @@ impl GroupRepository for PgAccessStore {
             " UNION ALL ",
             groups_found!()
         );
-        let found = self.read_for(principal_id, query).await?;
-        let held = found.principal(principal_id);
+        let id = row_in(self.tenant()?, principal_id);
+        let found = self.read(By::Row(id), query).await?.of(Some(id))?;
+        let held = found.principal(id);
         let held = held.map(|principal| principal.groups.as_slice());
         groups(
             held.unwrap_or_default()
@@ -1474,7 +1918,7 @@ impl ChangeLog for PgAccessStore {
         .bind(resource)
         .bind(actions.as_slice())
         .bind(system)
-        .fetch_optional(self.db.writer())
+        .fetch_optional(self.db.of_the_deployment().writer())
         .await
         .map_err(AppError::internal)?;
         let Some((id, of, action, by)) = first else {
@@ -1495,6 +1939,7 @@ impl ChangeLog for PgAccessStore {
 impl GrantRepository for PgAccessStore {
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut edit = self.begin().await?;
+        let id = row_in(edit.tenant, principal_id);
         // Its row first, made if there is none, and locked either way.
         // Whoever gives it something locks that too: what was given just
         // before goes as well, and what is given after waits for the end.
@@ -1502,7 +1947,7 @@ impl GrantRepository for PgAccessStore {
             "INSERT INTO access.principals (id) VALUES ($1) \
              ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
         )
-        .bind(principal_id)
+        .bind(id)
         .execute(&mut *edit.tx)
         .await
         .map_err(AppError::internal)?;
@@ -1512,15 +1957,19 @@ impl GrantRepository for PgAccessStore {
             "DELETE FROM access.group_members WHERE principal_id = $1 RETURNING principal_id",
             "DELETE FROM access.principal_policies WHERE principal_id = $1 RETURNING principal_id",
         ] {
-            removed += edit.delete_links(statement, principal_id).await?;
+            removed += edit.delete_links(statement, id).await?;
         }
-        edit.delete(&PRINCIPALS, principal_id).await?;
+        edit.delete(&PRINCIPALS, id).await?;
         if removed > 0 {
             return edit.save(change).await;
         }
         // It may have had a row all the same, with nothing left on its lists.
         edit.tx.commit().await.map_err(AppError::internal)?;
         Ok(false)
+    }
+
+    async fn tenant_of(&self, holder: HolderId) -> Result<Option<TenantId>, AppError> {
+        clear::tenant_of(self, holder).await
     }
 
     async fn find_broken(&self, holder: HolderId) -> Result<BrokenHolder, AppError> {
@@ -1562,6 +2011,59 @@ const CALLER: &str = concat!(
     policy_rows!("JOIN caller_policies c ON c.id = p.id")
 );
 
+/// As [`CALLER`], in a tenant, for the principal whose row is `$1`, and with the
+/// id of the role that everyone holds as `$2`. Of a built-in role, the tenant
+/// has a row if its admin changed it: `$3` are the ids of the built-in roles,
+/// and `$4` those of the tenant's rows of them.
+const CALLER_IN_A_TENANT: &str = concat!(
+    "WITH caller_groups AS ( \
+         SELECT group_id AS id FROM access.group_members WHERE principal_id = $1 \
+     ), caller_roles AS ( \
+         SELECT role_id AS id FROM access.role_assignments WHERE principal_id = $1 \
+         UNION \
+         SELECT gr.role_id FROM access.group_roles gr \
+         JOIN caller_groups g ON g.id = gr.group_id \
+         UNION \
+         SELECT $2::uuid \
+     ), role_row_ids AS ( \
+         SELECT id FROM caller_roles \
+         UNION \
+         SELECT changed.row_id \
+         FROM unnest($3::uuid[], $4::uuid[]) AS changed (role_id, row_id) \
+         JOIN caller_roles r ON r.id = changed.role_id \
+     ), caller_policies AS ( \
+         SELECT policy_id AS id FROM access.principal_policies WHERE principal_id = $1 \
+         UNION \
+         SELECT gp.policy_id FROM access.group_policies gp \
+         JOIN caller_groups g ON g.id = gp.group_id \
+         UNION \
+         SELECT rp.policy_id FROM access.role_policies rp \
+         JOIN role_row_ids r ON r.id = rp.role_id \
+     ) ",
+    principal_rows!("SELECT $1::uuid AS id"),
+    " UNION ALL ",
+    group_rows!("JOIN caller_groups c ON c.id = g.id"),
+    " UNION ALL ",
+    role_rows!("JOIN role_row_ids c ON c.id = r.id"),
+    " UNION ALL ",
+    policy_rows!("JOIN caller_policies c ON c.id = p.id")
+);
+
+/// A tenant's rows of built-in roles, and the policies of its own that its
+/// admin attached to one.
+const CHANGED_ROLES: &str = concat!(
+    "WITH found AS (SELECT id FROM access.roles WHERE built_in) ",
+    roles_found!()
+);
+
+/// Of the deployment's rows, for a tenant: the built-in roles and policies, and
+/// the roles `$1` and the policies `$2`, which the tenant's lists name.
+const BUILT_INS: &str = concat!(
+    role_rows!("WHERE r.built_in OR r.id = ANY($1)"),
+    " UNION ALL ",
+    policy_rows!("WHERE p.built_in OR p.id = ANY($2)")
+);
+
 #[async_trait]
 impl PolicySource for PgAccessStore {
     /// One query, since the authorizer runs it on every request, and so one
@@ -1571,11 +2073,11 @@ impl PolicySource for PgAccessStore {
         principal_id: Option<Uuid>,
         implicit: &RoleName,
     ) -> Result<CallerPolicies, AppError> {
-        let mut found = self.read_caller(principal_id, implicit).await?;
-        if found.role_called(implicit).is_none() && self.is_lost(implicit).await? {
+        let (mut found, mut its_id) = self.read_caller(principal_id, implicit).await?;
+        if its_id.is_none() && self.is_lost(implicit).await? {
             // Another server may have made it since the first look.
-            found = self.read_caller(principal_id, implicit).await?;
-            if found.role_called(implicit).is_none() {
+            (found, its_id) = self.read_caller(principal_id, implicit).await?;
+            if its_id.is_none() {
                 let why = format!(
                     "the role {implicit}, which nobody has to be given, is gone, and no record \
                      says that Bento deleted it"
@@ -1583,35 +2085,25 @@ impl PolicySource for PgAccessStore {
                 return Err(DoesNotCount::new(why).into());
             }
         }
-        // It applies by its name where it is not installed yet.
-        let mut held = CallerPolicies::default();
-        let mut role_names = BTreeSet::from([implicit.clone()]);
-        let mut roles: BTreeSet<Uuid> = found.role_called(implicit).into_iter().collect();
-        let mut policy_ids = BTreeSet::new();
-        // From each list to what it names, which has to be there: a row that
-        // is gone may have said what the caller may not do.
-        if let Some(caller) = principal_id.and_then(|id| found.principal(id)) {
-            roles.extend(&caller.roles);
-            policy_ids.extend(&caller.policies);
-            for group in &caller.groups {
-                let group = listed(&found.groups, *group)?;
-                roles.extend(&group.roles);
-                policy_ids.extend(&group.policies);
-                held.groups.push(group_name(&group.name)?);
-            }
-        }
-        for role in roles {
-            let role = listed(&found.roles, role)?;
-            policy_ids.extend(&role.policies);
-            role_names.insert(role_name(&role.name)?);
-        }
-        held.groups.sort();
-        held.roles = role_names.into_iter().collect();
-        let rows: Vec<PolicyRow> = policy_ids
-            .into_iter()
-            .map(|id| found.take_policy(id))
-            .collect::<Result<_, _>>()?;
-        held.policies = policies(rows)?;
-        Ok(held)
+        found.held(principal_id, (implicit, its_id))
+    }
+
+    /// Two queries at the same moment, one for each layer, so that Postgres
+    /// hides everything else from either (ADR 0223).
+    async fn policies_in(
+        &self,
+        tenant: TenantId,
+        principal_id: Uuid,
+        implicit: &RoleName,
+    ) -> Result<Layers, AppError> {
+        let (deployments, tenants) = try_join(
+            self.policies_for(Some(principal_id), implicit),
+            self.held_in(tenant, principal_id, implicit),
+        )
+        .await?;
+        Ok(Layers {
+            deployments,
+            tenants,
+        })
     }
 }

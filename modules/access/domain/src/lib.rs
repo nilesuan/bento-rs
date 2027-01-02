@@ -27,11 +27,13 @@ mod glob;
 mod group;
 mod holder;
 mod id;
+mod layers;
 mod pattern;
 mod policy;
 mod ports;
 mod principal;
 mod role;
+mod shipped;
 mod stored;
 
 pub use admins::{Admins, Power, Powers};
@@ -40,17 +42,19 @@ pub use catalog::Catalog;
 pub use document::{Effect, PolicyDocument, VERSION};
 pub use error::{AccessError, DoesNotCount};
 pub use evaluation::{
-    CURRENT_TIME, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID, PRINCIPAL_ROLE, SOURCE_IP,
-    Verdict, evaluate,
+    Asked, CURRENT_TIME, Context, GLOBAL_KEYS, Layer, PRINCIPAL_GROUP, PRINCIPAL_ID,
+    PRINCIPAL_ROLE, PRINCIPAL_TENANT, SOURCE_IP, Verdict, evaluate,
 };
 pub use group::{Group, GroupName, Member};
 pub use holder::{BrokenHolder, Emptied, EmptyHolder, GrantKind, HolderId, TakenAway};
 pub use id::{GroupId, PolicyId, RoleId};
+pub use layers::Whose;
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
-    CallerPolicies, ChangeLog, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,
-    PolicySource, RoleRepository,
+    CallerPolicies, ChangeLog, GrantRepository, GroupRepository, KnownPrincipals, Layers,
+    PolicyRepository, PolicySource, RoleRepository,
 };
 pub use principal::Principal;
 pub use role::{Role, RoleName};
+pub use shipped::Shipped;
 pub use stored::{Holds, Standing, Stored, StoredGrants, StoredPolicy};
