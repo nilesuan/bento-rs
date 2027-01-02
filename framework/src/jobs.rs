@@ -19,10 +19,13 @@ use std::{
 use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{
-    Claim, ClaimJobs, EnqueueJob, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
+    ASK_AGAIN_AFTER, Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases,
+    NO_TURN_WHILE_OFF, Outcome, TakeTurn, Tried,
 };
 use jobs_domain::{JobCatalog, QUEUING_HOLD};
-use kernel::{AppError, Job, JobHandler, JobKind, Jobs, NewJob};
+use kernel::{
+    Actor, AppError, ErrorKind, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob,
+};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Histogram, Meter},
@@ -32,7 +35,7 @@ use platform::{
     tenants::{Whom, working_for, works_for},
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinHandle, JoinSet},
     time::MissedTickBehavior,
 };
@@ -157,7 +160,7 @@ impl TracedJobs {
     /// key it took does, and runs in a [task](Self::spawn) that its caller
     /// does not stop. And a connection to the broker that takes longer to
     /// open than a caller waits would never open.
-    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Uuid, AppError> {
+    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Enqueued, AppError> {
         let headers: BTreeMap<String, String> = telemetry::trace_headers(&Span::current())
             .into_iter()
             .collect();
@@ -167,9 +170,20 @@ impl TracedJobs {
             Some(serde_json::to_string(&headers).map_err(AppError::internal)?)
         };
         let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
-        tokio::time::timeout(limit, enqueue.execute(job, trace))
+        tokio::time::timeout(limit, enqueue.execute_and_tell(job, trace))
             .await
             .map_err(|_| no_answer(limit))?
+    }
+
+    /// As [`enqueue`](Jobs::enqueue), and says whether the id is that of
+    /// `job`, or of another that holds its key.
+    pub(crate) async fn enqueue_and_tell(&self, job: NewJob) -> Result<Enqueued, AppError> {
+        let job = Self::for_whom_it_is(job)?;
+        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
+        tokio::time::timeout(self.patience, queuing)
+            .await
+            .map_err(|_| no_answer(self.patience))?
+            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
     }
 }
 
@@ -181,12 +195,7 @@ fn no_answer(waited: Duration) -> AppError {
 #[async_trait]
 impl Jobs for TracedJobs {
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
-        let job = Self::for_whom_it_is(job)?;
-        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
-        tokio::time::timeout(self.patience, queuing)
-            .await
-            .map_err(|_| no_answer(self.patience))?
-            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
+        Ok(self.enqueue_and_tell(job).await?.id())
     }
 
     fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
@@ -212,12 +221,22 @@ fn link(span: &Span, trace: &str) {
     }
 }
 
-/// The handler of each kind of job.
+/// The handler of each kind of job, and what may put its jobs off.
 #[derive(Clone, Default)]
 pub struct Handlers {
-    by_name: BTreeMap<&'static str, Arc<dyn JobHandler>>,
+    by_name: BTreeMap<&'static str, Handles>,
     /// See [`with_tenants`](Self::with_tenants).
     with_tenants: bool,
+}
+
+/// What runs the jobs of a kind.
+#[derive(Clone)]
+struct Handles {
+    handler: Arc<dyn JobHandler>,
+    /// What turns its schedule on, if something does.
+    switch: Option<Switch>,
+    /// The turns that its jobs take, if they do.
+    turns: Option<Turns>,
 }
 
 impl Handlers {
@@ -227,8 +246,21 @@ impl Handlers {
         &mut self,
         handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
     ) -> anyhow::Result<()> {
+        self.add_with(None, handlers)
+    }
+
+    fn add_with(
+        &mut self,
+        turns: Option<&Turns>,
+        handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
+    ) -> anyhow::Result<()> {
         for (kind, handler) in handlers {
-            if self.by_name.insert(kind.name(), handler).is_some() {
+            let handles = Handles {
+                handler,
+                switch: None,
+                turns: turns.cloned(),
+            };
+            if self.by_name.insert(kind.name(), handles).is_some() {
                 bail!("two handlers run {kind} jobs");
             }
         }
@@ -272,17 +304,29 @@ impl Handlers {
         no_turn: &'static str,
         handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
     ) -> anyhow::Result<()> {
-        let turns = Arc::new(Semaphore::new(usize::try_from(at_once.get())?));
-        let line = Arc::new(Line::new(at_once));
-        self.add(handlers.into_iter().map(|(kind, handler)| {
-            let handler = TakesTurns {
-                turns: turns.clone(),
-                line: line.clone(),
-                no_turn,
-                handler,
-            };
-            (kind, Arc::new(handler) as Arc<dyn JobHandler>)
-        }))
+        let turns = Turns {
+            free: Arc::new(Semaphore::new(usize::try_from(at_once.get())?)),
+            line: Arc::new(Line::new(at_once)),
+            no_turn,
+        };
+        self.add_with(Some(&turns), handlers)
+    }
+
+    /// Has each run of the schedule of `kind`, whoever queued it, ask `features`
+    /// at its turn whether `feature` is still on, and drops it if not: the
+    /// feature turns the schedule on, which is to stop once it is off. Where
+    /// nothing can tell, the run waits. A job of the kind that is for other work
+    /// asks nothing. A kind without a handler, of a module that is not built,
+    /// stays without.
+    pub(crate) fn run_while_on(
+        &mut self,
+        kind: JobKind,
+        feature: Feature,
+        features: Arc<dyn FeatureFlags>,
+    ) {
+        if let Some(handles) = self.by_name.get_mut(kind.name()) {
+            handles.switch = Some(Switch { feature, features });
+        }
     }
 
     /// Fails unless every kind of job in `catalog` has a handler, and every
@@ -307,33 +351,79 @@ impl Handlers {
         self.with_tenants = true;
     }
 
-    fn get(&self, kind: JobKind) -> Option<Arc<dyn JobHandler>> {
-        self.by_name.get(kind.name()).cloned()
+    fn get(&self, kind: JobKind) -> Option<&Handles> {
+        self.by_name.get(kind.name())
     }
 }
 
-/// A handler whose jobs take turns: see [`Handlers::add_at_most`].
-struct TakesTurns {
-    /// What a job holds while it runs.
-    turns: Arc<Semaphore>,
-    /// Where one that finds no turn free waits, in the queue.
+/// How long the store of the flags has to say whether the feature of a schedule
+/// is on, at the turn of a run. One that hangs would otherwise take a worker's
+/// slot for good.
+const FLAG_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// What turns a schedule on: see [`Handlers::run_while_on`].
+#[derive(Clone)]
+struct Switch {
+    feature: Feature,
+    features: Arc<dyn FeatureFlags>,
+}
+
+impl Switch {
+    /// Whether the feature is on. Fails, so as to put the run off, where
+    /// nothing can tell.
+    async fn is_on(&self) -> Result<bool, AppError> {
+        let (features, system) = (&self.features, Actor::system());
+        let asked = features.still_on(&system, self.feature);
+        let answer = tokio::time::timeout(FLAG_ANSWERS_WITHIN, asked).await;
+        let too_late = |_| {
+            let within = FLAG_ANSWERS_WITHIN;
+            Err(AppError::internal(format!("no answer within {within:?}")))
+        };
+        match answer.unwrap_or_else(too_late) {
+            // An outage would use up every try within minutes.
+            Err(err) if err.kind() == ErrorKind::Internal => {
+                tracing::warn!(
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    feature = self.feature.name(),
+                    "could not tell whether the feature of a schedule is on; the job is put off \
+                     for some seconds"
+                );
+                Err(AppError::too_many_requests(
+                    "job.feature_unreadable",
+                    "nothing can tell whether its feature is on",
+                    ASK_AGAIN_AFTER,
+                ))
+            }
+            // Also where its module is off in this process: another may have
+            // it on.
+            answer => answer,
+        }
+    }
+}
+
+/// The turns that the jobs of some kinds take: see [`Handlers::add_at_most`].
+#[derive(Clone)]
+struct Turns {
+    /// One for each job that may run.
+    free: Arc<Semaphore>,
+    /// Where a job that finds none free waits, in the queue.
     line: Arc<Line>,
     /// The code of its error.
     no_turn: &'static str,
-    handler: Arc<dyn JobHandler>,
 }
 
-#[async_trait]
-impl JobHandler for TakesTurns {
-    async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        let Ok(_turn) = self.turns.try_acquire() else {
-            return Err(AppError::too_many_requests(
+impl Turns {
+    /// Takes a turn, for as long as what this returns is kept. Fails, so as to
+    /// put the job off, where none is free.
+    fn take(&self) -> Result<OwnedSemaphorePermit, AppError> {
+        self.free.clone().try_acquire_owned().map_err(|_| {
+            AppError::too_many_requests(
                 self.no_turn,
                 "as many of these jobs as may run at once are running",
                 self.line.join(),
-            ));
-        };
-        self.handler.handle(job).await
+            )
+        })
     }
 }
 
@@ -371,6 +461,7 @@ impl Line {
 #[derive(Clone)]
 pub struct Worker {
     claim: ClaimJobs,
+    turn: TakeTurn,
     finish: FinishJob,
     handlers: Arc<Handlers>,
     concurrency: u32,
@@ -387,6 +478,7 @@ impl Worker {
     pub fn new(jobs: &JobsUseCases, handlers: Handlers, concurrency: NonZeroU32) -> Self {
         Self {
             claim: jobs.claim_jobs.clone(),
+            turn: jobs.take_turn.clone(),
             finish: jobs.finish_job.clone(),
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
@@ -492,7 +584,7 @@ impl Worker {
     /// to the one that queued the job. Errors logged during it reach Sentry
     /// as `job <kind>`. It waits up to [`TAKE_BACK_PATIENCE`] for the queue
     /// to take the job back, which goes on after that.
-    async fn run_one(self, claim: Claim) {
+    async fn run_one(self, mut claim: Claim) {
         let kind = claim.kind();
         let job = claim.job();
         let name = format!("job {kind}");
@@ -520,7 +612,7 @@ impl Worker {
         let tags = [("job.id", id.as_str()), ("job.kind", kind.name())];
         let attempt = async {
             let started = Instant::now();
-            let result = self.try_job(kind, job).await;
+            let result = self.attempt(&mut claim).await;
             let done = result.is_ok();
             let ending = self.clone().end(claim, result, started);
             if done {
@@ -575,39 +667,67 @@ impl Worker {
         }
     }
 
-    /// Runs `job` with the handler of `kind`, in a task of its own, so that
-    /// a panic fails the try rather than the worker, and stops it once the
-    /// kind's timeout runs out. Both are errors to try again after.
-    async fn try_job(&self, kind: JobKind, job: Job) -> Result<(), AppError> {
-        let Some(handler) = self.handlers.get(kind) else {
+    /// Tries `claim`'s job, if nothing puts it off. What may do so is asked
+    /// before the kind's timeout begins, and the schedule of a run last: a run
+    /// that has begun is for the newest time until then, however often it is
+    /// put off after that.
+    async fn attempt(&self, claim: &mut Claim) -> Result<(), AppError> {
+        let kind = claim.kind();
+        let Some(handles) = self.handlers.get(kind) else {
             // `Modules` checks for this at startup: only a bug gets here.
             return Err(AppError::validation(
                 "job.no_handler",
                 format!("no handler runs {kind} jobs"),
             ));
         };
-        let whom = Whom::from(job.tenant());
-        if whom != Whom::Deployment && !self.handlers.with_tenants {
+        if claim.job().tenant().is_some() && !self.handlers.with_tenants {
             return Err(AppError::conflict(
                 MODULE_OFF,
                 "tenants are off in this process, and may be on in another",
             ));
         }
-        // The handler's events are the job's: its span, and its reports. What
-        // it reads and writes is that of whom the job works for.
-        let handling = working_for(whom, async move { handler.handle(&job).await });
-        let task = tokio::spawn(telemetry::in_current_reports(handling).in_current_span());
-        let abort = task.abort_handle();
-        match tokio::time::timeout(kind.timeout(), task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(err)) => Err(AppError::internal(format!("the handler failed: {err}"))),
-            Err(_) => {
-                abort.abort();
-                Err(AppError::internal(format!(
-                    "the try took longer than {:?}",
-                    kind.timeout()
-                )))
-            }
+        if let Some(switch) = &handles.switch
+            && self.turn.is_a_run(claim)
+            && !switch.is_on().await?
+        {
+            return Ok(());
+        }
+        let turn = handles.turns.as_ref().map(Turns::take).transpose()?;
+        let handler = handles.handler.clone();
+        let try_it = |job| try_job(kind, handler, turn, job);
+        self.turn.execute(claim, try_it).await
+    }
+}
+
+/// Runs `job` with `handler`, in a task of its own, so that a panic fails the
+/// try rather than the worker, and stops it once the timeout of `kind` runs
+/// out. Both are errors to try again after. The task keeps `turn` until it has
+/// ended, also where it was stopped.
+async fn try_job(
+    kind: JobKind,
+    handler: Arc<dyn JobHandler>,
+    turn: Option<OwnedSemaphorePermit>,
+    job: Job,
+) -> Tried {
+    // What it reads and writes is that of whom the job works for.
+    let handling = working_for(job.tenant(), async move {
+        let _turn = turn;
+        handler.handle(&job).await
+    });
+    // The handler's events are the job's: its span, and its reports.
+    let task = tokio::spawn(telemetry::in_current_reports(handling).in_current_span());
+    let abort = task.abort_handle();
+    match tokio::time::timeout(kind.timeout(), task).await {
+        Ok(Ok(result)) => Tried::Ended(result),
+        Ok(Err(err)) => Tried::Ended(Err(AppError::internal(format!(
+            "the handler failed: {err}"
+        )))),
+        Err(_) => {
+            abort.abort();
+            Tried::Stopped(AppError::internal(format!(
+                "the try took longer than {:?}",
+                kind.timeout()
+            )))
         }
     }
 }
@@ -655,14 +775,22 @@ impl JobMetrics {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        future::{pending, ready},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
-    use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
+    use jobs_application::Progress;
+    use jobs_domain::{
+        Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, Run, Schedules as _, Turn, retry_delay,
+    };
+    use jobs_infrastructure::{
+        InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    };
     use kernel::{
-        Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TenantId, TimeDelta,
-        Timestamp,
-        testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
+        Actor, Clock, ErrorKind, FixedClock, PageRequest, Schedule, ScheduledRun, SystemClock,
+        TenantId, TimeDelta, Timestamp, When,
+        testing::{ErrorEvent, FakeAuthorizer, FakeFeatures, TracedErrors},
     };
     use notifications_domain::{
         DeliveryError, Email, EmailAddress, Message, Notification, Subject, jobs::SEND_EMAIL,
@@ -684,7 +812,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::{DeadJobs, observability::propagate_by_default};
+    use crate::{DeadJobs, observability::propagate_by_default, switches::FeaturesOff};
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -695,6 +823,12 @@ mod tests {
         .with_max_attempts(1);
     const PANICS: JobKind = JobKind::new("tests:Panics").with_max_attempts(1);
     const OTHER: JobKind = JobKind::new("tests:Other");
+    /// Runs on a schedule. A try of it takes less than what says whether a
+    /// feature is on may.
+    const SWEEP: JobKind = JobKind::new("tests:Sweep").with_timeout(Duration::from_secs(5));
+    const EACH_MINUTE: Schedule = Schedule::always(SWEEP, When::every_minutes(1));
+    /// What may turn that schedule on.
+    const SWEEPING: Feature = Feature::new("tests:Sweeping", "Sweep.").all_or_nothing();
 
     /// `APP_REQUEST_TIMEOUT_SECS`, by default.
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -835,6 +969,7 @@ mod tests {
     /// The jobs module in memory, with a handler for each kind.
     struct Setup {
         jobs: JobsUseCases,
+        schedules: Arc<InMemorySchedules>,
         handlers: Handlers,
         counted: Arc<Counted>,
     }
@@ -851,13 +986,17 @@ mod tests {
     /// As [`setup`], with `queue`, by `clock`.
     fn setup_at(queue: Arc<dyn JobQueue>, clock: Arc<dyn Clock>) -> Setup {
         let dead = Arc::new(InMemoryDeadJobRepository::default());
+        let schedules = Arc::new(InMemorySchedules::default());
         let jobs = JobsUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
             queue,
             dead.clone(),
             dead,
             Arc::new(InMemoryUniqueKeys::default()),
-            JobCatalog::new([WORKS, SLOW, PANICS, OTHER]).unwrap(),
+            schedules.clone(),
+            JobCatalog::new([WORKS, SLOW, PANICS, OTHER, SWEEP])
+                .unwrap()
+                .with_schedules([EACH_MINUTE]),
             clock,
             TimeDelta::days(90),
         );
@@ -869,11 +1008,13 @@ mod tests {
                 (SLOW, Arc::new(Sleeps)),
                 (PANICS, Arc::new(Panics)),
                 (OTHER, counted.clone()),
+                (SWEEP, counted.clone()),
             ])
             .unwrap();
         handlers.check(&jobs.catalog).unwrap();
         Setup {
             jobs,
+            schedules,
             handlers,
             counted,
         }
@@ -898,6 +1039,34 @@ mod tests {
                 .enqueue(NewJob::new(kind, &()).unwrap())
                 .await
                 .unwrap();
+        }
+
+        /// The job that [`EACH_MINUTE`] queues itself, for the minute that has
+        /// come last.
+        async fn own_run(&self) -> NewJob {
+            let begin = self.schedules.pass(SWEEP.name(), Timestamp::UNIX_EPOCH);
+            begin.await.unwrap();
+            let look = self.jobs.queue_scheduled_job(Arc::new(FakeFeatures::off()));
+            let (mut progress, mut own) = (Progress::default(), None);
+            let looked = look.execute(EACH_MINUTE, &mut progress, |job| {
+                own = Some(job);
+                ready(Err(AppError::internal("the test keeps it")))
+            });
+            looked.await.unwrap_err();
+            own.expect("a minute has come")
+        }
+
+        /// What comes of the first try of `job`, as the worker gets it from
+        /// the use case that runs it.
+        async fn attempt(&self, job: NewJob) -> Result<(), AppError> {
+            self.port().enqueue(job).await.unwrap();
+            let worker = self.worker(1);
+            let mut claims = worker.claim.execute(1).await.unwrap();
+            worker.attempt(&mut claims[0]).await
+        }
+
+        fn ran(&self) -> usize {
+            self.counted.done.load(Ordering::SeqCst)
         }
 
         /// Each dead job's kind and error, by kind.
@@ -953,6 +1122,132 @@ mod tests {
         handlers
     }
 
+    /// Runs a job of `kind` once it has a turn, as the worker does.
+    async fn take_a_turn(handlers: &Handlers, kind: JobKind) -> Result<(), AppError> {
+        let handles = handlers.get(kind).unwrap();
+        let _turn = handles.turns.as_ref().unwrap().take()?;
+        handles.handler.handle(&first_try(kind)).await
+    }
+
+    /// What says whether a feature is on, and hangs.
+    struct Silent;
+
+    #[async_trait]
+    impl FeatureFlags for Silent {
+        async fn is_on(&self, _: &Actor, _: Feature) -> bool {
+            pending().await
+        }
+
+        async fn is_on_for_anyone(&self, _: Feature) -> bool {
+            pending().await
+        }
+
+        async fn check(&self, _: &Actor, _: Feature) -> Result<bool, AppError> {
+            pending().await
+        }
+    }
+
+    /// A run that `Err`s is put off for so long, with no try counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_goes_if_its_feature_is_on_and_waits_if_nothing_can_tell() {
+        let asks: [(Arc<dyn FeatureFlags>, _, _); 5] = [
+            (Arc::new(FakeFeatures::on(&[SWEEPING])), Ok(()), 1),
+            (Arc::new(FakeFeatures::off()), Ok(()), 0),
+            (
+                Arc::new(FakeFeatures::unreadable()),
+                Err(Some(ASK_AGAIN_AFTER)),
+                0,
+            ),
+            (Arc::new(Silent), Err(Some(ASK_AGAIN_AFTER)), 0),
+            // The worker leaves it for a process that has its module on.
+            (Arc::new(FeaturesOff), Err(None), 0),
+        ];
+        for (number, (features, becomes, runs)) in asks.into_iter().enumerate() {
+            let _traced = traced();
+            let mut setup = setup();
+            setup.handlers.run_while_on(SWEEP, SWEEPING, features);
+
+            let run = setup.attempt(setup.own_run().await).await;
+
+            assert_eq!(run.map_err(|err| err.retry_after()), becomes, "{number}");
+            assert_eq!(setup.ran(), runs, "{number}");
+            // A job of the kind that a request queued has nothing to do with
+            // the schedule, nor with what turns it on.
+            let for_other_work = NewJob::new(SWEEP, &"the north shop").unwrap();
+            setup.attempt(for_other_work).await.unwrap();
+            assert_eq!(setup.ran(), runs + 1, "{number}");
+        }
+    }
+
+    /// Else it would run for the time that had come by then, hours later too,
+    /// and the newer ones have no run.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_waits_for_its_feature_or_for_a_turn_has_not_begun() {
+        let _traced = traced();
+        let setup_with = |features: FakeFeatures| {
+            let mut setup = setup();
+            let counted = setup.counted.clone() as Arc<dyn JobHandler>;
+            setup.handlers = Handlers::default();
+            let turns = setup
+                .handlers
+                .add_at_most(NonZeroU32::MIN, [(SWEEP, counted)]);
+            turns.unwrap();
+            let features = Arc::new(features);
+            setup.handlers.run_while_on(SWEEP, SWEEPING, features);
+            setup
+        };
+        let unreadable = setup_with(FakeFeatures::unreadable());
+        let taken = setup_with(FakeFeatures::on(&[SWEEPING]));
+        let turns = taken.handlers.get(SWEEP).unwrap().turns.clone().unwrap();
+        let _only_one = turns.take().unwrap();
+
+        for (setup, code) in [
+            (unreadable, "job.feature_unreadable"),
+            (taken, "job.no_turn"),
+        ] {
+            let waits = setup.attempt(setup.own_run().await).await;
+            assert_eq!(waits.unwrap_err().code(), code);
+
+            let (kind, job) = (SWEEP.name(), JobId::generate());
+            let other = Run {
+                id: Uuid::now_v7(),
+                job,
+                time: Timestamp::UNIX_EPOCH,
+                queued_at: Some(Timestamp::UNIX_EPOCH),
+            };
+            let now = SystemClock.now();
+            let turn = setup
+                .schedules
+                .begin_run(kind, other, now, TimeDelta::hours(1));
+            assert!(matches!(turn.await.unwrap(), Turn::Begun(_)), "{code}");
+        }
+    }
+
+    /// Where a try was stopped, a thread of its handler, or a statement in a
+    /// database, may still be at work.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_run_waits_for_a_while_where_the_last_took_too_long() {
+        let _traced = traced();
+        let handlers: [(Arc<dyn JobHandler>, &str); 2] = [
+            (Arc::new(Sleeps), "job.not_its_turn"),
+            (Arc::new(Fails), "internal"),
+        ];
+        for (handler, becomes_of_the_next) in handlers {
+            let mut setup = setup();
+            setup.handlers = Handlers::default();
+            setup.handlers.add([(SWEEP, handler)]).unwrap();
+            let failed = setup.attempt(setup.own_run().await).await;
+            assert_eq!(failed.unwrap_err().code(), "internal");
+
+            let run = ScheduledRun {
+                time: SystemClock.now(),
+            };
+            let next = setup.attempt(run.job(SWEEP).unwrap()).await;
+
+            assert_eq!(next.unwrap_err().code(), becomes_of_the_next);
+        }
+    }
+
     // Here and below, a paused clock moves only while every task waits.
     #[tokio::test(start_paused = true)]
     async fn jobs_that_take_turns_run_as_many_at_once_as_they_may() {
@@ -963,8 +1258,8 @@ mod tests {
             assert_eq!(counted.done.load(Ordering::SeqCst), ran_before);
             let mut tries = JoinSet::new();
             for kind in [WORKS, SLOW, WORKS, SLOW, WORKS] {
-                let handler = handlers.get(kind).unwrap();
-                tries.spawn(async move { handler.handle(&first_try(kind)).await });
+                let handlers = handlers.clone();
+                tries.spawn(async move { take_a_turn(&handlers, kind).await });
             }
             let ended = tries.join_all().await;
             let put_off: Vec<_> = ended
@@ -982,15 +1277,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn jobs_that_get_no_turn_come_back_one_after_another_however_many_there_are() {
         let handlers = taking_turns(2, &Arc::new(Sleeps));
-        let handler = handlers.get(SLOW).unwrap();
         let mut running = JoinSet::new();
         for _ in 0..2 {
-            let handler = handler.clone();
-            running.spawn(async move { handler.handle(&first_try(SLOW)).await });
+            let handlers = handlers.clone();
+            running.spawn(async move { take_a_turn(&handlers, SLOW).await });
         }
         tokio::task::yield_now().await;
         let put_off = async || {
-            let refused = handler.handle(&first_try(SLOW)).await.unwrap_err();
+            let refused = take_a_turn(&handlers, SLOW).await.unwrap_err();
             assert_eq!(refused.code(), "job.no_turn");
             refused.retry_after().expect("later")
         };
@@ -1141,6 +1435,7 @@ mod tests {
                 dead.clone(),
                 dead.clone(),
                 Arc::new(InMemoryUniqueKeys::default()),
+                Arc::new(InMemorySchedules::default()),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
                 TimeDelta::days(90),
@@ -1326,6 +1621,27 @@ mod tests {
                 "internal: the try took longer than 20ms".to_owned()
             )
         );
+    }
+
+    /// A queue can hold two, as when an admin asks for one while another waits.
+    #[tokio::test]
+    async fn of_two_jobs_of_a_schedule_that_are_due_one_runs_while_the_other_waits() {
+        let (spans, _traced) = traced();
+        let setup = setup();
+        for _ in 0..2 {
+            let run = ScheduledRun {
+                time: SystemClock.now(),
+            };
+            let job = NewJob::new(SWEEP, &run).unwrap();
+            setup.port().enqueue(job).await.unwrap();
+        }
+
+        assert_eq!(setup.worker(4).run_due().await, [SWEEP, SWEEP]);
+
+        assert_eq!(setup.counted.done.load(Ordering::SeqCst), 1);
+        let mut outcomes = outcomes(&spans);
+        outcomes.sort();
+        assert_eq!(outcomes, ["done", "put_off"]);
     }
 
     #[tokio::test]

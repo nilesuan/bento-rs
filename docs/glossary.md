@@ -79,6 +79,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Kind** | What sort of work a job is, such as `notifications:SendEmail`. The module that declares a kind has its **handler**, the code that does the work. |
 | **Queue** | Where jobs wait: in Postgres, SQS or RabbitMQ. |
 | **Worker** | What takes jobs from the queue and runs them. It runs beside the API in each server, or alone, as `bento work`. |
+| **Schedule** | The times at which a kind of job runs by itself, such as each day at 06:30 UTC. A module declares it in its code. It is off until a system admin or an operator turns on the feature that it is behind, unless the module says that it always runs. |
 | **Try** | One run of a job. After each that fails, the wait for the next is longer. By default, a job has 10 tries. |
 | **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job is due again once the lease is over, or sooner. |
 | **Put off**, **passed over** | The job goes back to wait, and loses no try. It is put off when what it needs asks it to wait, and passed over by a worker that does not know its kind, such as one that only a newer release has. |

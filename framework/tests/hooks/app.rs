@@ -14,7 +14,7 @@ use axum::{
 };
 use framework::{
     App, Bento, ClientIp, Health, InMemory, Modules, Off, OffModules, Program, RequestCounters,
-    RequestLimits, Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
+    RequestLimits, Scheduler, Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
 };
 use http_body_util::BodyExt;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
@@ -240,9 +240,20 @@ impl Running {
         }
     }
 
+    /// The time on the app's clock.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     /// Lets `by` pass.
     pub fn advance(&self, by: TimeDelta) {
         *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+
+    /// A scheduler, as one more process that runs the workers has: a test
+    /// has it look.
+    pub fn scheduler(&self) -> Scheduler {
+        Scheduler::new(&self.modules)
     }
 
     pub async fn enqueue(&self, job: NewJob) {

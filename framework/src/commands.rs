@@ -1,12 +1,12 @@
 //! The commands of a program ([`Program::run`]).
 //!
 //! - `serve`, or no command, serves the API, and runs the background
-//!   workers (jobs, emails among them, and the sweep of old rows) unless
-//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
-//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves. Then it stops
-//!   accepting connections, and waits for the requests in flight, and for
-//!   `APP_REQUEST_TIMEOUT_SECS` and 10 seconds at most for their clients to
-//!   take the answers.
+//!   workers (jobs, emails among them, what runs on a schedule, and the sweep
+//!   of old rows) unless `APP_RUN_WORKERS` is `false`. Told to stop, it answers
+//!   readiness with 503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves.
+//!   Then it stops accepting connections, and waits for the requests in
+//!   flight, and for `APP_REQUEST_TIMEOUT_SECS` and 10 seconds at most for
+//!   their clients to take the answers.
 //! - `work` runs only the background workers, for deployments that scale
 //!   them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
@@ -110,10 +110,10 @@ use uuid::Uuid;
 
 use crate::{
     App, ClearGrants, ClientIp, ConnectionLimits, DeadJobs, EmailsCommand, Health, Heartbeat,
-    InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, SetRollout,
-    Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script, check_attempt_table,
-    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
-    check_revocation_table,
+    InMemory, Keys, Modules, Off, OffModules, Program, RequestCounters, RequestLimits, Scheduler,
+    SetRollout, Settings, Sweeper, UsersCommand, Worker, admins, check_attempt_script,
+    check_attempt_table, check_eviction_policy, check_request_script, check_revocation_reads,
+    check_revocation_script, check_revocation_table,
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
@@ -1165,11 +1165,11 @@ async fn blob_store(program: &Program, files: &FilesConfig) -> anyhow::Result<Ar
 }
 
 /// The background workers, running until `stopped` turns true: the one
-/// that runs the modules' jobs, and the one that deletes what is kept past
-/// its retention period, and finds the emails that no job sends. With them,
-/// the heartbeats of the loops that liveness watches. Each instance may run
-/// them; leases and skipped locks keep two instances from doing the same
-/// work.
+/// that runs the modules' jobs, the one that deletes what is kept past its
+/// retention period, and finds the emails that no job sends, and the one that
+/// queues the jobs of what runs on a schedule. With them, the heartbeats of
+/// the loops that liveness watches. Each instance may run them; leases,
+/// claims and skipped locks keep two instances from doing the same work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
@@ -1181,7 +1181,9 @@ fn start_workers(
         config.workers.job_concurrency,
     );
     let sweeper = Sweeper::new(modules);
-    let heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
+    let scheduler = Scheduler::new(modules);
+    let mut heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
+    heartbeats.extend(scheduler.heartbeats());
     tracing::info!(
         concurrency = config.workers.job_concurrency.get(),
         "running background jobs"
@@ -1191,6 +1193,10 @@ fn start_workers(
         (
             "the retention sweeper",
             tokio::spawn(sweeper.run(stopped.clone())),
+        ),
+        (
+            "the scheduler",
+            tokio::spawn(scheduler.run(stopped.clone())),
         ),
     ];
     (workers, heartbeats)
@@ -1206,11 +1212,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers until Ctrl-C or SIGTERM, and with
 /// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
-/// else: liveness fails when the job worker, or the search for overdue
-/// emails, is stuck or has ended, readiness when a database does not
-/// answer, or the job worker has not reached its queue yet or could not the
-/// last time it tried. Readiness answers 503 from the signal on, and the
-/// probes are answered until the workers have stopped.
+/// else: liveness fails when the job worker, the search for overdue emails
+/// or the looks at a schedule are stuck or have ended, readiness when a
+/// database does not answer, or the job worker has not reached its queue yet
+/// or could not the last time it tried. Readiness answers 503 from the signal
+/// on, and the probes are answered until the workers have stopped.
 async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
@@ -1758,6 +1764,7 @@ mod tests {
 
     use files_domain::BlobKey;
     use files_infrastructure::InMemoryBlobStore;
+    use kernel::{AppError, Job, JobHandler, JobKind, Schedule, When};
     use notifications_domain::{Email, EmailAddress, Subject};
     use notifications_infrastructure::InMemoryMailbox;
     use utoipa_axum::router::OpenApiRouter;
@@ -2196,6 +2203,64 @@ mod tests {
         let program = program().module(Blocks).build();
 
         list_routes(&program, &switches(&program, &[])).unwrap();
+    }
+
+    /// A module that does something each minute.
+    struct Clockwork;
+
+    const TICK: JobKind = JobKind::new("clockwork:Tick");
+
+    impl Module for Clockwork {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            const SCHEDULES: &[Schedule] = &[Schedule::always(TICK, When::every_minutes(1))];
+            Manifest::new("clockwork")
+                .jobs(&[TICK])
+                .schedules(SCHEDULES)
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+            Ok(parts.job_handlers([(TICK, Arc::new(Clockwork) as Arc<dyn JobHandler>)]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JobHandler for Clockwork {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    /// Liveness fails when one of them has ended, or is stuck.
+    #[tokio::test]
+    async fn liveness_watches_a_loop_for_each_schedule_beside_the_other_workers() {
+        let others = ["the job worker", "the search for overdue emails"];
+        for (program, schedules) in [
+            (program().build(), &[][..]),
+            (
+                program().module(Clockwork).build(),
+                &["the schedule of clockwork:Tick"],
+            ),
+        ] {
+            let modules = program.in_memory(InMemory::default()).await.unwrap();
+            let (stop, stopped) = watch::channel(false);
+
+            let (workers, heartbeats) = start_workers(&modules, &config(&[]).unwrap(), &stopped);
+
+            assert!(heartbeats.iter().all(|beats| beats.alive().is_ok()));
+            stop.send_replace(true);
+            stop_workers(workers).await.unwrap();
+            let ended: Vec<_> = heartbeats
+                .iter()
+                .map(|beats| beats.alive().unwrap_err())
+                .collect();
+            let all = others.iter().chain(schedules);
+            let all: Vec<_> = all.map(|name| format!("{name} has ended")).collect();
+            assert_eq!(ended, all);
+        }
     }
 
     /// `work`'s jobs are tried again when they fail, and the other commands

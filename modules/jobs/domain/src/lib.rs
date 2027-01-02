@@ -12,7 +12,10 @@
 //! does, for up to [`UNKNOWN_KIND_PATIENCE`]. A job may be unique by a key
 //! among the jobs of its kind: its [`UniqueKey`] is kept in [`UniqueKeys`]
 //! while it waits or runs, whatever the queue, for up to [`KEY_HOLD`] past
-//! the time it is next due.
+//! the time it is next due. A kind may run on a `kernel::Schedule`:
+//! [`Schedules`] keeps how far each has come, so that one instance queues a
+//! job for each of its times, and which [`Run`] of it goes, so that two never
+//! do.
 
 pub mod authorization;
 mod catalog;
@@ -27,4 +30,6 @@ pub use job::{
     QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
     put_off_delay, retry_delay,
 };
-pub use ports::{Backlog, ChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
+pub use ports::{
+    Backlog, ChangeLog, DeadJobRepository, JobQueue, Run, Schedules, TimeClaim, Turn, UniqueKeys,
+};

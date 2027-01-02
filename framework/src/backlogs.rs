@@ -1,8 +1,8 @@
 //! The gauges of what waits: how many jobs wait for a worker, and for how
 //! long the one due the longest has; how many dead jobs are kept, for an
-//! admin; and how many emails wait to be sent, and for how long the one
-//! queued first has. Each is read as the metrics are exported, and only
-//! then (ADR 0112).
+//! admin; how many emails wait to be sent, and for how long the one queued
+//! first has; and how long ago each schedule last had a job (ADR 0225). Each
+//! is read as the metrics are exported, and only then (ADR 0112).
 //!
 //! OpenTelemetry asks one gauge after the other for its value, on a thread
 //! of its own, and exports no metric before each has answered, however long
@@ -18,10 +18,10 @@ use std::{
     time::Duration,
 };
 
-use jobs_application::{CountDeadJobs, MeasureBacklog};
+use jobs_application::{CountDeadJobs, MeasureBacklog, MeasureSchedules};
 use kernel::{AppError, TimeDelta};
 use notifications_application::MeasureOutbox;
-use opentelemetry::{global, metrics::Meter};
+use opentelemetry::{KeyValue, global, metrics::Meter};
 use tokio::runtime::Handle;
 
 use crate::Modules;
@@ -42,6 +42,7 @@ pub fn report_backlogs(modules: &Modules) {
         queue: modules.jobs.measure_backlog.clone(),
         dead: modules.jobs.count_dead_jobs.clone(),
         outbox: modules.notifications.measure_outbox.clone(),
+        schedules: ScheduledKinds::of(modules),
     };
     let readings = Arc::new(Readings::new(stores, PATIENCE));
     report_to(&global::meter(env!("CARGO_CRATE_NAME")), &readings);
@@ -108,6 +109,23 @@ fn report_to(meter: &Meter, readings: &Arc<Readings>) {
             }
         })
         .build();
+    if readings.stores.schedules.is_none() {
+        return;
+    }
+    let reading = next_for(Gauge::SinceLastRun);
+    meter
+        .f64_observable_gauge("jobs.schedule.since_last_run")
+        .with_unit("s")
+        .with_description(
+            "How long ago a schedule last had a job queued, by the kind of the job: nothing for \
+             one that is off, or has had none yet.",
+        )
+        .with_callback(move |gauge| {
+            for (kind, since) in reading().schedules {
+                gauge.observe(seconds(since), &[KeyValue::new("job.kind", kind)]);
+            }
+        })
+        .build();
 }
 
 /// `wait`, as a gauge says it. A clock behind another's sees none.
@@ -122,6 +140,7 @@ enum Gauge {
     Dead,
     Pending,
     PendingLongestWait,
+    SinceLastRun,
 }
 
 /// What counts, in each store.
@@ -130,15 +149,38 @@ struct Stores {
     queue: MeasureBacklog,
     dead: CountDeadJobs,
     outbox: MeasureOutbox,
+    /// `None` where nothing runs on a schedule: nobody is asked.
+    schedules: Option<ScheduledKinds>,
+}
+
+/// The kinds of job that run on a schedule, and what says when each last did.
+#[derive(Clone)]
+struct ScheduledKinds {
+    measure: MeasureSchedules,
+    kinds: Vec<&'static str>,
+}
+
+impl ScheduledKinds {
+    fn of(modules: &Modules) -> Option<Self> {
+        let schedules = modules.schedules.iter();
+        let kinds = schedules.map(|schedule| schedule.kind().name()).collect();
+        Self::new(modules.jobs.measure_schedules.clone(), kinds)
+    }
+
+    fn new(measure: MeasureSchedules, kinds: Vec<&'static str>) -> Option<Self> {
+        (!kinds.is_empty()).then_some(Self { measure, kinds })
+    }
 }
 
 /// What a reading found. What failed or took too long is missing, and the
 /// gauges that report it then export nothing, rather than an old number.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Reading {
     queue: Option<jobs_domain::Backlog>,
     dead: Option<u64>,
     outbox: Option<notifications_domain::Backlog>,
+    /// How long ago each had its last job, by the name of its kind.
+    schedules: Vec<(String, TimeDelta)>,
 }
 
 /// Takes the readings, one for all the gauges of an export.
@@ -172,7 +214,7 @@ impl Readings {
             _ => (self.take(), Vec::new()),
         };
         reported.push(gauge);
-        *last = Some((reading, reported));
+        *last = Some((reading.clone(), reported));
         reading
     }
 
@@ -205,10 +247,17 @@ impl Stores {
     /// logged here, in the runtime: OpenTelemetry keeps what its own thread
     /// logs out of the logs that it exports.
     async fn read(&self, patience: Duration) -> Reading {
-        let (queue, dead, outbox) = tokio::join!(
+        let schedules = async {
+            match &self.schedules {
+                Some(on) => on.measure.execute(&on.kinds).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (queue, dead, outbox, schedules) = tokio::join!(
             within(patience, self.queue.execute()),
             within(patience, self.dead.execute()),
             within(patience, self.outbox.execute()),
+            within(patience, schedules),
         );
         let queue = queue.inspect_err(|err| {
             tracing::warn!(
@@ -231,10 +280,18 @@ impl Stores {
                 "counting the emails that wait failed"
             );
         });
+        let schedules = schedules.inspect_err(|err| {
+            tracing::warn!(
+                error = err.source().unwrap_or(err),
+                details = ?err,
+                "asking when each schedule last had a job failed"
+            );
+        });
         Reading {
             queue: queue.ok(),
             dead: dead.ok(),
             outbox: outbox.ok(),
+            schedules: schedules.unwrap_or_default(),
         }
     }
 }
@@ -257,8 +314,11 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
-    use kernel::{Change, Page, PageRequest, SystemClock, Timestamp};
+    use jobs_domain::{
+        ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules,
+        TimeClaim, Turn,
+    };
+    use kernel::{Change, FixedClock, Page, PageRequest, SystemClock, Timestamp};
     use notifications_domain::{
         Claim, DeliveryHold, Notification, NotificationId, NotificationRepository,
     };
@@ -400,6 +460,63 @@ mod tests {
         }
     }
 
+    /// What runs on a schedule in these tests.
+    const REMIND: &str = "books:Remind";
+
+    /// Of [`REMIND`] alone, whose last job it queued as many seconds before
+    /// the epoch, when the gauges look, as it holds.
+    #[async_trait]
+    impl Schedules for Store {
+        async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError> {
+            assert_eq!(kinds, [REMIND, "books:NoneYet"]);
+            let ago = TimeDelta::seconds(self.count().await?.cast_signed());
+            Ok(vec![(REMIND.to_owned(), Timestamp::UNIX_EPOCH - ago)])
+        }
+
+        async fn claim(
+            &self,
+            _: &str,
+            _: Timestamp,
+            _: Uuid,
+            _: Timestamp,
+            _: TimeDelta,
+        ) -> Result<TimeClaim, AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn note(
+            &self,
+            _: &str,
+            _: Timestamp,
+            _: Uuid,
+            _: Option<Timestamp>,
+        ) -> Result<(), AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn release(&self, _: &str, _: Uuid) -> Result<(), AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn pass(&self, _: &str, _: Timestamp) -> Result<(), AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn begin_run(
+            &self,
+            _: &str,
+            _: Run,
+            _: Timestamp,
+            _: TimeDelta,
+        ) -> Result<Turn, AppError> {
+            unreachable!("a gauge only asks")
+        }
+
+        async fn end_run(&self, _: &str, _: Uuid) -> Result<(), AppError> {
+            unreachable!("a gauge only asks")
+        }
+    }
+
     #[async_trait]
     impl NotificationRepository for Store {
         async fn backlog(&self, _: Timestamp) -> Result<notifications_domain::Backlog, AppError> {
@@ -482,12 +599,13 @@ mod tests {
 
     /// The gauges, on metrics of the test's own that go out when it says so,
     /// with another metric beside them. At first, 3 jobs wait, the first of
-    /// them for 90.5 seconds, 2 are dead, and 4 emails wait, the first for
-    /// 7 seconds.
+    /// them for 90.5 seconds, 2 are dead, 4 emails wait, the first for 7
+    /// seconds, and the one schedule that had a job had it 600 seconds ago.
     struct Setup {
         queue: Arc<Store>,
         dead: Arc<Store>,
         outbox: Arc<Store>,
+        schedules: Arc<Store>,
         readings: Arc<Readings>,
         requests: Counter<u64>,
         metrics: SdkMeterProvider,
@@ -497,10 +615,12 @@ mod tests {
     impl Setup {
         /// Reports in the current runtime.
         fn new(patience: Duration) -> Self {
-            Self::with_queue(Store::holding(3).waiting(90_500), patience)
+            let kinds = &[REMIND, "books:NoneYet"];
+            Self::with(Store::holding(3).waiting(90_500), kinds, patience)
         }
 
-        fn with_queue(queue: Store, patience: Duration) -> Self {
+        /// Reports on `queue`, and on what runs on a schedule, by its `kinds`.
+        fn with(queue: Store, kinds: &[&'static str], patience: Duration) -> Self {
             let exported = InMemoryMetricExporter::default();
             let metrics = SdkMeterProvider::builder()
                 .with_periodic_exporter(exported.clone())
@@ -508,11 +628,17 @@ mod tests {
             let meter = metrics.meter("test");
             let (queue, dead) = (Arc::new(queue), Arc::new(Store::holding(2)));
             let outbox = Arc::new(Store::holding(4).waiting(7_000));
+            let schedules = Arc::new(Store::holding(600));
             let clock = Arc::new(SystemClock);
+            let at_epoch = Arc::new(FixedClock(Timestamp::UNIX_EPOCH));
             let stores = Stores {
                 queue: MeasureBacklog::new(queue.clone(), clock.clone()),
                 dead: CountDeadJobs::new(dead.clone()),
                 outbox: MeasureOutbox::new(outbox.clone(), clock),
+                schedules: ScheduledKinds::new(
+                    MeasureSchedules::new(schedules.clone(), at_epoch),
+                    kinds.to_vec(),
+                ),
             };
             let readings = Arc::new(Readings::new(stores, patience));
             report_to(&meter, &readings);
@@ -520,6 +646,7 @@ mod tests {
                 queue,
                 dead,
                 outbox,
+                schedules,
                 readings,
                 requests: meter.u64_counter("requests").build(),
                 metrics,
@@ -528,7 +655,7 @@ mod tests {
         }
 
         /// Exports the metrics while the runtime runs, and returns the value
-        /// of each, by its name and unit.
+        /// of each, by its name, its unit and its attributes.
         async fn export(&self) -> BTreeMap<String, f64> {
             let metrics = self.metrics.clone();
             self.exported.reset();
@@ -540,28 +667,34 @@ mod tests {
         }
 
         fn exported(&self) -> BTreeMap<String, f64> {
+            fn named<'a>(attributes: impl Iterator<Item = &'a KeyValue>) -> String {
+                attributes
+                    .map(|kv| format!(" {}={}", kv.key, kv.value))
+                    .collect()
+            }
             let mut values = BTreeMap::new();
             for resource in self.exported.get_finished_metrics().unwrap() {
                 for metric in resource.scope_metrics().flat_map(|scope| scope.metrics()) {
                     let points: Vec<_> = match metric.data() {
                         AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
                             .data_points()
-                            .map(|point| (point.attributes().count(), point.value() as f64))
+                            .map(|point| (named(point.attributes()), point.value() as f64))
                             .collect(),
                         AggregatedMetrics::F64(MetricData::Gauge(gauge)) => gauge
                             .data_points()
-                            .map(|point| (point.attributes().count(), point.value()))
+                            .map(|point| (named(point.attributes()), point.value()))
                             .collect(),
                         AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
                             .data_points()
-                            .map(|point| (point.attributes().count(), point.value() as f64))
+                            .map(|point| (named(point.attributes()), point.value() as f64))
                             .collect(),
                         data => panic!("neither a gauge nor a counter: {data:?}"),
                     };
-                    let [(0, value)] = points[..] else {
-                        panic!("one point, without attributes: {metric:?}");
+                    let [(attributes, value)] = &points[..] else {
+                        panic!("one point: {metric:?}");
                     };
-                    values.insert(format!("{} {}", metric.name(), metric.unit()), value);
+                    let name = format!("{} {}{attributes}", metric.name(), metric.unit());
+                    values.insert(name, *value);
                 }
             }
             values
@@ -585,6 +718,10 @@ mod tests {
                 ("jobs.dead.count {job}", 2.0),
                 ("jobs.due.count {job}", 3.0),
                 ("jobs.due.longest_wait s", 90.5),
+                (
+                    "jobs.schedule.since_last_run s job.kind=books:Remind",
+                    600.0
+                ),
                 ("notifications.pending.count {email}", 4.0),
                 ("notifications.pending.longest_wait s", 7.0),
             ])
@@ -592,30 +729,50 @@ mod tests {
         setup.queue.does(Does::Answer(5));
         setup.dead.does(Does::Answer(0));
         setup.outbox.does(Does::Answer(1));
+        setup.schedules.does(Does::Answer(660));
         assert_eq!(
             setup.export().await,
             values([
                 ("jobs.dead.count {job}", 0.0),
                 ("jobs.due.count {job}", 5.0),
                 ("jobs.due.longest_wait s", 90.5),
+                (
+                    "jobs.schedule.since_last_run s job.kind=books:Remind",
+                    660.0
+                ),
                 ("notifications.pending.count {email}", 1.0),
                 ("notifications.pending.longest_wait s", 7.0),
             ])
         );
-        for store in [setup.queue, setup.dead, setup.outbox] {
+        for store in [setup.queue, setup.dead, setup.outbox, setup.schedules] {
             assert_eq!(store.asked.load(Ordering::SeqCst), 2, "once an export");
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_that_cannot_say_how_long_its_jobs_have_waited_reports_their_number() {
-        let setup = Setup::with_queue(Store::holding(3), PATIENCE);
+        let setup = Setup::with(Store::holding(3), &[], PATIENCE);
 
         let exported = setup.export().await;
 
         assert_eq!(exported.get("jobs.due.count {job}"), Some(&3.0));
         assert!(!exported.contains_key("jobs.due.longest_wait s"));
         assert_eq!(exported.len(), 4, "{exported:?}");
+    }
+
+    /// Bento's own modules declare no schedule, nor may a project's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn where_nothing_runs_on_a_schedule_nobody_is_asked_when_it_did() {
+        let setup = Setup::with(Store::holding(3), &[], PATIENCE);
+
+        let exported = setup.export().await;
+
+        assert!(
+            !exported
+                .keys()
+                .any(|name| name.starts_with("jobs.schedule"))
+        );
+        assert_eq!(setup.schedules.asked.load(Ordering::SeqCst), 0);
     }
 
     /// An export never repeats an old number for a store that has stopped
@@ -631,7 +788,7 @@ mod tests {
             let setup = Setup::new(Duration::from_millis(50));
             setup.requests.add(1, &[]);
             let all = setup.export().await;
-            assert_eq!(all.len(), 6);
+            assert_eq!(all.len(), 7);
             assert_eq!(log.text(), "", "nothing is wrong");
 
             for (store, holds, gauges, message) in [
@@ -653,6 +810,12 @@ mod tests {
                     "notifications.pending.",
                     "counting the emails that wait failed",
                 ),
+                (
+                    &setup.schedules,
+                    600,
+                    "jobs.schedule.",
+                    "asking when each schedule last had a job failed",
+                ),
             ] {
                 store.does(does);
                 let mut others = all.clone();
@@ -666,7 +829,7 @@ mod tests {
                 store.does(Does::Answer(holds));
                 assert_eq!(setup.export().await, all, "it answers again");
             }
-            assert_eq!(log.text().matches("WARN").count(), 3, "{}", log.text());
+            assert_eq!(log.text().matches("WARN").count(), 4, "{}", log.text());
             // Its last export needs this thread, which runs what it reads.
             tokio::task::spawn_blocking(|| drop(setup)).await.unwrap();
         }

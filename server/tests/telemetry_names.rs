@@ -24,11 +24,14 @@ use axum::{
     body::Body,
     http::{HeaderName, Method, StatusCode, header},
 };
-use framework::{CountedFlags, Handlers, Worker, report_backlogs, report_pools};
+use framework::{
+    Bento, CountedFlags, Handlers, Host, Manifest, Module, NoFields, Parts, Service, Worker,
+    report_backlogs, report_pools,
+};
 use identity_domain::Limit;
 use kernel::{
-    Actor, AppError, Feature, FeatureFlags as _, Job, JobHandler, NewJob, TimeDelta,
-    testing::FakeFeatures,
+    Actor, AppError, Feature, FeatureFlags as _, Job, JobHandler, JobKind, NewJob, Schedule,
+    TimeDelta, When, testing::FakeFeatures,
 };
 use opentelemetry::{KeyValue, Value, global, trace::TracerProvider as _};
 use opentelemetry_sdk::{
@@ -285,8 +288,22 @@ async fn do_what_is_recorded() {
     let opener = keys.to_read([None::<i32>]).await.expect("no key");
     let row = opener.row(Uuid::now_v7(), None);
     assert!(row.open_in_place(&NOTE, None, Some("typed in")).is_err());
-    // How many jobs and emails wait, and how many jobs are dead.
-    report_backlogs(app.modules());
+    // What became of two times of a schedule, which no module of this program
+    // has: its job is queued, and still waits when the next time comes.
+    let clockwork = Service {
+        name: "clockwork",
+        version: "1.2.3",
+        commit: None,
+    };
+    let clockwork = Bento::new(clockwork).module(Clockwork).build();
+    let clockwork = testing::TestApp::of(&clockwork).await;
+    for queued in [1, 0] {
+        clockwork.advance(TimeDelta::minutes(1));
+        assert_eq!(clockwork.queue_scheduled_jobs().await.len(), queued);
+    }
+    // How many jobs and emails wait, how many jobs are dead, and how long ago
+    // a schedule last had one.
+    report_backlogs(clockwork.modules());
     // How full the pool of a database is, to which nothing connects.
     let config = Config::from_lookup("tests", &["orders"], |name| match name {
         "DATABASE_URL" => Some("postgres://localhost/app".to_owned()),
@@ -400,6 +417,26 @@ async fn post(app: &TestApp, uri: &str, body: &str, token: Option<&str>) -> Test
     app.send_raw(Method::POST, uri, Body::from(body.to_owned()), &headers)
         .await
         .json()
+}
+
+/// A module with something to do each minute.
+struct Clockwork;
+
+const TICK: JobKind = JobKind::new("clockwork:Tick");
+const TICKS: &[Schedule] = &[Schedule::always(TICK, When::every_minutes(1))];
+
+impl Module for Clockwork {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("clockwork").jobs(&[TICK]).schedules(TICKS)
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        let parts = Parts::new(Default::default(), NoFields(), NoFields());
+        Ok(parts.job_handlers([(TICK, Arc::new(AsTold) as Arc<dyn JobHandler>)]))
+    }
 }
 
 /// Ends each try as its job's payload says.

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use kernel::JobKind;
+use kernel::{JobKind, Schedule};
 
 /// The longest a try of any kind may take, the same whatever the queue:
 /// SQS hides a message it hands out for 12 hours at most, and a claim
@@ -17,6 +17,8 @@ pub struct JobCatalog {
     /// Those that this process neither queues nor runs
     /// ([`without`](Self::without)).
     elsewhere: Vec<JobKind>,
+    /// The names of those that run on a schedule.
+    scheduled: Vec<&'static str>,
 }
 
 impl JobCatalog {
@@ -50,7 +52,16 @@ impl JobCatalog {
         Ok(Self {
             kinds,
             elsewhere: Vec::new(),
+            scheduled: Vec::new(),
         })
+    }
+
+    /// The same catalog, of whose kinds those of `schedules` run on one, in
+    /// this process or another.
+    pub fn with_schedules(mut self, schedules: impl IntoIterator<Item = Schedule>) -> Self {
+        let names = schedules.into_iter().map(|schedule| schedule.kind().name());
+        self.scheduled = names.collect();
+        self
     }
 
     /// The same catalog, for a process that runs without the modules of
@@ -76,6 +87,19 @@ impl JobCatalog {
         self.every_kind()
             .filter(|kind| kind.is_never_swept())
             .map(|kind| kind.name())
+    }
+
+    /// Whether, of the dead jobs that the schedule of the kind named exactly
+    /// `name` queued itself, only the newest is kept: one that fails each time
+    /// would otherwise leave one after another. Those of a kind that is never
+    /// swept are all kept, and so are those that somebody else queued.
+    pub fn keeps_newest_dead(&self, name: &str) -> bool {
+        self.runs_on_a_schedule(name) && !self.never_swept().any(|kept| kept == name)
+    }
+
+    /// Whether the kind named exactly `name` runs on a schedule.
+    pub fn runs_on_a_schedule(&self, name: &str) -> bool {
+        self.scheduled.contains(&name)
     }
 
     fn every_kind(&self) -> impl Iterator<Item = &JobKind> {
@@ -122,6 +146,8 @@ fn is_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kernel::When;
+
     use super::*;
 
     const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
@@ -166,6 +192,25 @@ mod tests {
         let kept = ["files:EraseOwnerFiles", "users:EraseUserData"];
         assert_eq!(never_swept(&without), kept);
         assert_eq!(never_swept(&catalog), kept);
+    }
+
+    #[test]
+    fn of_the_dead_jobs_of_a_schedule_only_the_newest_is_kept_unless_none_is_swept() {
+        const ERASE_FILES: JobKind = JobKind::new("files:EraseOwnerFiles").never_swept();
+        const HOURLY: When = When::every_minutes(60);
+        let catalog = JobCatalog::new([DELETE_CONTENT, ERASE_FILES, SEND_RECEIPT])
+            .unwrap()
+            .with_schedules([
+                Schedule::always(DELETE_CONTENT, HOURLY),
+                Schedule::always(ERASE_FILES, HOURLY),
+            ]);
+        let elsewhere = catalog.clone().without([DELETE_CONTENT, ERASE_FILES]);
+
+        for catalog in [catalog, elsewhere] {
+            assert!(catalog.keeps_newest_dead("files:DeleteContent"));
+            assert!(!catalog.keeps_newest_dead("files:EraseOwnerFiles"));
+            assert!(!catalog.keeps_newest_dead("orders:SendReceipt"));
+        }
     }
 
     #[test]

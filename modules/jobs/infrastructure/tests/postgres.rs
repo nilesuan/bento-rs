@@ -1,8 +1,9 @@
 //! What only Postgres can show: its table of changes refuses to have a
 //! record edited or removed (ADR 0046), a job and its unique key end
 //! together, what becomes of a key when the database does not answer (ADR
-//! 0086), and that a count stays quick (ADR 0112). Ignored by default, like
-//! the contract's Postgres run.
+//! 0086), that a count stays quick (ADR 0112), and what a schedule does
+//! about a server's wrong clock, a lock and a lost answer (ADR 0225). Ignored
+//! by default, like the contract's Postgres run.
 
 use std::{
     sync::{
@@ -12,9 +13,12 @@ use std::{
     time::Duration,
 };
 
-use jobs_domain::{DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
-use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
-use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
+use jobs_domain::{
+    DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules, TimeClaim, Turn, UniqueKey,
+    UniqueKeys,
+};
+use jobs_infrastructure::{ENCRYPTED, PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys};
+use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
 use platform::{
     config::EncryptionMode,
     crypto::ModuleKeys,
@@ -438,5 +442,204 @@ mod postgres {
         assert_eq!(holder.expect("take"), second);
         relays.abort();
         deaf.close().await;
+    }
+
+    const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+    /// A try of the job that the schedule of [`SWEEP`] queued for `time`.
+    fn run_for(time: Timestamp) -> Run {
+        Run {
+            id: Uuid::now_v7(),
+            job: JobId::generate(),
+            time,
+            queued_at: Some(time),
+        }
+    }
+
+    /// Else one server whose clock is hours ahead would leave out, for every
+    /// other, the times until then. Nor does it queue a time that has come: the
+    /// job would be due only by its own clock, and hold up the next ones.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_server_whose_clock_is_far_ahead_of_the_databases_is_refused(pool: PgPool) {
+        let schedules = PgSchedules::new(pool.clone());
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let far = now + TimeDelta::minutes(6);
+
+        let claimed = schedules.claim(SWEEP, now, me, far, MINUTE).await;
+        let passed = schedules.pass(SWEEP, far).await;
+
+        for refused in [claimed.map(|_| ()), passed] {
+            let why = format!("{:?}", refused.expect_err("the clock is wrong"));
+            assert!(why.contains("this server's clock is wrong"), "{why}");
+            assert!(why.contains(SWEEP), "{why}");
+        }
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs.schedules")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(kept, 0);
+
+        // Clocks that differ by minutes work together. The schedule begins by
+        // the earlier of the two, so the time that is near is its next.
+        let near = now + TimeDelta::minutes(4);
+        let claimed = schedules.claim(SWEEP, near, me, near, MINUTE).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+        schedules.pass(SWEEP, near).await.expect("pass");
+        let claimed = schedules.claim(SWEEP, near, me, near, MINUTE).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Done(near));
+    }
+
+    /// Else a server whose clock is ahead, and which then stops, would hold up
+    /// every other for as much longer, and one whose clock is behind would hold
+    /// nothing at all.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn how_long_a_claim_or_a_run_holds_goes_by_the_databases_clock(pool: PgPool) {
+        let schedules = PgSchedules::new(pool);
+        let now = SystemClock.now();
+        let second = TimeDelta::seconds(1);
+        let (ahead, behind) = (now + TimeDelta::minutes(4), now - TimeDelta::hours(3));
+        for (kind, clock) in [(SWEEP, ahead), ("reports:Build", behind)] {
+            schedules.pass(kind, behind).await.expect("pass");
+            let (stops, other) = (Uuid::now_v7(), Uuid::now_v7());
+            let claimed = schedules.claim(kind, now, stops, clock, second).await;
+            assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+            let (first, next) = (run_for(now), run_for(now + second));
+            let begun = schedules.begin_run(kind, first, clock, second).await;
+            assert_eq!(begun.expect("begin"), Turn::Begun(now));
+
+            let later = now + second;
+            let claimed = schedules.claim(kind, later, other, now, MINUTE).await;
+            assert_eq!(claimed.expect("claim"), TimeClaim::Held);
+            let begun = schedules.begin_run(kind, next, now, MINUTE).await;
+            assert_eq!(begun.expect("begin"), Turn::Busy);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let claimed = schedules.claim(kind, later, other, now, MINUTE).await;
+            assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+            let begun = schedules.begin_run(kind, next, now, MINUTE).await;
+            assert_eq!(begun.expect("begin"), Turn::Begun(later));
+        }
+    }
+
+    /// Else whatever locks the table would hold up the scheduler for as long,
+    /// and take a connection from everything else for each of its looks.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_locked_schedule_fails_within_seconds_and_keeps_no_connection(pool: PgPool) {
+        let two = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let schedules = PgSchedules::new(two.clone());
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let before = now - TimeDelta::hours(1);
+        schedules.pass(SWEEP, before).await.expect("pass");
+
+        let lock = hold(&pool, LOCKS_EACH_SCHEDULE).await;
+        let within = Duration::from_secs(4);
+        let all = tokio::time::timeout(within, async {
+            // At once, in a pool of two: some wait for a connection too.
+            tokio::join!(
+                async { schedules.claim(SWEEP, now, me, now, MINUTE).await.is_err() },
+                async { schedules.note(SWEEP, now, me, None).await.is_err() },
+                async { schedules.pass(SWEEP, now).await.is_err() },
+                async {
+                    schedules
+                        .begin_run(SWEEP, run_for(now), now, MINUTE)
+                        .await
+                        .is_err()
+                },
+            )
+        });
+        assert_eq!(all.await.expect("they end"), (true, true, true, true));
+        let back = tokio::try_join!(two.acquire(), two.acquire());
+        drop(back.expect("the pool has both its connections"));
+        // Ended in the database too: they change nothing later.
+        lock.rollback().await.expect("rollback");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let claimed = schedules.claim(SWEEP, now, me, now, MINUTE).await;
+        assert_eq!(claimed.expect("claim"), TimeClaim::Taken);
+        two.close().await;
+    }
+
+    /// Holds up every change to the schedules that are there.
+    const LOCKS_EACH_SCHEDULE: &str = "SELECT id FROM jobs.schedules FOR UPDATE";
+
+    /// The instance asks again, and is not taken for another that holds it.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_claim_whose_answer_was_lost_is_the_instances_own_when_it_asks_again(pool: PgPool) {
+        let (me, now) = (Uuid::now_v7(), SystemClock.now());
+        let before = now - TimeDelta::hours(1);
+        let schedules = PgSchedules::new(pool.clone());
+        schedules.pass(SWEEP, before).await.expect("pass");
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
+
+        let lost = PgSchedules::new(deaf.clone());
+        let lost = lost.claim(SWEEP, now, me, now, MINUTE).await;
+
+        lost.expect_err("no answer");
+        let another = schedules.claim(SWEEP, now, Uuid::now_v7(), now, MINUTE);
+        assert_eq!(another.await.expect("claim"), TimeClaim::Held, "it is made");
+        let again = schedules.claim(SWEEP, now, me, now, MINUTE).await;
+        assert_eq!(again.expect("claim"), TimeClaim::Taken);
+        relays.abort();
+        deaf.close().await;
+    }
+
+    /// Begins `run` as soon as no other goes, which is to be within seconds.
+    async fn begin_soon(schedules: &PgSchedules, run: Run) -> Turn {
+        let soon = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = SystemClock.now();
+                match schedules.begin_run(SWEEP, run, now, MINUTE).await {
+                    Ok(Turn::Busy) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    turn => return turn.expect("begin"),
+                }
+            }
+        });
+        soon.await.expect("the other has ended")
+    }
+
+    /// Else each other run would wait for as long as one may take, for a job
+    /// that was put off and does not run.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_run_that_began_without_an_answer_is_ended_again(pool: PgPool) {
+        let schedules = PgSchedules::new(pool.clone());
+        let now = SystemClock.now();
+        let (first, next) = (run_for(now), run_for(now + MINUTE));
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
+
+        let hears_nothing = PgSchedules::new(deaf.clone());
+        let lost = hears_nothing.begin_run(SWEEP, first, now, MINUTE).await;
+
+        lost.expect_err("no answer");
+        let begun = schedules.begin_run(SWEEP, next, now, MINUTE).await;
+        assert_eq!(begun.expect("begin"), Turn::Busy, "it began all the same");
+        let begun = begin_soon(&schedules, next).await;
+        assert_eq!(begun, Turn::Begun(next.time));
+        relays.abort();
+        deaf.close().await;
+    }
+
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_run_whose_end_could_not_be_noted_is_ended_later(pool: PgPool) {
+        let schedules = PgSchedules::new(pool.clone());
+        let now = SystemClock.now();
+        let (first, next) = (run_for(now), run_for(now + MINUTE));
+        let begun = schedules.begin_run(SWEEP, first, now, MINUTE).await;
+        assert_eq!(begun.expect("begin"), Turn::Begun(now));
+
+        let lock = hold(&pool, LOCKS_EACH_SCHEDULE).await;
+        let ended = schedules.end_run(SWEEP, first.id).await;
+        ended.expect_err("the row is locked");
+        lock.rollback().await.expect("rollback");
+
+        let begun = begin_soon(&schedules, next).await;
+        assert_eq!(begun, Turn::Begun(next.time));
     }
 }

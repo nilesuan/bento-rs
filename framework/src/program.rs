@@ -12,6 +12,7 @@ use features_domain::FeatureCatalog;
 use files_domain::BlobStore;
 use identity_domain::IdentityMailer;
 use jobs_domain::JobCatalog;
+use kernel::Schedule;
 use notifications_contracts::Notifier;
 use notifications_domain::EmailSender;
 use platform::{
@@ -460,8 +461,13 @@ impl Program {
 
     /// Every kind of job that the modules run in the background.
     pub fn job_catalog(&self) -> anyhow::Result<JobCatalog> {
-        let declared = self.manifests().into_iter();
-        JobCatalog::new(declared.flat_map(|manifest| manifest.jobs))
+        let manifests = self.manifests();
+        let schedules: Vec<Schedule> = manifests
+            .iter()
+            .flat_map(|manifest| manifest.schedules.iter().copied())
+            .collect();
+        JobCatalog::new(manifests.into_iter().flat_map(|manifest| manifest.jobs))
+            .map(|catalog| catalog.with_schedules(schedules))
             .map_err(anyhow::Error::msg)
             .context("the modules' job declarations are inconsistent")
     }
@@ -471,6 +477,14 @@ impl Program {
     pub(crate) fn job_catalog_without(&self, off: &OffModules) -> anyhow::Result<JobCatalog> {
         let not_built = self.not_built(off).flat_map(|manifest| manifest.jobs);
         Ok(self.job_catalog()?.without(not_built))
+    }
+
+    /// The schedules of the modules that are on: one that is `off` queues
+    /// nothing, and what it cannot do without waits with the rest of it.
+    pub(crate) fn schedules_without(&self, off: &OffModules) -> Vec<Schedule> {
+        let manifests = self.manifests().into_iter();
+        let on = manifests.filter(|manifest| off.is_on(manifest.name));
+        on.flat_map(|manifest| manifest.schedules).collect()
     }
 
     /// What each module that is `off` and never ran declares. Another process
@@ -509,6 +523,28 @@ impl Program {
                     "the {name} module declares the actions of {}: MODULE_ACCESS names another \
                      module than its manifest",
                     access.module
+                );
+            }
+            let mut scheduled = BTreeSet::new();
+            for schedule in &manifest.schedules {
+                let kind = schedule.kind();
+                ensure!(
+                    manifest.jobs.iter().any(|job| job.name() == kind.name()),
+                    "the {name} module runs {kind} on a schedule, and does not declare that job: \
+                     name it in the module's JOBS"
+                );
+                // As declared there: whether it is all or nothing counts too.
+                if let Some(feature) = schedule.feature() {
+                    ensure!(
+                        manifest.features.contains(&feature),
+                        "the {name} module turns the schedule of {kind} on with {feature}, and \
+                         does not declare that feature: name it in the module's FEATURES"
+                    );
+                }
+                ensure!(
+                    scheduled.insert(kind.name()),
+                    "the {name} module has two schedules of {kind}: a time of one would be left \
+                     out while a job of the other ran, so give each a kind of its own"
                 );
             }
             // Its key is made for the module, and is in its database.

@@ -7,6 +7,24 @@ use jobs_domain::{
 use kernel::{AppError, Clock, NewJob, Timestamp};
 use uuid::Uuid;
 
+/// What became of a job that was to be queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    /// It is queued, under this id.
+    New(Uuid),
+    /// It is not: this one, with the same unique key, waits or runs.
+    Held(Uuid),
+}
+
+impl Enqueued {
+    /// The job that waits or runs now.
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::New(id) | Self::Held(id) => id,
+        }
+    }
+}
+
 /// Queues a job that a module asks for: the jobs module's side of
 /// `kernel::Jobs`, which `framework` implements with it.
 ///
@@ -47,10 +65,21 @@ impl EnqueueJob {
     ///
     /// The key is taken for [`QUEUING_HOLD`], and kept until its
     /// [`key_expiry`] once the job is queued. If queuing fails, the key is
-    /// released again. If this is dropped before it ends, nothing releases
+    /// released again, unless a worker has claimed the job meanwhile: the
+    /// queue took it, then. If this is dropped before it ends, nothing releases
     /// the key: `framework` runs it in a task of its own, so that a request
     /// that ends early does not drop it.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
+        Ok(self.execute_and_tell(job, trace).await?.id())
+    }
+
+    /// As [`execute`](Self::execute), and says whether the id is that of
+    /// `job`, or of another that holds its key.
+    pub async fn execute_and_tell(
+        &self,
+        job: NewJob,
+        trace: Option<String>,
+    ) -> Result<Enqueued, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
             return Err(JobsError::UnknownKind(kind.to_owned()).into());
@@ -82,7 +111,7 @@ impl EnqueueJob {
         let Some(key) = key else {
             // A new id, so the queue adds it: no job there has that id.
             self.queue.push(&queued).await?;
-            return Ok(id.as_uuid());
+            return Ok(Enqueued::New(id.as_uuid()));
         };
         let holder = self
             .keys
@@ -94,21 +123,32 @@ impl EnqueueJob {
                 job.kind = kind,
                 "a job with the same key waits or runs; nothing queued"
             );
-            return Ok(holder.as_uuid());
+            return Ok(Enqueued::Held(holder.as_uuid()));
         }
         if let Err(err) = self.queue.push(&queued).await {
-            release(&*self.keys, [&queued]).await;
+            if let Err(err) = self.keys.give_up(kind, key, id).await {
+                tracing::warn!(
+                    error = ?err,
+                    job.id = %id,
+                    job.kind = kind,
+                    "{KEY_NOT_RELEASED}"
+                );
+            }
             return Err(err);
         }
         refresh(&*self.keys, [&queued], queued.run_at()).await;
-        Ok(id.as_uuid())
+        Ok(Enqueued::New(id.as_uuid()))
     }
 }
 
+const KEY_NOT_RELEASED: &str = "could not release a job's unique key; it is tried again for a few \
+                                minutes, and until it is released or expires, a job with the same \
+                                key is not queued";
+
 /// Frees the keys of those of `jobs` that hold one, once these jobs have
-/// left the queue or never reached it, with one call to the store of keys. A
-/// failure is logged for each: the store goes on trying for a few minutes,
-/// and a key frees itself when it expires.
+/// left the queue, with one call to the store of keys. A failure is logged for
+/// each: the store goes on trying for a few minutes, and a key frees itself
+/// when it expires.
 pub(crate) async fn release<'a>(
     keys: &dyn UniqueKeys,
     jobs: impl IntoIterator<Item = &'a QueuedJob>,
@@ -121,13 +161,7 @@ pub(crate) async fn release<'a>(
         return;
     };
     for (kind, _, id) in held {
-        tracing::warn!(
-            error = ?err,
-            job.id = %id,
-            job.kind = kind,
-            "could not release a job's unique key; it is tried again for a few minutes, and \
-             until it is released or expires, a job with the same key is not queued"
-        );
+        tracing::warn!(error = ?err, job.id = %id, job.kind = kind, "{KEY_NOT_RELEASED}");
     }
 }
 
@@ -174,7 +208,7 @@ mod tests {
     use kernel::{ErrorKind, TenantId, TimeDelta};
 
     use super::*;
-    use crate::testing::{DELETE_CONTENT, Jobs, at, internal};
+    use crate::testing::{DELETE_CONTENT, Jobs, LosesAnswers, at, internal};
 
     #[tokio::test]
     async fn queues_a_job_due_now_with_the_trace_that_queued_it() {
@@ -464,6 +498,27 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Internal);
         let claimed = jobs.at(at(1)).claim_jobs.execute(10).await.unwrap();
         assert_eq!(claimed[0].job().id(), id, "queued: the key was free");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatch_that_fails_leaves_the_key_to_its_job_if_a_worker_has_it() {
+        let jobs = Jobs::new();
+        let deaf = EnqueueJob::new(
+            Arc::new(LosesAnswers(jobs.queue.clone())),
+            jobs.keys.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
+            Arc::new(kernel::FixedClock(at(0))),
+        );
+        let claim = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            jobs.at(at(0)).claim_jobs.execute(10).await.unwrap()
+        };
+
+        let (queued, claims) = tokio::join!(deaf.execute(unique("files/1"), None), claim);
+
+        assert_eq!(queued.unwrap_err().kind(), ErrorKind::Internal);
+        let second = dispatch(&jobs, at(1), "files/1").await;
+        assert_eq!(second, claims[0].job().id(), "it goes on");
     }
 
     #[tokio::test(start_paused = true)]
