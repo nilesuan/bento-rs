@@ -47,12 +47,15 @@ pub enum Answer {
 
 impl Answer {
     /// Whether the server may have done what it was asked for all the same.
-    /// One that runs out of time half way does not know, and says so; any
-    /// other refusal comes before it begins.
+    /// One that gives up half way, since it ran out of time or a database was
+    /// too busy, does not know, and says so; any other refusal comes before
+    /// it begins.
     pub fn leaves_in_doubt(&self) -> bool {
         match self {
             Self::Right(_) => false,
-            Self::Refused(what) => what.ends_with(" request.timeout"),
+            Self::Refused(what) => [" request.timeout", " request.server_busy"]
+                .iter()
+                .any(|code| what.ends_with(code)),
             Self::Wrong(_) => true,
         }
     }
@@ -323,6 +326,7 @@ mod tests {
         );
 
         assert!(timeout.leaves_in_doubt());
+        assert!(judge(read, 503, &problem("request.server_busy")).leaves_in_doubt());
         assert!(judge(read, 500, &problem("internal")).leaves_in_doubt());
         assert!(!judge(read, 503, &problem("request.at_capacity")).leaves_in_doubt());
     }

@@ -15,9 +15,10 @@ use crate::problem;
 /// GraphQL. Once shipped, it never changes.
 pub const SERVER_BUSY: &str = "request.server_busy";
 
-/// A use case gives up wherever it waits, which may be after a write.
-const MESSAGE: &str = "the server has too much to do, and gave up on the request; what it wrote \
-     before then may have been saved";
+/// True of a database that has gone as well. A use case gives up wherever it
+/// waits, which may be after a write.
+const MESSAGE: &str = "the server cannot finish the request for now; what it wrote before it gave \
+     up may have been saved";
 
 /// Tells, by the internal error that a request ended with, whether the server
 /// was only busy. `framework` has one for each request, since this crate

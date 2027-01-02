@@ -232,8 +232,8 @@ impl OAuthError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             error: "temporarily_unavailable",
-            description: "the server has too much to do, and gave up on the request; what it \
-                          wrote before then may have been saved",
+            description: "the server cannot finish the request for now; what it wrote before it \
+                          gave up may have been saved",
         }
     }
 }
@@ -388,7 +388,7 @@ pub(crate) fn schemes() -> OpenApi {
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
         (status = NOT_FOUND, description = "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server gives no tokens.", body = web::Problem, content_type = "application/problem+json"),
         (status = PAYLOAD_TOO_LARGE, description = "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.", body = web::Problem, content_type = "application/problem+json"),
-        (status = SERVICE_UNAVAILABLE, description = "`temporarily_unavailable`: the server has too much to do, and gave up on the request. Or, as a problem, `request.timeout`: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`). What it wrote before then may have been saved.", content((ErrorBody = "application/json"), (web::Problem = "application/problem+json"))),
+        (status = SERVICE_UNAVAILABLE, description = "`temporarily_unavailable`: a database is too busy for the request, or does not answer. Or, as a problem, `request.timeout`: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`); or `request.server_busy`: an access token sent along could not be checked for now. What it wrote before then may have been saved.", content((ErrorBody = "application/json"), (web::Problem = "application/problem+json"))),
     )
 )]
 pub(crate) async fn token(
