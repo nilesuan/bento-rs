@@ -217,3 +217,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0237](0237-walk-through-the-whole-api-with-hurl.md) | Walk through the whole API with Hurl: eleven journeys on the real program, with every service behind it, on a pull request that can change the server and on each push to `main` (amends 0045) | accepted |
 | [0240](0240-go-through-each-upgrade-in-a-test.md) | Go through an upgrade from the last release to this version, back and forward again, in a test that runs for a change to what two releases share (amends 0045) | accepted |
 | [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
+| [0242](0242-answer-only-for-the-hosts-that-a-deployment-lists.md) | Answer only for the hosts that a deployment lists, off by default, and the health probes for any | accepted |

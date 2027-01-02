@@ -77,7 +77,7 @@ tests/admins.rs        where ACCESS_ADMINS lists who may be an admin, a former o
 tests/switches.rs      with no switch set, serve has neither GraphQL nor uploads; app.toml turns them on, and a variable wins over it; a wrong switch stops every command, and is named;
                        a module that was on and is off answers nothing, and still erases deleted users; the project's app.toml names only what the program has
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once, of an http APP_WEB_URL off this machine
-tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, and refuses other hosts once APP_ALLOWED_HOSTS lists some, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/runbook.rs       on Postgres, the query that docs/product/runbook.md gives names who holds the migration lock
 tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensitive-data.md has a module copy do what its tests ask for
@@ -87,7 +87,7 @@ tests/support/         what the tests that run the binary share: a database of t
 ```
 
 - **A new project gets its end-to-end tests from here**: the files of `cargo-bento/template/server/tests/api/`, and `tests/api/orders.rs` and `tls.rs` as they are. So `orders.rs` holds the tests that are about the example alone, and uses nothing of `support.rs` that the template's lacks. Nothing here compiles the template's files: change them with those that they stand for.
-- **`TestApp` has more here**: `TestApp::without_graphql()` has no GraphQL, `TestApp::with_graphql(graphiql, introspection)` turns GraphiQL and introspection on, and `TestApp::with_request_limits(limits, routes)` limits requests, and counts them in memory.
+- **`TestApp` has more here**: `TestApp::without_graphql()` has no GraphQL, `TestApp::with_graphql(graphiql, introspection)` turns GraphiQL and introspection on, `TestApp::with_allowed_hosts(hosts)` answers for those hosts alone, and `TestApp::with_request_limits(limits, routes)` limits requests, and counts them in memory.
 - **What a module of this repository's has goes in them too**: the data that its `UserEraser` erases, in `tests/api/erasure.rs`, and its records of changes, in `tests/api/changes.rs`.
 - **`tests/api/openapi.rs`** sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
 - **`tests/api/rate_limits.rs`** fails on a limit of a route's own that names no route.

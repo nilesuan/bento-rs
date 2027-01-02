@@ -13,7 +13,7 @@ use kernel::UserEraser;
 use orders_application::EraseCustomerOrders;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
-use platform::{config::RequestLimitsConfig, database::ReadYourWrites};
+use platform::{config::RequestLimitsConfig, database::ReadYourWrites, hosts::AllowedHost};
 use server::Orders;
 use testing::Options;
 use uuid::Uuid;
@@ -65,6 +65,14 @@ pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
     secret.clone_into(jwt_secret);
     *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
     settings
+}
+
+/// `origins`, as `APP_CORS_ALLOWED_ORIGINS` gives them.
+fn header_values(origins: &[&str]) -> Vec<HeaderValue> {
+    origins
+        .iter()
+        .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
+        .collect()
 }
 
 /// The limits on requests that `limits` sets, the routes' own that the
@@ -188,6 +196,26 @@ impl TestApp {
         Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
     }
 
+    /// The app, answering for `hosts` alone (`APP_ALLOWED_HOSTS`): each
+    /// request has to name one of them. Every other test app answers for
+    /// any.
+    pub async fn with_allowed_hosts(hosts: &[&str]) -> Self {
+        Self::with_allowed_hosts_and_cors(hosts, &[]).await
+    }
+
+    /// The same, letting web apps on `origins` call it from a browser.
+    pub async fn with_allowed_hosts_and_cors(hosts: &[&str], origins: &[&str]) -> Self {
+        Self::start(Options {
+            allowed_hosts: hosts
+                .iter()
+                .map(|host| AllowedHost::parse(host).expect("a host"))
+                .collect(),
+            cors_allowed_origins: header_values(origins),
+            ..Options::default()
+        })
+        .await
+    }
+
     /// The app, serving GraphiQL (`APP_GRAPHIQL`) and answering
     /// introspection (`APP_GRAPHQL_INTROSPECTION`) as told. Every other
     /// test app has both off, as a deployment that sets neither.
@@ -298,16 +326,12 @@ impl TestApp {
         request_timeout: Duration,
         origins: &[&str],
     ) -> Self {
-        let origins = origins
-            .iter()
-            .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
-            .collect();
         Self::start(Options {
             settings: Settings {
                 request_timeout,
                 ..Settings::for_tests()
             },
-            cors_allowed_origins: origins,
+            cors_allowed_origins: header_values(origins),
             ..Options::default()
         })
         .await

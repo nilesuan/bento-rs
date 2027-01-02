@@ -157,7 +157,8 @@ See [Ingest OpenTelemetry data with the OTLP API](https://docs.dynatrace.com/doc
 Through the Datadog Agent, which receives OTLP once it is told to. Give the Agent, not the server, `DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT=0.0.0.0:4318`, and for logs `DD_LOGS_ENABLED=true` and `DD_OTLP_CONFIG_LOGS_ENABLED=true`. Then the server sends to it:
 
 ```sh
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318          # on Kubernetes, the node's IP
+# On Kubernetes, the node's IP in place of localhost.
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
 OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
 OTEL_SERVICE_NAME=shop-api
 OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production

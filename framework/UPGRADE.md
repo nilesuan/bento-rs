@@ -42,6 +42,18 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `CACHE_URL` in the deployment's settings.
 - **Do:** nothing, to keep it: with a cache server, nothing changes. To take it away, follow "Moving the list from a cache server to Postgres" in [run the image](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#3-run-it-in-kubernetes): it stops every instance first.
 
+### Say which hosts an `App` of your own answers for
+
+- **Likely to matter:** hardly. `App` has a new field, `allowed_hosts`, so a project whose own code or tests build one does not compile without it. Nothing that `cargo bento new` writes builds one, and `testing::TestApp` builds its own.
+- **Search for:** `App {` in the project's Rust files, where the `App` is `framework`'s.
+- **Do:** add `allowed_hosts: Vec::new(),`. It then answers for any host, as before. What `serve` builds takes the hosts from `APP_ALLOWED_HOSTS`, and answers for any while that is unset.
+
+### Put each value in `.env` in quotes, and on one line
+
+- **Likely to matter:** to whoever runs the project with a `.env` in which a value holds a space, a quote or a backslash and is not in quotes, or has several lines, or is followed by two spaces and a comment with an apostrophe. Bento could not read such a line, or took the lines after it for a part of the value, and said nothing, so that those lines, often all of them, counted as unset. Now it reads each line by itself, and every command stops at one that it cannot read, and names the file and the line. It stops too at a `.env` that is there and that it may not read, such as one of root's that systemd reads as its `EnvironmentFile`.
+- **Search for:** nothing in the repository, since git ignores `.env`. `cargo run -p server -- routes` says whether yours can be read.
+- **Do:** put the value in quotes, as in `APP_ALLOWED_HOSTS='localhost, 127.0.0.1'`, a line break in it as `\n` between double quotes, and a comment on a line of its own. Then look at the lines after it, which count from now on. The `.env` is the one in the directory that the program starts in, or else the nearest above it. Where that belongs to something else, an empty `.env` in the project keeps Bento from reading it. Where systemd reads it, give it another name.
+
 ### Give your own adapters of two ports their new method
 
 - **Likely to matter:** hardly: to a project that took over the package `identity-infrastructure` or `identity-application`, or that implements `RevokedTokens` or `AttemptLimiter` itself, as for a test.
