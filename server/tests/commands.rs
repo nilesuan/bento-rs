@@ -302,23 +302,53 @@ mod binary {
             ),
             ("FILES_ENABLED", "invalid value for FILES_ENABLED"),
         ] {
-            let good = [
-                ("AUTH_PROVIDER", "oidc"),
-                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
-                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
-                ("FILES_STORAGE", "s3"),
-                ("FILES_S3_BUCKET", "files"),
-            ];
-            let stderr = refuses_settings_with(&good, |command| {
-                command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
-                // Which sets what the environment does not, and so not this.
-                let file = command.get_current_dir().map(|dir| dir.join(".env"));
-                fs::write(file.expect("its directory"), format!("{name}=true\n")).expect("a file");
-            });
-
-            assert!(stderr.contains(said), "{name}: {stderr}");
-            assert!(!stderr.contains("employ"), "{name}: {stderr}");
+            refuses_what_is_not_utf_8(name, None, said);
         }
+    }
+
+    /// The file sets what the environment does not, and so not this: not where
+    /// a byte order mark begins it, as some editors write, nor where the name
+    /// is no setting's, and only another line uses it.
+    #[test]
+    fn what_is_not_utf_8_stops_a_command_though_the_env_file_sets_it_too() {
+        for (name, file) in [
+            (
+                "AUTH_OIDC_REQUIRED_CLAIM",
+                "AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n",
+            ),
+            (
+                "AUTH_OIDC_REQUIRED_CLAIM",
+                "\u{feff}AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n",
+            ),
+            (
+                "HOSTS",
+                "# Ours.\nHOSTS=api.example.com\nAPP_ALLOWED_HOSTS=$HOSTS\n",
+            ),
+        ] {
+            let said = format!("the value of {name} is not UTF-8");
+            refuses_what_is_not_utf_8(name, Some(file), &said);
+        }
+    }
+
+    /// Checks that a command says `said` and stops where the environment sets
+    /// `name` to what is not UTF-8, with `file` as its `.env`, if any.
+    fn refuses_what_is_not_utf_8(name: &str, file: Option<&str>, said: &str) {
+        let good = [
+            ("AUTH_PROVIDER", "oidc"),
+            ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+            ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+            ("FILES_STORAGE", "s3"),
+            ("FILES_S3_BUCKET", "files"),
+        ];
+        let stderr = refuses_settings_with(&good, |command| {
+            command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
+            if let Some(file) = file {
+                let dir = command.get_current_dir().expect("a directory");
+                fs::write(dir.join(".env"), file).expect("a file");
+            }
+        });
+        assert!(stderr.contains(said), "{name}, {file:?}: {stderr}");
+        assert!(!stderr.contains("employ"), "{name}, {file:?}: {stderr}");
     }
 
     /// What a command says as it stops at the settings in `env`.

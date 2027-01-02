@@ -391,7 +391,7 @@ mod tests {
         for subject in ["ada", "bob", "ada"] {
             refuse(subject, false).await;
         }
-        assert_eq!(traced.events(), [another.clone()]);
+        assert_eq!(traced.events(), std::slice::from_ref(&another));
         for subject in ["ada", "bob"] {
             refuse(subject, true).await;
         }
