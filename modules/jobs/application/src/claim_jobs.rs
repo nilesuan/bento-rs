@@ -11,8 +11,8 @@ use crate::{
     finish_job::{Death, bury},
 };
 
-/// How much longer than the longest try a lease lasts: time for a worker
-/// to end a try that has timed out.
+/// How much longer than the longest try a lease lasts: time for a worker to
+/// ask whether the try may begin, and to end one that has timed out.
 pub const LEASE_GRACE: Duration = Duration::from_secs(60);
 
 /// How many claims one [`ClaimJobs::execute`] makes at most while each
