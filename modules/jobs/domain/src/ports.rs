@@ -351,11 +351,6 @@ pub trait DeadJobRepository: Send + Sync {
     /// forgot it.
     async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError>;
 
-    /// Forgets the dead jobs of `job`'s kind that died before it, and returns
-    /// how many: of those that ran on a schedule, only the newest is kept for
-    /// an admin (ADR 0225).
-    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError>;
-
     /// Forgets up to `limit` dead jobs that died before `before`, those
     /// that died first first, and returns how many it forgot. It passes
     /// over the kinds named in `kept`, however old their jobs: they wait

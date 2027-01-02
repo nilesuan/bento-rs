@@ -556,16 +556,6 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         Ok(kept)
     }
 
-    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError> {
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let jobs = &mut state.jobs;
-        let before = jobs.len();
-        jobs.retain(|_, kept| {
-            kept.kind() != job.kind() || (kept.died_at(), kept.id()) >= (job.died_at(), job.id())
-        });
-        Ok((before - jobs.len()) as u64)
-    }
-
     async fn delete_died_before(
         &self,
         before: Timestamp,

@@ -4,7 +4,7 @@ use jobs_domain::{QUEUING_HOLD, Schedules, TimeClaim};
 use kernel::{Actor, AppError, Clock, FeatureFlags, NewJob, Schedule, Timestamp};
 use uuid::Uuid;
 
-use crate::{Enqueued, take_turn::OwnRun};
+use crate::{Enqueued, take_turn::RunPayload};
 
 /// Looks whether a time of a schedule has come, and queues its job if so: one
 /// for each time, however many instances look at the same moment (ADR 0225).
@@ -113,7 +113,7 @@ impl QueueScheduledJob {
                 return Ok(Looked::NothingDue);
             }
         }
-        let job = OwnRun::job(schedule.kind(), time)?;
+        let job = RunPayload::job(schedule.kind(), time)?;
         let (looked, queued_at) = match enqueue(job).await {
             Ok(Enqueued::New(id)) => {
                 tracing::debug!(job.id = %id, job.kind = kind, %time, "queued a schedule's job");
@@ -189,7 +189,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Claim, Outcome,
+        Claim, Outcome, Tried,
         testing::{EACH_QUARTER, Falters, Jobs, SEND_SUMMARY, internal},
     };
 
@@ -312,7 +312,7 @@ mod tests {
         let handled = take_turn.execute(&mut claim, |job| {
             let run: ScheduledRun = job.payload().unwrap();
             time = Some(run.time);
-            async { Ok(()) }
+            async { Tried::Ended(Ok(())) }
         });
         let handled = handled.await;
         assert_eq!(end(jobs, now, &claim, handled).await, Outcome::Done);
@@ -416,6 +416,22 @@ mod tests {
             Looked::Queued,
             "the next one begins once it is dead"
         );
+    }
+
+    #[tokio::test]
+    async fn a_time_gets_its_job_while_one_that_somebody_asked_for_waits_or_runs() {
+        let jobs = Jobs::new();
+        let mut server = Server::new(&jobs);
+        server.look(DAILY, today(6, 0)).await;
+        let now = today(6, 29);
+        let run_now = ScheduledRun { time: now }.job(SEND_SUMMARY).unwrap();
+        let enqueue = jobs.at(now).enqueue_job;
+        enqueue.execute(run_now, None).await.unwrap();
+
+        assert_eq!(server.look(DAILY, today(6, 30)).await, Looked::Queued);
+
+        let due = jobs.at(today(6, 30)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(due.len(), 2);
     }
 
     /// No time is without its job, and none gets two.

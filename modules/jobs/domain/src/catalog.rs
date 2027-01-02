@@ -89,10 +89,10 @@ impl JobCatalog {
             .map(|kind| kind.name())
     }
 
-    /// Whether, of the dead jobs of the kind named exactly `name`, only the
-    /// newest is kept: it runs on a schedule, so that one which fails each
-    /// time would leave one dead job after another. Those of a kind that is
-    /// never swept are all kept.
+    /// Whether, of the dead jobs that the schedule of the kind named exactly
+    /// `name` queued itself, only the newest is kept: one that fails each time
+    /// would otherwise leave one after another. Those of a kind that is never
+    /// swept are all kept, and so are those that somebody else queued.
     pub fn keeps_newest_dead(&self, name: &str) -> bool {
         self.runs_on_a_schedule(name) && !self.never_swept().any(|kept| kept == name)
     }

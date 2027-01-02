@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use jobs_domain::{JobCatalog, Run, Schedules, Turn};
-use kernel::{AppError, Clock, Job, JobKind, NewJob, ScheduledRun, TimeDelta, Timestamp};
+use kernel::{AppError, Clock, Job, JobKind, NewJob, TimeDelta, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -30,6 +30,10 @@ pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// has come, and the others until then are dropped: each has had a run that
 /// began after its time. One that somebody asked for runs for its own time,
 /// whatever else ran.
+///
+/// A kind that runs on a schedule may be queued for other work too. A job that
+/// carries anything but the time of a run ([`RunPayload`]) has nothing to do
+/// with the schedule, and runs at once.
 #[derive(Clone)]
 pub struct TakeTurn {
     schedules: Arc<dyn Schedules>,
@@ -37,28 +41,48 @@ pub struct TakeTurn {
     clock: Arc<dyn Clock>,
 }
 
-/// What a job that a schedule queues itself carries: its time, as each
-/// [`ScheduledRun`], and that the schedule queued it. One that a use case
-/// queues does not say so.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct OwnRun {
-    time: Timestamp,
-    #[serde(default)]
-    by_schedule: bool,
+/// How a try went, as whoever ran it tells [`TakeTurn::execute`].
+#[derive(Debug)]
+pub enum Tried {
+    /// It came to its end, with this.
+    Ended(Result<(), AppError>),
+    /// It was stopped before that, because of this. What it began may go on for
+    /// a while: a statement in a database does, and work on a thread of its own.
+    Stopped(AppError),
 }
 
-impl OwnRun {
-    /// The job of `kind` for `time`, unique by the key of every
-    /// [`ScheduledRun`].
+/// What the job of a run of a schedule carries: the time that it is for, as
+/// each [`ScheduledRun`](kernel::ScheduledRun), and whether the schedule queued
+/// it itself. One that a use case queues does not say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// A job with a field more is for other work, whatever time it names.
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RunPayload {
+    pub time: Timestamp,
+    #[serde(default)]
+    pub by_schedule: bool,
+}
+
+impl RunPayload {
+    /// What `payload` says of the run that a job of `kind` with it is, or
+    /// `None` if it is none: the kind runs on no schedule, or the job is for
+    /// other work.
+    pub(crate) fn of(catalog: &JobCatalog, kind: &str, payload: &str) -> Option<Self> {
+        if !catalog.runs_on_a_schedule(kind) {
+            return None;
+        }
+        serde_json::from_str(payload).ok()
+    }
+
+    /// The job that the schedule of `kind` queues for `time`. While it waits,
+    /// runs or is to be tried again, its key keeps the next one from being
+    /// queued, and holds back nothing that somebody else queues.
     pub(crate) fn job(kind: JobKind, time: Timestamp) -> Result<NewJob, AppError> {
-        let asked_for = ScheduledRun { time }.job(kind)?;
-        let by_schedule = true;
-        let own = NewJob::new(kind, &Self { time, by_schedule })?;
-        Ok(match asked_for.unique_key() {
-            Some(key) => own.unique_by(key),
-            None => own,
-        })
+        let own = Self {
+            time,
+            by_schedule: true,
+        };
+        Ok(NewJob::new(kind, &own)?.unique_by("by its schedule"))
     }
 }
 
@@ -75,9 +99,14 @@ impl TakeTurn {
         }
     }
 
+    /// Whether `claim`'s job is a run of a schedule, and not for other work.
+    pub fn is_a_run(&self, claim: &Claim) -> bool {
+        self.run_of(claim).is_some()
+    }
+
     /// Runs `claim`'s job with `run`, once it is its turn, and returns what
-    /// that returns. Any job is run at once whose kind runs on no schedule, or
-    /// that carries no time, and so is not for one.
+    /// came of that. One that is no [run of a schedule](Self::is_a_run) runs at
+    /// once.
     ///
     /// Without running it, this returns:
     /// - success, where another job has begun since, and stands for this one;
@@ -86,18 +115,25 @@ impl TakeTurn {
     ///
     /// A job that runs for a newer time than its own carries that one from
     /// here on, in `claim` too: it goes back to the queue with it, and an
-    /// admin who retries it once it is dead has it run for the same.
+    /// admin who retries it once it is dead has it run for the same. So ask
+    /// whatever else may put it off before this, and have `run` begin at once.
+    ///
+    /// The next run may begin as soon as this one has ended. After one that was
+    /// [stopped](Tried::Stopped) it waits for [`LEASE_GRACE`] more.
     pub async fn execute<F>(
         &self,
         claim: &mut Claim,
         run: impl FnOnce(Job) -> F,
     ) -> Result<(), AppError>
     where
-        F: Future<Output = Result<(), AppError>>,
+        F: Future<Output = Tried>,
     {
         let kind = claim.kind;
         let Some(this) = self.run_of(claim) else {
-            return run(claim.job()).await;
+            return match run(claim.job()).await {
+                Tried::Ended(ended) => ended,
+                Tried::Stopped(why) => Err(why),
+            };
         };
         let Some(time) = self.begin(kind, this).await? else {
             return Ok(());
@@ -105,23 +141,28 @@ impl TakeTurn {
         let told = if time == this.time {
             Ok(())
         } else {
-            OwnRun::job(kind, time).map(|own| claim.job.carry(own.payload()))
+            RunPayload::job(kind, time).map(|own| claim.job.carry(own.payload()))
         };
-        let ended = match told {
+        let tried = match told {
             Ok(()) => run(claim.job()).await,
-            Err(err) => Err(err),
+            Err(err) => Tried::Ended(Err(err)),
         };
-        self.end(kind, this.id).await;
-        ended
+        match tried {
+            Tried::Ended(ended) => {
+                self.end(kind, this.id).await;
+                ended
+            }
+            // Until its hold is over, the row keeps the next one from beginning
+            // beside what is left of it.
+            Tried::Stopped(why) => Err(why),
+        }
     }
 
     /// The run that this try of `claim`'s job is, if it is for a time of a
     /// schedule.
     fn run_of(&self, claim: &Claim) -> Option<Run> {
-        if !self.catalog.runs_on_a_schedule(claim.kind.name()) {
-            return None;
-        }
-        let (job, carried) = (claim.job.job(), claim.job().payload::<OwnRun>().ok()?);
+        let job = claim.job.job();
+        let carried = RunPayload::of(&self.catalog, job.kind(), job.payload())?;
         // A dead job has lost its key: an admin who retries it asks for it.
         let own = carried.by_schedule && job.unique_key().is_some();
         Some(Run {
@@ -183,7 +224,7 @@ mod tests {
     use std::future::{pending, ready};
 
     use jobs_domain::{JobId, JobQueue as _, KEY_HOLD, QueuedJob, UniqueKey};
-    use kernel::Actor;
+    use kernel::{Actor, ScheduledRun};
 
     use super::*;
     use crate::{
@@ -196,7 +237,7 @@ mod tests {
     /// Queues the job for `time`, when that comes, as the schedule of
     /// [`SEND_SUMMARY`] does, and notes that.
     async fn queue(jobs: &Jobs, time: Timestamp) -> Uuid {
-        let job = OwnRun::job(SEND_SUMMARY, time).unwrap();
+        let job = RunPayload::job(SEND_SUMMARY, time).unwrap();
         let enqueue = jobs.at(time).enqueue_job;
         let queued = enqueue.execute_and_tell(job, None).await.unwrap();
         assert!(matches!(queued, Enqueued::New(_)), "{queued:?}");
@@ -207,7 +248,7 @@ mod tests {
     /// Has the queue hold the job for `time`, due then, whoever has the key of
     /// the schedule: as when it took one and its answer was lost.
     async fn push(jobs: &Jobs, time: Timestamp) {
-        let job = OwnRun::job(SEND_SUMMARY, time).unwrap();
+        let job = RunPayload::job(SEND_SUMMARY, time).unwrap();
         let (id, key) = (JobId::generate(), job.unique_key().map(UniqueKey::of));
         let queued = QueuedJob::new(id, SEND_SUMMARY.name(), job.payload(), time, time, None);
         let pushed = jobs.queue.push(&queued.with_unique_key(key)).await;
@@ -246,7 +287,7 @@ mod tests {
         let (use_cases, mut ran_for) = (jobs.at(now), None);
         let turn = use_cases.take_turn.execute(claim, |job| {
             ran_for = Some(time_of(&job));
-            ready(handled)
+            ready(Tried::Ended(handled))
         });
         let ended = turn.await;
         let outcome = use_cases.finish_job.execute(claim, ended).await;
@@ -274,7 +315,7 @@ mod tests {
         let goes = take_turn.execute(first, |_| async {
             let while_it_goes = run(&jobs, at(1), second, Ok(())).await;
             assert_eq!(while_it_goes, (None, Outcome::Done));
-            Ok(())
+            Tried::Ended(Ok(()))
         });
         goes.await.unwrap();
         let once_it_is_over = run(&jobs, at(2), third, Ok(())).await;
@@ -292,7 +333,7 @@ mod tests {
             let mut next = claim(&jobs, at(61)).await.remove(0);
             let while_it_goes = run(&jobs, at(61), &mut next, Ok(())).await;
             assert_eq!(while_it_goes, waits(at(61)));
-            Err(internal("down"))
+            Tried::Ended(Err(internal("down")))
         });
         // Its run ends, whatever comes of it.
         let failed = goes.await.unwrap_err();
@@ -341,63 +382,84 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_that_somebody_asked_for_runs_for_its_own_time_whatever_ran() {
-        /// What a use case may say beside the time.
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
-        struct Again {
-            time: Timestamp,
-            shop: String,
-        }
-
         let (jobs, now) = (Jobs::new(), at(900));
         queue(&jobs, now).await;
         let mut own = claim(&jobs, now).await.remove(0);
         let ran = run(&jobs, now, &mut own, Ok(())).await;
         assert_eq!(ran, (Some(now), Outcome::Done));
 
-        let one_now = ScheduledRun { time: at(899) };
-        ask_for(&jobs, now, one_now.job(SEND_SUMMARY).unwrap()).await;
-        let mut asked_for = claim(&jobs, now).await.remove(0);
-        let ran = run(&jobs, now, &mut asked_for, Ok(())).await;
-        assert_eq!(ran, (Some(at(899)), Outcome::Done));
+        for time in [at(899), at(-86_400)] {
+            let run_it = ScheduledRun { time };
+            ask_for(&jobs, now, run_it.job(SEND_SUMMARY).unwrap()).await;
+            let mut asked_for = claim(&jobs, now).await.remove(0);
+            let ran = run(&jobs, now, &mut asked_for, Ok(())).await;
+            assert_eq!(ran, (Some(time), Outcome::Done));
+        }
+    }
 
-        let (time, shop) = (at(-86_400), "north".to_owned());
-        let again = Again { time, shop };
-        ask_for(&jobs, now, NewJob::new(SEND_SUMMARY, &again).unwrap()).await;
-        let mut asked_for = claim(&jobs, now).await.remove(0);
-        let mut carried = None;
-        let turn = jobs.at(now).take_turn;
-        let turn = turn.execute(&mut asked_for, |job| {
-            carried = Some(job.payload::<Again>().unwrap());
-            ready(Ok(()))
+    /// Nor does such a job keep the schedule's next time from its own.
+    #[tokio::test]
+    async fn a_job_that_somebody_asked_for_waits_its_turn_beside_the_schedules_own() {
+        let jobs = Jobs::new();
+        let asked_for = || ScheduledRun { time: at(30) }.job(SEND_SUMMARY).unwrap();
+        let first = ask_for(&jobs, at(30), asked_for()).await;
+        let twice = ask_for(&jobs, at(31), asked_for()).await;
+        assert_eq!(twice, first, "a button that is pressed twice");
+        queue(&jobs, at(60)).await;
+        let mut claims = claim(&jobs, at(60)).await;
+        let [asked_for, own] = &mut claims[..] else {
+            panic!("two wait")
+        };
+
+        let take_turn = jobs.at(at(60)).take_turn;
+        let goes = take_turn.execute(asked_for, |_| async {
+            assert_eq!(run(&jobs, at(60), own, Ok(())).await, waits(at(60)));
+            Tried::Ended(Ok(()))
         });
-        turn.await.unwrap();
-        assert_eq!(carried, Some(again));
+        goes.await.unwrap();
+
+        let mut own = claim(&jobs, at(70)).await.remove(0);
+        let ran = run(&jobs, at(70), &mut own, Ok(())).await;
+        assert_eq!(ran, (Some(at(60)), Outcome::Done));
     }
 
     #[tokio::test]
-    async fn any_other_job_runs_at_once() {
+    async fn a_job_for_other_work_runs_at_once() {
+        /// Work of the same kind, for one shop.
+        #[derive(Serialize)]
+        struct OfAShop {
+            time: Timestamp,
+            shop: &'static str,
+        }
+
         let jobs = Jobs::new();
         queue(&jobs, at(0)).await;
-        let of_no_schedule = NewJob::new(DELETE_CONTENT, &ScheduledRun { time: at(0) });
-        ask_for(&jobs, at(0), of_no_schedule.unwrap()).await;
-        let for_no_time = NewJob::new(SEND_SUMMARY, &"north");
-        ask_for(&jobs, at(0), for_no_time.unwrap()).await;
+        let (time, shop) = (at(0), "north");
+        for job in [
+            NewJob::new(DELETE_CONTENT, &ScheduledRun { time }),
+            NewJob::new(SEND_SUMMARY, &shop),
+            NewJob::new(SEND_SUMMARY, &OfAShop { time, shop }),
+        ] {
+            ask_for(&jobs, at(0), job.unwrap()).await;
+        }
         let mut claims = claim(&jobs, at(0)).await;
         let (first, others) = claims.split_first_mut().unwrap();
-        assert_eq!(others.len(), 2);
+        assert_eq!(others.len(), 3);
 
         let take_turn = jobs.at(at(0)).take_turn;
+        assert!(take_turn.is_a_run(first));
         let goes = take_turn.execute(first, |_| async {
             for other in others {
+                assert!(!take_turn.is_a_run(other), "{other:?}");
                 let mut ran = false;
                 let turn = take_turn.execute(other, |_| {
                     ran = true;
-                    ready(Ok(()))
+                    ready(Tried::Ended(Ok(())))
                 });
-                turn.await?;
+                turn.await.unwrap();
                 assert!(ran, "{other:?}");
             }
-            Ok(())
+            Tried::Ended(Ok(()))
         });
         goes.await.unwrap();
     }
@@ -439,32 +501,54 @@ mod tests {
             ..jobs.at(at(0)).take_turn
         };
 
-        let ended = take_turn.execute(&mut claim, |_| ready(Ok(())));
+        let ended = take_turn.execute(&mut claim, |_| ready(Tried::Ended(Ok(()))));
 
         assert_eq!(ended.await.map_err(|err| err.to_string()), Ok(()));
     }
 
+    /// A worker that was killed says nothing more of its run. One that stopped
+    /// a run for taking too long cannot tell whether all of it has stopped.
     #[tokio::test(start_paused = true)]
-    async fn a_run_whose_worker_stopped_gives_way_once_its_try_would_have_timed_out() {
-        let jobs = Jobs::new();
-        queue(&jobs, at(0)).await;
-        let mut stopped = claim(&jobs, at(0)).await.remove(0);
-        let take_turn = jobs.at(at(0)).take_turn;
-        let goes = take_turn.execute(&mut stopped, |_| pending());
-        let goes = tokio::time::timeout(Duration::from_secs(1), goes).await;
-        assert!(goes.is_err(), "it goes until its worker stops");
+    async fn a_run_that_did_not_end_gives_way_once_it_is_sure_to_be_over() {
+        for killed in [true, false] {
+            let jobs = Jobs::new();
+            queue(&jobs, at(0)).await;
+            let mut stopped = claim(&jobs, at(0)).await.remove(0);
+            let take_turn = jobs.at(at(0)).take_turn;
+            if killed {
+                let goes = take_turn.execute(&mut stopped, |_| pending());
+                let goes = tokio::time::timeout(Duration::from_secs(1), goes).await;
+                assert!(goes.is_err(), "it goes until its worker stops");
+            } else {
+                let too_long = || ready(Tried::Stopped(internal("it took too long")));
+                let tried = take_turn.execute(&mut stopped, |_| too_long()).await;
+                let outcome = jobs.at(at(0)).finish_job.execute(&stopped, tried).await;
+                assert!(matches!(outcome.unwrap(), Outcome::Retried { .. }));
+            }
 
-        let asked_for = ScheduledRun { time: at(1) };
-        let asked_for = NewJob::new(SEND_SUMMARY, &asked_for).unwrap();
-        ask_for(&jobs, at(1), asked_for).await;
-        let over = TimeDelta::from_std(SEND_SUMMARY.timeout() + LEASE_GRACE).unwrap();
-        let before = at(0) + over - TimeDelta::seconds(10);
-        let mut next = claim(&jobs, before).await.remove(0);
-        assert_eq!(run(&jobs, before, &mut next, Ok(())).await, waits(before));
+            let asked_for = ScheduledRun { time: at(1) };
+            ask_for(&jobs, at(1), asked_for.job(SEND_SUMMARY).unwrap()).await;
+            let over = TimeDelta::from_std(SEND_SUMMARY.timeout() + LEASE_GRACE).unwrap();
+            let before = at(0) + over - TimeDelta::seconds(10);
+            for mut next in claim(&jobs, before).await {
+                assert_eq!(run(&jobs, before, &mut next, Ok(())).await, waits(before));
+            }
 
-        let now = at(0) + over;
-        let mut next = claim(&jobs, now).await.remove(0);
-        let ran = run(&jobs, now, &mut next, Ok(())).await;
-        assert_eq!(ran, (Some(at(1)), Outcome::Done));
+            let now = at(0) + over;
+            let mut ran_for = Vec::new();
+            for mut next in claim(&jobs, now).await {
+                let (time, outcome) = run(&jobs, now, &mut next, Ok(())).await;
+                assert_eq!(outcome, Outcome::Done);
+                ran_for.extend(time);
+            }
+            ran_for.sort();
+            // The lease of one whose worker was killed lasts for longer yet.
+            let after_it = if killed {
+                vec![at(1)]
+            } else {
+                vec![at(0), at(1)]
+            };
+            assert_eq!(ran_for, after_it);
+        }
     }
 }

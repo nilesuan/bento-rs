@@ -450,10 +450,6 @@ mod tests {
             unreachable!("a gauge only counts")
         }
 
-        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
-            unreachable!("a gauge only counts")
-        }
-
         async fn delete_died_before(
             &self,
             _: Timestamp,

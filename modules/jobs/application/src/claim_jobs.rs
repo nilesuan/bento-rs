@@ -251,6 +251,7 @@ mod tests {
     use super::*;
     use crate::{
         Enqueued,
+        take_turn::RunPayload,
         testing::{
             DELETE_CONTENT, DeadJobsDown, Jobs, LosesAnswers, SEND_RECEIPT, SEND_SUMMARY, at,
             enqueue, internal,
@@ -541,13 +542,9 @@ mod tests {
 
     /// As when its last try ends: see `FinishJob`.
     #[tokio::test(start_paused = true)]
-    async fn a_job_of_a_schedule_out_of_tries_frees_its_key_though_the_queues_answer_is_lost() {
+    async fn a_run_of_a_schedule_out_of_tries_frees_its_key_though_the_queues_answer_is_lost() {
         let jobs = Jobs::new();
-        let job = || {
-            NewJob::new(SEND_SUMMARY, &())
-                .unwrap()
-                .unique_by("schedule")
-        };
+        let job = || RunPayload::job(SEND_SUMMARY, at(0)).unwrap();
         jobs.at(at(0))
             .enqueue_job
             .execute(job(), None)

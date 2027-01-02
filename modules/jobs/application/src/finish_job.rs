@@ -1,14 +1,15 @@
 use std::{error::Error as _, sync::Arc};
 
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE,
+    ClaimedJob, DeadJob, DeadJobRepository, JobCatalog, JobQueue, QueuedJob, UNKNOWN_KIND_PATIENCE,
     UniqueKeys, clip_error, pass_over_delay, put_off_delay, retry_delay,
 };
-use kernel::{AppError, Clock, ErrorKind, Timestamp};
+use kernel::{AppError, Clock, ErrorKind, PageRequest, Timestamp};
 
 use crate::{
     Claim,
     enqueue_job::{refresh, release},
+    take_turn::RunPayload,
 };
 
 /// The code of the error that puts a job off for want of a turn, where the
@@ -95,7 +96,7 @@ impl FinishJob {
             Ok(()) => {
                 let left = self.queue.complete(&claim.job).await;
                 let job = claim.job.job();
-                if leaves_its_key(&self.catalog, job.kind(), &left) {
+                if leaves_its_key(&self.catalog, job, &left) {
                     release(&*self.keys, [job]).await;
                 }
                 left?;
@@ -204,20 +205,20 @@ impl FinishJob {
     }
 }
 
-/// Whether the unique key of a job of `kind` is to be released, now that the
-/// queue was asked to take the job out, and answered `left`: it is if the job
-/// has left the queue. If another claim holds the job, its lease having run
-/// out, that claim's try ends it, and releases its key.
+/// Whether the unique key of `job` is to be released, now that the queue was
+/// asked to take it out, and answered `left`: it is if the job has left the
+/// queue. If another claim holds the job, its lease having run out, that
+/// claim's try ends it, and releases its key.
 ///
 /// Where the queue does not say, only its answer may be lost, and then nobody
-/// else would release the key before it expires. A job of a schedule leaves it,
+/// else would release the key before it expires. A run of a schedule leaves it,
 /// so that no time is left out while nothing runs: should it come back, no
-/// other runs beside it ([`TakeTurn`](crate::TakeTurn)). Any other keeps it,
-/// since only the key keeps a second one out.
-fn leaves_its_key(catalog: &JobCatalog, kind: &str, left: &Result<bool, AppError>) -> bool {
+/// other runs beside it ([`TakeTurn`](crate::TakeTurn)). Any other job keeps
+/// it, also one of the same kind, since only the key keeps a second one out.
+fn leaves_its_key(catalog: &JobCatalog, job: &QueuedJob, left: &Result<bool, AppError>) -> bool {
     match left {
         Ok(left) => *left,
-        Err(_) => catalog.runs_on_a_schedule(kind),
+        Err(_) => RunPayload::of(catalog, job.kind(), job.payload()).is_some(),
     }
 }
 
@@ -242,7 +243,8 @@ pub(crate) struct Buried {
 /// Keeps the job of `death` as a dead job, then takes it out of the queue. If
 /// another claim holds it, the dead job is forgotten again.
 ///
-/// Of the dead jobs of a schedule, this keeps the newest, as `catalog` says.
+/// Of the dead jobs that a schedule queued itself, this keeps the one for the
+/// newest time, as `catalog` says.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
@@ -260,7 +262,7 @@ pub(crate) async fn bury(
         };
     }
     let left = queue.complete(death.job).await;
-    let leaves_its_key = leaves_its_key(catalog, job.kind(), &left);
+    let leaves_its_key = leaves_its_key(catalog, job, &left);
     let died = match left {
         // Only this death: if the other claim's try killed the job too, it
         // kept a dead job of its own in place of this one, which stays.
@@ -272,7 +274,7 @@ pub(crate) async fn bury(
     };
     if matches!(died, Ok(true))
         && catalog.keeps_newest_dead(job.kind())
-        && let Err(err) = dead.forget_older(&record).await
+        && let Err(err) = forget_older(dead, catalog, &record).await
     {
         tracing::warn!(
             error = ?err,
@@ -285,6 +287,31 @@ pub(crate) async fn bury(
         died,
         leaves_its_key,
     }
+}
+
+/// Forgets the dead jobs of `newest`'s schedule for times before its own, if
+/// the schedule queued all of them itself. It looks among the last hundred of
+/// the kind that died, and leaves what somebody else queued, whether as a run
+/// or for other work, as every dead job.
+async fn forget_older(
+    dead: &dyn DeadJobRepository,
+    catalog: &JobCatalog,
+    newest: &DeadJob,
+) -> Result<(), AppError> {
+    let place = |job: &DeadJob| {
+        let run = RunPayload::of(catalog, job.kind(), job.payload())?;
+        run.by_schedule.then(|| (run.time, job.id()))
+    };
+    let Some(newest_place) = place(newest) else {
+        return Ok(());
+    };
+    let last = PageRequest::first(PageRequest::MAX_LIMIT)?;
+    for job in dead.list(Some(newest.kind()), last).await?.items() {
+        if place(job).is_some_and(|place| place < newest_place) {
+            dead.forget(job).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Why a try failed, for admins and the logs: the error's code and
@@ -310,7 +337,7 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     use kernel::{
-        JobKind, NewJob, TimeDelta,
+        Actor, JobKind, NewJob, ScheduledRun, TimeDelta,
         testing::{ErrorEvent, TracedErrors},
     };
 
@@ -319,7 +346,7 @@ mod tests {
         Enqueued,
         testing::{
             DELETE_CONTENT, DeadJobsDown, Jobs, LosesAnswers, SEND_SUMMARY, at, enqueue, internal,
-            kill, kill_one_of,
+            kill, kill_this,
         },
     };
 
@@ -410,45 +437,83 @@ mod tests {
         );
     }
 
+    /// The job that the schedule of [`SEND_SUMMARY`] queues for `time`.
+    fn own(time: Timestamp) -> NewJob {
+        RunPayload::job(SEND_SUMMARY, time).unwrap()
+    }
+
+    /// One that somebody asked for, of the same kind.
+    fn asked_for(time: Timestamp) -> NewJob {
+        ScheduledRun { time }.job(SEND_SUMMARY).unwrap()
+    }
+
+    /// One of the same kind that is for other work, and unique by its own key.
+    fn other_work() -> NewJob {
+        let job = NewJob::new(SEND_SUMMARY, &"north").unwrap();
+        job.unique_by("north")
+    }
+
+    async fn ids_of_the_dead(jobs: &Jobs) -> Vec<uuid::Uuid> {
+        let dead = jobs.dead_jobs().await;
+        dead.iter().map(|dead| dead.id).collect()
+    }
+
     /// One that fails each time leaves one, not one after another.
     #[tokio::test]
-    async fn of_the_dead_jobs_of_a_schedule_the_newest_is_kept() {
+    async fn of_the_dead_jobs_that_a_schedule_queued_itself_the_newest_is_kept() {
         let jobs = Jobs::new();
-        for now in [at(0), at(900), at(1_800)] {
-            kill_one_of(&jobs, SEND_SUMMARY, now).await;
-            kill(&jobs, now).await;
-        }
+        kill_this(&jobs, at(0), own(at(0))).await;
+        kill_this(&jobs, at(900), own(at(900))).await;
+        let others = [
+            kill_this(&jobs, at(901), asked_for(at(0))).await,
+            kill_this(&jobs, at(902), other_work()).await,
+            kill(&jobs, at(903)).await,
+        ];
+        let newest = kill_this(&jobs, at(1_800), own(at(1_800))).await;
 
-        let dead = jobs.dead_jobs().await;
+        let [asked_for, other_work, of_another_kind] = others;
+        let kept = [newest, of_another_kind, other_work, asked_for];
+        assert_eq!(ids_of_the_dead(&jobs).await, kept);
+    }
 
-        let died: Vec<_> = dead
-            .iter()
-            .map(|dead| (dead.kind.as_str(), dead.died_at))
-            .collect();
-        let (summary, content) = (SEND_SUMMARY.name(), DELETE_CONTENT.name());
-        assert_eq!(
-            died,
-            [
-                (content, at(1_800)),
-                (summary, at(1_800)),
-                (content, at(900)),
-                (content, at(0))
-            ]
-        );
+    /// Of a day that an admin does again while the next one fails, both stay:
+    /// neither stands for the other. The next that dies takes both.
+    #[tokio::test]
+    async fn a_dead_job_that_an_admin_retried_in_vain_takes_no_newer_one_with_it() {
+        let jobs = Jobs::new();
+        let first = kill_this(&jobs, at(0), own(at(0))).await;
+        let retry = jobs.at(at(890)).retry_dead_job;
+        retry.execute(&Actor::system(), first).await.unwrap();
+        let again = jobs.at(at(890)).claim_jobs.execute(10).await.unwrap();
+        let second = kill_this(&jobs, at(900), own(at(900))).await;
+        let finish = jobs.at(at(901)).finish_job;
+        let gone = AppError::not_found("orders.not_found", "no such order");
+        let died = finish.execute(&again[0], Err(gone)).await;
+        assert_eq!(died.unwrap(), Outcome::Dead);
+
+        assert_eq!(ids_of_the_dead(&jobs).await, [first, second]);
+
+        let third = kill_this(&jobs, at(1_800), own(at(1_800))).await;
+        assert_eq!(ids_of_the_dead(&jobs).await, [third]);
     }
 
     /// The queue has forgotten the job, and only its answer was lost: nobody
     /// else would release the key, and the schedule's times would be left out
     /// until it expires.
     #[tokio::test(start_paused = true)]
-    async fn a_job_of_a_schedule_frees_its_key_though_the_queues_answer_is_lost() {
+    async fn a_run_of_a_schedule_frees_its_key_though_the_queues_answer_is_lost() {
         let gone = || AppError::not_found("orders.not_found", "no such order");
-        for (kind, frees_it) in [(SEND_SUMMARY, true), (DELETE_CONTENT, false)] {
+        let of_another_kind = NewJob::new(DELETE_CONTENT, &()).unwrap();
+        for (job, frees_it) in [
+            (own(at(0)), true),
+            (asked_for(at(0)), true),
+            (other_work(), false),
+            (of_another_kind.unique_by("files/1"), false),
+        ] {
             for outcome in [Ok(()), Err(gone())] {
                 let jobs = Jobs::new();
                 let now = jobs.at(at(0));
-                let job = || NewJob::new(kind, &()).unwrap().unique_by("schedule");
-                now.enqueue_job.execute(job(), None).await.unwrap();
+                now.enqueue_job.execute(job.clone(), None).await.unwrap();
                 let claims = now.claim_jobs.execute(10).await.unwrap();
                 let finish = FinishJob::new(
                     Arc::new(LosesAnswers(jobs.queue.clone())),
@@ -461,9 +526,9 @@ mod tests {
                 let ended = finish.execute(&claims[0], outcome).await;
 
                 assert_eq!(ended.unwrap_err().kind(), ErrorKind::Internal);
-                let next = now.enqueue_job.execute_and_tell(job(), None).await;
-                let queued = matches!(next.unwrap(), Enqueued::New(_));
-                assert_eq!(queued, frees_it, "{kind}");
+                let next = now.enqueue_job.execute_and_tell(job.clone(), None);
+                let queued = matches!(next.await.unwrap(), Enqueued::New(_));
+                assert_eq!(queued, frees_it, "{job:?}");
             }
         }
     }
@@ -472,13 +537,12 @@ mod tests {
     /// again: freed, its key would let a second one in beside it.
     #[tokio::test]
     async fn a_job_that_dies_while_the_store_of_dead_jobs_is_away_keeps_its_key() {
-        for kind in [SEND_SUMMARY, DELETE_CONTENT] {
+        for job in [own(at(0)), other_work()] {
             for claimed_again in [false, true] {
                 let jobs = Jobs::new();
-                let job = || NewJob::new(kind, &()).unwrap().unique_by("schedule");
                 let dispatch = async |now| {
                     let enqueue = jobs.at(now).enqueue_job;
-                    enqueue.execute_and_tell(job(), None).await.unwrap()
+                    enqueue.execute_and_tell(job.clone(), None).await.unwrap()
                 };
                 let first = dispatch(at(0)).await.id();
                 let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
@@ -506,7 +570,7 @@ mod tests {
 
                 assert_eq!(ended.unwrap_err().kind(), ErrorKind::Internal);
                 let held = Enqueued::Held(first);
-                assert_eq!(dispatch(now).await, held, "{kind}, {claimed_again}");
+                assert_eq!(dispatch(now).await, held, "{job:?}, {claimed_again}");
             }
         }
     }

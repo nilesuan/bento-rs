@@ -42,7 +42,7 @@ pub use measure_backlog::MeasureBacklog;
 pub use measure_schedules::MeasureSchedules;
 pub use queue_scheduled_job::{Looked, Progress, QueueScheduledJob};
 pub use retry_dead_job::RetryDeadJob;
-pub use take_turn::{ASK_AGAIN_AFTER, TakeTurn};
+pub use take_turn::{ASK_AGAIN_AFTER, TakeTurn, Tried};
 pub use view::DeadJobView;
 
 /// Every jobs use case, cloned into each transport (REST, GraphQL), and
@@ -368,10 +368,6 @@ mod testing {
             Err(internal("the store did not answer"))
         }
 
-        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
-            Err(internal("the store did not answer"))
-        }
-
         async fn delete_died_before(
             &self,
             _: Timestamp,
@@ -481,6 +477,11 @@ mod testing {
     /// Queues a job of `kind` at `now` that dies of its first try.
     pub async fn kill_one_of(jobs: &Jobs, kind: JobKind, now: Timestamp) -> Uuid {
         let job = NewJob::new(kind, &"files/1").unwrap();
+        kill_this(jobs, now, job).await
+    }
+
+    /// Queues `job` at `now`, which dies of its first try.
+    pub async fn kill_this(jobs: &Jobs, now: Timestamp, job: NewJob) -> Uuid {
         let id = jobs.at(now).enqueue_job.execute(job, None).await.unwrap();
         let claims = jobs.at(now).claim_jobs.execute(10).await.unwrap();
         let gone = AppError::not_found("files.not_found", "no file has that id");

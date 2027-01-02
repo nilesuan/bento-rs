@@ -1702,7 +1702,9 @@ mod schedules {
 mod unique {
     use std::sync::{Arc, Mutex};
 
-    use jobs_application::{Claim, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob};
+    use jobs_application::{
+        Claim, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob, Tried,
+    };
     use jobs_domain::{JobCatalog, KEY_HOLD};
     use kernel::{
         JobKind, NewJob, Schedule, ScheduledRun, When,
@@ -2123,6 +2125,20 @@ mod unique {
                 .execute(self.schedule, &mut self.progress, enqueue);
             looked.await.expect("everything answers")
         }
+
+        /// The job that it would queue `now`. It queues nothing, and leaves the
+        /// time as it was.
+        async fn would_queue(&mut self, now: Timestamp) -> NewJob {
+            *self.clock.lock().expect("the time") = now;
+            let mut job = None;
+            let keep = |queued| {
+                job = Some(queued);
+                std::future::ready(Err(AppError::internal("the check keeps it".to_owned())))
+            };
+            let looked = self.look.execute(self.schedule, &mut self.progress, keep);
+            looked.await.expect_err("nothing is queued");
+            job.expect("a time has come")
+        }
     }
 
     /// The time that the job of `claim` is for.
@@ -2232,8 +2248,8 @@ mod unique {
         assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
 
         // After it queued the job, and before it noted that.
+        let job = next.would_queue(minute(3)).await;
         claims(3).await;
-        let job = ScheduledRun { time: time(3) }.job(SWEEP).expect("a job");
         let queued = jobs.now().enqueue_job.execute(job, None).await;
         assert_eq!(next.looks_at(minute(3)).await, Looked::Held);
         goes_by().await;
@@ -2247,14 +2263,13 @@ mod unique {
     /// queued for the same time.
     async fn of_the_copies_of_a_job_that_a_queue_holds_one_runs(jobs: &Unique) {
         let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        let job = server.would_queue(minute(1)).await;
         assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
         let mut claims = vec![jobs.claim_one().await];
-        let carried: serde_json::Value = claims[0].job().payload().expect("JSON");
-        let run = ScheduledRun { time: time(1) }.job(SWEEP).expect("a job");
-        let key = run.unique_key().map(UniqueKey::of);
+        let key = job.unique_key().map(UniqueKey::of);
         for _ in 0..2 {
             let (id, now) = (JobId::generate(), jobs.queues_now());
-            let copy = QueuedJob::new(id, SWEEP.name(), carried.to_string(), now, now, None);
+            let copy = QueuedJob::new(id, SWEEP.name(), job.payload(), now, now, None);
             let pushed = jobs.queue.push(&copy.with_unique_key(key)).await;
             pushed.expect("push");
         }
@@ -2270,7 +2285,7 @@ mod unique {
             let turn = use_cases.take_turn.execute(claim, |job| {
                 let run: ScheduledRun = job.payload().expect("a run");
                 ran_for.push(run.time);
-                std::future::ready(Ok(()))
+                std::future::ready(Tried::Ended(Ok(())))
             });
             let ended = turn.await;
             assert_eq!(jobs.finish(claim, ended).await, Outcome::Done);
@@ -2307,7 +2322,6 @@ mod dead_jobs {
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
             passes_over_the_kinds_it_keeps_however_old,
-            forgets_those_of_a_kind_that_died_before_one,
             counts_the_dead_jobs_of_every_kind,
         ];
 
@@ -2498,28 +2512,6 @@ mod dead_jobs {
             Some(erasure),
             "kept, however old"
         );
-    }
-
-    async fn forgets_those_of_a_kind_that_died_before_one(dead_jobs: &dyn DeadJobRepository) {
-        let now = SystemClock.now();
-        let oldest = dead_at(DELETE_CONTENT, now - TimeDelta::hours(2));
-        let older = dead_at(DELETE_CONTENT, now);
-        let newest = dead_at(DELETE_CONTENT, now);
-        let later = dead_at(DELETE_CONTENT, now + TimeDelta::seconds(1));
-        let other = dead_at(ERASE_USER_DATA, now - TimeDelta::hours(3));
-        assert!(older.id() < newest.id(), "they died at the same moment");
-        for job in [&oldest, &older, &newest, &later, &other] {
-            dead_jobs.insert(job).await.expect("insert");
-        }
-
-        assert_eq!(dead_jobs.forget_older(&newest).await.expect("forget"), 2);
-        assert_eq!(dead_jobs.forget_older(&newest).await.expect("forget"), 0);
-
-        let left = dead_jobs
-            .list(None, PageRequest::default())
-            .await
-            .expect("list");
-        assert_eq!(left.items(), [later, newest, other]);
     }
 
     async fn counts_the_dead_jobs_of_every_kind(dead_jobs: &dyn DeadJobRepository) {

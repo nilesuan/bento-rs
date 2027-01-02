@@ -1341,10 +1341,6 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn forget_older(&self, _: &DeadJob) -> Result<u64, AppError> {
-            unreachable!("a sweep only deletes")
-        }
-
         async fn delete_died_before(
             &self,
             _: Timestamp,

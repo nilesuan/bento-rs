@@ -121,14 +121,16 @@ pub struct ScheduledRun {
 }
 
 impl ScheduledRun {
-    /// The job of `kind` for this time, unique by the schedule's own key:
-    /// while one waits, runs or is to be tried again, another queues nothing.
-    /// A use case that lets an admin run it now queues this.
+    /// The job of `kind` that a use case queues where somebody asks for a run
+    /// now. While one that was asked for waits, runs or is to be tried again,
+    /// another queues nothing. The times of the schedule still get their jobs.
     ///
-    /// One that does an earlier time again queues [`NewJob::new`] with this
-    /// run, and no key. Either job waits for its turn, and runs for this time.
+    /// A use case that does an earlier time again queues [`NewJob::new`] with
+    /// this run, and no key. Either job waits for its turn, and runs for this
+    /// time. One that carries more than the time is for other work: it has
+    /// nothing to do with the schedule.
     pub fn job(self, kind: JobKind) -> Result<NewJob, AppError> {
-        Ok(NewJob::new(kind, &self)?.unique_by("schedule"))
+        Ok(NewJob::new(kind, &self)?.unique_by("asked for"))
     }
 }
 
@@ -424,7 +426,7 @@ mod tests {
 
         assert_eq!(queued.payload(), r#"{"time":"2027-01-01T06:30:00Z"}"#);
         assert_eq!(job.payload::<ScheduledRun>().unwrap(), run);
-        assert_eq!(queued.unique_key(), Some("schedule"));
+        assert_eq!(queued.unique_key(), Some("asked for"));
         assert_eq!(queued.run_at(), None, "at once, however late");
     }
 

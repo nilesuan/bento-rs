@@ -1364,18 +1364,6 @@ impl DeadJobRepository for PgDeadJobRepository {
         Ok(deleted.rows_affected() == 1)
     }
 
-    async fn forget_older(&self, job: &DeadJob) -> Result<u64, AppError> {
-        let deleted =
-            sqlx::query("DELETE FROM jobs.dead_jobs WHERE kind = $1 AND (died_at, id) < ($2, $3)")
-                .bind(job.kind())
-                .bind(PgTimestamp::from(job.died_at()))
-                .bind(job.id().as_uuid())
-                .execute(self.db.writer())
-                .await
-                .map_err(AppError::internal)?;
-        Ok(deleted.rows_affected())
-    }
-
     async fn delete_died_before(
         &self,
         before: Timestamp,
