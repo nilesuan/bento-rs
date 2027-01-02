@@ -232,6 +232,10 @@ mod postgres {
         let kept = tokio::time::timeout(Duration::from_secs(10), keys.refresh(&held, until)).await;
         let err = kept.expect("it ends").expect_err("no answer");
         assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(
+            platform::busy::is_busy(&err),
+            "a request gets a 503: {err:?}"
+        );
         lock.rollback().await.expect("rollback");
 
         // It waits until the first job's key says that this job is queued.

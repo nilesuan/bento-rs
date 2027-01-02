@@ -1687,6 +1687,7 @@ mod tests {
 
             assert_eq!(started.elapsed(), waits);
             assert_eq!(failed.kind(), ErrorKind::Internal);
+            assert!(platform::busy::is_busy(&failed), "it gets a 503");
             assert_eq!(
                 failed.source().unwrap().to_string(),
                 format!("the job queue did not answer within {waits:?}")

@@ -626,6 +626,8 @@ fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, OA
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::body::to_bytes;
     use serde_json::{Value, json};
 
@@ -661,6 +663,37 @@ mod tests {
         assert_eq!(
             body,
             json!({ "error": "server_error", "error_description": "internal error" })
+        );
+    }
+
+    /// What tells each error for that of a busy server.
+    struct Busy;
+
+    impl web::TellsBusy for Busy {
+        fn is_busy(&self, _: &AppError) -> bool {
+            true
+        }
+
+        fn log(&self, _: &AppError) {}
+    }
+
+    /// A code may be used up, and a refresh token replaced: a client that
+    /// sent either again at once could lose its session.
+    #[tokio::test]
+    async fn a_server_that_is_too_busy_says_so_in_oauths_form_and_not_when_to_come_again() {
+        let refused = async { refused(AppError::internal("every connection is in use")) };
+
+        let (status, headers, body) = read(web::telling_busy(Arc::new(Busy), refused).await).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert!(!headers.contains_key(header::RETRY_AFTER));
+        assert_eq!(body["error"], "temporarily_unavailable");
+        let description = body["error_description"].as_str().unwrap();
+        assert!(
+            description.ends_with("may have been saved"),
+            "{description}"
         );
     }
 

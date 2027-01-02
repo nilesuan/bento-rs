@@ -1,9 +1,10 @@
 //! A server whose database has more to do than it can take says so, and is not
 //! taken for a broken one (ADR 0248): with every connection of a pool in use,
-//! a request hears 503 `request.server_busy` once it has waited for one, over
-//! REST, over GraphQL and at the token endpoint, and is told when to come back
-//! if it has written nothing. What is broken stays a 500, logged as an error.
-//! Ignored by default, like the contracts' Postgres runs.
+//! as while a table is locked, a request hears 503 `request.server_busy` once
+//! it has waited for one, over REST, over GraphQL and at the token endpoint,
+//! and is told when to come back if it has written nothing. What is broken
+//! stays a 500, logged as an error. Ignored by default, like the contracts'
+//! Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -34,7 +35,7 @@ mod postgres {
         resources::{Opening, Resources},
     };
     use serde_json::{Value, json};
-    use sqlx::{PgPool, Postgres, pool::PoolConnection};
+    use sqlx::{Connection as _, PgConnection, PgPool, Postgres, pool::PoolConnection};
     use tower::ServiceExt as _;
 
     use super::database::Database;
@@ -131,6 +132,7 @@ mod postgres {
                 graphiql: false,
                 introspection: false,
                 openapi: false,
+                allowed_hosts: Vec::new(),
                 request_limits: RequestLimits::off(),
                 read_your_writes: resources.read_your_writes(),
             }
@@ -232,45 +234,52 @@ mod postgres {
         std::env::var("DATABASE_URL").expect("DATABASE_URL is set")
     }
 
+    /// The first requests wait for the table, each with a connection, and the
+    /// others for one of those.
     #[test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    fn a_request_that_gets_no_connection_hears_that_the_server_is_busy() {
+    fn while_a_table_is_locked_a_request_that_gets_no_connection_hears_that_the_server_is_busy() {
         let admin_url = admin_url();
-        let shared = Database::create("busy_handler_shared", &admin_url);
-        let orders = Database::create("busy_handler_orders", &admin_url);
+        let shared = Database::create("busy_table_shared", &admin_url);
+        let orders = Database::create("busy_table_orders", &admin_url);
         run(async {
             let app = TestApp::start(&shared, &orders).await;
             let token = app.sign_up().await;
             let order = Some(json!({ "totalCents": 700 }));
-            let placed = app
-                .call(Method::POST, "/api/v1/orders", &token, order.clone())
-                .await;
+            let over_rest = |method, body| app.call(method, "/api/v1/orders", &token, body);
+            let over_graphql = |body| app.call(Method::POST, "/graphql", &token, Some(body));
+            let placed = over_rest(Method::POST, order.clone()).await;
             assert_eq!(placed.status, StatusCode::CREATED, "{placed:?}");
+            let mut someone = PgConnection::connect(&orders.url).await.expect("connect");
+            let mut lock = someone.begin().await.expect("begin");
+            sqlx::query("LOCK TABLE orders.orders")
+                .execute(&mut *lock)
+                .await
+                .expect("the table is locked");
             let logged = TracedErrors::start();
-            let held = app.hold_all("orders").await;
 
-            let (list, place, over_graphql, place_over_graphql, batch) = tokio::join!(
-                app.call(Method::GET, "/api/v1/orders", &token, None),
-                app.call(Method::POST, "/api/v1/orders", &token, order.clone()),
-                app.call(
-                    Method::POST,
-                    "/graphql",
-                    &token,
-                    Some(json!({ "query": LIST }))
-                ),
-                app.call(
-                    Method::POST,
-                    "/graphql",
-                    &token,
-                    Some(json!({ "query": PLACE }))
-                ),
-                app.call(
-                    Method::POST,
-                    "/graphql",
-                    &token,
-                    Some(json!([{ "query": LIST }, { "query": PLACE }, { "query": "{ __typename }" }])),
-                ),
-            );
+            let first = async {
+                let list = || over_rest(Method::GET, None);
+                let (one, two) = tokio::join!(list(), list());
+                [one, two]
+            };
+            let others = async {
+                let pool = app.pool("orders");
+                while pool.size() < 2 || pool.num_idle() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let batch = [LIST, PLACE, "{ __typename }"].map(|query| json!({ "query": query }));
+                let answers = tokio::join!(
+                    over_rest(Method::GET, None),
+                    over_rest(Method::POST, order),
+                    over_graphql(json!({ "query": LIST })),
+                    over_graphql(json!({ "query": PLACE })),
+                    over_graphql(json!(batch)),
+                );
+                lock.rollback().await.expect("rollback");
+                answers
+            };
+            let (first, (list, place, query, mutation, batch)) = tokio::join!(first, others);
 
             let busy = StatusCode::SERVICE_UNAVAILABLE;
             list.is(busy, "request.server_busy", Some("5"));
@@ -286,8 +295,8 @@ mod postgres {
                 "reason": "request.server_busy",
             });
             for (answer, extended) in [
-                (&over_graphql.body, &wait),
-                (&place_over_graphql.body, &check_first),
+                (&query.body, &wait),
+                (&mutation.body, &check_first),
                 (&batch.body[0], &wait),
                 (&batch.body[1], &check_first),
             ] {
@@ -296,10 +305,13 @@ mod postgres {
             assert_eq!(batch.body[2]["data"]["__typename"], "Query", "{batch:?}");
             assert_eq!(logged.events(), [], "nothing is broken");
 
-            // And it is over as soon as there is a connection again.
-            drop(held);
-            let listed = app.call(Method::GET, "/api/v1/orders", &token, None).await;
-            assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
+            // And it is over as soon as the table is free: the orders of the
+            // others are not there.
+            let last = over_rest(Method::GET, None).await;
+            for list in first.into_iter().chain([last]) {
+                assert_eq!(list.status, StatusCode::OK, "{list:?}");
+                assert_eq!(list.body["items"].as_array().map(Vec::len), Some(1));
+            }
         });
     }
 
