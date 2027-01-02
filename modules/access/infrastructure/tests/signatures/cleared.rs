@@ -26,6 +26,13 @@ fn a_group(name: &str) -> HolderId {
     HolderId::Group(GroupId::from_uuid(id(name)))
 }
 
+fn of_a_principal(id: Uuid) -> EmptyHolder {
+    EmptyHolder::Principal {
+        row: id,
+        who: Some(id),
+    }
+}
+
 /// Does to `holder` what the command does.
 async fn clear(
     store: &PgAccessStore,
@@ -331,7 +338,7 @@ mod postgres {
             let refused = store.find_broken(holder).await;
             let refused = refused.expect_err("nobody can tell whether it counts");
             assert_eq!(refused.code(), "internal", "{mode:?}");
-            let empty = EmptyHolder::Principal(ADA);
+            let empty = of_a_principal(ADA);
             let refused = store.clear(&empty, &change()).await;
             let refused = refused.expect_err("nobody can tell whether it counts");
             assert_eq!(refused.code(), "internal", "{mode:?}");
@@ -373,7 +380,7 @@ mod postgres {
             let refused = command().find_broken(holder).await;
             is_lost(refused.expect_err("nobody can tell"), table);
         }
-        let ada = EmptyHolder::Principal(ADA);
+        let ada = of_a_principal(ADA);
         let refused = command().clear(&ada, &change()).await;
         is_lost(refused.expect_err("nobody can tell"), "access.principals");
         assert_eq!((world.stored().await, world.records().await), before);
@@ -443,7 +450,7 @@ mod postgres {
             world.put_back().await;
             world.run(sql).await;
             let records = world.records().await;
-            let mallory = EmptyHolder::Principal(MALLORY);
+            let mallory = of_a_principal(MALLORY);
             let (one, two) = (change(), change());
             let (one, two) = tokio::join!(
                 world.store.clear(&mallory, &one),

@@ -367,7 +367,7 @@ impl InstallBuiltIns {
             if !policy.is_built_in() {
                 // Written when the catalog accepted it: one that it no
                 // longer accepts may hold a statement that never applies.
-                if self.catalog.validate(policy.document()).is_err() {
+                if self.catalog.validate_for(policy.document(), None).is_err() {
                     report.stale.push(urn);
                 }
             } else if shipped.iter().any(|shipped| &shipped.name == name) {
@@ -742,7 +742,7 @@ mod tests {
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
     use kernel::{
-        Action, Author, ChangeFilter, FixedClock, Page, PageRequest, SystemClock,
+        Action, Author, ChangeFilter, FixedClock, Page, PageRequest, ResourceType, SystemClock,
         testing::TracedErrors,
     };
     use serde_json::json;
@@ -780,7 +780,7 @@ mod tests {
         const V1: ModuleAccess = ModuleAccess {
             module: "reports",
             actions: &[Action::new("reports:Read"), Action::new("reports:Write")],
-            resource_types: &["report"],
+            resource_types: &[ResourceType::new("report")],
             condition_keys: &[],
             policies: &[
                 BuiltInPolicy {
@@ -858,7 +858,7 @@ mod tests {
         const REPORTS: ModuleAccess = ModuleAccess {
             module: "reports",
             actions: &[Action::new("reports:Read")],
-            resource_types: &["report"],
+            resource_types: &[ResourceType::new("report")],
             condition_keys: &[],
             policies: &[BuiltInPolicy {
                 name: "ReportsRead",
@@ -893,7 +893,7 @@ mod tests {
         const NEWER: ModuleAccess = ModuleAccess {
             module: "reports",
             actions: &[Action::new("reports:Read")],
-            resource_types: &["report"],
+            resource_types: &[ResourceType::new("report")],
             condition_keys: &[],
             policies: &[BuiltInPolicy {
                 name: "ReportsRead",
@@ -942,7 +942,7 @@ mod tests {
     const REPORTS_V1: ModuleAccess = ModuleAccess {
         module: "reports",
         actions: &[Action::new("reports:Read"), Action::new("reports:Write")],
-        resource_types: &["report"],
+        resource_types: &[ResourceType::new("report")],
         condition_keys: &[],
         policies: &[BuiltInPolicy {
             name: "ReportsRead",
@@ -1383,7 +1383,7 @@ mod tests {
         const V1: ModuleAccess = ModuleAccess {
             module: "reports",
             actions: &[Action::new("reports:Read")],
-            resource_types: &["report"],
+            resource_types: &[ResourceType::new("report")],
             condition_keys: &[],
             policies: &[],
             revision: 1,

@@ -6,7 +6,7 @@
 //! read any order through `OrdersReadOnlyAccess`. The access module checks
 //! every policy against [`MODULE_ACCESS`].
 
-use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 
 use crate::{Order, OrderId, OrderStatus};
 
@@ -61,7 +61,7 @@ fn status(status: OrderStatus) -> &'static str {
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "orders",
     actions: &[PLACE_ORDER, GET_ORDER, LIST_ORDERS, CANCEL_ORDER],
-    resource_types: &["order"],
+    resource_types: &[ResourceType::new("order")],
     condition_keys: &[CUSTOMER_ID, STATUS, TOTAL_CENTS],
     policies: &[
         BuiltInPolicy {

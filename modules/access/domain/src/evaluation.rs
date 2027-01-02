@@ -1,10 +1,22 @@
 //! Evaluating policies for a request, with IAM's rules: everything is
 //! denied unless a statement allows it, and a statement that denies it wins
 //! over any that allows it.
+//!
+//! Where the deployment has tenants, two layers of policies apply to a caller
+//! in one, the deployment's and the tenant's, and which of them has a say
+//! depends on whose the thing is that the request is about ([`Asked`],
+//! ADR 0221).
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-use crate::{Effect, Policy, document::Statement};
+use kernel::{AccessRequest, Actor, TenantId, URN_PREFIX};
+use uuid::Uuid;
+
+use crate::{
+    Admins, Catalog, Effect, Policy, Whose,
+    document::Statement,
+    layers::{Answer, Said, decide},
+};
 
 /// The id of the signed-in user making the request. Missing for anonymous
 /// callers. `urn:bento::users:user/${principal:Id}` is the caller's own user.
@@ -15,6 +27,8 @@ pub const PRINCIPAL_ROLE: &str = "principal:Role";
 /// Every group the caller is a member of. Multivalued; missing for a
 /// caller in no group.
 pub const PRINCIPAL_GROUP: &str = "principal:Group";
+/// The tenant that the caller is in, by its id. Missing for who is in none.
+pub const PRINCIPAL_TENANT: &str = "principal:Tenant";
 /// When the request is made (RFC 3339), for the `Date…` operators.
 pub const CURRENT_TIME: &str = "request:CurrentTime";
 /// The address the request comes from, for `IpAddress` and `NotIpAddress`.
@@ -26,6 +40,7 @@ pub const GLOBAL_KEYS: &[&str] = &[
     PRINCIPAL_ID,
     PRINCIPAL_ROLE,
     PRINCIPAL_GROUP,
+    PRINCIPAL_TENANT,
     CURRENT_TIME,
     SOURCE_IP,
 ];
@@ -81,49 +96,171 @@ pub enum Verdict {
     NotAllowed,
 }
 
-/// Evaluates `policies` for `action` on `resource`.
+/// The policies of one layer that apply to a caller, and the facts that they
+/// test: an admin of a tenant's is none of the deployment's (ADR 0221).
+pub struct Layer<'a, P> {
+    /// The tenant whose policies they are, or none for the deployment's.
+    pub of: Option<TenantId>,
+    pub policies: P,
+    pub context: &'a Context,
+}
+
+/// A request, as the policies of each layer see what it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked<'a> {
+    action: &'a str,
+    /// The name of what it is about, as the use case gave it, and as each
+    /// policy of a tenant's names it.
+    name: &'a str,
+    /// The same with the tenant's place filled in, where it is a tenant's: as
+    /// the deployment's policies name it.
+    whole: Cow<'a, str>,
+    whose: Whose,
+    /// The tenant that the caller is in.
+    tenant: Option<TenantId>,
+    caller: Option<Uuid>,
+    changes_access: bool,
+}
+
+impl<'a> Asked<'a> {
+    /// What `actor` asks by `request`, where `catalog` says whose each type of
+    /// resource is ([`Catalog::whose`]).
+    pub fn of(catalog: &Catalog, actor: &Actor, request: &'a AccessRequest) -> Self {
+        let (whose, tenant) = (catalog.whose(actor, request), actor.tenant());
+        let name = request.resource();
+        let whole = match (whose, tenant, after_the_tenant(name)) {
+            (Whose::Tenants, Some(tenant), Some(rest)) => {
+                Cow::Owned(format!("{URN_PREFIX}{tenant}:{rest}"))
+            }
+            _ => Cow::Borrowed(name),
+        };
+        Self {
+            whole,
+            whose,
+            tenant,
+            ..Self::without_tenants(actor, request)
+        }
+    }
+
+    /// As [`of`](Self::of), in a deployment without tenants: everything is its
+    /// own.
+    pub fn without_tenants(actor: &Actor, request: &'a AccessRequest) -> Self {
+        Self {
+            caller: actor.principal_id(),
+            changes_access: request.changes_access(),
+            ..Self::by_name(request.action().name(), request.resource())
+        }
+    }
+
+    fn by_name(action: &'a str, name: &'a str) -> Self {
+        Self {
+            action,
+            name,
+            whole: Cow::Borrowed(name),
+            whose: Whose::Deployments,
+            tenant: None,
+            caller: None,
+            changes_access: false,
+        }
+    }
+
+    /// Evaluates the policies of `layers`, each of which has a say as far as
+    /// whose the thing is gives it one. Where the settings list who may be an
+    /// admin, `admins`, the deployment's policies give nobody else an admin's
+    /// power ([`Admins`]): the list is about them alone, and not about a
+    /// tenant's.
+    pub fn evaluate<'c, 'p, P>(
+        &self,
+        layers: impl IntoIterator<Item = Layer<'c, P>>,
+        admins: Option<&Admins>,
+    ) -> Verdict
+    where
+        P: IntoIterator<Item = &'p Policy>,
+    {
+        let (mut said, mut by) = (Vec::new(), Vec::new());
+        for layer in layers {
+            for policy in layer.policies {
+                for statement in policy.document().statements() {
+                    if let Some(heard) = self.hear(layer.of, statement, layer.context, admins) {
+                        said.push(heard);
+                        by.push((policy, statement));
+                    }
+                }
+            }
+        }
+        let found = |at: usize| by.get(at).expect("one for each that was said");
+        match decide(self.tenant.map(as_number), self.whose, &said) {
+            Answer::Allowed(at) => {
+                let (policy, statement) = found(at);
+                Verdict::Allowed {
+                    policy: policy.name().to_string(),
+                    statement: statement.sid.clone(),
+                }
+            }
+            Answer::Denied(at) => {
+                let (policy, statement) = found(at);
+                Verdict::Denied {
+                    policy: policy.name().to_string(),
+                    statement: statement.sid.clone(),
+                }
+            }
+            Answer::NotAllowed => Verdict::NotAllowed,
+        }
+    }
+
+    /// What `statement` says of the request, in a policy of the tenant `of` or
+    /// of the deployment. None if it does not apply, or if it allows what the
+    /// list of admins does not let it.
+    fn hear(
+        &self,
+        of: Option<TenantId>,
+        statement: &Statement,
+        context: &Context,
+        admins: Option<&Admins>,
+    ) -> Option<Said> {
+        let name = if of.is_some() { self.name } else { &self.whole };
+        if !statement.applies(self.action, name, context) {
+            return None;
+        }
+        let denies = statement.effect == Effect::Deny;
+        let listed = |admins: &Admins| admins.heed(self.caller, self.changes_access, statement);
+        if of.is_none() && !denies && !admins.is_none_or(listed) {
+            return None;
+        }
+        let in_the_tenant = self.tenant.zip(after_the_tenant(self.name));
+        Some(Said {
+            by: of.map(as_number),
+            denies,
+            names_tenants: in_the_tenant
+                .is_some_and(|(tenant, rest)| statement.names_in(tenant, rest, context)),
+        })
+    }
+}
+
+fn as_number(tenant: TenantId) -> u128 {
+    tenant.as_uuid().as_u128()
+}
+
+/// What comes after the tenant's place in the name of a resource, which a use
+/// case leaves empty: `orders:order/1` of `urn:bento::orders:order/1`.
+pub(crate) fn after_the_tenant(name: &str) -> Option<&str> {
+    name.strip_prefix(URN_PREFIX)?.strip_prefix(':')
+}
+
+/// Evaluates `policies` for `action` on `resource`, where everything is the
+/// deployment's and anybody may be an admin.
 pub fn evaluate<'a>(
     policies: impl IntoIterator<Item = &'a Policy>,
     action: &str,
     resource: &str,
     context: &Context,
 ) -> Verdict {
-    evaluate_with(policies, action, resource, context, |_| true)
-}
-
-/// As [`evaluate`], where a statement that `counts` is false for says
-/// nothing. It is asked about those that apply alone.
-pub(crate) fn evaluate_with<'a>(
-    policies: impl IntoIterator<Item = &'a Policy>,
-    action: &str,
-    resource: &str,
-    context: &Context,
-    counts: impl Fn(&Statement) -> bool,
-) -> Verdict {
-    let mut allowed = None;
-    for policy in policies {
-        for statement in policy.document().statements() {
-            if !statement.applies(action, resource, context) || !counts(statement) {
-                continue;
-            }
-            match statement.effect {
-                Effect::Deny => {
-                    return Verdict::Denied {
-                        policy: policy.name().to_string(),
-                        statement: statement.sid.clone(),
-                    };
-                }
-                Effect::Allow => {
-                    allowed
-                        .get_or_insert_with(|| (policy.name().to_string(), statement.sid.clone()));
-                }
-            }
-        }
-    }
-    match allowed {
-        Some((policy, statement)) => Verdict::Allowed { policy, statement },
-        None => Verdict::NotAllowed,
-    }
+    let only = Layer {
+        of: None,
+        policies,
+        context,
+    };
+    Asked::by_name(action, resource).evaluate([only], None)
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Add an action or a policy
 
-1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
+1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, a tenant's unless its `ResourceType` says otherwise, with a function that names one with `kernel::urn`; a new fact for policies, in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`), whose `revision` goes up by one. Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data: admins write policies, roles and groups, and say who holds them, through the API ([its routes](../docs/architecture.md#http-surface)). Changes apply from the caller's next request.
 

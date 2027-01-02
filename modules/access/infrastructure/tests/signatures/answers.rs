@@ -61,7 +61,11 @@ impl World {
         let pool = PgPoolOptions::new().connect_lazy_with(options);
         let keys = keys(&self.pool, EncryptionMode::On).await;
         let store = PgAccessStore::new(pool.clone(), keys);
-        World { pool, store }
+        World {
+            pool,
+            store,
+            names: self.names.clone(),
+        }
     }
 
     /// The same, where `=` for the type `of` takes each of `swapped` for the
@@ -250,7 +254,8 @@ mod postgres {
         world
             .run(
                 "ALTER TABLE access.roles DROP CONSTRAINT roles_name_key;
-                 ALTER TABLE access.groups DROP CONSTRAINT groups_name_key",
+                 ALTER TABLE access.groups DROP CONSTRAINT groups_name_key;
+                 DROP INDEX access.roles_tenant_name_key, access.groups_tenant_name_key",
             )
             .await;
         let broken = [
@@ -261,7 +266,7 @@ mod postgres {
                 &[
                     ("FOR NO KEY UPDATE", IDS),
                     ("FROM access.roles AS signed", IDS),
-                    ("SELECT id, name, description FROM", IDS),
+                    ("SELECT id, name, description, NULL::uuid FROM", IDS),
                     ("DELETE FROM access.role_policies", IDS),
                     ("DELETE FROM access.role_policies", POLICIES),
                     ("UPDATE access.roles SET name", IDS),
@@ -271,7 +276,7 @@ mod postgres {
                 HolderId::Group(GroupId::from_uuid(id("staff"))),
                 "UPDATE access.groups SET description = 'Another.' WHERE id = $staff",
                 &[
-                    ("SELECT id, name, description FROM", GROUPS),
+                    ("SELECT id, name, description, NULL::uuid FROM", GROUPS),
                     ("DELETE FROM access.group_roles", GROUPS),
                     ("DELETE FROM access.group_roles", ROLES),
                     ("DELETE FROM access.group_policies", GROUPS),
@@ -376,7 +381,8 @@ mod postgres {
                                      WHEN name = 'admin' THEN 'clerk'
                                      WHEN name = 'clerk' THEN 'admin'
                                      ELSE name END AS name,
-                            description, built_in, built_in_revision, key_version, signature
+                            description, built_in, built_in_revision, tenant_id, key_version,
+                            signature
                      FROM access.stored_roles",
             )
             .await;
@@ -407,7 +413,10 @@ mod postgres {
                     SET name = CASE name WHEN 'admin' THEN 'clerk' ELSE 'admin' END
                     WHERE name IN ('admin', 'clerk')";
         world
-            .run("ALTER TABLE access.roles DROP CONSTRAINT roles_name_key")
+            .run(
+                "ALTER TABLE access.roles DROP CONSTRAINT roles_name_key;
+                 DROP INDEX access.roles_tenant_name_key",
+            )
             .await;
         world.run(swap).await;
         let mut other = world.pool.begin().await.expect("begin");

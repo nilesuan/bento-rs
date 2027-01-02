@@ -541,7 +541,7 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
      ```
 
      Do not run it in two cases. Where `on` was set before the rows of an earlier release were signed, take the [steps of the upgrade](../guides/encrypt-sensitive-data.md#2-bring-a-database-that-was-used-without-encryption) instead. And where the rows name a version that `access.data_keys` has not, go by the entry below on such a version first: without its key, a row that is right does not count either.
-  3. Find them all: `bento keys check access`, with the settings of the instances, changes nothing, and names each such row, by its table and its id. In `access.principals`, the id is the user's or the service account's.
+  3. Find them all: `bento keys check access`, with the settings of the instances, changes nothing, and names each such row, by its table and its id. In `access.principals`, the id is the user's or the service account's. In a [tenant](../architecture.md#tenants), it is that of the row, whose `principal_id` is theirs.
   4. Put each right, the policies first, then the roles and the groups, then the principals:
      - **A built-in policy that was changed:** each start of a server writes it again as it ships, and so does `bento admins`, which also shows who is an admin now. What had it still has it. A start cannot do so while another row has its name, `a built-in policy does not count, and cannot be written again: …` in the log, or `another row has the name of a built-in role or policy`: the end of this step says what to do then.
      - **A built-in policy that was gone**, `a built-in policy that Bento had made was gone: …` in the log: a start has written it again, and attached it to nothing. A later release may have retired it, and this one runs again after a rollback: then attach it with `bento attach-policy <role> <policy>` to each role that is to have it ([which](build-and-deployment.md#where-a-policy-is-attached)). Otherwise somebody deleted it. Its id is the same as before. So put back the rows of `access.role_policies`, `access.group_policies` and `access.principal_policies` that named it, from a backup. Without one, whoever had it stays refused, and the check names them: take the steps below for each.
@@ -557,7 +557,7 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
        ```
 
      - **A role or a group that somebody added with SQL,** which no change that the server recorded names: delete its row, with SQL. It goes from the lists of those to whom it was given, too.
-     - **A role, a group or a principal:** `bento clear-grants <table> <id>`, with the table and the id as the check names them, such as `bento clear-grants access.roles 0192f0c1-2d3e-7a4b-8c5d-6e7f80910a1b`. It takes away all that the row gives, prints what that was, and signs what is left, so that the row counts from the next request. The record of it is `access:ClearGrants`, by the system. It refuses a row that counts, and so each row while `APP_ENCRYPTION` is `both` or `off`. It refuses one, too, that names a version of the module's key that there is not: where that version is lost, the row may be right, and nothing should be taken away. So step 2 comes first.
+     - **A role, a group or a principal:** `bento clear-grants <table> <id>`, with the table and the id as the check names them, such as `bento clear-grants access.roles 0192f0c1-2d3e-7a4b-8c5d-6e7f80910a1b`. It takes away all that the row gives, prints what that was, and signs what is left, so that the row counts from the next request. Where the row is a [tenant](../architecture.md#tenants)'s, it says which, and works there alone. The record of it is `access:ClearGrants`, by the system. It refuses a row that counts, and so each row while `APP_ENCRYPTION` is `both` or `off`. It refuses one, too, that names a version of the module's key that there is not: where that version is lost, the row may be right, and nothing should be taken away. So step 2 comes first.
 
      **Another row may have the name of the one that you put right.** `clear-grants` answers `access.name_taken` then, and a start says so in the log, as above. Where somebody added that other row, delete it. Where they gave two rows each other's names, this swaps them back. It is for two policies: for two roles or two groups, `table` is `roles` or `groups`. Both count again then, if nothing else was changed in them:
 
@@ -570,7 +570,7 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
      SQL
      ```
   5. Give back what belongs there. `clear-grants` also takes away what denies something, and nothing stops those whom it concerned until you give that back: so begin with it. As long as nobody is an admin, give the role `admin` its policy before that.
-     - **A built-in role** has no policy now, and no start gives it one. `clear-grants` prints an `attach-policy` command for each that ships with it: run those that belong there. No start makes one again whose row is gone, either, `a built-in role that Bento had made is gone: …` in the log: `bento attach-policy <role> <policy>` makes it, with that policy alone. Then attach the others that belong to it, without those that an admin had taken from it, as the records say. Whoever was given the role needs their row put right too, but nobody is given `authenticated`, `anonymous` or `service`. Begin with `authenticated`: until it is back, everybody who is signed in is refused, admins too.
+     - **A built-in role** has no policy now, and no start gives it one. `clear-grants` prints an `attach-policy` command for each that ships with it, with the tenant where it is one's: run those that belong there. No start makes one again whose row is gone, either, `a built-in role that Bento had made is gone: …` in the log: `bento attach-policy <role> <policy>` makes it, with that policy alone. Then attach the others that belong to it, without those that an admin had taken from it, as the records say. Whoever was given the role needs their row put right too, but nobody is given `authenticated`, `anonymous` or `service`. Begin with `authenticated`: until it is back, everybody who is signed in is refused, admins too.
      - **Any other role, and a group,** has the name and the description that its row says, and somebody may have changed those. `clear-grants` prints both: see that they are its own before you give it anything, since whoever has it gets that too.
      - **Everything else** goes over the API, by an admin, a policy that denies something included. What the command printed may be what somebody forged, so go by the records of changes. For a principal, `GET /api/v1/access/changes?principal=<id>` lists them. For a role this does, and for a group with `group/<name>` in place of `role/<name>`:
 
@@ -595,14 +595,33 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
        psql "${IDENTITY_DATABASE_URL:-$DATABASE_URL}" -Atc "SELECT id FROM identity.service_accounts"
      } | sort > accounts
      psql "${ACCESS_DATABASE_URL:-$DATABASE_URL}" -At <<'SQL' | sort | join -t '|' - accounts
-     SELECT l.principal_id, l.changed_at, l.action, l.resource FROM (
-       SELECT DISTINCT ON (principal_id) * FROM access.changes WHERE principal_id IS NOT NULL
-         ORDER BY principal_id, changed_at DESC, id DESC) AS l
-       WHERE NOT EXISTS (SELECT 1 FROM access.principals p WHERE p.id = l.principal_id);
+     SELECT l.principal_id, l.changed_at, l.action, l.resource, l.tenant_id FROM (
+       SELECT DISTINCT ON (tenant_id, principal_id) * FROM access.changes WHERE principal_id IS NOT NULL
+         ORDER BY tenant_id, principal_id, changed_at DESC, id DESC) AS l
+       WHERE NOT EXISTS (SELECT 1 FROM access.principals p
+         WHERE p.tenant_id = l.tenant_id AND coalesce(p.principal_id, p.id) = l.principal_id);
      SQL
      ```
 
-     The last change of some may be `users:DeleteUser` or `identity:DeleteServiceAccount`, though the account is there. That is in order for a user who was deleted and came back behind an identity provider, with the same id, and for a service account whose deletion stopped halfway: delete it again. A user whose last change is `identity:DeleteServiceAccount` lost all that they held with a service account that somebody had added under their id, and that an admin deleted once `bento keys rotate` had signed it as it was, with `APP_ENCRYPTION=both`. Otherwise somebody added that record, to hide what they did. Whoever had nothing left before the upgrade to 0.5.0 is listed too, with that as their last change. `GET /api/v1/access/changes?principal=<id>` says what each one had. Give it back over the API.
+     At the end of each line is the [tenant](../architecture.md#tenants) where they held it, zeros for the deployment itself. The last change of some may be `users:DeleteUser` or `identity:DeleteServiceAccount`, though the account is there. That is in order for a user who was deleted and came back behind an identity provider, with the same id, and for a service account whose deletion stopped halfway: delete it again. A user whose last change is `identity:DeleteServiceAccount` lost all that they held with a service account that somebody had added under their id, and that an admin deleted once `bento keys rotate` had signed it as it was, with `APP_ENCRYPTION=both`. Otherwise somebody added that record, to hide what they did. Whoever had nothing left before the upgrade to 0.5.0 is listed too, with that as their last change. `GET /api/v1/access/changes?principal=<id>` says what each one had. Give it back over the API.
+
+     A tenant's row of a built-in role goes as quietly, and the role is there again as it ships ([KI-90](known-issues.md#ki-90-what-a-tenant-took-off-a-built-in-role-deleted-at-once)). This prints each tenant whose admin has changed what such a role holds, and that has no row of it now:
+
+     ```sh
+     psql "${ACCESS_DATABASE_URL:-$DATABASE_URL}" <<'SQL'
+     SELECT c.tenant_id, ships.name AS role, max(c.changed_at) AS last_changed
+       FROM access.changes c JOIN access.roles ships
+         ON ships.built_in AND ships.tenant_id = '00000000-0000-0000-0000-000000000000'
+           AND split_part(c.resource, '::', 2) = 'access:role/' || ships.name
+       WHERE c.tenant_id <> ships.tenant_id
+         AND c.action IN ('access:AttachRolePolicy', 'access:DetachRolePolicy')
+         AND NOT EXISTS (SELECT 1 FROM access.roles r
+           WHERE r.tenant_id = c.tenant_id AND r.name = ships.name)
+       GROUP BY c.tenant_id, ships.name ORDER BY last_changed;
+     SQL
+     ```
+
+     Its admin finds in `GET /api/v1/access/changes?resource=urn:bento::access:role/<role>` what they attached and took off, and does it again.
   7. A row that was right once, and that somebody put back, counts: so look at all that people hold, and then [change the keys](../guides/encrypt-sensitive-data.md#4-change-the-keys).
 - **A version of a module's key that does not open, or is gone.** Every start and command stops with `APP_ENCRYPTION_KEY is not the key that locked version <n> of the <module> module's key`, or since a table `has rows that name a version of the <module> module's key which <module>.data_keys does not hold`.
 
