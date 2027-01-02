@@ -1661,6 +1661,33 @@ mod tests {
         Settings::from_config(&config(vars)?)
     }
 
+    /// ADR 0230. What the setting may be, `platform` tests.
+    #[test]
+    fn the_required_claim_reaches_what_reads_the_providers_tokens() {
+        let required = |vars: &[(&'static str, &'static str)]| {
+            let provider = [
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+            ];
+            let settings = settings_of(&[&provider[..], vars].concat()).unwrap();
+            match settings.authentication {
+                Authentication::Provider { tokens, .. } => tokens.required_claim,
+                Authentication::Builtin { .. } => panic!("the provider keeps the accounts"),
+            }
+        };
+
+        assert_eq!(required(&[]), None);
+        let employees = [("AUTH_OIDC_REQUIRED_CLAIM", "cognito:groups=employees")];
+        assert_eq!(
+            required(&employees),
+            Some(RequiredClaim {
+                claim: "cognito:groups".to_owned(),
+                value: "employees".to_owned(),
+            })
+        );
+    }
+
     /// The limits on attempts of an environment that holds `vars`.
     fn attempts_of(vars: &[(&str, &str)]) -> AttemptLimits {
         match settings_of(vars).unwrap().authentication {

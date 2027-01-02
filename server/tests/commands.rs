@@ -108,12 +108,16 @@ use std::{
 
 use database::Database;
 use identity_domain::{AccessClaims, AccessTokens as _, Subject};
-use identity_infrastructure::JwtAccessTokens;
+use identity_infrastructure::{
+    JwtAccessTokens,
+    testing::{AUDIENCE, FakeProvider},
+};
 use kernel::{TimeDelta, Timestamp};
 use platform::{
     database::MIGRATION_LOCK,
     testing::pooler::{Lend, Names, pooler},
 };
+use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 use uuid::Uuid;
 
@@ -260,6 +264,23 @@ mod binary {
         let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (USERS_DATABASE_MAX_CONNECTIONS)";
         assert!(stderr.contains(sizes), "{stderr}");
         assert!(!stderr.contains(own), "{stderr}");
+    }
+
+    /// For most settings blank means not set. Here that would let in everyone
+    /// whom the setting was to keep out (ADR 0230).
+    #[test]
+    fn a_required_claim_that_is_blank_or_half_a_one_stops_a_command_with_an_error() {
+        for half in ["", " ", "tenant", "tenant=", "=employees"] {
+            let stderr = refuses_settings(&[
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+                ("AUTH_OIDC_REQUIRED_CLAIM", half),
+            ]);
+
+            let why = format!("invalid value {half:?} for AUTH_OIDC_REQUIRED_CLAIM");
+            assert!(stderr.contains(&why), "{half:?}: {stderr}");
+        }
     }
 
     /// What a command says as it stops at the settings in `env`.
@@ -1059,7 +1080,7 @@ mod binary {
     /// Runs `command` until it logs a line that holds `said`, within a minute,
     /// then stops it with SIGTERM, and checks that it stops cleanly. It must
     /// listen for SIGTERM by the time it logs that. Returns the lines it
-    /// logged until then, that one included.
+    /// logged, to the last.
     fn runs_until_told_to_stop(command: Command, said: &str) -> Vec<String> {
         runs_until_told_to_stop_after(command, said, || ())
     }
@@ -1109,6 +1130,7 @@ mod binary {
         assert!(killed.success());
         let (stopped, stderr) = ended(child);
         assert!(stopped, "it did not stop cleanly: {stderr}");
+        logged.extend(read);
         logged
     }
 
@@ -3233,6 +3255,87 @@ mod binary {
         // Each ran the list's script on its two kinds of key, and no other.
         assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
         assert_eq!(cache.count("INFO"), 0, "{:?}", cache.names());
+    }
+
+    /// ADR 0230: a start says who may come in, since nothing else shows that
+    /// the variable's name was misspelled. However many are refused, the log
+    /// says so once in a while for each reason, and nothing of what their
+    /// tokens say.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn behind_an_identity_provider_serve_logs_who_may_come_in_and_few_of_the_refusals() {
+        let database = Database::create(
+            "required_claim",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let provider = runtime.block_on(FakeProvider::start());
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // What the server logs while Mallory calls it with each of `tenants`
+        // in turn, and is answered with `status`.
+        let logged = |required: Option<&str>, tenants: &[Option<&str>], status: u16| {
+            let port = http::free_port();
+            let listens_on = port.to_string();
+            let mut env = vec![
+                ("LOG_FORMAT", "json"),
+                ("APP_HOST", "127.0.0.1"),
+                ("APP_PORT", listens_on.as_str()),
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", provider.issuer()),
+                ("AUTH_OIDC_AUDIENCE", AUDIENCE),
+            ];
+            env.extend(required.map(|claim| ("AUTH_OIDC_REQUIRED_CLAIM", claim)));
+            let started = command(&["serve"], &database.url, dir.path(), &files, &env);
+            runs_until_told_to_stop_after(started, "listening", || {
+                for tenant in tenants {
+                    let mut claims = provider.claims("mallory");
+                    if let Some(tenant) = tenant {
+                        claims["tenant"] = json!(tenant);
+                    }
+                    let headers = format!("authorization: Bearer {}\r\n", provider.sign(&claims));
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let me = http::send(port, "GET /api/v1/users/me", &headers, "", deadline);
+                    assert_eq!(me, Some(status), "{tenant:?}");
+                }
+            })
+        };
+        let who = |lines: &[String]| -> Vec<String> {
+            let said = lines.iter().filter(|line| line.contains("may come in"));
+            said.cloned().collect()
+        };
+
+        let began = Instant::now();
+        let refused = [Some("customers-of-example"), None].repeat(20);
+        let lines = logged(Some("tenant=employees"), &refused, 403);
+        // One for each time that the log was quiet, at most.
+        let most = 1 + usize::try_from(began.elapsed().as_secs() / 5).expect("a few");
+        let only = who(&lines);
+        assert_eq!(only.len(), 1, "{only:#?}");
+        for part in [
+            "only people whose token has this claim",
+            r#""claim":"tenant""#,
+            r#""value":"employees""#,
+            provider.issuer(),
+        ] {
+            assert!(only[0].contains(part), "{part}: {only:?}");
+        }
+        for reason in ["the claim has another value", "the token has no such claim"] {
+            let warned = warnings(&lines, reason);
+            assert!((1..=most).contains(&warned), "{reason}: {warned} of 20");
+        }
+        for private in ["customers-of-example", "mallory", "no account for a good"] {
+            let says = lines.iter().find(|line| line.contains(private));
+            assert_eq!(says, None, "{private}");
+        }
+
+        // Without the setting, the same tokens come in.
+        let lines = logged(None, &[Some("customers-of-example"), None], 200);
+        let everyone = who(&lines);
+        assert_eq!(everyone.len(), 1, "{everyone:#?}");
+        let set = "everyone with a good token may come in: AUTH_OIDC_REQUIRED_CLAIM is not set";
+        assert!(everyone[0].contains(set), "{everyone:?}");
+        assert_eq!(warnings(&lines, "AUTH_OIDC_REQUIRED_CLAIM"), 0);
     }
 
     #[test]
