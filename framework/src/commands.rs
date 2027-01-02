@@ -410,11 +410,20 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
 /// quote that nothing closes, up to the next quote, for a part of the same
 /// value, and says nothing of what those lines set. An apostrophe can be such
 /// a quote, as in `APP_PORT=8080  # the server's port`.
+///
+/// It also takes a variable that the environment sets to what is not UTF-8
+/// for one that is not set. This leaves it as it is, and
+/// [`config::from_process`] stops at it.
 fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
+    let is_set = |line: &str| {
+        let mut sets = dotenvy::from_read_iter(line.as_bytes()).flatten();
+        sets.any(|(name, _)| std::env::var_os(name).is_some())
+    };
     for (number, line) in (1..).zip(text.lines()) {
+        let line = format!("{line}\n");
         // Without what dotenvy says of it: that repeats the value, which may
         // be a secret, as its panic at a NUL does.
-        if line.contains('\0') || dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
+        if line.contains('\0') || !is_set(&line) && dotenvy::from_read(line.as_bytes()).is_err() {
             bail!(
                 "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
                  around a value that holds a space, a quote, a backslash or a dollar sign, as in \

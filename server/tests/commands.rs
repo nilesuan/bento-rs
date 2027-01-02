@@ -311,6 +311,9 @@ mod binary {
             ];
             let stderr = refuses_settings_with(&good, |command| {
                 command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
+                // Which sets what the environment does not, and so not this.
+                let file = command.get_current_dir().map(|dir| dir.join(".env"));
+                fs::write(file.expect("its directory"), format!("{name}=true\n")).expect("a file");
             });
 
             assert!(stderr.contains(said), "{name}: {stderr}");
