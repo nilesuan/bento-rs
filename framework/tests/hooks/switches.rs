@@ -14,7 +14,7 @@ use files_domain::jobs::DELETE_CONTENT;
 use framework::{Host, Manifest, Module, NoFields, Off, OffModules, Parts, Program, build_schema};
 use kernel::{
     Action, Actor, AppError, BuiltInPolicy, Clock as _, Feature, FeatureFlags, Job, JobHandler,
-    JobKind, ModuleAccess, NewJob, Sweep, SweptBatch, SystemClock, TimeDelta,
+    JobKind, ModuleAccess, NewJob, ResourceType, Sweep, SweptBatch, SystemClock, TimeDelta,
 };
 use platform::switches::Switches;
 use serde_json::json;
@@ -409,7 +409,7 @@ const REVIEW: Action = Action::new("desk:Review");
 const DESK: ModuleAccess = ModuleAccess {
     module: "desk",
     actions: &[REVIEW],
-    resource_types: &["review"],
+    resource_types: &[ResourceType::new("review")],
     condition_keys: &[],
     policies: &[BuiltInPolicy {
         name: "DeskReadsFiles",

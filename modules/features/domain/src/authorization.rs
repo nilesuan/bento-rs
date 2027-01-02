@@ -9,7 +9,7 @@
 //! default; admins have it through `AdministratorAccess`. The access module
 //! checks every policy against [`MODULE_ACCESS`].
 
-use kernel::{Action, BuiltInPolicy, ModuleAccess};
+use kernel::{Action, BuiltInPolicy, ModuleAccess, ResourceType};
 
 /// Seeing every feature, and who it is on for.
 pub const LIST_FEATURES: Action = Action::new("features:ListFeatures");
@@ -29,7 +29,7 @@ pub fn feature(name: &str) -> String {
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "features",
     actions: &[LIST_FEATURES, UPDATE_FEATURE, LIST_ENABLED_FEATURES],
-    resource_types: &["feature"],
+    resource_types: &[ResourceType::new("feature").of_the_deployment()],
     condition_keys: &[],
     policies: &[
         BuiltInPolicy {

@@ -7,7 +7,7 @@
 //! documents, so who may read other people's is each project's decision.
 //! The access module checks every policy against [`MODULE_ACCESS`].
 
-use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess, ResourceType};
 
 use crate::{File, FileId};
 
@@ -61,7 +61,7 @@ fn with_facts(request: AccessRequest, file: &File) -> AccessRequest {
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "files",
     actions: &[UPLOAD_FILE, GET_FILE, LIST_FILES, DELETE_FILE],
-    resource_types: &["file"],
+    resource_types: &[ResourceType::new("file")],
     condition_keys: &[OWNER_ID, CONTENT_TYPE, SIZE],
     policies: &[
         BuiltInPolicy {

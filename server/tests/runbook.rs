@@ -252,15 +252,27 @@ mod postgres {
     /// A record of `action` on `resource`, made in the order of the calls,
     /// about what `principal` holds where there is one.
     async fn record(pool: &PgPool, action: &str, resource: &str, principal: Option<Uuid>) {
+        record_in(Uuid::nil(), pool, action, resource, principal).await;
+    }
+
+    /// The same of a change that somebody made in `tenant`.
+    async fn record_in(
+        tenant: Uuid,
+        pool: &PgPool,
+        action: &str,
+        resource: &str,
+        principal: Option<Uuid>,
+    ) {
         sqlx::query(
             "INSERT INTO access.changes \
-                 (id, changed_at, actor_kind, action, resource, principal_id) \
-                 VALUES ($1, clock_timestamp(), 'system', $2, $3, $4)",
+                 (id, changed_at, actor_kind, action, resource, principal_id, tenant_id) \
+                 VALUES ($1, clock_timestamp(), 'system', $2, $3, $4, $5)",
         )
         .bind(Uuid::now_v7())
         .bind(action)
         .bind(resource)
         .bind(principal)
+        .bind(tenant)
         .execute(pool)
         .await
         .expect("nothing refuses a new record");
@@ -299,11 +311,33 @@ mod postgres {
             let account = format!("urn:bento::users:user/{user}");
             record(&pool, "users:DeleteUser", &account, Some(user)).await;
         }
-        sqlx::query("INSERT INTO access.principals (id) VALUES ($1)")
-            .bind(keeps)
+        // In a tenant somebody has a row of its own, with another id. One of
+        // them lost theirs there, and the other has it, and nothing else.
+        let acme = Uuid::now_v7();
+        for principal in [keeps, robot] {
+            record_in(
+                acme,
+                &pool,
+                "access:AddGroupMember",
+                support,
+                Some(principal),
+            )
+            .await;
+        }
+        for (row, tenant, who) in [
+            (keeps, Uuid::nil(), None),
+            (Uuid::now_v7(), acme, Some(robot)),
+        ] {
+            sqlx::query(
+                "INSERT INTO access.principals (id, tenant_id, principal_id) VALUES ($1, $2, $3)",
+            )
+            .bind(row)
+            .bind(tenant)
+            .bind(who)
             .execute(&pool)
             .await
             .expect("the row of somebody who holds something");
+        }
 
         let mut accounts: Vec<Uuid> = Vec::new();
         for all in [
@@ -317,24 +351,92 @@ mod postgres {
                 .expect("the accounts that are there");
             accounts.extend(found);
         }
-        let search = statements_with("FROM access.principals p WHERE p.id = l.principal_id");
-        let mut found: Vec<(Uuid, String)> = sqlx::query(AssertSqlSafe(search))
+        let search = statements_with("NOT EXISTS (SELECT 1 FROM access.principals p");
+        let mut found: Vec<(Uuid, String, Uuid)> = sqlx::query(AssertSqlSafe(search))
             .fetch_all(&pool)
             .await
             .expect("the runbook's search runs")
             .iter()
-            .map(|row| (row.get("principal_id"), row.get("action")))
+            .map(|row| (row.get(0), row.get("action"), row.get("tenant_id")))
             // As `join` does with the two lists there.
-            .filter(|(principal, _)| accounts.contains(principal))
+            .filter(|(principal, _, _)| accounts.contains(principal))
             .collect();
         found.sort();
 
-        let [given, erased] = ["access:AssignRole", "users:DeleteUser"].map(str::to_owned);
+        let [given, erased, added] = [
+            "access:AssignRole",
+            "users:DeleteUser",
+            "access:AddGroupMember",
+        ]
+        .map(str::to_owned);
+        let nowhere = Uuid::nil();
         assert_eq!(
             found,
-            [(lost, given.clone()), (hidden, erased), (robot, given)],
-            "{keeps} has a row, and {deleted} no account"
+            [
+                (keeps, added, acme),
+                (lost, given.clone(), nowhere),
+                (hidden, erased, nowhere),
+                (robot, given, nowhere)
+            ],
+            "{keeps} has a row outside of the tenant, {robot} in it, and {deleted} no account"
         );
+    }
+
+    /// Without its row, a built-in role is in a tenant as it ships (KI-90).
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_search_for_what_a_tenant_made_of_a_built_in_role_finds_what_is_gone(pool: PgPool) {
+        migrated(&pool).await;
+        // As `migrate` leaves it with tenants on: a name is one in its tenant.
+        sqlx::query("ALTER TABLE access.roles DROP CONSTRAINT roles_name_key")
+            .execute(&pool)
+            .await
+            .expect("the older constraint is there");
+        let [acme, globex] = [(); 2].map(|()| Uuid::now_v7());
+        // The deployment has each built-in role. Both tenants changed one,
+        // and only one of the two still has a row of it.
+        for (tenant, name, built_in) in [
+            (Uuid::nil(), "authenticated", true),
+            (Uuid::nil(), "support", true),
+            (Uuid::nil(), "editor", false),
+            (globex, "authenticated", true),
+        ] {
+            sqlx::query(
+                "INSERT INTO access.roles (id, name, description, built_in, tenant_id) \
+                     VALUES ($1, $2, '', $3, $4)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(name)
+            .bind(built_in)
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("a role");
+        }
+        let (attach, detach) = ("access:AttachRolePolicy", "access:DetachRolePolicy");
+        for (tenant, action, role) in [
+            (acme, detach, "authenticated"),
+            (acme, attach, "authenticated"),
+            (globex, detach, "authenticated"),
+            // A role of its own, which its admin has deleted since.
+            (acme, attach, "editor"),
+            (acme, "access:AssignRole", "support"),
+            // The deployment's are not a tenant's.
+            (Uuid::nil(), detach, "support"),
+        ] {
+            let role = format!("urn:bento::access:role/{role}");
+            record_in(tenant, &pool, action, &role, None).await;
+        }
+
+        let search = statements_with("WHERE r.tenant_id = c.tenant_id AND r.name = ships.name");
+        let found: Vec<(Uuid, String)> = sqlx::query(AssertSqlSafe(search))
+            .fetch_all(&pool)
+            .await
+            .expect("the runbook's search runs")
+            .iter()
+            .map(|row| (row.get("tenant_id"), row.get("role")))
+            .collect();
+        assert_eq!(found, [(acme, "authenticated".to_owned())]);
     }
 
     /// The ids that a user and a service account may both have: `psql` gets

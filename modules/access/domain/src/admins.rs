@@ -10,13 +10,10 @@
 
 use std::collections::BTreeSet;
 
-use kernel::{AccessRequest, Action};
+use kernel::Action;
 use uuid::Uuid;
 
-use crate::{
-    Catalog, Context, Effect, Policy, PolicyDocument, Verdict, document::Statement, evaluate,
-    evaluation::evaluate_with,
-};
+use crate::{Catalog, Effect, PolicyDocument, document::Statement};
 
 /// What of an admin's power a policy gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,55 +89,47 @@ impl Admins {
         self.listed.contains(&id)
     }
 
-    /// Evaluates `policies` for a request of the user or service account
-    /// `caller`, or of nobody known, as [`evaluate`] does,
-    /// and whoever is not on the list gets nothing of an admin's power from
-    /// them:
+    /// Whether what `allow` allows counts for the user or service account
+    /// `caller`, or for nobody known, in a request that changes who may do
+    /// what, or does not. Whoever is not on the list gets nothing of an
+    /// admin's power from a policy:
     ///
     /// - a statement that allows every action does not count, whatever its
     ///   resources and its conditions;
     /// - nothing allows a request that
-    ///   [changes who may do what](AccessRequest::changes_access).
+    ///   [changes who may do what](kernel::AccessRequest::changes_access).
     ///
     /// What denies counts for everybody. Being on the list gives nothing.
-    pub fn evaluate<'a>(
+    pub(crate) fn heed(
         &self,
         caller: Option<Uuid>,
-        policies: impl IntoIterator<Item = &'a Policy>,
-        request: &AccessRequest,
-        context: &Context,
-    ) -> Verdict {
-        let (action, resource) = (request.action().name(), request.resource());
-        if caller.is_some_and(|id| self.lists(id)) {
-            return evaluate(policies, action, resource, context);
-        }
-        let verdict = evaluate_with(policies, action, resource, context, |statement| {
-            !self.powers.gives_everything(statement)
-        });
-        match verdict {
-            Verdict::Allowed { .. } if request.changes_access() => Verdict::NotAllowed,
-            verdict => verdict,
-        }
+        changes_access: bool,
+        allow: &Statement,
+    ) -> bool {
+        caller.is_some_and(|id| self.lists(id))
+            || !(changes_access || self.powers.gives_everything(allow))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ModuleAccess, Timestamp};
+    use kernel::{AccessRequest, Actor, ModuleAccess, ResourceType, Timestamp};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{PRINCIPAL_ID, PolicyName, authorization};
+    use crate::{Asked, Context, Layer, PRINCIPAL_ID, Policy, PolicyName, Verdict, authorization};
 
     const GET_ORDER: Action = Action::new("orders:GetOrder");
     const CANCEL_ORDER: Action = Action::new("orders:CancelOrder");
     const MAKE_KEY: Action = Action::new("robots:MakeKey").decides_access_of_others();
 
+    const THING: &[ResourceType] = &[ResourceType::new("thing")];
+
     fn module(module: &'static str, actions: &'static [Action]) -> ModuleAccess {
         ModuleAccess {
             module,
             actions,
-            resource_types: &["thing"],
+            resource_types: THING,
             condition_keys: &[],
             policies: &[],
             revision: 1,
@@ -195,12 +184,14 @@ mod tests {
         if let Some(id) = caller {
             context.set(PRINCIPAL_ID, vec![id.to_string()]);
         }
-        Admins::new(listed.iter().copied(), &catalog()).evaluate(
-            caller,
-            [policy],
-            request,
-            &context,
-        )
+        let actor = caller.map_or_else(Actor::anonymous, Actor::user);
+        let only = Layer {
+            of: None,
+            policies: [policy],
+            context: &context,
+        };
+        let admins = Admins::new(listed.iter().copied(), &catalog());
+        Asked::without_tenants(&actor, request).evaluate([only], Some(&admins))
     }
 
     fn allows(verdict: &Verdict) -> bool {

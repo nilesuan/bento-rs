@@ -19,6 +19,7 @@
 //! condition match. There is no `Principal`: a policy applies to the roles
 //! it is attached to.
 
+use kernel::{TenantId, URN_PREFIX};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -140,6 +141,26 @@ impl Statement {
             variables.any(|key| key.eq_ignore_ascii_case(PRINCIPAL_ID))
         };
         !self.resources.not && self.resources.patterns.iter().all(own)
+    }
+
+    /// Whether it is about `rest`, such as `orders:order/1`, in `tenant`, by a
+    /// pattern that names the tenant's place on its own: a tenant's id in
+    /// `urn:bento:<id>:orders:order/*`, or any with `*` there. Neither `*`
+    /// alone nor a `NotResource` names it: whoever wrote one said nothing of
+    /// tenants (ADR 0221).
+    pub(crate) fn names_in(&self, tenant: TenantId, rest: &str, context: &Context) -> bool {
+        let tenant = tenant.to_string();
+        let names = |resource: &Pattern| {
+            let Some((place, after)) = tenants_place(resource.source()) else {
+                return false;
+            };
+            let matches = |part: &str, text: &str| {
+                Pattern::parse(part, RESOURCE)
+                    .is_ok_and(|pattern| pattern.matches(text, context, false))
+            };
+            is_a_place(place) && matches(place, &tenant) && matches(after, rest)
+        };
+        !self.resources.not && self.resources.patterns.iter().any(names)
     }
 
     /// The keys of every variable the statement uses.
@@ -349,16 +370,38 @@ fn check_action(action: &str) -> Result<Syntax, String> {
     }
 }
 
+/// What a resource may hold: wildcards and variables.
+pub(crate) const RESOURCE: Syntax = Syntax {
+    wildcards: true,
+    variables: true,
+};
+
+/// What `resource` has in the tenant's place, where that is written out, and
+/// what comes after it: nothing and `orders:order/*` in
+/// `urn:bento::orders:order/*`, and `*` in place of nothing in
+/// `urn:bento:*:orders:order/*`. None where a wildcard stands for the place
+/// and for what is around it, as in `*` and in `urn:bento:*`.
+pub(crate) fn tenants_place(resource: &str) -> Option<(&str, &str)> {
+    resource.strip_prefix(URN_PREFIX)?.split_once(':')
+}
+
+/// Whether `place` can stand for a tenant: an id or a part of one, with
+/// wildcards, and nothing else. A variable cannot: nobody's facts are a
+/// tenant's id but `principal:Tenant`, where `*` says the same, since a caller
+/// reaches the things of one tenant alone.
+pub(crate) fn is_a_place(place: &str) -> bool {
+    !place.is_empty()
+        && place
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b"-*?".contains(&b))
+}
+
 /// `*`, or a resource's name, a URN (`kernel::urn`), with wildcards and
 /// variables. The catalog checks its parts.
 fn check_resource(resource: &str) -> Result<Syntax, String> {
-    let full = Syntax {
-        wildcards: true,
-        variables: true,
-    };
     match resource.strip_prefix("urn:") {
-        _ if resource == "*" => Ok(full),
-        Some(rest) if !rest.is_empty() => Ok(full),
+        _ if resource == "*" => Ok(RESOURCE),
+        Some(rest) if !rest.is_empty() => Ok(RESOURCE),
         _ => Err(format!(
             "{resource:?} is not a resource; write `*` or a URN, \
              `urn:bento:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/*`"

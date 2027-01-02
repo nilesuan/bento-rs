@@ -24,7 +24,8 @@
 //!   the way back when admins have locked themselves out, by detaching
 //!   `AdministratorAccess` from `admin` or attaching a `Deny`. The first
 //!   also makes a built-in role again that somebody deleted from the
-//!   database, with that policy alone.
+//!   database, with that policy alone. With `--tenant <id>` first, they
+//!   change the role as it is in that tenant (ADR 0221).
 //! - `dead-jobs` lists the jobs that died, and shows, retries or deletes
 //!   one ([`DeadJobs`]). It never migrates.
 //! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
@@ -35,10 +36,12 @@
 //!   wires no module: it runs where one would not start.
 //! - `clear-grants <table> <id>` empties what a user or a service account, a
 //!   role or a group holds whose row does not count, so that it counts again
-//!   ([`ClearGrants`]). It never migrates, and wires no module either.
+//!   ([`ClearGrants`]), whichever tenant's it is. It never migrates, and
+//!   wires no module either.
 //! - `admins` lists everyone who may do everything, or change who may do
 //!   what, and through which policies, whether `ACCESS_ADMINS` lists them, and
-//!   what of it does not count (ADR 0183). It never migrates.
+//!   what of it does not count (ADR 0183). With `--tenant <id>`, those of that
+//!   tenant. It never migrates.
 //! - `users find` finds a person's account by their address, or shows whose
 //!   an id is, and `users correct <id>` gives a person another address or
 //!   name ([`UsersCommand`]), which it reads from standard input. With another
@@ -74,7 +77,7 @@ use std::{
     time::Duration,
 };
 
-use access_application::{AdminsView, Principal};
+use access_application::{AdminsView, ListAdmins, Principal};
 use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
@@ -84,7 +87,7 @@ use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use identity_domain::AttemptKeys;
 use jobs_domain::JobQueue;
 use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
-use kernel::{Actor, AppError, Clock, SystemClock};
+use kernel::{Actor, AppError, Clock, SystemClock, TenantId};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
     ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, RefusingEmailSender,
@@ -101,6 +104,7 @@ use platform::{
     resources::{Opening, Resources},
     switches::Switches,
     telemetry::{self, LogOutput, Service},
+    tenants::working_for,
 };
 use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -162,12 +166,14 @@ fn usage(program: &str, command: &str) -> String {
              GET /api/v1/users/me"
         }
         "attach-policy" => {
-            " <role> <policy>, such as admin AdministratorAccess, or <role> -- <policy> where the \
-             policy is called --help or -h"
+            " [--tenant <id>] <role> <policy>, such as admin AdministratorAccess, or <role> -- \
+             <policy> where the policy is called --help or -h"
         }
         "detach-policy" => {
-            " <role> <policy>, or <role> -- <policy> where the policy is called --help or -h"
+            " [--tenant <id>] <role> <policy>, or <role> -- <policy> where the policy is called \
+             --help or -h"
         }
+        "admins" => " [--tenant <id>], for the admins of one tenant",
         "dead-jobs" => return DeadJobs::usage(program),
         "set-rollout" => return SetRollout::usage(program),
         "keys" => return Keys::usage(program),
@@ -212,17 +218,27 @@ enum Command {
     Migrate,
     Migrations,
     Routes,
-    GrantRole { user: Uuid, role: RoleName },
-    AttachPolicy { role: String, policy: String },
-    DetachPolicy { role: String, policy: String },
+    GrantRole {
+        user: Uuid,
+        role: RoleName,
+    },
+    AttachPolicy(RoleOf, String),
+    DetachPolicy(RoleOf, String),
     DeadJobs(DeadJobs),
     SetRollout(SetRollout),
     Keys(Keys),
     Users(UsersCommand),
     Emails(EmailsCommand),
     ClearGrants(ClearGrants),
-    Admins,
+    /// Those of a tenant, or of the deployment.
+    Admins(Option<TenantId>),
     Seed,
+}
+
+/// A role, as it is in a tenant, or in the deployment.
+struct RoleOf {
+    tenant: Option<TenantId>,
+    name: String,
 }
 
 impl Command {
@@ -249,7 +265,7 @@ impl Command {
             | Self::SetRollout(_)
             | Self::Keys(_)
             | Self::ClearGrants(_)
-            | Self::Admins
+            | Self::Admins(_)
             | Self::Users(_)
             | Self::Emails(_) => false,
             _ => config.database.run_migrations,
@@ -344,7 +360,17 @@ impl Command {
         let usage = || usage(program, command);
         let args = rest.iter().cloned();
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-        Ok(match (command.as_str(), rest.as_slice()) {
+        let (tenant, rest) = match (command.as_str(), rest.as_slice()) {
+            ("attach-policy" | "detach-policy" | "admins", ["--tenant", tenant, rest @ ..]) => {
+                (Some(tenant_id(tenant)?), rest)
+            }
+            (_, rest) => (None, rest),
+        };
+        let role_of = |name: &str| RoleOf {
+            tenant,
+            name: name.to_owned(),
+        };
+        Ok(match (command.as_str(), rest) {
             ("serve", []) => Self::Serve,
             ("work", []) => Self::Work,
             ("migrate", []) => Self::Migrate,
@@ -355,21 +381,19 @@ impl Command {
                 role: RoleName::parse(role)
                     .context("the second argument is not the name of a role")?,
             },
-            ("attach-policy", [role, policy] | [role, "--", policy]) => Self::AttachPolicy {
-                role: (*role).to_owned(),
-                policy: (*policy).to_owned(),
-            },
-            ("detach-policy", [role, policy] | [role, "--", policy]) => Self::DetachPolicy {
-                role: (*role).to_owned(),
-                policy: (*policy).to_owned(),
-            },
+            ("attach-policy", [role, policy] | [role, "--", policy]) => {
+                Self::AttachPolicy(role_of(role), (*policy).to_owned())
+            }
+            ("detach-policy", [role, policy] | [role, "--", policy]) => {
+                Self::DetachPolicy(role_of(role), (*policy).to_owned())
+            }
             ("dead-jobs", _) => Self::DeadJobs(DeadJobs::from_args(args).with_context(usage)?),
             ("set-rollout", _) => Self::SetRollout(SetRollout::from_args(program, args)?),
             ("keys", _) => Self::Keys(Keys::from_args(args).with_context(usage)?),
             ("users", _) => Self::Users(UsersCommand::from_args(args).with_context(usage)?),
             ("emails", _) => Self::Emails(EmailsCommand::from_args(args).with_context(usage)?),
             ("clear-grants", _) => Self::ClearGrants(ClearGrants::from_args(program, args)?),
-            ("admins", []) => Self::Admins,
+            ("admins", []) => Self::Admins(tenant),
             ("seed", []) => Self::Seed,
             _ => bail!(usage()),
         })
@@ -458,6 +482,25 @@ fn user_id(text: &str) -> anyhow::Result<Uuid> {
          since anyone can sign up with an address before its owner does. The person reads \
          their id with their own token, from GET /api/v1/users/me",
     )
+}
+
+/// The tenant that `text`, what follows `--tenant`, names.
+fn tenant_id(text: &str) -> anyhow::Result<TenantId> {
+    let id = Uuid::parse_str(text).ok();
+    id.and_then(TenantId::from_uuid)
+        .context("what follows --tenant is not the id of a tenant")
+}
+
+/// Does `work` for `tenant`, or, where there is none, for the deployment.
+async fn for_whom<T>(
+    resources: &Resources,
+    tenant: Option<TenantId>,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    if tenant.is_some() && !resources.has_tenants() {
+        bail!("--tenant names a tenant, and this deployment has none: tenants are off");
+    }
+    working_for(tenant, work).await
 }
 
 /// What a start goes by, but the switches, which `routes` needs alone.
@@ -731,21 +774,15 @@ async fn run_with(
             )
             .await
         }
-        Command::AttachPolicy { role, policy } => {
-            attach_policy(
-                &modules(program, configured, off, &resources, &command).await?,
-                role,
-                policy,
-            )
-            .await
+        Command::AttachPolicy(role, policy) => {
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            let attached = attach_policy(&modules, role, policy);
+            for_whom(&resources, role.tenant, attached).await
         }
-        Command::DetachPolicy { role, policy } => {
-            detach_policy(
-                &modules(program, configured, off, &resources, &command).await?,
-                role,
-                policy,
-            )
-            .await
+        Command::DetachPolicy(role, policy) => {
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            let detached = detach_policy(&modules, role, policy);
+            for_whom(&resources, role.tenant, detached).await
         }
         Command::DeadJobs(call) => {
             let modules = modules(program, configured, off, &resources, &command).await?;
@@ -800,16 +837,20 @@ async fn run_with(
             let keys = program.unread_keys(&off, &resources, &encryption)?;
             let mut keys = keys.into_iter().filter(|keys| keys.module() == "access");
             let keys = keys.next().context("the access module signs its rows")?;
-            let clear = clear_grants(resources.module("access")?.database, keys);
+            let shipped = program.shipped_to_tenants(&off)?;
+            let clear = clear_grants(resources.module("access")?.database, keys, shipped);
             let ships_with = |role: &str| program.ships_with(&off, role);
             let limit = config.http.request_timeout;
             let answer = call.run(&clear, ships_with, &invoked_as(), limit).await;
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
-        Command::Admins => {
+        Command::Admins(tenant) => {
             let modules = modules(program, configured, off, &resources, &command).await?;
-            list_admins(&modules, config.http.request_timeout).await
+            let access = &modules.access.list_admins;
+            let of_whom = tenant.map_or_else(|| access.clone(), |_| access.of_a_tenant());
+            let listed = list_admins(&of_whom, config.http.request_timeout);
+            for_whom(&resources, *tenant, listed).await
         }
         Command::Seed => {
             let modules = modules(program, configured, off, &resources, &command).await?;
@@ -1593,9 +1634,9 @@ pub(crate) fn spelled_out(address: &str) -> String {
 /// Prints everyone who has an admin's power, a line each, and through what:
 /// what is stored, within `limit`, whether it counts or not. Whom it found
 /// before it failed, or before the limit, it prints all the same, and fails.
-async fn list_admins(modules: &Modules, limit: Duration) -> anyhow::Result<()> {
+async fn list_admins(admins_of: &ListAdmins, limit: Duration) -> anyhow::Result<()> {
     let mut found = AdminsView::default();
-    let ended = within(limit, modules.access.list_admins.execute(&mut found)).await;
+    let ended = within(limit, admins_of.execute(&mut found)).await;
     let mut lines = admins::lines(&found);
     if lines.is_empty() && ended.is_ok() {
         lines.push("nobody has an admin's power".to_owned());
@@ -1619,16 +1660,21 @@ async fn list_admins(modules: &Modules, limit: Duration) -> anyhow::Result<()> {
 /// Attaches a policy to a role, acting as the system: the way back when
 /// `AdministratorAccess` was detached from `admin`, and when a built-in role is
 /// gone, which somebody deleted from the database. No start makes that one
-/// again; this does, with the policy and no other.
-async fn attach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+/// again; this does, with the policy and no other. A tenant has each by the
+/// code, so none is ever gone there.
+async fn attach_policy(modules: &Modules, role: &RoleOf, policy: &str) -> anyhow::Result<()> {
     let access = &modules.access;
+    let RoleOf { tenant, name: role } = role;
     let what = || format!("attaching {policy:?} to {role:?}");
-    let put_back = access.install_built_ins.put_back(role, policy).await;
-    if put_back.with_context(what)? {
-        println!(
-            "{role} was gone, and is back with {policy} alone. Attach what else belongs to it."
-        );
-        return Ok(());
+    if tenant.is_none() {
+        let put_back = access.install_built_ins.put_back(role, policy).await;
+        if put_back.with_context(what)? {
+            println!(
+                "{role} was gone, and is back with {policy} alone. Attach what else belongs to \
+                 it."
+            );
+            return Ok(());
+        }
     }
     access
         .attach_role_policy
@@ -1641,7 +1687,8 @@ async fn attach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::R
 
 /// Detaches a policy from a role, acting as the system: the way back when
 /// a `Deny` attached to `admin` locks admins out.
-async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+async fn detach_policy(modules: &Modules, role: &RoleOf, policy: &str) -> anyhow::Result<()> {
+    let role = &role.name;
     modules
         .access
         .detach_role_policy
@@ -1763,9 +1810,70 @@ mod tests {
 
             let said = refused(&[command, first, second, "now"]).expect("it takes two");
 
-            let usage = format!("usage: my-api {command} <");
+            let usage = format!("usage: my-api {command} ");
             assert!(said.starts_with(&usage), "{said}");
         }
+    }
+
+    /// Who may do what in a tenant is that tenant's. No other command takes
+    /// one: it would look as if it had worked there.
+    #[test]
+    fn a_command_about_who_may_do_what_takes_a_tenant_first() {
+        let id = "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+        let named = TenantId::from_uuid(Uuid::parse_str(id).expect("an id"));
+        let read = |words: &[&str]| {
+            let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            match Command::from_args("my-api", &words)? {
+                Command::Admins(tenant) => Ok((tenant, None)),
+                Command::AttachPolicy(role, policy) | Command::DetachPolicy(role, policy) => {
+                    Ok((role.tenant, Some((role.name, policy))))
+                }
+                _ => bail!("another command"),
+            }
+        };
+
+        assert_eq!(read(&["admins"]).expect("a call"), (None, None));
+        let admins = read(&["admins", "--tenant", id]).expect("a call");
+        assert_eq!(admins, (named, None));
+        for command in ["attach-policy", "detach-policy"] {
+            for rest in [&["admin", "Own"][..], &["admin", "--", "Own"]] {
+                let own = Some(("admin".to_owned(), "Own".to_owned()));
+                let call = [&[command][..], rest].concat();
+                assert_eq!(read(&call).expect("a call"), (None, own.clone()));
+                let call = [&[command, "--tenant", id][..], rest].concat();
+                assert_eq!(read(&call).expect("a call"), (named, own));
+            }
+        }
+        // All zeros stand for the deployment, which is no tenant.
+        let nil = Uuid::nil().to_string();
+        for none in ["acme", nil.as_str()] {
+            let said = refused(&["admins", "--tenant", none]).expect("no tenant");
+            assert!(said.contains("is not the id of a tenant"), "{said}");
+        }
+        for call in [
+            &["admins", "--tenant"][..],
+            &["admins", id, "--tenant"],
+            &["grant-role", "--tenant", id, id, "admin"],
+            &["seed", "--tenant", id],
+        ] {
+            let said = refused(call).expect("no call that it knows");
+            assert!(said.starts_with("usage: my-api "), "{said}");
+        }
+    }
+
+    /// A program that has no tenants would change a role of the deployment's.
+    #[tokio::test]
+    async fn a_tenant_is_refused_where_tenants_are_off() {
+        let config = config(&[]).expect("a configuration");
+        let resources = Resources::new(&config, Opening::OnFirstUse).expect("its pools");
+        let tenant = TenantId::generate();
+
+        let work = async || Ok(platform::tenants::works_for());
+        let refused = for_whom(&resources, Some(tenant), work()).await;
+        let refused = refused.expect_err("there are none").to_string();
+        assert!(refused.contains("tenants are off"), "{refused}");
+        let done = for_whom(&resources, None, work()).await.expect("it works");
+        assert_eq!(done, Some(None.into()), "for the deployment");
     }
 
     /// Or an admin whom such a policy locks out could not take it off again:
@@ -1778,8 +1886,8 @@ mod tests {
 
                 assert_eq!(about("my-api", SHOP, &words), None, "{words:?}");
                 let named = match Command::from_args("my-api", &words) {
-                    Ok(Command::AttachPolicy { role, policy }) => ("attach-policy", role, policy),
-                    Ok(Command::DetachPolicy { role, policy }) => ("detach-policy", role, policy),
+                    Ok(Command::AttachPolicy(role, policy)) => ("attach-policy", role.name, policy),
+                    Ok(Command::DetachPolicy(role, policy)) => ("detach-policy", role.name, policy),
                     Ok(_) => panic!("{words:?} is another command"),
                     Err(refused) => panic!("{words:?}: {refused:#}"),
                 };

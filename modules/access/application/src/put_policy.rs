@@ -60,7 +60,7 @@ impl PutPolicy {
             .await?;
         let name = PolicyName::parse(name)?;
         let document = PolicyDocument::from_value(&input.document)?;
-        self.catalog.validate(&document)?;
+        self.catalog.validate_for(&document, actor.tenant())?;
         let now = self.clock.now();
         let policy = match self.policies.find(&name).await? {
             Some(mut policy) => {

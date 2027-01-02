@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use access_domain::{
-    Admins, CURRENT_TIME, CallerPolicies, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID,
-    PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
+    Admins, Asked, CURRENT_TIME, CallerPolicies, Catalog, Context, GLOBAL_KEYS, Layer, Layers,
+    PRINCIPAL_GROUP, PRINCIPAL_ID, PRINCIPAL_ROLE, PRINCIPAL_TENANT, PolicySource, Principal,
+    RoleName, SOURCE_IP, Verdict,
 };
 use async_trait::async_trait;
 use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
@@ -19,24 +20,32 @@ use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, Second
 ///
 /// The facts a policy can test come from the use case's request, plus the
 /// global keys, which come from here so that no request can forge them:
-/// `principal:Id`, `principal:Role`, `principal:Group`,
+/// `principal:Id`, `principal:Role`, `principal:Group`, `principal:Tenant`,
 /// `request:CurrentTime` and `request:SourceIp`.
 ///
 /// Where the settings list who may be an admin, policies give an admin's
-/// power to those alone ([`Admins::evaluate`], ADR 0183).
+/// power to those alone ([`Admins`], ADR 0183).
+///
+/// In a deployment [with tenants](Self::with_tenants), a caller in one holds
+/// what the deployment gives them, and what the tenant does, and each of the
+/// two has a say in what is its own ([`Whose`](access_domain::Whose),
+/// ADR 0221).
 pub struct PolicyAuthorizer {
     source: Arc<dyn PolicySource>,
     clock: Arc<dyn Clock>,
     admins: Option<Arc<Admins>>,
+    tenants: Option<Arc<Catalog>>,
 }
 
 impl PolicyAuthorizer {
-    /// Without a list of who may be an admin: policies alone decide.
+    /// Without a list of who may be an admin: policies alone decide. And
+    /// without tenants: who is in one may do nothing.
     pub fn new(source: Arc<dyn PolicySource>, clock: Arc<dyn Clock>) -> Self {
         Self {
             source,
             clock,
             admins: None,
+            tenants: None,
         }
     }
 
@@ -47,6 +56,16 @@ impl PolicyAuthorizer {
         self
     }
 
+    /// The same, for a deployment that has tenants if `catalog`
+    /// [says so](Catalog::with_tenants), which then says whose each thing is.
+    #[must_use]
+    pub fn with_tenants(mut self, catalog: Arc<Catalog>) -> Self {
+        self.tenants = Some(catalog).filter(|catalog| catalog.has_tenants());
+        self
+    }
+
+    /// The facts that the policies of one layer test, where the caller holds
+    /// what `caller` says.
     fn context(&self, actor: &Actor, request: &AccessRequest, caller: &CallerPolicies) -> Context {
         let mut context = Context::new();
         for (key, values) in request.context() {
@@ -59,6 +78,9 @@ impl PolicyAuthorizer {
         }
         if let Some(id) = actor.principal_id() {
             context.set(PRINCIPAL_ID, vec![id.to_string()]);
+        }
+        if let Some(tenant) = actor.tenant() {
+            context.set(PRINCIPAL_TENANT, vec![tenant.to_string()]);
         }
         context.set(
             PRINCIPAL_ROLE,
@@ -92,33 +114,48 @@ impl PolicyAuthorizer {
         context
     }
 
-    /// The groups, roles and policies that apply to `actor`, who is not the
-    /// system.
-    async fn caller(&self, actor: &Actor) -> Result<CallerPolicies, AppError> {
+    /// What applies to `actor`, who is not the system, in the deployment, and
+    /// in the tenant that they are in. Who visits one holds nothing of its.
+    async fn caller(&self, actor: &Actor) -> Result<Layers, AppError> {
         let principal = Principal::of(actor);
         let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
-        self.source
-            .policies_for(principal.map(Principal::id), &implicit)
-            .await
+        let id = principal.map(Principal::id);
+        match (actor.tenant(), id) {
+            (Some(_), _) if self.tenants.is_none() => Err(AppError::internal(
+                "the caller is in a tenant, and the deployment has none",
+            )),
+            (Some(tenant), Some(id)) if !actor.is_visiting() => {
+                self.source.policies_in(tenant, id, &implicit).await
+            }
+            _ => Ok(Layers {
+                deployments: self.source.policies_for(id, &implicit).await?,
+                tenants: CallerPolicies::default(),
+            }),
+        }
     }
 
     /// What the policies that apply to `actor` decide about `request`.
-    fn decision(
-        &self,
-        actor: &Actor,
-        request: &AccessRequest,
-        caller: &CallerPolicies,
-    ) -> Decision {
-        let context = self.context(actor, request, caller);
-        let policies = &caller.policies;
-        let verdict = match &self.admins {
-            None => {
-                let action = request.action().name();
-                evaluate(policies, action, request.resource(), &context)
-            }
-            Some(admins) => admins.evaluate(actor.principal_id(), policies, request, &context),
+    fn decision(&self, actor: &Actor, request: &AccessRequest, caller: &Layers) -> Decision {
+        let asked = match &self.tenants {
+            None => Asked::without_tenants(actor, request),
+            Some(catalog) => Asked::of(catalog, actor, request),
         };
-        match verdict {
+        let above = self.context(actor, request, &caller.deployments);
+        let within = actor
+            .tenant()
+            .map(|tenant| (tenant, self.context(actor, request, &caller.tenants)));
+        let deployments = Layer {
+            of: None,
+            policies: caller.deployments.policies.iter().map(Arc::as_ref),
+            context: &above,
+        };
+        let tenants = within.as_ref().map(|(tenant, context)| Layer {
+            of: Some(*tenant),
+            policies: caller.tenants.policies.iter().map(Arc::as_ref),
+            context,
+        });
+        let layers = [Some(deployments), tenants].into_iter().flatten();
+        match asked.evaluate(layers, self.admins.as_deref()) {
             Verdict::Allowed { .. } => Decision::Allow,
             Verdict::Denied { .. } => Decision::ExplicitDeny,
             Verdict::NotAllowed => Decision::ImplicitDeny,
@@ -167,7 +204,7 @@ mod tests {
     };
 
     use access_infrastructure::InMemoryAccessStore;
-    use kernel::{Action, ConditionKey, FixedClock, Timestamp};
+    use kernel::{Action, ConditionKey, FixedClock, TenantId, Timestamp};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -438,6 +475,16 @@ mod tests {
         ) -> Result<CallerPolicies, AppError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.store.policies_for(principal_id, implicit).await
+        }
+
+        async fn policies_in(
+            &self,
+            tenant: TenantId,
+            principal_id: Uuid,
+            implicit: &RoleName,
+        ) -> Result<Layers, AppError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.store.policies_in(tenant, principal_id, implicit).await
         }
     }
 
