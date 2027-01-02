@@ -65,7 +65,7 @@
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{
-    env::{self, VarError},
+    collections::HashSet,
     error::Error as _,
     fmt::{self, Display},
     fs,
@@ -422,10 +422,31 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
         // Else it is something else of that name, such as a directory.
         if fs::metadata(&file).with_context(reading)?.is_file() {
             let text = fs::read_to_string(&file).with_context(reading)?;
+            if let Some(name) = unreadable_in(&text) {
+                bail!(
+                    "the value of {name} is not UTF-8, and {} names it: write it in UTF-8 in the \
+                     environment, or take it out there",
+                    file.display()
+                );
+            }
             return set_line_by_line(&text, &file);
         }
     }
     Ok(())
+}
+
+/// A variable that a line of `text`, which a `.env` holds, sets or uses, and
+/// that the environment sets to what is not UTF-8. dotenvy takes that one for
+/// unset: it would set it, and put nothing where another value uses it.
+fn unreadable_in(text: &str) -> Option<String> {
+    let lines = text.lines().filter(|line| !line.starts_with('#'));
+    let words: HashSet<&str> = lines
+        .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .collect();
+    std::env::vars_os()
+        .filter(|(_, value)| value.to_str().is_none())
+        .filter_map(|(name, _)| name.into_string().ok())
+        .find(|name| words.contains(name.as_str()))
 }
 
 /// Sets what each line of `text`, which `file` holds, sets, but for what the
@@ -436,21 +457,10 @@ fn read_env_file(started_in: &Path) -> anyhow::Result<()> {
 /// value, and says nothing of what those lines set. An apostrophe can be such
 /// a quote, as in `APP_PORT=8080  # the server's port`.
 fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
-    // dotenvy takes this mark off where it sets what a line says, and not
-    // where it only tells what that is.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (number, line) in (1..).zip(text.lines()) {
-        let line = format!("{line}\n");
-        if let Some(name) = held_as_no_utf_8(&line) {
-            bail!(
-                "the value of {name} is not UTF-8: write it in UTF-8 in the environment, or take \
-                 it out there, so that line {number} of {} sets it",
-                file.display()
-            );
-        }
         // Without what dotenvy says of it: that repeats the value, which may
         // be a secret, as its panic at a NUL does.
-        if line.contains('\0') || dotenvy::from_read(line.as_bytes()).is_err() {
+        if line.contains('\0') || dotenvy::from_read(format!("{line}\n").as_bytes()).is_err() {
             bail!(
                 "line {number} of {} cannot be read: write NAME=value on one line, with quotes \
                  around a value that holds a space, a quote, a backslash or a dollar sign, as in \
@@ -460,15 +470,6 @@ fn set_line_by_line(text: &str, file: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The variable that `line` of a `.env` sets, if the environment sets it
-/// already to what is not UTF-8. dotenvy takes that one for unset and would
-/// set it, and what reads it may take it for unset too, as the AWS SDK does.
-fn held_as_no_utf_8(line: &str) -> Option<String> {
-    let sets = dotenvy::from_read_iter(line.as_bytes()).flatten();
-    let mut names = sets.map(|(name, _)| name);
-    names.find(|name| matches!(env::var(name), Err(VarError::NotUnicode(_))))
 }
 
 /// The user that `text` names, by id. An address is refused, and the user
@@ -534,7 +535,7 @@ impl Configured {
 /// Does what the command line asks of `program`.
 pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     let started_as = invoked_as();
-    let words: Vec<String> = env::args().skip(1).collect();
+    let words: Vec<String> = std::env::args().skip(1).collect();
     // First, so that asking takes no setting, and starts nothing.
     if let Some(answer) = about(&started_as, program.service(), &words) {
         // Whoever reads it may stop, as `head` does.
@@ -543,7 +544,7 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     }
     let command = Command::from_args(&started_as, &words)?;
     program.check()?;
-    read_env_file(&env::current_dir().unwrap_or_default())?;
+    read_env_file(&std::env::current_dir().unwrap_or_default())?;
     let reading = "reading configuration";
     let switches = program.switches().context(reading)?;
     // Before the rest of the configuration, which it does not need.

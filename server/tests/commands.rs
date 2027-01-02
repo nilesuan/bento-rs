@@ -306,28 +306,29 @@ mod binary {
         }
     }
 
-    /// The file sets what the environment does not, and so not this: not where
-    /// a byte order mark begins it, as some editors write, nor where the name
-    /// is no setting's, and only another line uses it.
+    /// The file sets what the environment does not, and so not this, wherever
+    /// a byte order mark stands, as some editors write one. Nor is it nothing
+    /// where the file only uses it, in the value of another.
     #[test]
-    fn what_is_not_utf_8_stops_a_command_though_the_env_file_sets_it_too() {
+    fn what_is_not_utf_8_stops_a_command_though_the_env_file_names_it() {
+        const CLAIM: &str = "AUTH_OIDC_REQUIRED_CLAIM";
         for (name, file) in [
+            (CLAIM, "AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n"),
+            (CLAIM, "\u{feff}AUTH_OIDC_REQUIRED_CLAIM=groups=everyone"),
             (
-                "AUTH_OIDC_REQUIRED_CLAIM",
-                "AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n",
+                CLAIM,
+                "# Two files\r\n\u{feff}export AUTH_OIDC_REQUIRED_CLAIM='groups=everyone'\r\n",
             ),
-            (
-                "AUTH_OIDC_REQUIRED_CLAIM",
-                "\u{feff}AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n",
-            ),
-            (
-                "HOSTS",
-                "# Ours.\nHOSTS=api.example.com\nAPP_ALLOWED_HOSTS=$HOSTS\n",
-            ),
+            ("HOSTS", "HOSTS=a.example\nAPP_ALLOWED_HOSTS=$HOSTS\n"),
+            ("HOSTS", "APP_ALLOWED_HOSTS=$HOSTS\n"),
+            ("HOSTS", "APP_ALLOWED_HOSTS=\"a.example,${HOSTS}\"\n"),
         ] {
-            let said = format!("the value of {name} is not UTF-8");
+            let said = format!("the value of {name} is not UTF-8, and ");
             refuses_what_is_not_utf_8(name, Some(file), &said);
         }
+        // Nothing uses this one, so the command goes on, to a line that stops it.
+        let file = "# Not HOSTS.\nMY_HOSTS=a.example\nAPP_ALLOWED_HOSTS='hosts.example\n";
+        refuses_what_is_not_utf_8("HOSTS", Some(file), "line 3 of ");
     }
 
     /// Checks that a command says `said` and stops where the environment sets
