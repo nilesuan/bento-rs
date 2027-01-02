@@ -37,7 +37,7 @@ impl ListDeadJobs {
         if let Some(kind) = kind {
             request = request.with(KIND, kind);
         }
-        self.authorizer.authorize(actor, &request).await?;
+        let permissions = self.authorizer.authorize_first(actor, &request).await?;
         let page = self.dead.list(kind, page).await?;
         let mut kinds: Vec<&str> = page.items().iter().map(DeadJob::kind).collect();
         kinds.sort_unstable();
@@ -49,14 +49,14 @@ impl ListDeadJobs {
                     .map(|action| action.on(ALL_DEAD_JOBS).with(KIND, kind))
             })
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(page.map(|job| DeadJobView::from(&job)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::testing::FakeAuthorizer;
+    use kernel::testing::{FakeAuthorizer, unreadable_page};
     use uuid::Uuid;
 
     use super::*;
@@ -80,6 +80,11 @@ mod tests {
 
         assert_eq!(all.items().len(), 1);
         assert!(some.items().is_empty());
+        assert_eq!(
+            jobs.authorizer.reads(),
+            2,
+            "one of the caller's policies for each list"
+        );
         let on_kind =
             |action: kernel::Action, kind: &str| action.on(ALL_DEAD_JOBS).with(KIND, kind);
         assert_eq!(
@@ -140,16 +145,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callers_who_may_not_list_dead_jobs_are_refused() {
+    async fn callers_who_may_not_list_dead_jobs_are_refused_before_a_page_is_read() {
         let jobs = Jobs::with(FakeAuthorizer::deny_all());
         let list = jobs.at(at(0)).list_dead_jobs;
 
         let signed_in = list
-            .execute(&Actor::user(Uuid::now_v7()), None, PageRequest::default())
+            .execute(&Actor::user(Uuid::now_v7()), None, unreadable_page())
             .await
             .unwrap_err();
         let anonymous = list
-            .execute(&Actor::anonymous(), None, PageRequest::default())
+            .execute(&Actor::anonymous(), None, unreadable_page())
             .await
             .unwrap_err();
 

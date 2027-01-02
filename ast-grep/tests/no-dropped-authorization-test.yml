@@ -30,6 +30,15 @@ valid:
   - let answer = dropped(self.authorizer.authorize(actor, &request).await);
   - self.record(self.authorizer.authorize(actor, &request).await)?;
   - self.orders.find(id, self.authorizer.authorize(actor, &request).await?).await;
+  # What the first request gives is kept, and asks about the rest.
+  - let permissions = self.authorizer.authorize_first(actor, &request).await?;
+  - let permissions = self.authorizer.authorize_first(actor, &request).await.map_err(hide)?;
+  - permissions = Authorizer::authorize_first(&*self.authorizer, actor, &request).await?;
+  - permissions.authorize_each(&each).await?;
+  - self.authorizer.authorize_first(actor, &request).await?.authorize_each(&each).await?;
+  - self.page(self.authorizer.authorize_first(actor, &request).await?, page).await?;
+  - let _ = self.page(&self.authorizer.authorize_first(actor, &request).await?).await?;
+  - return self.authorizer.authorize_first(actor, &request).await;
   # Or stops what follows, as a panic does.
   - self.authorizer.authorize(actor, &request).await.expect("the system may do anything");
   - self.authorizer.authorize(actor, &request).await.unwrap();
@@ -80,14 +89,26 @@ valid:
 invalid:
   # Each of the methods that ask.
   - let _ = self.authorizer.authorize(actor, &request).await;
+  - let _ = self.authorizer.authorize_first(actor, &request).await;
   - let _ = self.authorizer.authorize_each(actor, &requests).await;
+  - let _ = permissions.authorize_each(&each).await;
+  - permissions.authorize_each(&each).await.ok();
   - let _ = self.authorizer.authorize_or_hide(actor, &request, NotFound).await;
   - let _ = self.authorizer.authorize_or_hide_unless_readable(actor, &request, None, NotFound).await;
   # By the trait's name.
   - let _ = Authorizer::authorize(&*self.authorizer, actor, &request).await;
+  - let _ = Authorizer::authorize_first(&*self.authorizer, actor, &request).await;
   - let _ = kernel::Authorizer::authorize_each(&*self.authorizer, actor, &requests).await;
   - let _ = Authorizer::authorize_or_hide(&*self.authorizer, actor, &request, NotFound).await;
   - let _ = Authorizer::authorize_or_hide_unless_readable(&*self.authorizer, actor, &request, None, NotFound).await;
+  # What the first request gives, which asks about the rest.
+  - self.authorizer.authorize_first(actor, &request).await?;
+  - let _ = self.authorizer.authorize_first(actor, &request).await?;
+  - let _permissions = self.authorizer.authorize_first(actor, &request).await?;
+  - let _ = &(self.authorizer.authorize_first(actor, &request).await?);
+  - _ = self.authorizer.authorize_first(actor, &request).await.map_err(hide)?;
+  - drop(self.authorizer.authorize_first(actor, &request).await?);
+  - let _ = Authorizer::authorize_first(&*self.authorizer, actor, &request).await?;
   # Each way to drop the answer.
   - let _answer = self.authorizer.authorize(actor, &request).await;
   - 'let _: Result<(), AppError> = self.authorizer.authorize(actor, &request).await;'

@@ -60,6 +60,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `impl RevokedTokens for`, `impl AttemptLimiter for` and `DeletedTokens {`.
 - **Do:** add `delete_expired` to the first and `delete_ended` to the second. Each deletes up to `limit` entries that are over, and returns how many; one that keeps nothing past its time returns `Ok(0)`. `DeletedTokens` has two more fields, `revocations` and `attempt_counts`.
 
+### Refuse in `decide`, if you wrote an `Authorizer` of your own
+
+- **Likely to matter:** hardly: only to a project that wrote an `Authorizer` of its own, or wrapped Bento's in one, and refuses somebody in its `authorize` or `authorize_each`. Bento's lists now ask with [`authorize_first`](https://github.com/nilesuan/bento-rs/blob/main/docs/adr/0234-read-the-callers-policies-once-for-a-list.md), which reads the caller's policies once for the list and for what is on its page, and goes through neither. What `decide` refuses, a list refuses as before.
+- **Search for:** `impl Authorizer for`, and in it `fn authorize`.
+- **Do:** move what it refuses into its `decide`. Leave out `decider_for`, whose default asks `decide` each time; hand on another's only where yours allows whatever that one does.
+
 ### Ask a module's database for its pool where a function takes one
 
 - **Likely to matter:** hardly. `Database::writer()` and `reader()` gave sqlx's `&PgPool`, and now give `platform::database::Connections`, which know for which [tenant](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants) the task works. They take the calls that the pool takes, such as `.fetch_all(self.db.reader())` and `self.db.writer().begin()`, so an adapter that `cargo xtask new-module` wrote compiles as it is. One that hands them to a function of its own that takes a `&PgPool`, or holds a connection for several statements, does not.

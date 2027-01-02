@@ -29,8 +29,9 @@ impl ListPolicies {
     }
 
     pub async fn execute(&self, actor: &Actor) -> Result<Vec<PolicyView>, AppError> {
-        self.authorizer
-            .authorize(actor, &LIST_POLICIES.on(ALL_POLICIES))
+        let permissions = self
+            .authorizer
+            .authorize_first(actor, &LIST_POLICIES.on(ALL_POLICIES))
             .await?;
         let policies = self.policies.list().await?;
         // A read of a policy asks without its facts, so the asks about each
@@ -40,18 +41,71 @@ impl ListPolicies {
             .iter()
             .flat_map(|_policy| [LIST_POLICIES, GET_POLICY].map(|action| action.on(ALL_POLICIES)))
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(policies.iter().map(PolicyView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::testing::FakeAuthorizer;
+    use access_domain::{Policy, PolicyName, RoleName};
+    use async_trait::async_trait;
+    use kernel::{Change, testing::FakeAuthorizer};
     use serde_json::json;
+    use uuid::Uuid;
 
     use super::*;
     use crate::testing::Harness;
+
+    /// Policies that the use case may not read.
+    struct Unread;
+
+    #[async_trait]
+    impl PolicyRepository for Unread {
+        async fn list(&self) -> Result<Vec<Policy>, AppError> {
+            panic!("the caller is refused before a policy is read")
+        }
+
+        async fn list_what_counts(&self) -> Result<Vec<Policy>, AppError> {
+            unreachable!("a start reads these")
+        }
+
+        async fn find(&self, _: &PolicyName) -> Result<Option<Policy>, AppError> {
+            unreachable!("a list reads them all")
+        }
+
+        async fn save(&self, _: &Policy, _: &Change) -> Result<(), AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn install(&self, _: &Policy, _: &[RoleName], _: &Change) -> Result<(), AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn sync(&self, _: &Policy, _: &Change) -> Result<(), AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn delete(&self, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn retire(&self, _: &PolicyName, _: u32, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn policies_of(&self, _: Uuid) -> Result<Vec<Policy>, AppError> {
+            unreachable!("a list reads them all")
+        }
+
+        async fn attach_to(&self, _: Uuid, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a list changes nothing")
+        }
+
+        async fn detach_from(&self, _: Uuid, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a list changes nothing")
+        }
+    }
 
     #[tokio::test]
     async fn asks_about_each_policy_it_lists_for_both_actions() {
@@ -72,6 +126,18 @@ mod tests {
             asked,
             "the list, then both actions for each policy, on the list's resource"
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_may_not_list_policies_is_refused_before_one_is_read() {
+        let list = ListPolicies::new(Arc::new(FakeAuthorizer::deny_all()), Arc::new(Unread));
+
+        let user = list.execute(&Actor::user(Uuid::now_v7())).await;
+        let anonymous = list.execute(&Actor::anonymous()).await;
+
+        assert_eq!(user.unwrap_err().code(), "authorization.denied");
+        assert_eq!(anonymous.unwrap_err().code(), "authentication.required");
     }
 
     #[tokio::test]

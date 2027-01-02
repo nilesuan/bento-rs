@@ -85,7 +85,7 @@ impl ListConnectedApps {
             Some(id) => on_apps_of(id, LIST_CONNECTED_APPS),
             None => LIST_CONNECTED_APPS.on(ALL_CONNECTED_APPS),
         };
-        self.authorizer.authorize(actor, &request).await?;
+        let permissions = self.authorizer.authorize_first(actor, &request).await?;
         let owner_id = match owner_id {
             Some(id) => id,
             None => actor.require_user()?,
@@ -99,14 +99,19 @@ impl ListConnectedApps {
             .iter()
             .map(|app| on_apps_of(app.user_id(), LIST_CONNECTED_APPS))
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(apps.map(|app| ConnectedAppView::from(&app)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ErrorKind, TimeDelta, testing::FakeAuthorizer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kernel::{
+        ErrorKind, TimeDelta,
+        testing::{FakeAuthorizer, unreadable_page},
+    };
 
     use super::*;
     use crate::testing::{Harness, app_request};
@@ -185,6 +190,26 @@ mod tests {
         let asked = on_apps_of(ada, LIST_CONNECTED_APPS);
         assert_eq!(asked.resource(), ALL_CONNECTED_APPS);
         assert_eq!(authorizer.asked(), [asked.clone(), asked.clone(), asked]);
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_the_caller_may_not_see_refuses_the_page_that_holds_it() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        harness.connected("ada@example.com").await;
+        harness.connected("ada@example.com").await;
+        // Each app is asked about as the list is, so only their order tells
+        // the second app's from the others.
+        let asked = AtomicUsize::new(0);
+        let rule = move |_: &Actor, _: &AccessRequest| asked.fetch_add(1, Ordering::SeqCst) < 2;
+        let list = list_asking(&harness, Arc::new(FakeAuthorizer::allowing(rule)));
+
+        let page = list
+            .execute(&Actor::user(ada), None, PageRequest::default())
+            .await;
+
+        assert_eq!(page.unwrap_err().code(), "authorization.denied");
     }
 
     #[tokio::test]
@@ -195,7 +220,8 @@ mod tests {
         harness.connected("ada@example.com").await;
         let list = list_asking(&harness, own_only());
         let refused = async |actor: &Actor, user_id| {
-            let refused = list.execute(actor, user_id, PageRequest::default()).await;
+            // Before it reads a page.
+            let refused = list.execute(actor, user_id, unreadable_page()).await;
             let refused = refused.unwrap_err();
             (refused.kind(), refused.code().to_owned())
         };

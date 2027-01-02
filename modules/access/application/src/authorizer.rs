@@ -5,7 +5,7 @@ use access_domain::{
     PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
-use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decider, Decision, SecondsFormat};
 
 /// The access module's [`Authorizer`], which `framework` gives to every module.
 ///
@@ -102,6 +102,21 @@ impl PolicyAuthorizer {
             .await
     }
 
+    /// What [`caller`](Self::caller) gives, for as many requests as there
+    /// are. It reads nothing for the system, which needs no policy.
+    async fn held<'a>(&'a self, actor: &'a Actor) -> Result<HeldPolicies<'a>, AppError> {
+        let caller = if actor.is_system() {
+            CallerPolicies::default()
+        } else {
+            self.caller(actor).await?
+        };
+        Ok(HeldPolicies {
+            authorizer: self,
+            actor,
+            caller,
+        })
+    }
+
     /// What the policies that apply to `actor` decide about `request`.
     fn decision(
         &self,
@@ -139,8 +154,7 @@ impl Authorizer for PolicyAuthorizer {
     }
 
     /// Reads the caller's policies once, however many requests there are,
-    /// and decides each as [`decide`](Self::decide) does: a list's asks
-    /// about the items on its page cost one read, not one each.
+    /// and decides each as [`decide`](Self::decide) does.
     // authorization: the Authorizer itself, which use cases ask: it answers,
     // and has no one to ask (ADR 0080).
     async fn first_denied<'a>(
@@ -148,13 +162,51 @@ impl Authorizer for PolicyAuthorizer {
         actor: &Actor,
         requests: &'a [AccessRequest],
     ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
-        if actor.is_system() || requests.is_empty() {
+        if requests.is_empty() {
             return Ok(None);
         }
-        let caller = self.caller(actor).await?;
+        self.held(actor).await?.first_denied(requests).await
+    }
+
+    /// Reads the caller's policies here, and never again for what it gives:
+    /// a list's asks, about itself and then about each item on its page, cost
+    /// one read.
+    // authorization: the Authorizer itself, which use cases ask: it answers,
+    // and has no one to ask (ADR 0080).
+    async fn decider_for<'a>(
+        &'a self,
+        actor: &'a Actor,
+    ) -> Result<Box<dyn Decider + 'a>, AppError> {
+        Ok(Box::new(self.held(actor).await?))
+    }
+}
+
+/// The policies that apply to one caller, as they were when they were read,
+/// and who the caller is, so that they decide no one else's requests.
+struct HeldPolicies<'a> {
+    authorizer: &'a PolicyAuthorizer,
+    actor: &'a Actor,
+    caller: CallerPolicies,
+}
+
+#[async_trait]
+impl Decider for HeldPolicies<'_> {
+    // authorization: what the Authorizer itself answers with, which has no
+    // one to ask (ADR 0080).
+    async fn first_denied<'a>(
+        &self,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        if self.actor.is_system() {
+            return Ok(None);
+        }
+        let decide = |request| {
+            let (actor, caller) = (self.actor, &self.caller);
+            self.authorizer.decision(actor, request, caller)
+        };
         Ok(requests
             .iter()
-            .map(|request| (request, self.decision(actor, request, &caller)))
+            .map(|request| (request, decide(request)))
             .find(|(_, decision)| !decision.is_allowed()))
     }
 }
@@ -163,7 +215,11 @@ impl Authorizer for PolicyAuthorizer {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        sync::atomic::{AtomicUsize, Ordering},
+        slice,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use access_infrastructure::InMemoryAccessStore;
@@ -174,13 +230,21 @@ mod tests {
     use super::*;
     use crate::testing::{CANCEL_ORDER, CUSTOMER_ID, GET_ORDER, Harness};
 
+    /// What it decides about `request`, alike whether it is asked about it
+    /// alone, as one of many, or with what it read for an earlier one.
     async fn decide(harness: &Harness, actor: &Actor, request: &AccessRequest) -> Decision {
-        harness
-            .use_cases
-            .authorizer
-            .decide(actor, request)
-            .await
-            .unwrap()
+        let authorizer = &harness.use_cases.authorizer;
+        let decision = authorizer.decide(actor, request).await.unwrap();
+
+        let many = slice::from_ref(request);
+        let one_of_many = authorizer.first_denied(actor, many).await.unwrap();
+        let held = authorizer.decider_for(actor).await.unwrap();
+        let later = held.first_denied(many).await.unwrap();
+        for denied in [one_of_many, later] {
+            let same = denied.map_or(Decision::Allow, |(_, decision)| decision);
+            assert_eq!(same, decision, "{request:?}");
+        }
+        decision
     }
 
     /// Creates a policy and attaches it to `role`.
@@ -441,8 +505,14 @@ mod tests {
         }
     }
 
+    /// What `asked` tells the caller: nothing, or an error's code and message.
+    fn told<T>(asked: Result<T, AppError>) -> Result<(), (String, String)> {
+        let told = |err: AppError| (err.code().to_owned(), err.message().to_owned());
+        asked.map(drop).map_err(told)
+    }
+
     #[tokio::test]
-    async fn asking_about_each_of_many_requests_reads_the_policies_once_and_decides_alike() {
+    async fn asking_about_many_requests_reads_the_policies_once_and_decides_alike() {
         let harness = Harness::new().await;
         let own_orders = json!({ "Statement": {
             "Effect": "Allow",
@@ -451,55 +521,129 @@ mod tests {
             "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
         } });
         grant(&harness, "authenticated", "OwnOrders", own_orders).await;
+        harness
+            .use_cases
+            .attach_role_policy
+            .execute(&Actor::system(), "service", "OwnOrders")
+            .await
+            .unwrap();
         let source = Arc::new(Counting {
             store: harness.store.clone(),
             reads: AtomicUsize::new(0),
         });
         let authorizer = PolicyAuthorizer::new(source.clone(), Arc::new(FixedClock(harness.now())));
         let ada = harness.user_with(&[]).await;
+        let robot = harness.service_account_with(&[]).await;
         let read = |customer: Uuid| {
             GET_ORDER
                 .on("urn:bento::orders:order/*")
                 .with(CUSTOMER_ID, customer)
         };
-        let hers = vec![read(ada.user_id().unwrap()); 100];
+        let of = |actor: &Actor| vec![read(actor.principal_id().unwrap()); 100];
+        let (hers, its) = (of(&ada), of(&robot));
         let mut with_another = hers.clone();
         with_another.insert(40, read(Uuid::now_v7()));
         with_another.insert(60, CANCEL_ORDER.on("urn:bento::orders:order/*"));
 
-        for (actor, requests) in [
-            (&ada, &hers),
-            (&ada, &with_another),
-            (&Actor::anonymous(), &hers),
+        for (actor, requests, allowed) in [
+            (&ada, &hers, true),
+            (&ada, &with_another, false),
+            (&ada, &its, false),
+            (&robot, &its, true),
+            (&robot, &hers, false),
+            (&Actor::anonymous(), &hers, false),
         ] {
             let before = source.reads();
-            let each = authorizer.authorize_each(actor, requests).await;
+            let each = told(authorizer.authorize_each(actor, requests).await);
             assert_eq!(source.reads(), before + 1, "one read for them all");
+
+            // As a list asks: about itself, then about each item on its page.
+            let (first, others) = requests.split_first().unwrap();
+            let listed = match authorizer.authorize_first(actor, first).await {
+                Ok(permissions) => told(permissions.authorize_each(others).await),
+                refused => told(refused),
+            };
+            assert_eq!(source.reads(), before + 2, "one read for it and them");
 
             let mut one_at_a_time = Ok(());
             for request in requests {
-                if let Err(err) = authorizer.authorize(actor, request).await {
-                    one_at_a_time = Err(err);
+                one_at_a_time = told(authorizer.authorize(actor, request).await);
+                if one_at_a_time.is_err() {
                     break;
                 }
             }
-            match (each, one_at_a_time) {
-                (Ok(()), Ok(())) => {}
-                (Err(each), Err(one)) => {
-                    assert_eq!(each.code(), one.code());
-                    assert_eq!(each.message(), one.message());
-                }
-                (each, one) => panic!("{each:?} where one at a time gives {one:?}"),
-            }
+            assert_eq!(one_at_a_time.is_ok(), allowed, "{actor:?}");
+            assert_eq!(each, one_at_a_time);
+            assert_eq!(listed, one_at_a_time);
         }
 
         let before = source.reads();
         authorizer.authorize_each(&ada, &[]).await.unwrap();
-        authorizer
-            .authorize_each(&Actor::system(), &with_another)
-            .await
-            .unwrap();
+        let system = Actor::system();
+        let each = authorizer.authorize_each(&system, &with_another).await;
+        each.unwrap();
+        let listed = authorizer.authorize_first(&system, &with_another[0]).await;
+        listed.unwrap().authorize_each(&with_another).await.unwrap();
         assert_eq!(source.reads(), before, "nothing to read for either");
+    }
+
+    #[tokio::test]
+    async fn what_a_caller_loses_while_a_page_is_read_counts_from_their_next_request() {
+        let harness = Harness::new().await;
+        let ada = harness.user_with(&["admin"]).await;
+        let authorizer = &harness.use_cases.authorizer;
+        let list = GET_ORDER.on("urn:bento::orders:order/*");
+        let item = slice::from_ref(&list);
+
+        let permissions = authorizer.authorize_first(&ada, &list).await.unwrap();
+        let revoke = &harness.use_cases.revoke_role;
+        let principal = Principal::User(ada.user_id().unwrap());
+        let revoked = revoke.execute(&Actor::system(), principal, "admin").await;
+        revoked.unwrap();
+
+        // The policies that let them list still decide about that page, as
+        // they do about a page that was read a moment sooner (ADR 0234).
+        permissions.authorize_each(item).await.unwrap();
+        let next = authorizer.authorize_first(&ada, &list).await;
+        assert_eq!(next.unwrap_err().code(), "authorization.denied");
+    }
+
+    /// A clock that a test sets.
+    struct SetClock(Mutex<Timestamp>);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_held_of_a_caller_decides_by_the_time_of_each_request() {
+        let harness = Harness::new().await;
+        let until_noon = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "*",
+            "Condition": {
+                "DateLessThan": { "request:CurrentTime": "2027-01-02T12:00:00Z" }
+            }
+        } });
+        grant(&harness, "authenticated", "UntilNoon", until_noon).await;
+        let ada = harness.user_with(&[]).await;
+        let at = |time: &str| Timestamp::parse_from_rfc3339(time).unwrap();
+        let clock = Arc::new(SetClock(Mutex::new(at("2027-01-02T11:59:59Z"))));
+        let source = Arc::new(harness.store.clone());
+        let authorizer = PolicyAuthorizer::new(source, clock.clone());
+        let list = GET_ORDER.on("urn:bento::orders:order/*");
+        let item = slice::from_ref(&list);
+
+        let permissions = authorizer.authorize_first(&ada, &list).await.unwrap();
+        permissions.authorize_each(item).await.unwrap();
+        *clock.0.lock().unwrap() = at("2027-01-02T12:00:00Z");
+
+        // Only what was read of the caller is shared (ADR 0234).
+        let refused = permissions.authorize_each(item).await;
+        assert_eq!(refused.unwrap_err().code(), "authorization.denied");
     }
 
     #[test]

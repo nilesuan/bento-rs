@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-24
 - Amends [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md), [0080](0080-check-that-use-cases-authorize.md) and [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md)
+- Amended by [0234](0234-read-the-callers-policies-once-for-a-list.md): what `authorize_first` gives a use case asks too, and may not be dropped
 
 ## Context
 

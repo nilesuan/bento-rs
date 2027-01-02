@@ -11,7 +11,10 @@ use std::{
     collections::BTreeMap,
     error::Error as StdError,
     fmt,
-    sync::{Mutex, Once, PoisonError},
+    sync::{
+        Mutex, Once, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -19,8 +22,9 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::{
-    AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Decision,
-    ErasedUser, Feature, FeatureFlags, Jobs, NewJob, Page, PageRequest, UserEraser,
+    AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Cursor,
+    Decider, Decision, ErasedUser, Feature, FeatureFlags, Jobs, NewJob, Page, PageRequest,
+    UserEraser,
 };
 
 type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
@@ -34,6 +38,7 @@ type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
 pub struct FakeAuthorizer {
     rule: Rule,
     asked: Mutex<Vec<AccessRequest>>,
+    reads: AtomicUsize,
 }
 
 impl FakeAuthorizer {
@@ -42,6 +47,7 @@ impl FakeAuthorizer {
         Self {
             rule: Box::new(rule),
             asked: Mutex::default(),
+            reads: AtomicUsize::default(),
         }
     }
 
@@ -60,20 +66,92 @@ impl FakeAuthorizer {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// How often the access module's authorizer would have read a caller's
+    /// policies for that: once each time that it was asked, about however
+    /// many requests, and not for what [`Permissions`] were asked, which hold
+    /// what was read for the first. A list reads them once (ADR 0234). The
+    /// system has none to read.
+    ///
+    /// [`Permissions`]: crate::Permissions
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn read(&self, actor: &Actor) {
+        if !actor.is_system() {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn answer(&self, actor: &Actor, request: &AccessRequest) -> Decision {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.clone());
+        if actor.is_system() || (self.rule)(actor, request) {
+            Decision::Allow
+        } else {
+            Decision::ImplicitDeny
+        }
+    }
+
+    fn first<'a>(
+        &self,
+        actor: &Actor,
+        requests: &'a [AccessRequest],
+    ) -> Option<(&'a AccessRequest, Decision)> {
+        requests
+            .iter()
+            .map(|request| (request, self.answer(actor, request)))
+            .find(|(_, decision)| !decision.is_allowed())
+    }
 }
 
 #[async_trait]
 impl Authorizer for FakeAuthorizer {
     async fn decide(&self, actor: &Actor, request: &AccessRequest) -> Result<Decision, AppError> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request.clone());
-        Ok(if actor.is_system() || (self.rule)(actor, request) {
-            Decision::Allow
-        } else {
-            Decision::ImplicitDeny
-        })
+        self.read(actor);
+        Ok(self.answer(actor, request))
+    }
+
+    async fn first_denied<'a>(
+        &self,
+        actor: &Actor,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        if !requests.is_empty() {
+            self.read(actor);
+        }
+        Ok(self.first(actor, requests))
+    }
+
+    async fn decider_for<'a>(
+        &'a self,
+        actor: &'a Actor,
+    ) -> Result<Box<dyn Decider + 'a>, AppError> {
+        self.read(actor);
+        Ok(Box::new(FakeDecider {
+            authorizer: self,
+            actor,
+        }))
+    }
+}
+
+/// A [`FakeAuthorizer`] that has read what it decides one caller's requests
+/// from.
+struct FakeDecider<'a> {
+    authorizer: &'a FakeAuthorizer,
+    actor: &'a Actor,
+}
+
+#[async_trait]
+impl Decider for FakeDecider<'_> {
+    async fn first_denied<'a>(
+        &self,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        Ok(self.authorizer.first(self.actor, requests))
     }
 }
 
@@ -323,6 +401,15 @@ impl ChangeRecords for FakeChangeRecords {
     fn own_list(&self) -> Option<AccessRequest> {
         self.own_list.clone()
     }
+}
+
+/// A request for a page after a cursor that no page gave, so that reading the
+/// page fails, with `page.invalid_cursor`. A list refuses a caller who may not
+/// list before it reads any page: asked for this one, it still answers them
+/// `authorization.denied`.
+pub fn unreadable_page() -> PageRequest {
+    let cursor = Cursor::encode(u8::MAX, b"no page gave it");
+    PageRequest::after(cursor, 1).expect("a page has at least one item")
 }
 
 /// Catches the `change recorded` events that [`Change::trace`](crate::Change::trace)
@@ -611,7 +698,7 @@ macro_rules! contract_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JobKind;
+    use crate::{Action, JobKind};
 
     const SWEEP: JobKind = JobKind::new("reports:Sweep");
     const BUILD: JobKind = JobKind::new("reports:Build");
@@ -619,6 +706,42 @@ mod tests {
     /// A job of `kind` unique by `key`.
     fn unique(kind: JobKind, key: &str) -> NewJob {
         NewJob::new(kind, &key).unwrap().unique_by(key)
+    }
+
+    #[tokio::test]
+    async fn the_fake_authorizer_counts_the_reads_of_a_callers_policies() {
+        let list = Action::new("orders:ListOrders").on("urn:bento::orders:order/*");
+        let page = [list.clone(), list.clone()];
+        let read_by = async |actor: &Actor| {
+            let authorizer = FakeAuthorizer::allow_all();
+            let mut read = Vec::new();
+
+            authorizer.authorize(actor, &list).await.unwrap();
+            read.push(authorizer.reads());
+            authorizer.authorize_each(actor, &page).await.unwrap();
+            read.push(authorizer.reads());
+            authorizer.authorize_each(actor, &[]).await.unwrap();
+            read.push(authorizer.reads());
+            let first = authorizer.authorize_first(actor, &list).await;
+            first.unwrap().authorize_each(&page).await.unwrap();
+            read.push(authorizer.reads());
+            assert_eq!(authorizer.asked().len(), 1 + 2 + 3, "each of them");
+            read
+        };
+
+        let once_each = [1, 2, 2, 3];
+        assert_eq!(read_by(&Actor::user(Uuid::now_v7())).await, once_each);
+        assert_eq!(read_by(&Actor::anonymous()).await, once_each);
+        assert_eq!(read_by(&Actor::system()).await, [0; 4], "it has none");
+    }
+
+    #[test]
+    fn no_list_reads_the_page_that_is_unreadable() {
+        let changes: [Change; 0] = [];
+
+        let read = unreadable_page().read(changes, Change::sort_key);
+
+        assert_eq!(read.unwrap_err().code(), "page.invalid_cursor");
     }
 
     #[tokio::test]
