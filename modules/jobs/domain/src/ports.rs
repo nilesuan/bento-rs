@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, NewJob, Page, PageRequest, TimeDelta, Timestamp};
+use uuid::Uuid;
 
 use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey, WebhookDelivery};
 
@@ -68,8 +69,9 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the
-    /// try that failed and the tries made so far. A worker that knows its
-    /// kind has tried it, so it forgets when it was passed over.
+    /// try that failed, the tries made so far, and what the try left it to
+    /// [carry](ClaimedJob::carry). A worker that knows its kind has tried it,
+    /// so it forgets when it was passed over.
     async fn retry(&self, job: &ClaimedJob, run_at: Timestamp, error: &str)
     -> Result<(), AppError>;
 
@@ -172,6 +174,12 @@ pub trait UniqueKeys: Send + Sync {
     /// expire.
     async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError>;
 
+    /// Frees `key` of `kind`, which `job` took, because queuing that job
+    /// failed, as [`release`](Self::release) does, but not if the job is known
+    /// to be queued ([`refresh`](Self::refresh)). A worker that claimed it has
+    /// said so then: the queue took the job, and only its answer was lost.
+    async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
+
     /// Forgets up to `limit` keys that expired before `before`, and returns
     /// how many it forgot. The job of one that is forgotten can no longer
     /// keep it. Callers that run at once forget different keys, and none
@@ -200,6 +208,140 @@ pub trait WebhookCounts: Send + Sync {
     /// Counts one that came for `webhook`, a declared one, and never a name
     /// that a caller made up.
     fn count(&self, webhook: &'static str, outcome: &'static str);
+}
+
+/// How far each schedule has come, and which run of it goes, for every
+/// instance that queues its jobs or runs them. Implemented in
+/// `jobs-infrastructure` (Postgres and in-memory), whatever queue the jobs
+/// wait in.
+///
+/// A schedule goes by the name of its kind of job. It never goes back: a time
+/// before the one that it is done until changes nothing.
+///
+/// How long a claim or a run holds goes by the store's own clock, where it has
+/// one. An instance whose clock is wrong then keeps no other waiting for
+/// longer.
+#[async_trait]
+pub trait Schedules: Send + Sync {
+    /// Claims the times of `kind` until `time`, which has come, for `by`,
+    /// who then queues one job for them. Calls made at once, from any number
+    /// of instances, give them to one, until it [notes](Self::note) that it
+    /// did, [releases](Self::release) them, or has held them for `hold`: it
+    /// may have stopped. Claiming what `by` holds already succeeds again,
+    /// since only the answer may have been lost.
+    ///
+    /// A schedule that is not known yet begins at `now`: it is done until
+    /// then, so that nothing makes up for the times before.
+    ///
+    /// Fails if `now` is minutes ahead of the store's own clock, where it has
+    /// one. An instance whose clock is that wrong would leave out, for every
+    /// other, the times until then, and no other would find its job due.
+    async fn claim(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        now: Timestamp,
+        hold: TimeDelta,
+    ) -> Result<TimeClaim, AppError>;
+
+    /// Notes that `kind` is done until `time`, and ends the claim that `by`
+    /// has on it, if it still has one. `queued_at` is when a job was queued
+    /// for that time, or `None` where it was left out.
+    async fn note(
+        &self,
+        kind: &str,
+        time: Timestamp,
+        by: Uuid,
+        queued_at: Option<Timestamp>,
+    ) -> Result<(), AppError>;
+
+    /// Ends the claim that `by` has on `kind`, if it has one: it queued no
+    /// job, and another instance may.
+    async fn release(&self, kind: &str, by: Uuid) -> Result<(), AppError>;
+
+    /// Lets the times of `kind` until `time` pass, for a schedule that is
+    /// off, and forgets when its last job was queued. Whoever holds a claim
+    /// on it keeps that.
+    ///
+    /// Fails as [`claim`](Self::claim) does where `time` is minutes ahead.
+    async fn pass(&self, kind: &str, time: Timestamp) -> Result<(), AppError>;
+
+    /// Begins `run`, a try of a job of `kind`, at `now`, unless another goes:
+    /// one that began, did not [end](Self::end_run), and has gone for less
+    /// than its `hold`, after which its worker has stopped. Of calls made at
+    /// once, from any number of instances, one begins.
+    ///
+    /// Of the jobs that the schedule queued itself ([`Run::queued_at`]), one
+    /// run does for all that have come. So the first to begin is told the
+    /// newest time that the schedule is done until, which is the same in each
+    /// try of its job. Another job for a time until then no longer begins: it
+    /// is a copy, which the queue took without an answer, or it waited for
+    /// too long. Its time is done then, and when it was queued is known, should
+    /// the instance that queued it have stopped before it [noted](Self::note)
+    /// that, or have had no answer from the queue.
+    ///
+    /// If this fails, `run` may have begun all the same, with only the answer
+    /// lost. It is then ended soon after, as a rule, and has gone for `hold`
+    /// at the latest.
+    async fn begin_run(
+        &self,
+        kind: &str,
+        run: Run,
+        now: Timestamp,
+        hold: TimeDelta,
+    ) -> Result<Turn, AppError>;
+
+    /// Ends the run `id` of `kind`, if it is the one that goes.
+    ///
+    /// Fails after a few seconds without an answer, and then goes on trying
+    /// in the background for a few minutes, as [`UniqueKeys::release`] does.
+    async fn end_run(&self, kind: &str, id: Uuid) -> Result<(), AppError>;
+
+    /// When the last job of each of `kinds` was queued, by name: none for
+    /// those that had none yet, or that are off. May lag a moment behind the
+    /// writes. It is asked for often, and a caller may stop waiting for the
+    /// answer.
+    async fn last_queued(&self, kinds: &[&str]) -> Result<Vec<(String, Timestamp)>, AppError>;
+}
+
+/// What became of a [claim](Schedules::claim) on the times of a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeClaim {
+    /// They are the caller's.
+    Taken,
+    /// Another instance holds them, and is queuing a job.
+    Held,
+    /// They are dealt with already: the schedule is done until this time.
+    Done(Timestamp),
+}
+
+/// A try of a job of a schedule, which is [to begin](Schedules::begin_run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// Of this try alone: a queue may hand out one job twice, and then the
+    /// second waits as that of any other job.
+    pub id: Uuid,
+    pub job: JobId,
+    /// The time that the job is for.
+    pub time: Timestamp,
+    /// When the schedule queued the job. `None` for one that somebody asked
+    /// for: it is for its own time, whatever else ran, and stands for no
+    /// other.
+    pub queued_at: Option<Timestamp>,
+}
+
+/// What became of a [run](Schedules::begin_run) that was to begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// It goes, for this time: that of its job, or a newer one that came while
+    /// the job waited.
+    Begun(Timestamp),
+    /// Another goes, and this one asks again later.
+    Busy,
+    /// This other job has begun for the same time, or for a newer one, and
+    /// stands for it.
+    StoodFor(JobId),
 }
 
 /// Where dead jobs are kept until an admin retries or deletes them.

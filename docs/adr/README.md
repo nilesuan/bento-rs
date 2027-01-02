@@ -45,7 +45,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048, 0102 and 0184 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted; amended by 0103, 0110, 0111, 0112, 0124 and 0133 |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
-| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124, 0170 and 0220 |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112, 0124, 0170, 0220 and 0225 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086, 0112 and 0184 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 and 0184 |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106, 0141, 0191 and 0200 |
@@ -63,7 +63,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted; amended by 0102 |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
-| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 and 0090 |
+| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078, 0090 and 0238 |
 | [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085, 0096, 0131, 0137, 0155, 0165, 0229 and 0232 |
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094, 0103, 0164, 0165, 0228, 0231 and 0232 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103, 0122, 0134 and 0182 |
@@ -112,7 +112,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
 | [0084](0084-limit-requests-to-every-route.md) | Limit requests to every route, per principal and per address, in a layer of the server | accepted; amended by 0132 and 0134 |
 | [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md) | Rotate the JWT secret without signing anyone out: sign with the current secret, read with the ones it replaced by their `kid`, and keep the attempt counts by a key of their own | accepted |
-| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184, 0220 and 0228 |
+| [0086](0086-let-a-job-be-unique-by-a-key.md) | Let a job be unique by a key, kept as a hash in the jobs database whatever the queue | accepted; amended by 0103, 0184, 0220, 0225 and 0228 |
 | [0087](0087-send-a-callers-reads-to-the-writers-after-they-write.md) | Send a caller's reads to the writers for a few seconds after they write | accepted |
 | [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted; amended by 0139 and 0191 |
@@ -155,7 +155,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |
 | [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md) | Check whether a token is revoked over a connection and a thread of its own (amends 0012 and 0084) | accepted |
 | [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137, 0155 and 0165 |
-| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170, 0200 and 0227 |
+| [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted; amended by 0170, 0200, 0225 and 0227 |
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
 | [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155, 0165 and 0229 |
@@ -214,12 +214,14 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0222](0222-let-one-account-belong-to-several-tenants.md) | Let one account belong to several tenants, by invitation, and a session be in one, which its tokens name (amends 0008, 0015, 0025 and 0026) | accepted |
 | [0227](0227-take-webhooks-from-other-systems.md) | Take the webhooks of other systems at one route, from a module's declaration, and only queue a job for each; check who sent it in the kernel; off until an admin turns on its feature and its secret is set (amends 0004, 0013, 0134 and 0150) | accepted |
 | [0228](0228-remember-each-delivery-of-a-webhook.md) | Remember each delivery of a webhook as a unique key that outlives its job, for 7 days, until that job is dead; and sweep the keys that expired (amends 0039 and 0086) | accepted |
+| [0225](0225-run-jobs-on-a-schedule.md) | Run jobs on a schedule, one for each of its times, and none until an admin turns it on: the scheduler claims a time in a small table of the jobs module, and a job asks at its turn whether another of its schedule runs (amends 0019, 0086 and 0134) | accepted |
 | [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md) | Refuse a new password that is easy to guess: one that many people use, one that zxcvbn reaches too soon, or one made of the person's address or name or of the service's; and ask for 15 characters (amends 0008, 0038 and 0137) | accepted |
 | [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) | Keep the list of revoked tokens in the identity module's database where there is no cache server: an unlogged table, which every instance reads with each token, and which begins again when Postgres restarts or is replaced (amends 0026, 0039, 0099 and 0186) | accepted |
 | [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md) | Count attempts in the identity module's database where there is no cache server, and in each process too, so that no key gets more than its limit from an instance whatever happens to the table (amends 0038 and 0039) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |
 | [0237](0237-walk-through-the-whole-api-with-hurl.md) | Walk through the whole API with Hurl: eleven journeys on the real program, with every service behind it, on a pull request that can change the server and on each push to `main` (amends 0045) | accepted |
+| [0238](0238-fail-a-change-that-breaks-a-graphql-client-unless-it-says-so.md) | Fail a change that breaks a GraphQL client, unless `server/graphql-breaking.md` declares it: `cargo xtask graphql-compatibility`, and the job that runs it on pull requests and on pushes to `main` (amends 0037) | accepted |
 | [0239](0239-test-rest-from-its-document-and-hold-its-answers-to-it.md) | Test REST from its document with Schemathesis, as an admin, and fail on an answer that is not as the document says (amends 0065) | accepted |
-| [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
 | [0240](0240-go-through-each-upgrade-in-a-test.md) | Go through an upgrade from the last release to this version, back and forward again, in a test that runs for a change to what two releases share (amends 0045) | accepted |
+| [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
 | [0242](0242-answer-only-for-the-hosts-that-a-deployment-lists.md) | Answer only for the hosts that a deployment lists, off by default, and the health probes for any | accepted |

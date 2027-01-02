@@ -11,6 +11,7 @@
 mod app;
 mod flags;
 mod library;
+mod schedules;
 mod switches;
 mod webhooks;
 

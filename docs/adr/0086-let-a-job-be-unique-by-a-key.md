@@ -7,6 +7,7 @@
 - Amended by [0184](0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md): in place of the hash stands a code that only the jobs module's key can make, and one short transaction takes a key, not one statement
 - Amended by [0220](0220-keep-each-tenants-rows-apart.md): a job's key is one in its tenant
 - Amended by [0228](0228-remember-each-delivery-of-a-webhook.md): a key may stand for a delivery of a webhook, and then stays once its job has ended; and the hourly sweep deletes expired keys, which this record left for later
+- Amended by [0225](0225-run-jobs-on-a-schedule.md): a dispatch that failed leaves the key to its job where a worker has claimed that job meanwhile, and a run of a schedule releases its key also where the queue did not say whether it took the job out
 
 ## Context
 

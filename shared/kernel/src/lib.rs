@@ -15,6 +15,7 @@ mod jobs;
 mod page;
 mod quiet;
 mod retention;
+mod schedules;
 mod tenant;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -35,5 +36,6 @@ pub use jobs::{Job, JobHandler, JobKind, Jobs, NewJob};
 pub use page::{Cursor, CursorKey, Direction, Page, PageRequest, TimeAndId};
 pub use quiet::{LOG_EVERY, QuietPeriods};
 pub use retention::{Sweep, SweptBatch};
+pub use schedules::{Schedule, ScheduledRun, Weekday, When};
 pub use tenant::{NotATenant, TenantId};
 pub use timestamp::{OutOfRangeError, ParseTimeError, SecondsFormat, TimeDelta, Timestamp};

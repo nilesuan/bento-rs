@@ -230,7 +230,7 @@ What they do that your function may have to know:
 
 A webhook can be lost. GitHub sends each one once. GitLab stops for a while after four failures in a row, and for good after 40. Stripe gives up after three days.
 
-- **Where the news matters, also look by yourself**, such as each night: ask the sender what changed since the last time, and do for each what the webhook's job does. Bento has no schedule for jobs yet ([not included](../architecture.md#not-included-yet)). Until it has one, let a cron job call a use case of yours that queues such a look, as a [service account](call-the-api-from-another-service.md).
+- **Where the news matters, also look by yourself**, such as each night: a job that [runs on a schedule](run-work-in-the-background.md#run-a-job-on-a-schedule) asks the sender what changed since the last time, and does for each what the webhook's job does.
 - **After a failure, a person can have it sent again** from the list of deliveries that GitLab, GitHub and Stripe keep: **Resend Request**, **Redeliver** or **Resend**. A delivery whose job is queued or done is not taken twice. One whose job [died](run-work-in-the-background.md#when-a-job-dies) is taken again, and gets a new job.
 - **Retry a dead job rather than delete it.** With the dead job gone, nothing says any more that it failed, so its delivery counts as taken until its days end.
 

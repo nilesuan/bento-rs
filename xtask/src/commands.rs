@@ -47,6 +47,13 @@ commands:
                   the empty build folder of another, such as a new worktree,
                   which then compiles only the workspace's own crates
                   (ADR 0114)
+  graphql-compatibility
+                  check that the change to server/schema.graphql breaks no
+                  client that worked before, but for what it declares in
+                  server/graphql-breaking.md (ADR 0037, ADR 0238)
+    --base <ref>    the change is what differs from <ref>, from where this
+                    branch left it, uncommitted files included (default:
+                    origin/main)
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -117,6 +124,8 @@ pub fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["copy-dependencies", checkout] => copy_dependencies(&root, checkout),
+        ["graphql-compatibility"] => graphql_compatibility(&root, "origin/main"),
+        ["graphql-compatibility", "--base", base] => graphql_compatibility(&root, base),
         ["journeys", names @ ..] => journeys(&root, names),
         ["migrations", options @ ..] => migrations(&root, options),
         ["new-migration", module, description] => new_migration(&root, module, description, false),
@@ -215,6 +224,37 @@ fn journeys(root: &Path, names: &[&str]) -> ExitCode {
         }
         Err(err) => failed(root, &err),
     }
+}
+
+fn graphql_compatibility(root: &Path, base: &str) -> ExitCode {
+    use crate::graphql::{DECLARED, REASON, SCHEMA, check};
+    let compared = match check(root, base) {
+        Ok(Some(compared)) => compared,
+        Ok(None) => {
+            println!("graphql: ok (no {SCHEMA} where the change left {base})");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => return failed(root, &err),
+    };
+    if compared.breaks.is_empty() {
+        println!("graphql: ok ({} declared)", compared.declared.len());
+        return ExitCode::SUCCESS;
+    }
+    for found in &compared.breaks {
+        eprintln!("- {}: {}\n", found.what, found.advice);
+    }
+    let summary = format!(
+        "{} change(s) to {SCHEMA} since {base} break a client that worked before \
+         (docs/adr/0037-what-the-api-promises-its-clients.md). Declare one that is meant in \
+         {DECLARED}, and in the changelog:\n",
+        compared.breaks.len()
+    );
+    eprintln!("{}", linked(root, &summary));
+    let today = time::UtcDateTime::now().date();
+    for found in &compared.breaks {
+        eprintln!("- {today}: {}: {REASON}", found.what);
+    }
+    ExitCode::FAILURE
 }
 
 /// What the check of the migrations looks at.

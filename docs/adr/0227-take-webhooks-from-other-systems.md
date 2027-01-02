@@ -47,7 +47,7 @@ Another system says that something happened there, such as that a parcel arrived
 ## Consequences
 
 - A module takes a webhook in a few lines, and `kernel::testing::webhook_headers` signs a request as each sender does, for its tests.
-- **A webhook can be lost**, as when this server is down for longer than the sender tries. GitHub tries once. So what depends on the news also looks by itself now and then.
+- **A webhook can be lost**, as when this server is down for longer than the sender tries. GitHub tries once. So what depends on the news also looks by itself now and then, [on a schedule](0225-run-jobs-on-a-schedule.md).
 - **Whoever has the secret can send anything.** A leaked one is changed as above, and its webhook turned off meanwhile, at once.
 - **A secret in a header signs nothing.** Whoever reads one request on its way can write others. So the guide prefers a signature wherever the sender offers one.
 - **A request of GitHub's that somebody recorded counts again**, as often as they send it under another id: GitHub signs neither its id of a delivery nor a time ([ADR 0228](0228-remember-each-delivery-of-a-webhook.md)). Each time costs one more look at GitHub, until the secret is changed.

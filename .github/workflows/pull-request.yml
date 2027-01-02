@@ -9,9 +9,9 @@ name: Pull request
 # .clusterfuzzlite/, and not only agents' instructions; the projects that
 # `cargo bento new` makes, when it changes what one starts with or is built
 # with; the journeys through the whole API, when it changes what the program
-# is built from or runs with; and whether it breaks a REST client, always. A
-# push to main runs all of them, on everything (ci.yml). ADRs 0045, 0062,
-# 0090, 0202 and 0237.
+# is built from or runs with; and whether it breaks a client of REST or of
+# GraphQL, always. A push to main runs all of them, on everything (ci.yml).
+# ADRs 0045, 0062, 0090, 0202, 0237 and 0238.
 #
 # The main ruleset requires each of these checks. That of a project that was
 # made from a copy of this repository leaves out New project, which is always
@@ -657,3 +657,55 @@ jobs:
             --severity-levels "$GITHUB_WORKSPACE/server/openapi-levels.txt" \
             --err-ignore "$GITHUB_WORKSPACE/server/openapi-breaking.md" \
             --allow-external-refs=false
+
+  # Whether the change breaks a GraphQL client (ADR 0037): xtask compares
+  # the base's server/schema.graphql with the change's, and fails on a break
+  # that server/graphql-breaking.md does not declare (ADR 0238). The base is
+  # as in REST compatibility, or where the change left it, which is the same
+  # while main only moves forward, as its ruleset has it. Most changes leave
+  # the schema as it was, and build nothing here; so the job restores no
+  # cache.
+  graphql-compatibility:
+    name: GraphQL compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history, as in REST compatibility.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for a change to the schema
+        id: schema
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push) base=$BEFORE ;;
+            *) base=refs/remotes/origin/$DEFAULT_BRANCH ;;
+          esac
+          # The push that creates the branch, as a new project's first may,
+          # has nothing before it.
+          if ! [[ "$base" =~ [^0] ]]; then
+            echo "This push created the branch: no schema before it."
+          # From where the change left the base. One that the clone does not
+          # hold, after a rewrite, is no "no change", and fails below.
+          elif git diff --quiet "$base...HEAD" -- server/schema.graphql; then
+            echo "server/schema.graphql is as it was: nothing to compare."
+          else
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.schema.outputs.base != ''
+        with:
+          toolchain: stable
+      - name: Compare the GraphQL API with the base's
+        if: steps.schema.outputs.base != ''
+        env:
+          BASE: ${{ steps.schema.outputs.base }}
+        run: cargo --locked xtask graphql-compatibility --base "$BASE"

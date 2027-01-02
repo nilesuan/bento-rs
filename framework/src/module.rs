@@ -19,7 +19,7 @@ use async_graphql::{
 };
 use kernel::{
     Actor, AppError, Authorizer, ChangeRecords, Clock, Feature, FeatureFlags, JobHandler, JobKind,
-    Jobs, ModuleAccess, Sweep, UserEraser, webhooks::IncomingWebhook,
+    Jobs, ModuleAccess, Schedule, Sweep, UserEraser, webhooks::IncomingWebhook,
 };
 use notifications_contracts::Notifier;
 use platform::{
@@ -64,9 +64,9 @@ pub trait Module: Send + Sync + 'static {
 }
 
 /// What a module declares: its name, and what its `domain` and
-/// `infrastructure` crates list of it. Features, kinds of job and webhooks
-/// add up over several calls. Of `access`, of `migrations`, of `encrypted`
-/// and of `signed` a module has one: the last that it is given.
+/// `infrastructure` crates list of it. Features, kinds of job, schedules and
+/// webhooks add up over several calls. Of `access`, of `migrations`, of
+/// `encrypted` and of `signed` a module has one: the last that it is given.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct Manifest {
@@ -77,6 +77,7 @@ pub struct Manifest {
     pub(crate) features: Vec<Feature>,
     pub(crate) jobs: Vec<JobKind>,
     pub(crate) incoming_webhooks: Vec<IncomingWebhook>,
+    pub(crate) schedules: Vec<Schedule>,
     pub(crate) migrations: Option<&'static Migrator>,
     pub(crate) tables: &'static [Table],
     pub(crate) protected: Protected,
@@ -97,6 +98,7 @@ impl Manifest {
             features: Vec::new(),
             jobs: Vec::new(),
             incoming_webhooks: Vec::new(),
+            schedules: Vec::new(),
             migrations: None,
             tables: &[],
             protected: Protected::default(),
@@ -168,6 +170,14 @@ impl Manifest {
     /// the other. A module that is off takes nothing either.
     pub fn incoming_webhooks(mut self, webhooks: &'static [IncomingWebhook]) -> Self {
         self.incoming_webhooks.extend_from_slice(webhooks);
+        self
+    }
+
+    /// Which of those kinds run on a schedule, and when: its
+    /// `jobs::SCHEDULES`. What turns one on is one of its
+    /// [`features`](Self::features). While the module is off, none runs.
+    pub fn schedules(mut self, schedules: &'static [Schedule]) -> Self {
+        self.schedules.extend_from_slice(schedules);
         self
     }
 
@@ -753,22 +763,29 @@ impl<L: List, M: Module> List for (L, M) {
 
 #[cfg(test)]
 mod tests {
+    use kernel::When;
+
     use super::*;
 
     #[test]
-    fn features_and_kinds_of_job_given_in_two_parts_add_up() {
+    fn features_kinds_of_job_and_schedules_given_in_two_parts_add_up() {
         const HOLDS: Feature = Feature::new("books:Holds", "Hold a book that is on loan.");
         const FINES: Feature = Feature::new("books:Fines", "Pay a fine online.");
         const REMIND: JobKind = JobKind::new("books:Remind");
         const COUNT: JobKind = JobKind::new("books:Count");
+        const REMINDS: Schedule = Schedule::always(REMIND, When::every_minutes(5));
+        const COUNTS: Schedule = Schedule::always(COUNT, When::monthly_on(1, 0, 0));
 
         let manifest = Manifest::new("books")
             .features(&[HOLDS])
             .jobs(&[REMIND])
+            .schedules(&[REMINDS])
             .features(&[FINES])
-            .jobs(&[COUNT]);
+            .jobs(&[COUNT])
+            .schedules(&[COUNTS]);
 
         assert_eq!(manifest.features, [HOLDS, FINES]);
         assert_eq!(manifest.jobs, [REMIND, COUNT]);
+        assert_eq!(manifest.schedules, [REMINDS, COUNTS]);
     }
 }

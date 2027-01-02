@@ -1,9 +1,9 @@
 //! The contracts of the jobs ports: checks that every adapter must pass, so
 //! that any of them can replace another. `kernel::contract_tests!` runs
 //! each check against each adapter, as `queue::<adapter>::<check>`,
-//! `dead_jobs::<adapter>::<check>` and `keys::<adapter>::<check>`; and
-//! `unique::<queue>::<check>` runs the use cases that queue, claim and end
-//! jobs unique by a key over each queue.
+//! `dead_jobs::<adapter>::<check>`, `keys::<adapter>::<check>` and
+//! `schedules::<adapter>::<check>`; and `unique::<queue>::<check>` runs the
+//! use cases that queue, claim and end jobs unique by a key over each queue.
 //! Postgres is ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
 //! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
@@ -17,12 +17,12 @@
 mod support;
 
 use jobs_domain::{
-    Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey,
-    UniqueKeys, clip_error,
+    Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, Run, Schedules,
+    TimeClaim, Turn, UniqueKey, UniqueKeys, clip_error,
 };
 use jobs_infrastructure::{
-    ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys,
-    PgDeadJobRepository, PgJobQueue, PgUniqueKeys,
+    ENCRYPTED, InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    PgDeadJobRepository, PgJobQueue, PgSchedules, PgUniqueKeys,
 };
 use kernel::{
     AppError, Clock, Page, PageRequest, SystemClock, TenantId, TimeAndId, TimeDelta, Timestamp,
@@ -61,6 +61,7 @@ mod queue {
             a_claim_takes_no_more_than_its_limit,
             a_completed_job_is_gone,
             a_job_given_back_is_due_again_at_its_time_with_its_error,
+            a_job_given_back_carries_what_its_try_left_it,
             a_job_whose_lease_runs_out_is_claimed_again,
             a_job_given_back_late_is_not_lost,
             a_job_passed_over_is_due_again_at_its_time_untried,
@@ -491,6 +492,19 @@ mod queue {
         );
     }
 
+    async fn a_job_given_back_carries_what_its_try_left_it(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let mut first = queue.claim_one().await;
+        let left = r#"{"time":"2027-01-01T06:30:00Z"}"#;
+
+        first.carry(left);
+        let given_back = queue.queue.retry(&first, queue.now(), "it is down");
+        given_back.await.expect("retry");
+
+        let second = queue.claim_one_given_back(&first).await;
+        assert_eq!(second.job().payload(), left);
+    }
+
     async fn a_job_whose_lease_runs_out_is_claimed_again(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
         let stopped = queue.claim_one().await;
@@ -832,6 +846,7 @@ mod keys {
             only_the_job_that_holds_a_key_releases_it,
             keys_released_together_are_each_freed_for_the_job_that_holds_it,
             a_key_that_expired_long_ago_is_forgotten_and_those_first_first,
+            a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
             takes_made_at_once_give_the_key_to_one_job,
             a_take_waits_to_see_the_job_that_holds_the_key_queued,
             a_take_that_waits_takes_the_key_once_it_is_released,
@@ -859,6 +874,7 @@ mod keys {
                 keys_kept_together_are_each_kept_for_the_job_that_holds_it,
                 only_the_job_that_holds_a_key_releases_it,
                 keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
                 takes_made_at_once_give_the_key_to_one_job,
                 a_take_that_waits_takes_the_key_once_it_is_released,
             ];
@@ -880,6 +896,7 @@ mod keys {
                 keys_kept_together_are_each_kept_for_the_job_that_holds_it,
                 only_the_job_that_holds_a_key_releases_it,
                 keys_released_together_are_each_freed_for_the_job_that_holds_it,
+                a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued,
                 takes_made_at_once_give_the_key_to_one_job,
                 a_take_that_waits_takes_the_key_once_it_is_released,
             ];
@@ -1156,6 +1173,30 @@ mod keys {
         }
     }
 
+    async fn a_key_given_up_is_freed_unless_its_job_is_known_to_be_queued(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let (first, second) = (JobId::generate(), JobId::generate());
+        let take = async |job| {
+            let taken = keys.take(SWEEP, key, job, now, until).await;
+            taken.expect("take")
+        };
+        assert_eq!(take(first).await, first, "about to be queued");
+
+        for (kind, job) in [(SWEEP, second), (BUILD, first)] {
+            keys.give_up(kind, key, job).await.expect("not its own");
+        }
+        assert_eq!(take(first).await, first, "still its own");
+        keys.give_up(SWEEP, key, first).await.expect("give up");
+        assert_eq!(take(second).await, second, "free");
+
+        keys.refresh(&[(SWEEP, key, second)], until)
+            .await
+            .expect("queued");
+        keys.give_up(SWEEP, key, second).await.expect("give up");
+        assert_eq!(take(first).await, second, "a worker has it");
+    }
+
     async fn takes_made_at_once_give_the_key_to_one_job(keys: &dyn UniqueKeys) {
         let (now, key) = (now(), UniqueKey::of("reports/1"));
         let until = now + TimeDelta::hours(1);
@@ -1266,6 +1307,482 @@ mod keys {
     }
 }
 
+/// How far each schedule has come, who queues its next job, and which run of
+/// it goes.
+mod schedules {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use tokio::task::JoinSet;
+    use uuid::Uuid;
+
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_new_schedule_begins_now,
+            one_instance_gets_the_times_that_it_claims_until_it_notes_them,
+            claims_made_at_once_go_to_one_instance,
+            an_instance_that_lost_the_answer_claims_again,
+            another_instance_claims_once_a_claim_has_held_for_long_enough,
+            an_instance_that_queued_nothing_lets_another_claim,
+            a_schedule_never_goes_back,
+            a_schedule_that_is_off_lets_its_times_pass,
+            says_when_the_last_job_of_each_was_queued,
+            one_run_of_a_schedule_goes_at_a_time,
+            of_runs_that_are_to_begin_at_once_one_does,
+            another_run_begins_once_one_has_gone_for_long_enough,
+            the_first_to_begin_stands_for_all_that_have_come,
+            a_job_that_somebody_asked_for_runs_for_its_own_time,
+            a_run_that_begins_notes_the_time_of_its_job,
+            a_run_that_begins_says_when_its_job_was_queued,
+            a_job_that_begins_late_says_nothing_of_when_the_last_was_queued,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemorySchedules::default();
+
+        #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgSchedules::new(with_read_only_reader(pool));
+    }
+
+    const SUMMARY: &str = "orders:SendDailySummary";
+    const CLEANUP: &str = "orders:CloseUnpaid";
+
+    /// `minutes` after a moment two hours ago, so that a check may go some
+    /// way ahead and stay behind the clock of a database.
+    fn at(minutes: i64) -> Timestamp {
+        static START: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+        *START.get_or_init(|| SystemClock.now() - TimeDelta::hours(2)) + TimeDelta::minutes(minutes)
+    }
+
+    const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+    /// `by` claims the times until `time`, at that moment, for a minute.
+    async fn claim(schedules: &dyn Schedules, kind: &str, time: i64, by: Uuid) -> TimeClaim {
+        schedules
+            .claim(kind, at(time), by, at(time), MINUTE)
+            .await
+            .expect("claim")
+    }
+
+    /// A schedule that began at the start.
+    async fn begin(schedules: &dyn Schedules, kind: &str) {
+        let begun = claim(schedules, kind, 0, Uuid::now_v7()).await;
+        assert_eq!(begun, TimeClaim::Done(at(0)));
+    }
+
+    async fn note(schedules: &dyn Schedules, time: i64, by: Uuid, queued_at: Option<i64>) {
+        schedules
+            .note(SUMMARY, at(time), by, queued_at.map(at))
+            .await
+            .expect("note");
+    }
+
+    async fn last_queued(schedules: &dyn Schedules, kinds: &[&str]) -> BTreeMap<String, Timestamp> {
+        let queued = schedules.last_queued(kinds).await.expect("last queued");
+        queued.into_iter().collect()
+    }
+
+    async fn a_new_schedule_begins_now(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        let first_look = schedules.claim(SUMMARY, at(0), by, at(5), MINUTE).await;
+
+        assert_eq!(first_look.expect("claim"), TimeClaim::Done(at(5)));
+        assert_eq!(
+            claim(schedules, SUMMARY, 4, by).await,
+            TimeClaim::Done(at(5))
+        );
+        assert_eq!(claim(schedules, SUMMARY, 6, by).await, TimeClaim::Taken);
+    }
+
+    async fn one_instance_gets_the_times_that_it_claims_until_it_notes_them(
+        schedules: &dyn Schedules,
+    ) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for kind in [SUMMARY, CLEANUP] {
+            begin(schedules, kind).await;
+        }
+
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Held);
+        assert_eq!(
+            claim(schedules, CLEANUP, 10, other).await,
+            TimeClaim::Taken,
+            "another schedule's are its own"
+        );
+        note(schedules, 10, one, Some(10)).await;
+
+        for by in [one, other] {
+            assert_eq!(
+                claim(schedules, SUMMARY, 10, by).await,
+                TimeClaim::Done(at(10))
+            );
+        }
+        assert_eq!(claim(schedules, CLEANUP, 10, one).await, TimeClaim::Held);
+        assert_eq!(
+            claim(schedules, SUMMARY, 11, other).await,
+            TimeClaim::Taken,
+            "the next time is anyone's, and the claim is over"
+        );
+    }
+
+    async fn claims_made_at_once_go_to_one_instance(
+        schedules: &(impl Schedules + Clone + 'static),
+    ) {
+        // The first look of a new schedule too, which ten make at once.
+        for (time, taken) in [(0, 0), (10, 1)] {
+            let mut claims = JoinSet::new();
+            for _ in 0..10 {
+                let schedules = schedules.clone();
+                claims.spawn(async move { claim(&schedules, SUMMARY, time, Uuid::now_v7()).await });
+            }
+            let claims = claims.join_all().await;
+
+            let took = claims.iter().filter(|claim| **claim == TimeClaim::Taken);
+            assert_eq!(took.count(), taken, "{claims:?}");
+            let held = claims.iter().filter(|claim| **claim == TimeClaim::Held);
+            assert_eq!(held.count(), 9 * taken, "{claims:?}");
+        }
+    }
+
+    async fn an_instance_that_lost_the_answer_claims_again(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Held);
+    }
+
+    /// It may have stopped with a job queued, or without. Here it is real time
+    /// that passes, by the clock that the store goes by.
+    async fn another_instance_claims_once_a_claim_has_held_for_long_enough(
+        schedules: &dyn Schedules,
+    ) {
+        let (one, other, third) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        let look = async |by, hold| {
+            let claimed = schedules.claim(SUMMARY, at(10), by, SystemClock.now(), hold);
+            claimed.await.expect("claim")
+        };
+        let two_seconds = TimeDelta::seconds(2);
+        assert_eq!(look(one, two_seconds).await, TimeClaim::Taken);
+
+        assert_eq!(look(other, MINUTE).await, TimeClaim::Held);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(look(other, MINUTE).await, TimeClaim::Taken);
+
+        // The first was only slow. What it ends is its own claim, not that
+        // of the other.
+        schedules.release(SUMMARY, one).await.expect("release");
+        assert_eq!(look(third, MINUTE).await, TimeClaim::Held);
+        note(schedules, 5, one, Some(5)).await;
+        assert_eq!(look(third, MINUTE).await, TimeClaim::Held);
+        assert_eq!(look(other, MINUTE).await, TimeClaim::Taken);
+    }
+
+    async fn an_instance_that_queued_nothing_lets_another_claim(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        assert_eq!(claim(schedules, SUMMARY, 10, one).await, TimeClaim::Taken);
+
+        schedules.release(SUMMARY, one).await.expect("release");
+
+        assert_eq!(claim(schedules, SUMMARY, 10, other).await, TimeClaim::Taken);
+        schedules
+            .release("orders:Unknown", one)
+            .await
+            .expect("nothing to release");
+    }
+
+    async fn a_schedule_never_goes_back(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        begin(schedules, SUMMARY).await;
+        note(schedules, 10, by, Some(10)).await;
+
+        note(schedules, 5, by, Some(5)).await;
+        // By one that finds the schedule off, which was on as the job of the
+        // same time was queued.
+        for time in [5, 10] {
+            schedules.pass(SUMMARY, at(time)).await.expect("pass");
+        }
+
+        assert_eq!(
+            claim(schedules, SUMMARY, 9, by).await,
+            TimeClaim::Done(at(10))
+        );
+        let queued = last_queued(schedules, &[SUMMARY]).await;
+        assert_eq!(queued.get(SUMMARY), Some(&at(10)));
+    }
+
+    async fn a_schedule_that_is_off_lets_its_times_pass(schedules: &dyn Schedules) {
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        // One that was never on, and one that is turned off.
+        schedules.pass(CLEANUP, at(10)).await.expect("pass");
+        begin(schedules, SUMMARY).await;
+        note(schedules, 5, one, Some(5)).await;
+        assert_eq!(claim(schedules, SUMMARY, 9, one).await, TimeClaim::Taken);
+        schedules.pass(SUMMARY, at(10)).await.expect("pass");
+
+        for kind in [CLEANUP, SUMMARY] {
+            assert_eq!(
+                claim(schedules, kind, 10, other).await,
+                TimeClaim::Done(at(10)),
+                "nothing makes up for it"
+            );
+        }
+        assert_eq!(
+            last_queued(schedules, &[CLEANUP, SUMMARY]).await,
+            BTreeMap::new()
+        );
+        assert_eq!(claim(schedules, CLEANUP, 11, other).await, TimeClaim::Taken);
+        // By the clock of the one that queues: a minute has not passed.
+        let while_it_queues = schedules.claim(SUMMARY, at(11), other, at(9), MINUTE);
+        assert_eq!(while_it_queues.await.expect("claim"), TimeClaim::Held);
+    }
+
+    async fn says_when_the_last_job_of_each_was_queued(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        for kind in [SUMMARY, CLEANUP] {
+            begin(schedules, kind).await;
+        }
+        let both = [SUMMARY, CLEANUP, "orders:Unknown"];
+        assert_eq!(last_queued(schedules, &both).await, BTreeMap::new());
+
+        note(schedules, 10, by, Some(12)).await;
+        // The next time is left out.
+        note(schedules, 20, by, None).await;
+
+        let summary = BTreeMap::from([(SUMMARY.to_owned(), at(12))]);
+        assert_eq!(last_queued(schedules, &both).await, summary);
+        assert_eq!(last_queued(schedules, &[CLEANUP]).await, BTreeMap::new());
+        assert_eq!(last_queued(schedules, &[]).await, BTreeMap::new());
+    }
+
+    /// A try of `job`, which the schedule queued for `time` at that time.
+    fn own(job: JobId, time: i64) -> Run {
+        Run {
+            id: Uuid::now_v7(),
+            job,
+            time: at(time),
+            queued_at: Some(at(time)),
+        }
+    }
+
+    /// A try of a job that somebody asked for, for `time`.
+    fn asked_for(time: i64) -> Run {
+        Run {
+            queued_at: None,
+            ..own(JobId::generate(), time)
+        }
+    }
+
+    /// Whether `run` begins, to go for a minute at most.
+    async fn begin_run(schedules: &dyn Schedules, run: Run) -> Turn {
+        let begun = schedules.begin_run(SUMMARY, run, SystemClock.now(), MINUTE);
+        begun.await.expect("begin")
+    }
+
+    async fn end_run(schedules: &dyn Schedules, run: Run) {
+        schedules.end_run(SUMMARY, run.id).await.expect("end");
+    }
+
+    async fn one_run_of_a_schedule_goes_at_a_time(schedules: &dyn Schedules) {
+        let first = own(JobId::generate(), 10);
+        let (next, asked) = (own(JobId::generate(), 20), asked_for(15));
+        assert_eq!(begin_run(schedules, first).await, Turn::Begun(at(10)));
+
+        // Nor does the same job, which a queue may hand out twice.
+        let twice = own(first.job, 10);
+        for other in [next, asked, twice] {
+            assert_eq!(begin_run(schedules, other).await, Turn::Busy);
+            // One that does not go ends nothing.
+            end_run(schedules, other).await;
+        }
+        let of_another = schedules.begin_run(CLEANUP, next, SystemClock.now(), MINUTE);
+        assert_eq!(of_another.await.expect("begin"), Turn::Begun(at(20)));
+
+        end_run(schedules, first).await;
+        assert_eq!(begin_run(schedules, next).await, Turn::Begun(at(20)));
+        end_run(schedules, first).await;
+        assert_eq!(begin_run(schedules, asked).await, Turn::Busy);
+        end_run(schedules, next).await;
+        assert_eq!(begin_run(schedules, asked).await, Turn::Begun(at(15)));
+        assert_eq!(begin_run(schedules, asked_for(15)).await, Turn::Busy);
+
+        schedules
+            .end_run("orders:Unknown", first.id)
+            .await
+            .expect("nothing to end");
+    }
+
+    async fn of_runs_that_are_to_begin_at_once_one_does(
+        schedules: &(impl Schedules + Clone + 'static),
+    ) {
+        // Of a schedule that nobody knows yet too.
+        for _ in 0..2 {
+            let mut runs = JoinSet::new();
+            for _ in 0..10 {
+                let (schedules, run) = (schedules.clone(), asked_for(10));
+                runs.spawn(async move { (begin_run(&schedules, run).await, run) });
+            }
+            let runs = runs.join_all().await;
+
+            let begun = runs.iter().filter(|(turn, _)| *turn == Turn::Begun(at(10)));
+            let begun: Vec<Run> = begun.map(|(_, run)| *run).collect();
+            assert_eq!(begun.len(), 1, "{runs:?}");
+            let busy = runs.iter().filter(|(turn, _)| *turn == Turn::Busy);
+            assert_eq!(busy.count(), 9, "{runs:?}");
+            end_run(schedules, begun[0]).await;
+        }
+    }
+
+    /// Its worker has stopped. Here it is real time that passes, by the clock
+    /// that the store goes by.
+    async fn another_run_begins_once_one_has_gone_for_long_enough(schedules: &dyn Schedules) {
+        let (first, next) = (own(JobId::generate(), 10), own(JobId::generate(), 20));
+        let two_seconds = TimeDelta::seconds(2);
+        let begun = schedules.begin_run(SUMMARY, first, SystemClock.now(), two_seconds);
+        assert_eq!(begun.await.expect("begin"), Turn::Begun(at(10)));
+
+        assert_eq!(begin_run(schedules, next).await, Turn::Busy);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(begin_run(schedules, next).await, Turn::Begun(at(20)));
+    }
+
+    async fn the_first_to_begin_stands_for_all_that_have_come(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        let jobs: [JobId; 4] = std::array::from_fn(|_| JobId::generate());
+        begin(schedules, SUMMARY).await;
+        for time in [10, 20, 30] {
+            note(schedules, time, by, Some(time)).await;
+        }
+
+        // It waited until long after its time: two more have come.
+        let first = own(jobs[0], 10);
+        assert_eq!(begin_run(schedules, first).await, Turn::Begun(at(30)));
+        for (job, time) in [(jobs[1], 10), (jobs[1], 20), (jobs[2], 30)] {
+            let other = begin_run(schedules, own(job, time)).await;
+            assert_eq!(other, Turn::StoodFor(jobs[0]), "while the first goes");
+        }
+        end_run(schedules, first).await;
+        let over = begin_run(schedules, own(jobs[2], 30)).await;
+        assert_eq!(over, Turn::StoodFor(jobs[0]), "once it is over");
+
+        // Tried again, it is for the same time, whatever came since.
+        note(schedules, 40, by, None).await;
+        let again = own(jobs[0], 10);
+        assert_eq!(begin_run(schedules, again).await, Turn::Begun(at(30)));
+        end_run(schedules, again).await;
+
+        let next = own(jobs[3], 40);
+        assert_eq!(begin_run(schedules, next).await, Turn::Begun(at(40)));
+        end_run(schedules, next).await;
+        let first = begin_run(schedules, own(jobs[0], 10)).await;
+        assert_eq!(first, Turn::StoodFor(jobs[3]), "the next has begun since");
+    }
+
+    async fn a_job_that_somebody_asked_for_runs_for_its_own_time(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        // It begins a schedule that nobody knows yet, as a look would.
+        let (unknown, now) = (asked_for(-10), at(0));
+        let begun = schedules.begin_run(CLEANUP, unknown, now, MINUTE).await;
+        assert_eq!(begun.expect("begin"), Turn::Begun(at(-10)));
+        let looked = claim(schedules, CLEANUP, 0, by).await;
+        assert_eq!(looked, TimeClaim::Done(at(0)));
+        assert_eq!(last_queued(schedules, &[CLEANUP]).await, BTreeMap::new());
+
+        begin(schedules, SUMMARY).await;
+        let job = JobId::generate();
+        let first = own(job, 30);
+        assert_eq!(begin_run(schedules, first).await, Turn::Begun(at(30)));
+        end_run(schedules, first).await;
+        // For a day to do again, and for a time that has not come, as by a
+        // server whose clock is wrong.
+        for time in [10, 30, 1_000_000] {
+            let asked = asked_for(time);
+            assert_eq!(begin_run(schedules, asked).await, Turn::Begun(at(time)));
+            end_run(schedules, asked).await;
+        }
+
+        // It stood for none, and no time is done by it.
+        let again = own(job, 30);
+        assert_eq!(begin_run(schedules, again).await, Turn::Begun(at(30)));
+        let next = claim(schedules, SUMMARY, 40, by).await;
+        assert_eq!(next, TimeClaim::Taken);
+        let queued = last_queued(schedules, &[SUMMARY]).await;
+        assert_eq!(queued.get(SUMMARY), Some(&at(30)));
+    }
+
+    /// The instance that queued it may have stopped before it did.
+    async fn a_run_that_begins_notes_the_time_of_its_job(schedules: &dyn Schedules) {
+        let (stopped, other) = (Uuid::now_v7(), Uuid::now_v7());
+        begin(schedules, SUMMARY).await;
+        let claimed = claim(schedules, SUMMARY, 10, stopped).await;
+        assert_eq!(claimed, TimeClaim::Taken);
+
+        // Also of a schedule whose row is gone, as from a restored database.
+        for kind in [SUMMARY, CLEANUP] {
+            let run = Run {
+                queued_at: Some(at(11)),
+                ..own(JobId::generate(), 10)
+            };
+            let begun = schedules.begin_run(kind, run, at(60), MINUTE).await;
+            assert_eq!(begun.expect("begin"), Turn::Begun(at(10)));
+
+            let looked = claim(schedules, kind, 10, other).await;
+            assert_eq!(looked, TimeClaim::Done(at(10)));
+            let queued = last_queued(schedules, &[kind]).await;
+            assert_eq!(queued.get(kind), Some(&at(11)));
+        }
+        let next = claim(schedules, CLEANUP, 20, other).await;
+        assert_eq!(next, TimeClaim::Taken, "it makes up for what came since");
+    }
+
+    /// The queue may have taken it without an answer. The next look then finds
+    /// that one in the way, and notes its time as left out.
+    async fn a_run_that_begins_says_when_its_job_was_queued(schedules: &dyn Schedules) {
+        let by = Uuid::now_v7();
+        // When the jobs for 10, 20 and 30 were queued, as far as anybody noted
+        // it, and which one begins. The last was queued at 20.
+        for (kind, noted, begins) in [
+            (SUMMARY, [Some(10), None, None], 20),
+            (CLEANUP, [None, Some(20), None], 10),
+        ] {
+            begin(schedules, kind).await;
+            for (time, queued_at) in [10, 20, 30].into_iter().zip(noted) {
+                let noted = schedules.note(kind, at(time), by, queued_at.map(at));
+                noted.await.expect("note");
+            }
+
+            let run = own(JobId::generate(), begins);
+            let begun = schedules.begin_run(kind, run, SystemClock.now(), MINUTE);
+
+            assert_eq!(begun.await.expect("begin"), Turn::Begun(at(30)));
+            assert_eq!(last_queued(schedules, &[kind]).await[kind], at(20));
+        }
+    }
+
+    async fn a_job_that_begins_late_says_nothing_of_when_the_last_was_queued(
+        schedules: &dyn Schedules,
+    ) {
+        // Turned off, its times pass: also one that an instance which still
+        // found it on had just queued a job for.
+        for (kind, time) in [(SUMMARY, 10), (CLEANUP, 20)] {
+            begin(schedules, kind).await;
+            schedules.pass(kind, at(20)).await.expect("pass");
+
+            let late = own(JobId::generate(), time);
+            let late = schedules.begin_run(kind, late, SystemClock.now(), MINUTE);
+
+            assert_eq!(late.await.expect("begin"), Turn::Begun(at(20)));
+            assert_eq!(last_queued(schedules, &[kind]).await, BTreeMap::new());
+        }
+    }
+}
+
 /// Jobs unique by a key, over each queue: the use cases that queue, claim
 /// and end them, with the queue under test and a store of keys. The broker
 /// checks keep the keys in memory: Postgres keeps them whatever the queue,
@@ -1276,9 +1793,14 @@ mod keys {
 mod unique {
     use std::sync::{Arc, Mutex};
 
-    use jobs_application::{Claim, JobsUseCases, Outcome};
+    use jobs_application::{
+        Claim, JobsUseCases, Looked, Outcome, Progress, QueueScheduledJob, Tried,
+    };
     use jobs_domain::{JobCatalog, KEY_HOLD};
-    use kernel::{JobKind, NewJob, testing::FakeAuthorizer};
+    use kernel::{
+        JobKind, NewJob, Schedule, ScheduledRun, When,
+        testing::{FakeAuthorizer, FakeFeatures},
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1295,10 +1817,19 @@ mod unique {
             a_job_put_off_keeps_its_key,
             an_expired_key_is_free,
             dispatches_made_at_once_queue_one_job,
+            a_time_of_a_schedule_gets_one_job_that_says_which_time_it_is_for,
+            a_time_that_comes_before_the_job_of_the_last_is_over_gets_none,
+            servers_that_look_at_once_queue_one_job_for_a_time,
+            a_server_that_stops_halfway_leaves_no_time_without_its_job,
+            of_the_copies_of_a_job_that_a_queue_holds_one_runs,
         ];
 
         #[tokio::test]
-        in_memory() => Unique::told(InMemoryJobQueue::default(), InMemoryUniqueKeys::default());
+        in_memory() => Unique::told(
+            InMemoryJobQueue::default(),
+            InMemoryUniqueKeys::default(),
+            InMemorySchedules::default(),
+        );
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
@@ -1358,7 +1889,8 @@ mod unique {
         let keys = keys_of(&pool, mode).await;
         Unique::told(
             PgJobQueue::new(with_read_only_reader(pool.clone()), keys.clone()),
-            PgUniqueKeys::new(with_read_only_reader(pool), keys),
+            PgUniqueKeys::new(with_read_only_reader(pool.clone()), keys),
+            PgSchedules::new(with_read_only_reader(pool)),
         )
     }
 
@@ -1388,6 +1920,7 @@ mod unique {
     struct Unique {
         queue: Arc<dyn JobQueue>,
         keys: Arc<dyn UniqueKeys>,
+        schedules: Arc<dyn Schedules>,
         dead: Arc<InMemoryDeadJobRepository>,
         told: Option<Arc<Mutex<Timestamp>>>,
         /// The queue that the check made on a broker, deleted when it ends.
@@ -1395,10 +1928,15 @@ mod unique {
     }
 
     impl Unique {
-        fn told(queue: impl JobQueue + 'static, keys: impl UniqueKeys + 'static) -> Self {
+        fn told(
+            queue: impl JobQueue + 'static,
+            keys: impl UniqueKeys + 'static,
+            schedules: impl Schedules + 'static,
+        ) -> Self {
             Self {
                 queue: Arc::new(queue),
                 keys: Arc::new(keys),
+                schedules: Arc::new(schedules),
                 dead: Arc::default(),
                 told: Some(Arc::new(Mutex::new(SystemClock.now()))),
                 _scratch: None,
@@ -1409,6 +1947,7 @@ mod unique {
             Self {
                 queue: Arc::new(queue),
                 keys: Arc::new(InMemoryUniqueKeys::default()),
+                schedules: Arc::new(InMemorySchedules::default()),
                 dead: Arc::default(),
                 told: None,
                 _scratch: scratch,
@@ -1424,7 +1963,10 @@ mod unique {
                 self.dead.clone(),
                 self.dead.clone(),
                 self.keys.clone(),
-                JobCatalog::new([SWEEP, BUILD]).expect("a catalog"),
+                self.schedules.clone(),
+                JobCatalog::new([SWEEP, BUILD])
+                    .expect("a catalog")
+                    .with_schedules([Schedule::always(SWEEP, When::every_minutes(1))]),
                 Arc::new(Now {
                     told: self.told.clone(),
                     ahead,
@@ -1435,6 +1977,14 @@ mod unique {
 
         fn now(&self) -> JobsUseCases {
             self.at(TimeDelta::zero())
+        }
+
+        /// The time that the queue has.
+        fn queues_now(&self) -> Timestamp {
+            match &self.told {
+                Some(told) => *told.lock().expect("the time"),
+                None => SystemClock.now(),
+            }
         }
 
         /// Queues a job of `kind` unique by `key`, and returns the id that
@@ -1612,6 +2162,230 @@ mod unique {
         assert!([b, c, d].iter().all(|id| *id == a), "{:?}", [a, b, c, d]);
         assert_eq!(jobs.claim_one().await.job().id(), a);
         jobs.nothing_else_due().await;
+    }
+
+    /// A server that looks at a schedule whose times come each minute, by a
+    /// clock that the check moves, whatever time the queue has.
+    struct Server {
+        schedule: Schedule,
+        clock: Arc<Mutex<Timestamp>>,
+        look: QueueScheduledJob,
+        progress: Progress,
+        jobs: JobsUseCases,
+    }
+
+    /// What the clock of a [`Server`] shows `minutes` and half a one after it
+    /// started.
+    fn minute(minutes: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + TimeDelta::minutes(minutes) + TimeDelta::seconds(30)
+    }
+
+    /// The time that has come by then.
+    fn time(minutes: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + TimeDelta::minutes(minutes)
+    }
+
+    impl Server {
+        /// One that has looked once, so that the times of `kind` begin. Its
+        /// clock is `fast`.
+        async fn started(jobs: &Unique, kind: JobKind, fast: TimeDelta) -> Self {
+            let clock = Arc::new(Mutex::new(minute(0)));
+            let mut server = Self {
+                schedule: Schedule::always(kind, When::every_minutes(1)),
+                look: QueueScheduledJob::new(
+                    jobs.schedules.clone(),
+                    Arc::new(FakeFeatures::off()),
+                    Arc::new(Now {
+                        told: Some(clock.clone()),
+                        ahead: fast,
+                    }),
+                ),
+                clock,
+                progress: Progress::default(),
+                jobs: jobs.now(),
+            };
+            assert_eq!(server.looks_at(minute(0)).await, Looked::NothingDue);
+            server
+        }
+
+        async fn looks_at(&mut self, now: Timestamp) -> Looked {
+            *self.clock.lock().expect("the time") = now;
+            let enqueue = |job| self.jobs.enqueue_job.execute_and_tell(job, None);
+            let looked = self
+                .look
+                .execute(self.schedule, &mut self.progress, enqueue);
+            looked.await.expect("everything answers")
+        }
+
+        /// The job that it would queue `now`. It queues nothing, and leaves the
+        /// time as it was.
+        async fn would_queue(&mut self, now: Timestamp) -> NewJob {
+            *self.clock.lock().expect("the time") = now;
+            let mut job = None;
+            let keep = |queued| {
+                job = Some(queued);
+                std::future::ready(Err(AppError::internal("the check keeps it".to_owned())))
+            };
+            let looked = self.look.execute(self.schedule, &mut self.progress, keep);
+            looked.await.expect_err("nothing is queued");
+            job.expect("a time has come")
+        }
+    }
+
+    /// The time that the job of `claim` is for.
+    fn is_for(claim: &Claim) -> Timestamp {
+        let run: ScheduledRun = claim.job().payload().expect("a run");
+        run.time
+    }
+
+    async fn a_time_of_a_schedule_gets_one_job_that_says_which_time_it_is_for(jobs: &Unique) {
+        let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+
+        for minutes in [1, 2] {
+            assert_eq!(server.looks_at(minute(minutes)).await, Looked::Queued);
+            assert_eq!(server.looks_at(minute(minutes)).await, Looked::NothingDue);
+
+            let run = jobs.claim_one().await;
+            assert_eq!(run.kind(), SWEEP);
+            assert_eq!(is_for(&run), time(minutes));
+            assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+        }
+        // Nobody looked for a day.
+        let days = 24 * 60;
+        assert_eq!(server.looks_at(minute(days)).await, Looked::Queued);
+        assert_eq!(is_for(&jobs.claim_one().await), time(days));
+        jobs.nothing_else_due().await;
+    }
+
+    async fn a_time_that_comes_before_the_job_of_the_last_is_over_gets_none(jobs: &Unique) {
+        let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
+
+        assert_eq!(server.looks_at(minute(2)).await, Looked::LeftOut, "waits");
+        let run = jobs.claim_one().await;
+        assert_eq!(server.looks_at(minute(3)).await, Looked::LeftOut, "runs");
+        let down = AppError::internal("the store did not answer".to_owned());
+        let Outcome::Retried { .. } = jobs.finish(&run, Err(down)).await else {
+            panic!("tried again")
+        };
+        assert_eq!(server.looks_at(minute(4)).await, Looked::LeftOut, "failed");
+        jobs.nothing_else_due().await;
+
+        // One that is over holds up nothing, though it died.
+        let mut server = Server::started(jobs, BUILD, TimeDelta::zero()).await;
+        assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
+        let down = AppError::internal("the store did not answer".to_owned());
+        let run = jobs.claim_one().await;
+        assert_eq!(jobs.finish(&run, Err(down)).await, Outcome::Dead);
+        assert_eq!(server.looks_at(minute(2)).await, Looked::Queued);
+        assert_eq!(is_for(&jobs.claim_one().await), time(2));
+    }
+
+    /// The clocks of the eight are up to 21 seconds apart.
+    async fn servers_that_look_at_once_queue_one_job_for_a_time(jobs: &Unique) {
+        let mut servers = Vec::new();
+        for n in 0..8 {
+            servers.push(Server::started(jobs, SWEEP, TimeDelta::seconds(3 * n)).await);
+        }
+
+        for minutes in 1..=3 {
+            let mut looks = tokio::task::JoinSet::new();
+            for mut server in servers {
+                looks.spawn(async move {
+                    let looked = server.looks_at(minute(minutes)).await;
+                    (server, looked)
+                });
+            }
+            let looked;
+            (servers, looked) = looks.join_all().await.into_iter().unzip();
+            let looked: Vec<Looked> = looked;
+
+            let queued = looked.iter().filter(|looked| **looked == Looked::Queued);
+            assert_eq!(queued.count(), 1, "{looked:?}");
+            let others = [Looked::Queued, Looked::Held, Looked::NothingDue];
+            assert!(looked.iter().all(|looked| others.contains(looked)));
+            let run = jobs.claim_one().await;
+            assert_eq!(is_for(&run), time(minutes));
+            assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+            for server in &mut servers {
+                assert_eq!(server.looks_at(minute(minutes)).await, Looked::NothingDue);
+            }
+        }
+        jobs.nothing_else_due().await;
+    }
+
+    /// Another takes over once the claim of the first has held for long
+    /// enough. Here it is real time that passes, by the clock that the store
+    /// goes by, and not the minute that a server has.
+    async fn a_server_that_stops_halfway_leaves_no_time_without_its_job(jobs: &Unique) {
+        let mut next = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        let second = TimeDelta::seconds(1);
+        let claims = async |minutes: i64| {
+            let (now, stopped) = (minute(minutes), Uuid::now_v7());
+            let claim = jobs
+                .schedules
+                .claim(SWEEP.name(), time(minutes), stopped, now, second);
+            assert_eq!(claim.await.expect("claim"), TimeClaim::Taken);
+        };
+        let goes_by = async || tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        // Before it queued the job.
+        claims(1).await;
+        assert_eq!(next.looks_at(minute(1)).await, Looked::Held);
+        goes_by().await;
+        assert_eq!(next.looks_at(minute(1) + second).await, Looked::Queued);
+        let run = jobs.claim_one().await;
+        assert_eq!(is_for(&run), time(1));
+        assert_eq!(jobs.finish(&run, Ok(())).await, Outcome::Done);
+
+        // After it queued the job, and before it noted that.
+        let job = next.would_queue(minute(3)).await;
+        claims(3).await;
+        let queued = jobs.now().enqueue_job.execute(job, None).await;
+        assert_eq!(next.looks_at(minute(3)).await, Looked::Held);
+        goes_by().await;
+        assert_eq!(next.looks_at(minute(3) + second).await, Looked::LeftOut);
+        let run = jobs.claim_one().await;
+        assert_eq!(run.job().id(), queued.expect("enqueue"));
+        jobs.nothing_else_due().await;
+    }
+
+    /// As when the queue took one and its answer was lost, so that another was
+    /// queued for the same time.
+    async fn of_the_copies_of_a_job_that_a_queue_holds_one_runs(jobs: &Unique) {
+        let mut server = Server::started(jobs, SWEEP, TimeDelta::zero()).await;
+        let job = server.would_queue(minute(1)).await;
+        assert_eq!(server.looks_at(minute(1)).await, Looked::Queued);
+        let mut claims = vec![jobs.claim_one().await];
+        let key = job.unique_key().map(UniqueKey::of);
+        for _ in 0..2 {
+            let (id, now) = (JobId::generate(), jobs.queues_now());
+            let copy = QueuedJob::new(id, SWEEP.name(), job.payload(), now, now, None);
+            let pushed = jobs.queue.push(&copy.with_unique_key(key)).await;
+            pushed.expect("push");
+        }
+        while claims.len() < 3 {
+            let more = jobs.claim().await;
+            assert!(!more.is_empty(), "three wait");
+            claims.extend(more);
+        }
+
+        let mut ran_for = Vec::new();
+        for claim in &mut claims {
+            let use_cases = jobs.now();
+            let turn = use_cases.take_turn.execute(claim, |job| {
+                let run: ScheduledRun = job.payload().expect("a run");
+                ran_for.push(run.time);
+                std::future::ready(Tried::Ended(Ok(())))
+            });
+            let ended = turn.await;
+            assert_eq!(jobs.finish(claim, ended).await, Outcome::Done);
+        }
+
+        assert_eq!(ran_for, [time(1)]);
+        jobs.nothing_else_due().await;
+        let next = server.looks_at(minute(2)).await;
+        assert_eq!(next, Looked::Queued, "the key is free");
     }
 }
 

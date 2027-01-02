@@ -66,7 +66,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Declare its kind in `domain/src/jobs.rs`, in `JOBS`, and list its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. Whatever the queue, count on neither order nor a single run: a handler is idempotent. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets ([guide](../docs/guides/run-work-in-the-background.md)).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Declare its kind in `domain/src/jobs.rs`, in `JOBS`, and list its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent: a job may run twice, in any order. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills it at once. A payload holds ids and values, never secrets. For set times: `SCHEDULES` ([guide](../docs/guides/run-work-in-the-background.md)).
 
 Another system's webhook needs no route: declare it ([guide](../docs/guides/take-webhooks-from-other-systems.md)).
 

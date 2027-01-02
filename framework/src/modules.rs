@@ -43,12 +43,12 @@ use identity_infrastructure::{
     PgRevokedTokens, PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::{JobsUseCases, ReceiveWebhook};
-use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
+use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, Schedules, UniqueKeys};
 use jobs_infrastructure::{
-    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
-    PgUniqueKeys,
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    PgDeadJobRepository, PgSchedules, PgUniqueKeys,
 };
-use kernel::{Clock, FeatureFlags, Jobs, SystemClock, TimeDelta};
+use kernel::{Clock, FeatureFlags, Jobs, Schedule, SystemClock, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -161,6 +161,8 @@ pub struct Modules {
     /// What the modules queue their jobs through: a process that ends waits
     /// for those still being queued.
     pub queue: TracedJobs,
+    /// What runs on a schedule, of the modules that are on.
+    pub(crate) schedules: Vec<Schedule>,
     /// The users module's contract, for the `grant-role` command.
     pub user_directory: Arc<dyn UserDirectory>,
     /// The key of each module that encrypts or signs something, for the
@@ -582,6 +584,7 @@ struct Adapters {
     dead_jobs: Arc<dyn DeadJobRepository>,
     job_changes: Arc<dyn JobChangeLog>,
     job_keys: Arc<dyn UniqueKeys>,
+    job_schedules: Arc<dyn Schedules>,
 }
 
 /// What [`Program::in_memory`] builds the modules with, each part as a test
@@ -762,8 +765,10 @@ impl Program {
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
-            // Whatever the queue, unique keys stay in the jobs database.
+            // Whatever the queue, unique keys and schedules stay in the jobs
+            // database.
             job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?, own_keys("jobs")?)),
+            job_schedules: Arc::new(PgSchedules::new(database("jobs")?)),
         };
         let stores = |module: &str| -> anyhow::Result<Stores> {
             let resources = resources.module(module)?;
@@ -850,6 +855,7 @@ impl Program {
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
             job_keys: Arc::new(InMemoryUniqueKeys::default()),
+            job_schedules: Arc::new(InMemorySchedules::default()),
         };
         let has_tenants = self.has_tenants(&settings.off);
         let stores = |module: &str| -> anyhow::Result<Stores> {
@@ -928,6 +934,7 @@ impl Program {
             adapters.dead_jobs,
             adapters.job_changes,
             adapters.job_keys,
+            adapters.job_schedules,
             self.job_catalog_without(off)?,
             clock.clone(),
             settings.dead_job_retention,
@@ -1248,6 +1255,15 @@ impl Program {
             }
             .with_context(|| format!("adding the {module} module's job handlers"))?;
         }
+        // Turned off, a schedule stops at once: a job that waits goes too.
+        for manifest in self.manifests() {
+            for schedule in manifest.schedules {
+                if let Some(feature) = schedule.feature() {
+                    let features = features_of(manifest.name);
+                    job_handlers.run_while_on(schedule.kind(), feature, features);
+                }
+            }
+        }
         job_handlers.check(&jobs.catalog)?;
 
         // The admins' one list of every module's records of changes
@@ -1305,6 +1321,7 @@ impl Program {
             audit,
             job_handlers,
             queue: traced_jobs,
+            schedules: self.schedules_without(off),
             user_directory,
             keys,
             plugged,
