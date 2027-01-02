@@ -12,7 +12,8 @@ use kernel::{Clock, TimeDelta, Timestamp};
 pub(crate) const LOG_EVERY: TimeDelta = TimeDelta::seconds(5);
 
 /// When each event of a use case was last logged: see [`LOG_EVERY`]. The
-/// clones of a use case share it.
+/// clones of a use case share it, and so do two use cases that count the
+/// same attempts.
 #[derive(Clone)]
 pub(crate) struct QuietPeriods {
     clock: Arc<dyn Clock>,

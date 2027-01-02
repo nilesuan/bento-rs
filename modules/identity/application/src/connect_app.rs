@@ -8,7 +8,7 @@ use identity_domain::{
 use kernel::{Actor, AppError, Authorizer, Change, Clock, FeatureFlags};
 
 use crate::{
-    AppRequest, AppSettings, AppSignInSettings, AttemptLimits, IdentityPorts,
+    AppRequest, AppSettings, AppSignInSettings, IdentityPorts, SignIn,
     app_request::AppRequests,
     attempts::{Attempts, Target},
     credentials::PasswordSignIn,
@@ -83,15 +83,18 @@ pub struct ConnectApp {
 }
 
 impl ConnectApp {
+    /// `sign_in` is the use case whose attempts these count with. They share
+    /// its counter, not only its limits, so that the refusals of both are
+    /// logged as one flow's (ADR 0137).
     pub fn new(
         ports: &IdentityPorts,
-        limits: &AttemptLimits,
+        sign_in: &SignIn,
         apps: &AppSettings,
         settings: &AppSignInSettings,
     ) -> Self {
         Self {
             features: ports.features.clone(),
-            attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
+            attempts: sign_in.attempts(),
             requests: AppRequests::new(ports, apps, settings),
             passwords: PasswordSignIn::new(ports, AttemptFlow::ConnectApp),
             authorizer: ports.authorizer.clone(),
@@ -161,11 +164,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        ConnectedAppView, FlowLimits, ResetPasswordInput, SignInInput,
+        AttemptLimits, ConnectedAppView, FlowLimits, ResetPasswordInput, SessionSettings,
+        SignInInput,
+        quiet::LOG_EVERY,
         testing::{
             ADDRESS, APP, APP_RETURN, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords,
-            OTHER_ADDRESS, PASSWORD, REQUEST_TIMEOUT, RESOURCE, TracedWarnings, app_request,
-            app_settings, code_input, document_of, limit, parameter,
+            MovingClock, OTHER_ADDRESS, PASSWORD, REQUEST_TIMEOUT, RESOURCE, TracedWarnings,
+            app_request, app_settings, code_input, document_of, limit, parameter,
         },
     };
 
@@ -179,9 +184,14 @@ mod tests {
 
     /// The approval on `ports`, with the harness's limits and settings.
     fn connect_on(harness: &Harness, ports: &IdentityPorts) -> ConnectApp {
+        connect_within(&harness.limits(), ports)
+    }
+
+    /// The approval on `ports`, with `limits` and the harness's settings.
+    fn connect_within(limits: &AttemptLimits, ports: &IdentityPorts) -> ConnectApp {
         let apps = app_settings();
-        let sign_in = apps.sign_in.as_ref().unwrap();
-        ConnectApp::new(ports, &harness.limits(), &apps, sign_in)
+        let sign_in = SignIn::new(ports, SessionSettings::default(), limits);
+        ConnectApp::new(ports, &sign_in, &apps, apps.sign_in.as_ref().unwrap())
     }
 
     #[tokio::test]
@@ -347,6 +357,74 @@ mod tests {
         }
     }
 
+    /// The two count one flow, and its refusals are logged once in a while,
+    /// not once for each of the two (#557).
+    #[tokio::test]
+    async fn its_refusals_are_logged_as_one_flow_with_those_of_signing_in() {
+        let harness = Harness::new();
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let ports = IdentityPorts {
+            clock: clock.clone(),
+            ..harness.ports()
+        };
+        let limits = AttemptLimits {
+            sign_in: FlowLimits {
+                per_address: limit(1),
+                per_account: None,
+            },
+            ..harness.limits()
+        };
+        // Put together as `framework` does it.
+        let use_cases = crate::IdentityUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &limits,
+            &app_settings(),
+            REQUEST_TIMEOUT,
+        );
+        let from = Actor::anonymous().with_source_ip(ADDRESS);
+        let sign_in = async || {
+            let input = SignInInput {
+                email: "ada@example.com".to_owned(),
+                password: PASSWORD.to_owned(),
+            };
+            let sign_in = &use_cases.accounts().unwrap().sign_in;
+            let refused = sign_in.execute(&from, input).await.unwrap_err();
+            refused.code().to_owned()
+        };
+        let connect = async || {
+            let connect = &use_cases.app_sign_in().unwrap().connect_app;
+            let input = input("ada@example.com", PASSWORD);
+            let refused = connect.execute(&from, &input).await.unwrap_err();
+            refused.code().to_owned()
+        };
+        assert_eq!(
+            sign_in().await,
+            "identity.invalid_credentials",
+            "the address's one attempt, at an account that is not there"
+        );
+        let traced = TracedWarnings::down_to(tracing::Level::INFO);
+        let logged = || {
+            let events = traced.events();
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.message.starts_with("too many attempts")
+                        && event.fields["flow"] == "sign_in"),
+                "{events:#?}"
+            );
+            events.len()
+        };
+
+        assert_eq!(sign_in().await, "identity.too_many_attempts");
+        assert_eq!(connect().await, "identity.too_many_attempts");
+        assert_eq!(logged(), 1, "the second is as quiet as another sign-in");
+        clock.advance(LOG_EVERY);
+        assert_eq!(connect().await, "identity.too_many_attempts");
+        assert_eq!(sign_in().await, "identity.too_many_attempts");
+        assert_eq!(logged(), 2, "and the other way round");
+    }
+
     #[tokio::test]
     async fn checks_no_password_while_attempts_cannot_be_counted() {
         let harness = Harness::new();
@@ -383,10 +461,8 @@ mod tests {
                 },
                 ..harness.limits()
             };
-            let apps = app_settings();
-            let sign_in = apps.sign_in.as_ref().unwrap();
             let input = input("ada@example.com", PASSWORD);
-            ConnectApp::new(&ports, &limits, &apps, sign_in)
+            connect_within(&limits, &ports)
                 .execute(&Actor::anonymous(), &input)
                 .await
         };
