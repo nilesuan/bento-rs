@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::{
     openapi,
-    support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser},
+    support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser, requiring},
 };
 
 const ADDRESS: &str = "203.0.113.7";
@@ -379,29 +379,42 @@ async fn a_request_whose_token_is_refused_counts_against_its_address() {
     assert_rest_refused(&anonymous, "default", 2, 60);
 }
 
-/// Whoever may sign up with the identity provider can have such a token,
-/// and each request with it costs a look at the database.
+/// Whoever may sign up with the identity provider can have such a token, and
+/// each request with one costs at least the check of its signature.
 #[tokio::test]
 async fn a_caller_whose_good_token_gives_no_account_counts_against_its_address() {
     let provider = FakeProvider::start().await;
-    let app = TestApp::with_provider_and_request_limits(&provider, limits(1, 2)).await;
+    let app = TestApp::with_provider_and_request_limits(
+        requiring(&provider, "tenant", "employees"),
+        limits(1, 2),
+    )
+    .await;
     let mut claims = provider.claims("bob");
+    claims["tenant"] = json!("employees");
     claims["email_verified"] = json!(false);
     let bob = TestUser::with_token("bob@example.com", provider.sign(&claims));
-    let me_from = async |ip| app.get_as_from(&bob, "/api/v1/users/me", ip).await;
+    let eve = TestUser::with_token("eve@example.com", provider.token("eve"));
+    let me_from = async |caller, ip| app.get_as_from(caller, "/api/v1/users/me", ip).await;
 
-    for _ in 0..2 {
-        let me = me_from(ADDRESS).await;
+    for (caller, code) in [
+        (&bob, "identity.email_unverified"),
+        (&eve, "identity.account_not_allowed"),
+    ] {
+        let me = me_from(caller, ADDRESS).await;
         assert_eq!(me.status, StatusCode::FORBIDDEN, "{me:?}");
-        assert_eq!(me.body["code"], "identity.email_unverified");
+        assert_eq!(me.body["code"], code);
     }
-    assert_rest_refused(&me_from(ADDRESS).await, "default", 2, 60);
+    for caller in [&bob, &eve] {
+        assert_rest_refused(&me_from(caller, ADDRESS).await, "default", 2, 60);
+    }
 
     // It is the address's count, its anonymous callers' too, and no other's.
     let anonymous = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
     assert_rest_refused(&anonymous, "default", 2, 60);
-    let elsewhere = me_from(ANOTHER_ADDRESS).await;
-    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN, "{elsewhere:?}");
+    for caller in [&bob, &eve] {
+        let elsewhere = me_from(caller, ANOTHER_ADDRESS).await;
+        assert_eq!(elsewhere.status, StatusCode::FORBIDDEN, "{elsewhere:?}");
+    }
 }
 
 #[tokio::test]

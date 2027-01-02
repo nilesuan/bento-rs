@@ -95,10 +95,14 @@ mod http;
 
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{PermissionsExt, symlink},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -108,12 +112,16 @@ use std::{
 
 use database::Database;
 use identity_domain::{AccessClaims, AccessTokens as _, Subject};
-use identity_infrastructure::JwtAccessTokens;
+use identity_infrastructure::{
+    JwtAccessTokens,
+    testing::{AUDIENCE, FakeProvider},
+};
 use kernel::{TimeDelta, Timestamp};
 use platform::{
     database::MIGRATION_LOCK,
     testing::pooler::{Lend, Names, pooler},
 };
+use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 use uuid::Uuid;
 
@@ -262,15 +270,106 @@ mod binary {
         assert!(!stderr.contains(own), "{stderr}");
     }
 
+    /// For most settings blank means not set. Here that would let in everyone
+    /// whom the setting was to keep out (ADR 0230).
+    #[test]
+    fn a_required_claim_that_is_blank_or_half_a_one_stops_a_command_with_an_error() {
+        for half in ["", " ", "tenant", "tenant=", "=employees"] {
+            let stderr = refuses_settings(&[
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+                ("AUTH_OIDC_REQUIRED_CLAIM", half),
+            ]);
+
+            let why = format!("invalid value {half:?} for AUTH_OIDC_REQUIRED_CLAIM");
+            assert!(stderr.contains(&why), "{half:?}: {stderr}");
+        }
+    }
+
+    /// It is set, in Latin-1 say. As good as unset, it would mean the default,
+    /// which for the first of these lets everyone in.
+    #[test]
+    fn a_setting_that_is_not_utf_8_stops_a_command_with_an_error_that_names_it() {
+        for (name, said) in [
+            (
+                "AUTH_OIDC_REQUIRED_CLAIM",
+                "the value of AUTH_OIDC_REQUIRED_CLAIM is not UTF-8",
+            ),
+            (
+                "FILES_S3_BUCKET",
+                "the value of FILES_S3_BUCKET is not UTF-8",
+            ),
+            ("FILES_ENABLED", "invalid value for FILES_ENABLED"),
+        ] {
+            refuses_what_is_not_utf_8(name, None, said);
+        }
+    }
+
+    /// The file sets what the environment does not, and so not this, wherever
+    /// a byte order mark stands, as some editors write one, and whether the
+    /// name is a setting's or only another line uses it.
+    #[test]
+    fn what_is_not_utf_8_stops_a_command_though_the_env_file_sets_it_too() {
+        const CLAIM: &str = "AUTH_OIDC_REQUIRED_CLAIM";
+        for (name, file) in [
+            (CLAIM, "AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n"),
+            (CLAIM, "\u{feff}AUTH_OIDC_REQUIRED_CLAIM=groups=everyone"),
+            (
+                CLAIM,
+                "# Two files\r\n\u{feff}export AUTH_OIDC_REQUIRED_CLAIM='groups=everyone'\r\n",
+            ),
+            ("HOSTS", "HOSTS=a.example\nAPP_ALLOWED_HOSTS=$HOSTS\n"),
+        ] {
+            let said = format!("the value of {name} is not UTF-8, and ");
+            refuses_what_is_not_utf_8(name, Some(file), &said);
+        }
+
+        // One that the file does not set is none of the program's.
+        let dir = tempfile::tempdir().expect("a new directory");
+        fs::write(dir.path().join(".env"), "# HOSTS\nMY_HOSTS=HOSTS\n").expect("a file");
+        let mut routes = command(&["routes"], "", dir.path(), dir.path(), &[]);
+        let output = routes.env("HOSTS", OsStr::from_bytes(b"\xe9")).output();
+        assert!(output.expect("the binary runs").status.success());
+    }
+
+    /// Checks that a command says `said` and stops where the environment sets
+    /// `name` to what is not UTF-8, with `file` as its `.env`, if any.
+    fn refuses_what_is_not_utf_8(name: &str, file: Option<&str>, said: &str) {
+        let good = [
+            ("AUTH_PROVIDER", "oidc"),
+            ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+            ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+            ("FILES_STORAGE", "s3"),
+            ("FILES_S3_BUCKET", "files"),
+        ];
+        let stderr = refuses_settings_with(&good, |command| {
+            command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
+            if let Some(file) = file {
+                let dir = command.get_current_dir().expect("a directory");
+                fs::write(dir.join(".env"), file).expect("a file");
+            }
+        });
+        assert!(stderr.contains(said), "{name}, {file:?}: {stderr}");
+        assert!(!stderr.contains("employ"), "{name}, {file:?}: {stderr}");
+    }
+
     /// What a command says as it stops at the settings in `env`.
     fn refuses_settings(env: &[(&str, &str)]) -> String {
+        refuses_settings_with(env, |_| ())
+    }
+
+    /// The same, where `further` sets what no `&str` can hold.
+    fn refuses_settings_with(env: &[(&str, &str)], further: impl FnOnce(&mut Command)) -> String {
         let dir = tempfile::tempdir().expect("a new directory");
         // Nothing answers there: the settings are read before anything
         // connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
         let env = [&[JWT_SECRET], env].concat();
 
-        let output = run_binary_with(&["migrate"], nowhere, dir.path(), dir.path(), &env);
+        let mut migrate = command(&["migrate"], nowhere, dir.path(), dir.path(), &env);
+        further(&mut migrate);
+        let output = migrate.output().expect("the binary runs");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -1059,7 +1158,7 @@ mod binary {
     /// Runs `command` until it logs a line that holds `said`, within a minute,
     /// then stops it with SIGTERM, and checks that it stops cleanly. It must
     /// listen for SIGTERM by the time it logs that. Returns the lines it
-    /// logged until then, that one included.
+    /// logged, to the last.
     fn runs_until_told_to_stop(command: Command, said: &str) -> Vec<String> {
         runs_until_told_to_stop_after(command, said, || ())
     }
@@ -1109,6 +1208,7 @@ mod binary {
         assert!(killed.success());
         let (stopped, stderr) = ended(child);
         assert!(stopped, "it did not stop cleanly: {stderr}");
+        logged.extend(read);
         logged
     }
 
@@ -3233,6 +3333,87 @@ mod binary {
         // Each ran the list's script on its two kinds of key, and no other.
         assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
         assert_eq!(cache.count("INFO"), 0, "{:?}", cache.names());
+    }
+
+    /// ADR 0230: a start says who may come in, since nothing else shows that
+    /// the variable's name was misspelled. However many are refused, the log
+    /// says so once in a while for each reason, and nothing of what their
+    /// tokens say.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn behind_an_identity_provider_serve_logs_who_may_come_in_and_few_of_the_refusals() {
+        let database = Database::create(
+            "required_claim",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let provider = runtime.block_on(FakeProvider::start());
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // What the server logs while Mallory calls it with each of `tenants`
+        // in turn, and is answered with `status`.
+        let logged = |required: Option<&str>, tenants: &[Option<&str>], status: u16| {
+            let port = http::free_port();
+            let listens_on = port.to_string();
+            let mut env = vec![
+                ("LOG_FORMAT", "json"),
+                ("APP_HOST", "127.0.0.1"),
+                ("APP_PORT", listens_on.as_str()),
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", provider.issuer()),
+                ("AUTH_OIDC_AUDIENCE", AUDIENCE),
+            ];
+            env.extend(required.map(|claim| ("AUTH_OIDC_REQUIRED_CLAIM", claim)));
+            let started = command(&["serve"], &database.url, dir.path(), &files, &env);
+            runs_until_told_to_stop_after(started, "listening", || {
+                for tenant in tenants {
+                    let mut claims = provider.claims("mallory");
+                    if let Some(tenant) = tenant {
+                        claims["tenant"] = json!(tenant);
+                    }
+                    let headers = format!("authorization: Bearer {}\r\n", provider.sign(&claims));
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let me = http::send(port, "GET /api/v1/users/me", &headers, "", deadline);
+                    assert_eq!(me, Some(status), "{tenant:?}");
+                }
+            })
+        };
+        let who = |lines: &[String]| -> Vec<String> {
+            let said = lines.iter().filter(|line| line.contains("may come in"));
+            said.cloned().collect()
+        };
+
+        let began = Instant::now();
+        let refused = [Some("customers-of-example"), None].repeat(20);
+        let lines = logged(Some("tenant=employees"), &refused, 403);
+        // One for each time that the log was quiet, at most.
+        let most = 1 + usize::try_from(began.elapsed().as_secs() / 5).expect("a few");
+        let only = who(&lines);
+        assert_eq!(only.len(), 1, "{only:#?}");
+        for part in [
+            "only people whose token has this claim",
+            r#""claim":"tenant""#,
+            r#""value":"employees""#,
+            provider.issuer(),
+        ] {
+            assert!(only[0].contains(part), "{part}: {only:?}");
+        }
+        for reason in ["the claim has another value", "the token has no such claim"] {
+            let warned = warnings(&lines, reason);
+            assert!((1..=most).contains(&warned), "{reason}: {warned} of 20");
+        }
+        for private in ["customers-of-example", "mallory", "no account for a good"] {
+            let says = lines.iter().find(|line| line.contains(private));
+            assert_eq!(says, None, "{private}");
+        }
+
+        // Without the setting, the same tokens come in.
+        let lines = logged(None, &[Some("customers-of-example"), None], 200);
+        let everyone = who(&lines);
+        assert_eq!(everyone.len(), 1, "{everyone:#?}");
+        let set = "everyone with a good token may come in: AUTH_OIDC_REQUIRED_CLAIM is not set";
+        assert!(everyone[0].contains(set), "{everyone:?}");
+        assert_eq!(warnings(&lines, "AUTH_OIDC_REQUIRED_CLAIM"), 0);
     }
 
     #[test]

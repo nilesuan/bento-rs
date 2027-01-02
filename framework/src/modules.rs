@@ -31,7 +31,8 @@ use identity_domain::{
     AllowedApps, AppDocuments, AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog,
     ClientSecretRepository, ConnectedAppRepository, CredentialRepository,
     ExternalIdentityRepository, IdentityMailer, KnownWords, OneTimeTokenRepository, PasswordHasher,
-    RefreshTokenRepository, Resources as TokenResources, RevokedTokens, ServiceAccountRepository,
+    RefreshTokenRepository, RequiredClaim, Resources as TokenResources, RevokedTokens,
+    ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, HttpAppDocuments, InMemoryAppDocuments,
@@ -414,6 +415,10 @@ impl Settings {
                     email_verified_claim: oidc.email_verified_claim.clone(),
                     name_claim: oidc.name_claim.clone(),
                     jwks_url: oidc.jwks_url.clone(),
+                    required_claim: oidc.required_claim.as_ref().map(|required| RequiredClaim {
+                        claim: required.claim.clone(),
+                        value: required.value.clone(),
+                    }),
                 },
                 sign_in: ProviderSettings {
                     email_always_verified: oidc.email_always_verified,
@@ -1145,10 +1150,22 @@ impl Program {
                 } else {
                     OidcTokens::new(provider.clone()).with_context(context)?
                 };
-                tracing::info!(
-                    issuer = %provider.issuer,
-                    "the identity provider keeps the accounts"
-                );
+                // Who may come in, each time: nothing else shows that the
+                // variable's name was misspelled.
+                match &provider.required_claim {
+                    Some(required) => tracing::info!(
+                        issuer = %provider.issuer,
+                        claim = %required.claim,
+                        value = %required.value,
+                        "the identity provider keeps the accounts, and only people whose token \
+                         has this claim, with this value, may come in (AUTH_OIDC_REQUIRED_CLAIM)"
+                    ),
+                    None => tracing::info!(
+                        issuer = %provider.issuer,
+                        "the identity provider keeps the accounts, and everyone with a good token \
+                         may come in: AUTH_OIDC_REQUIRED_CLAIM is not set"
+                    ),
+                }
                 let use_cases = IdentityUseCases::with_provider(
                     &ProviderPorts {
                         tokens: Arc::new(tokens),
@@ -1672,6 +1689,33 @@ mod tests {
     /// that holds `vars` and a database URL.
     fn settings_of(vars: &[(&str, &str)]) -> anyhow::Result<Settings> {
         Settings::from_config(&config(vars)?)
+    }
+
+    /// ADR 0230. What the setting may be, `platform` tests.
+    #[test]
+    fn the_required_claim_reaches_what_reads_the_providers_tokens() {
+        let required = |vars: &[(&'static str, &'static str)]| {
+            let provider = [
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+            ];
+            let settings = settings_of(&[&provider[..], vars].concat()).unwrap();
+            match settings.authentication {
+                Authentication::Provider { tokens, .. } => tokens.required_claim,
+                Authentication::Builtin { .. } => panic!("the provider keeps the accounts"),
+            }
+        };
+
+        assert_eq!(required(&[]), None);
+        let employees = [("AUTH_OIDC_REQUIRED_CLAIM", "cognito:groups=employees")];
+        assert_eq!(
+            required(&employees),
+            Some(RequiredClaim {
+                claim: "cognito:groups".to_owned(),
+                value: "employees".to_owned(),
+            })
+        );
     }
 
     /// The limits on attempts of an environment that holds `vars`.

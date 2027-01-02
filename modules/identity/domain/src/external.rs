@@ -9,6 +9,8 @@ use kernel::Timestamp;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::UnmetClaim;
+
 /// A user of an identity provider: who the provider is, and who the user
 /// is there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -57,6 +59,10 @@ pub struct ExternalClaims {
     pub email_verified: Option<bool>,
     pub name: Option<String>,
     pub expires_at: Timestamp,
+    /// Whether the token has the claim that whoever runs the server asks for
+    /// ([`RequiredClaim`](crate::RequiredClaim)): `Ok` too where they ask
+    /// for none. It lets nobody in otherwise.
+    pub required_claim: Result<(), UnmetClaim>,
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 - Amended by [0053](0053-reach-only-the-services-a-command-uses.md): only `serve` needs the provider to answer as it starts; `work` and the commands that repair access start without it
 - Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a link added with SQL counts only once `bento keys rotate identity` has signed it, as the [guide](../guides/use-an-identity-provider.md) says
 - Amended by [0222](0222-let-one-account-belong-to-several-tenants.md): once tenants are on, a claim that a setting names says which one a caller is in
+- Amended by [0230](0230-let-in-only-tokens-with-a-given-claim.md): with `AUTH_OIDC_REQUIRED_CLAIM`, a good token lets its user in only if it has the claim that the setting names, with the value that it names
 
 ## Context
 

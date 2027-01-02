@@ -1,12 +1,29 @@
 //! The settings that a project's own code reads, apart from those that
 //! [`Config`](crate::config::Config) holds.
 
-use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
+use std::{collections::BTreeMap, env, fmt, str::FromStr, sync::Arc};
 
 use thiserror::Error;
 
 /// What tells the value of a variable, if it is set.
-type Lookup = dyn Fn(&str) -> Option<String> + Send + Sync;
+type Lookup = dyn Fn(&str) -> Result<Option<String>, NotUtf8> + Send + Sync;
+
+/// A variable holds bytes that are not UTF-8. It is set, so it never counts
+/// as unset: a setting that somebody gave would do nothing, and nothing would
+/// say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("it is not UTF-8")]
+pub(crate) struct NotUtf8;
+
+/// The value of the variable `name` of the process's own environment, if it
+/// is set.
+pub(crate) fn of_process(name: &str) -> Result<Option<String>, NotUtf8> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(NotUtf8),
+    }
+}
 
 /// Where a project's own code reads its settings: the process's environment,
 /// or the variables that a test gives.
@@ -16,7 +33,7 @@ pub struct Environment(Arc<Lookup>);
 impl Environment {
     /// The process's own, with what its `.env` file set.
     pub fn process() -> Self {
-        Self(Arc::new(|name| std::env::var(name).ok()))
+        Self(Arc::new(of_process))
     }
 
     /// One that holds `variables` and nothing else, for tests.
@@ -27,7 +44,7 @@ impl Environment {
             .into_iter()
             .map(|(name, value)| (name.into(), value.into()))
             .collect();
-        Self(Arc::new(move |name| variables.get(name).cloned()))
+        Self(Arc::new(move |name| Ok(variables.get(name).cloned())))
     }
 
     /// The settings whose names start with `prefix` and an underscore: those
@@ -62,7 +79,7 @@ impl Default for Environment {
 ///
 /// A variable that is blank counts as unset, as with most of the server's
 /// own: a line without a value in an `.env` file sets one. A value that
-/// does not parse is an error, never the default.
+/// does not parse, or is not UTF-8, is an error, never the default.
 #[derive(Clone)]
 pub struct ProjectSettings {
     environment: Environment,
@@ -85,16 +102,17 @@ impl ProjectSettings {
         T: FromStr<Err: fmt::Display>,
     {
         let variable = self.variable(name);
-        let Some(value) = (self.environment.0)(&variable).filter(|value| !value.trim().is_empty())
-        else {
+        let invalid = |reason| SettingError::Invalid {
+            name: variable.clone(),
+            reason,
+        };
+        let value = (self.environment.0)(&variable).map_err(|err| invalid(err.to_string()))?;
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
             return Ok(None);
         };
         match value.parse() {
             Ok(parsed) => Ok(Some(parsed)),
-            Err(err) => Err(SettingError::Invalid {
-                name: variable,
-                reason: T::Err::to_string(&err),
-            }),
+            Err(err) => Err(invalid(T::Err::to_string(&err))),
         }
     }
 
@@ -177,12 +195,32 @@ mod tests {
         }
     }
 
+    /// Nor does it count as unset, which would be the default.
+    #[test]
+    fn a_setting_that_is_not_utf_8_is_an_error_that_names_it() {
+        let environment = Environment(Arc::new(|_| Err(NotUtf8)));
+        let settings = environment.settings("ORDERS");
+
+        for unreadable in [
+            settings.or("PAGE_SIZE", 20).map(Some),
+            settings.required("PAGE_SIZE").map(Some),
+            settings.optional("PAGE_SIZE"),
+        ] {
+            let said = unreadable.expect_err("no text").to_string();
+            assert_eq!(
+                said,
+                "invalid value for ORDERS_PAGE_SIZE (not shown, as it may hold a secret): it is \
+                 not UTF-8"
+            );
+        }
+    }
+
     #[test]
     fn nothing_is_set_where_no_variable_is_given() {
         let settings = Environment::default().settings("PATH");
 
         assert_eq!(settings.optional::<String>("X"), Ok(None));
-        assert!((Environment::default().0)("PATH").is_none());
-        assert!((Environment::process().0)("PATH").is_some());
+        assert_eq!((Environment::default().0)("PATH"), Ok(None));
+        assert!(matches!((Environment::process().0)("PATH"), Ok(Some(_))));
     }
 }

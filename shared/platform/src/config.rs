@@ -4,6 +4,7 @@
 //! docs/guides/observability.md.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     net::{IpAddr, SocketAddr},
@@ -15,7 +16,10 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::hosts::AllowedHost;
+use crate::{
+    environment::{self, NotUtf8},
+    hosts::AllowedHost,
+};
 
 /// The longest a retention period may be: ten years, so that it is always
 /// a date away from now.
@@ -842,6 +846,19 @@ pub struct OidcConfig {
     /// Where the provider's keys are (`AUTH_OIDC_JWKS_URL`), for one without
     /// a discovery document.
     pub jwks_url: Option<String>,
+    /// The claim that a token must have for its user to come in
+    /// (`AUTH_OIDC_REQUIRED_CLAIM`). `None`, the default, lets in everyone
+    /// with a good token.
+    pub required_claim: Option<RequiredClaimConfig>,
+}
+
+/// `AUTH_OIDC_REQUIRED_CLAIM`, such as `tenant=employees`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredClaimConfig {
+    /// What is before the first `=`.
+    pub claim: String,
+    /// What is after it, other `=` included.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1022,7 +1039,7 @@ pub struct FilesConfig {
 impl FilesConfig {
     /// Reads them from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        from_process(|lookup| Self::from_lookup(lookup))
     }
 
     /// Reads them through `lookup`, as [`Config::from_lookup`] does.
@@ -1091,6 +1108,10 @@ impl FromStr for StorageKind {
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
     Missing(&'static str),
+    /// As good as unset, it would mean the default, and nothing would say so
+    /// ([`from_process`]).
+    #[error("the value of {0} is not UTF-8")]
+    NotUtf8(String),
     #[error("{reader} is set, but not {writer}: a cache's replica needs the cache it copies")]
     ReaderWithoutWriter { reader: String, writer: String },
     /// Holds what both names begin with, such as `FILES_DATABASE`.
@@ -1215,7 +1236,7 @@ impl Config {
     /// names such as `files`. Two settings are named after the program
     /// unless they are set: `AUTH_JWT_ISSUER` and `JOBS_RABBITMQ_QUEUE`.
     pub fn from_env(program: &str, modules: &[&str]) -> Result<Self, ConfigError> {
-        Self::from_lookup(program, modules, |name| std::env::var(name).ok())
+        from_process(|lookup| Self::from_lookup(program, modules, lookup))
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
@@ -1332,6 +1353,7 @@ impl Config {
                     email_always_verified: env.flag("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED")?,
                     name_claim: env.optional_or("AUTH_OIDC_NAME_CLAIM", "name"),
                     jwks_url: env.optional("AUTH_OIDC_JWKS_URL"),
+                    required_claim: env.required_claim("AUTH_OIDC_REQUIRED_CLAIM")?,
                 }),
             },
             mail: MailConfig {
@@ -1556,6 +1578,27 @@ impl Config {
     }
 }
 
+/// Reads settings from the process's environment: gives `read` what looks a
+/// variable up, as [`Config::from_lookup`] takes it. Where `read` asks for a
+/// variable whose value is not UTF-8, that is the error, whatever `read` makes
+/// of it. To `read` it looks unset, and for some settings, such as
+/// `AUTH_OIDC_REQUIRED_CLAIM`, unset lets everyone in.
+pub fn from_process<T>(
+    read: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> Result<T, ConfigError>,
+) -> Result<T, ConfigError> {
+    let unreadable = RefCell::new(None);
+    let read = read(&|name| {
+        environment::of_process(name).unwrap_or_else(|NotUtf8| {
+            unreadable.replace(Some(name.to_owned()));
+            None
+        })
+    });
+    match unreadable.into_inner() {
+        Some(name) => Err(ConfigError::NotUtf8(name)),
+        None => read,
+    }
+}
+
 struct Env<F>(F);
 
 impl<F: Fn(&str) -> Option<String>> Env<F> {
@@ -1576,6 +1619,35 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, or `default` if the variable is unset or blank.
     fn optional_or(&self, name: &str, default: &str) -> String {
         self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// A claim and the value that it must hold, split at the first `=`, each
+    /// without the spaces around it: none only if the variable is not there.
+    /// A blank one is refused, where for other settings it means unset: it
+    /// would let in everyone whom the setting was to keep out.
+    fn required_claim(
+        &self,
+        name: &'static str,
+    ) -> Result<Option<RequiredClaimConfig>, ConfigError> {
+        let Some(value) = (self.0)(name) else {
+            return Ok(None);
+        };
+        let (claim, wanted) = value.split_once('=').unwrap_or_default();
+        let (claim, wanted) = (claim.trim(), wanted.trim());
+        if claim.is_empty() || wanted.is_empty() {
+            return Err(ConfigError::Invalid {
+                name,
+                reason: "expected a claim of the provider's tokens and the value that lets \
+                         people in, such as `tenant=employees`. To let in everyone with a good \
+                         token, take the variable away: here, blank does not mean unset"
+                    .to_owned(),
+                value,
+            });
+        }
+        Ok(Some(RequiredClaimConfig {
+            claim: claim.to_owned(),
+            value: wanted.to_owned(),
+        }))
     }
 
     /// The values separated by commas, each without the spaces around it,
@@ -3660,6 +3732,7 @@ mod tests {
                 email_always_verified: false,
                 name_claim: "name".to_owned(),
                 jwks_url: None,
+                required_claim: None,
             }
         );
     }
@@ -3700,6 +3773,54 @@ mod tests {
         assert!(oidc.email_always_verified);
         assert_eq!(oidc.name_claim, "nickname");
         assert_eq!(oidc.jwks_url.as_deref(), Some("https://keys.example/jwks"));
+    }
+
+    #[test]
+    fn a_required_claim_is_a_claim_and_its_value_and_is_never_half_set() {
+        let read = |value: &'static str| {
+            config(&[
+                DATABASE,
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://issuer.example/"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example"),
+                ("AUTH_OIDC_REQUIRED_CLAIM", value),
+            ])
+            .map(|config| match config.auth {
+                AuthConfig::Oidc(oidc) => oidc.required_claim,
+                AuthConfig::Builtin(_) => panic!("an identity provider keeps the accounts"),
+            })
+        };
+
+        for (value, claim, wanted) in [
+            ("tenant=employees", "tenant", "employees"),
+            ("cognito:groups=employees", "cognito:groups", "employees"),
+            (
+                "https://example.com/employee=true",
+                "https://example.com/employee",
+                "true",
+            ),
+            ("tenant=a=b", "tenant", "a=b"),
+            (" tenant = the employees ", "tenant", "the employees"),
+        ] {
+            let required = read(value).unwrap().expect("a claim");
+
+            assert_eq!(required.claim, claim, "{value}");
+            assert_eq!(required.value, wanted, "{value}");
+        }
+        for value in [
+            "",
+            " ",
+            "tenant",
+            "employees ",
+            "=",
+            "tenant=",
+            "= employees",
+        ] {
+            let err = read(value).unwrap_err().to_string();
+
+            assert!(err.contains("AUTH_OIDC_REQUIRED_CLAIM"), "{value:?}: {err}");
+            assert!(err.contains("`tenant=employees`"), "{value:?}: {err}");
+        }
     }
 
     #[test]

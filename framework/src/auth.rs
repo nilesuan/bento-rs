@@ -42,6 +42,10 @@ pub struct Auth {
 #[derive(Clone)]
 struct WithoutAccount(Arc<AppError>);
 
+/// The code of `IdentityError::AccountNotAllowed`: an identity provider's
+/// token without the claim that the settings ask for (ADR 0230).
+const NOT_ALLOWED: &str = "identity.account_not_allowed";
+
 /// Works out who is calling from the `Authorization: Bearer <access token>`
 /// header, and from where, and stores the [`Actor`] in the request, where
 /// `web::CurrentActor` and the GraphQL handler find it. Beside it, it stores
@@ -60,8 +64,10 @@ struct WithoutAccount(Arc<AppError>);
 /// that asks for other credentials keeps its challenge.
 ///
 /// A good token that cannot be given an account, such as an identity
-/// provider's without an email address (`identity.email_required`, 403),
-/// is refused with that error on every route, by [`refuse_without_account`]:
+/// provider's without an email address (`identity.email_required`, 403) or
+/// without the claim that the settings ask for
+/// (`identity.account_not_allowed`, 403), is refused with that error on
+/// every route, by [`refuse_without_account`]:
 /// until then the caller is anonymous, so that the limits on requests count
 /// it by its address. An internal error ends the request here.
 pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
@@ -147,15 +153,20 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
 /// their address, and refuse those past its limit with 429: whoever may
 /// sign up with an identity provider can get such a token. The look for
 /// the account comes before the count, as for any caller, so no limit here
-/// spares the database that.
+/// spares the database that. A token without the claim that the settings ask
+/// for costs no such look, and the use case has logged it, once in a while
+/// (ADR 0230): a line here for each would let whoever sends them fill the
+/// log.
 pub async fn refuse_without_account(request: Request, next: Next) -> Response {
     let Some(WithoutAccount(err)) = request.extensions().get::<WithoutAccount>() else {
         return next.run(request).await;
     };
-    tracing::info!(
-        reason = err.code(),
-        "no account for a good access token; request refused"
-    );
+    if err.code() != NOT_ALLOWED {
+        tracing::info!(
+            reason = err.code(),
+            "no account for a good access token; request refused"
+        );
+    }
     ApiError(AppError::new(err.kind(), err.code(), err.message())).into_response()
 }
 
@@ -212,7 +223,16 @@ fn bearer_token(value: &HeaderValue) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use identity_domain::IdentityError;
+
     use super::*;
+
+    #[test]
+    fn the_refusal_that_is_logged_elsewhere_is_the_one_for_want_of_the_claim() {
+        let err = AppError::from(IdentityError::AccountNotAllowed);
+
+        assert_eq!(err.code(), NOT_ALLOWED);
+    }
 
     #[test]
     fn reads_the_rightmost_address_of_the_proxy_header() {
