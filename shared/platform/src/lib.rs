@@ -10,6 +10,7 @@ pub mod config;
 pub mod crypto;
 pub mod database;
 pub mod environment;
+pub mod hosts;
 pub mod resources;
 pub mod switches;
 pub mod telemetry;

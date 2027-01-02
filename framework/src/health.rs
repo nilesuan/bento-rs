@@ -19,6 +19,15 @@ use serde_json::{Value, json};
 // Tokio's, which reads the system's clock, but lets tests stop it.
 use tokio::time::Instant;
 
+/// Where the probes are.
+const LIVE: &str = "/health/live";
+const READY: &str = "/health/ready";
+
+/// Whether `path` is that of a probe.
+pub(crate) fn is_probe(path: &str) -> bool {
+    [LIVE, READY].contains(&path)
+}
+
 /// What the probes check. The process keeps a clone, to say when it
 /// begins to stop: cloning is cheap, and every clone shares that.
 #[derive(Clone, Default)]
@@ -105,8 +114,8 @@ impl Health {
     /// `GET /health/live` and `GET /health/ready`, and nothing else.
     pub fn router(&self) -> Router {
         Router::new()
-            .route("/health/live", get(live))
-            .route("/health/ready", get(ready))
+            .route(LIVE, get(live))
+            .route(READY, get(ready))
             .with_state(self.clone())
     }
 }

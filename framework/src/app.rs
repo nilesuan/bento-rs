@@ -13,7 +13,10 @@ use files_api::FileLimits;
 use identity_application::SessionId;
 use kernel::AppError;
 use opentelemetry::global;
-use platform::database::{ReadYourWrites, reading_from_writer};
+use platform::{
+    database::{ReadYourWrites, reading_from_writer},
+    hosts::AllowedHost,
+};
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -29,6 +32,7 @@ use crate::{
     busy::{self, Busy},
     graphiql,
     graphql::{holds_mutation, read_operations},
+    hosts::refuse_other_hosts,
     large_answers::{LargeAnswers, hold_large_answers},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
@@ -61,6 +65,10 @@ pub struct App {
     /// (`APP_CORS_ALLOWED_ORIGINS`), exactly as browsers send them. Empty,
     /// CORS is off.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// The hosts that this server answers for (`APP_ALLOWED_HOSTS`): a
+    /// request for another gets 421 `request.unknown_host`, but for the
+    /// probes. Empty, it answers for any.
+    pub allowed_hosts: Vec<AllowedHost>,
     /// Whether GraphQL is served at all (`APP_GRAPHQL`). Off, `/graphql`
     /// answers 404 `request.unknown_route`, as a path no route has, and the
     /// two below do nothing.
@@ -115,7 +123,9 @@ impl App {
     /// [`read_your_writes::open_windows`] has their next ones follow, if it
     /// may have written. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
-    /// need no token. The body limit is [`MAX_BODY_BYTES`], or
+    /// need no token. With hosts to answer for, [`refuse_other_hosts`]
+    /// refuses a request for any other before all that, but a preflight
+    /// and the probes. The body limit is [`MAX_BODY_BYTES`], or
     /// `files.max_bytes` on the upload route. The extractor rejects a
     /// body frame that would push the total over the limit with 413
     /// `request.too_large`.
@@ -139,6 +149,9 @@ impl App {
         let busy = Busy::new(self.health.clone());
         let answers = LargeAnswers::default();
         let cors = cors(self.cors_allowed_origins);
+        let hosts = (!self.allowed_hosts.is_empty()).then(|| {
+            middleware::from_fn_with_state(Arc::from(self.allowed_hosts), refuse_other_hosts)
+        });
 
         // The REST routes and their document, from the same routers.
         let (mut rest, document) =
@@ -210,6 +223,10 @@ impl App {
                     // preflight needs neither, and every answer, a 503 or a
                     // refused token included, tells the browser it may read it.
                     .option_layer(cors)
+                    // Inside CORS, so that a web app may read a refusal, and
+                    // outside the rest, so that a request for another host
+                    // has no token checked and asks no cache.
+                    .option_layer(hosts)
                     // Outside the timeout, which a slow cache could otherwise
                     // use up once a write is saved, so that its caller got a
                     // 503 for it.
