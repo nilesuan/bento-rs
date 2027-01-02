@@ -195,22 +195,24 @@ async fn a_worker_that_has_the_module_off_leaves_its_work_to_one_that_has_it_on(
     restarted.modules.queue.settled().await;
     assert_eq!(first.run_due().await, [RING, RING]);
     assert_eq!(rung(), 0);
-    for rings in [1, 2] {
-        restarted.advance(TimeDelta::seconds(15));
-        restarted.run_jobs().await;
-        assert_eq!(rung(), rings);
-    }
+    restarted.advance(TimeDelta::seconds(15));
+    restarted.run_jobs().await;
+    assert_eq!(rung(), 2);
 }
 
-/// Its jobs take turns, and of those that come up together one alone finds
-/// one: the others wait no longer than their day for that.
+/// Of this many jobs that come up together, one rings at once, four wait for
+/// their turn, and the last has none.
+const MORE_THAN_MAY_WAIT: u32 = 6;
+
+/// Its jobs take turns, and not all that come up together get one: those that
+/// do not wait no longer than their day for that.
 #[tokio::test]
 async fn work_that_waits_for_a_module_that_stays_off_dies_after_a_day() {
     let door = Door::default();
     let rung = door.rung.clone();
     let program = a_program().module(door).build();
     let app = start_without(&program, "door", Off::RanBefore).await;
-    for _ in 0..3 {
+    for _ in 0..MORE_THAN_MAY_WAIT {
         app.enqueue(NewJob::new(RING, &()).unwrap()).await;
     }
     let dead_after = async |hours: u32| {
@@ -223,7 +225,7 @@ async fn work_that_waits_for_a_module_that_stays_off_dies_after_a_day() {
     };
 
     assert_eq!(dead_after(23).await, 0);
-    assert_eq!(dead_after(2).await, 3);
+    assert_eq!(dead_after(2).await, u64::from(MORE_THAN_MAY_WAIT));
     assert_eq!(rung.load(Ordering::SeqCst), 0);
 }
 
@@ -239,19 +241,19 @@ async fn a_worker_that_has_the_module_on_but_no_turn_for_a_job_starts_its_day_ag
     let without = start_without(&program, "door", Off::RanBefore).await;
     let admin = server.admin().await;
     turn(&server, &admin, true).await;
-    for _ in 0..2 {
+    for _ in 0..MORE_THAN_MAY_WAIT {
         server.enqueue(NewJob::new(RING, &()).unwrap()).await;
     }
     // It takes the server's jobs, one after the other.
     let handlers = without.modules.job_handlers.clone();
     let worker = Worker::new(&server.modules.jobs, handlers, NonZeroU32::MIN);
-    for _ in 0..2 {
+    for _ in 0..MORE_THAN_MAY_WAIT {
         assert_eq!(worker.run_due().await, [RING]);
     }
 
     server.advance(TimeDelta::days(1));
     server.run_jobs().await;
-    assert_eq!(rung(), 1, "the other has no turn");
+    assert_eq!(rung(), MORE_THAN_MAY_WAIT - 1, "the last has no turn");
     server.advance(TimeDelta::seconds(15));
     assert_eq!(worker.run_due().await, [RING]);
 
@@ -259,5 +261,5 @@ async fn a_worker_that_has_the_module_on_but_no_turn_for_a_job_starts_its_day_ag
     assert_eq!(dead.expect("they are in memory"), 0);
     server.advance(TimeDelta::seconds(15));
     server.run_jobs().await;
-    assert_eq!(rung(), 2);
+    assert_eq!(rung(), MORE_THAN_MAY_WAIT);
 }

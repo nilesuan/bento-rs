@@ -5,11 +5,12 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use kernel::{Feature, testing::TracedErrors};
+use kernel::{Clock, Feature, TimeDelta, Timestamp, testing::TracedErrors};
 use platform::{
     config::{Config, ConfigError},
     telemetry::Service,
 };
+use tokio::time::Instant;
 use tracing::subscriber::{DefaultGuard, set_default};
 use tracing_subscriber::{filter::LevelFilter, fmt, layer::SubscriberExt as _};
 use utoipa_axum::router::OpenApiRouter;
@@ -59,6 +60,17 @@ impl Module for Books {
 
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
         Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+    }
+}
+
+/// The time, as the runtime of the test has it since this instant: it starts
+/// at 06:31 UTC, and on a stopped clock moves only while every task waits.
+pub struct RuntimesClock(pub Instant);
+
+impl Clock for RuntimesClock {
+    fn now(&self) -> Timestamp {
+        let passed = TimeDelta::from_std(self.0.elapsed()).unwrap();
+        Timestamp::UNIX_EPOCH + TimeDelta::minutes(6 * 60 + 31) + passed
     }
 }
 
