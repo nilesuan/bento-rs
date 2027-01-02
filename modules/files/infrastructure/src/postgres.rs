@@ -12,6 +12,7 @@ use kernel::{
 use platform::{
     crypto::{EncryptedColumn, KeysError, ModuleKeys, Opener, Tie},
     database::{Database, PgTimestamp, list_changes, push_page, record_change},
+    tenants::Table,
 };
 use sqlx::QueryBuilder;
 use uuid::Uuid;
@@ -20,14 +21,22 @@ use uuid::Uuid;
 const CHANGES: &str = "files.changes";
 
 /// The name that a person gave a file. It counts for the owner and the
-/// content that it was given with alone.
+/// content that it was given with alone, and in the tenant where it was.
 const NAME: EncryptedColumn = EncryptedColumn::new("files.files", "encrypted_name")
     .in_place_of_nullable("name")
-    .tied_to(&["owner_id", "blob_key"]);
+    .tied_to(&["owner_id", "blob_key", "tenant_id"]);
 
 /// What the module encrypts (ADR 0184). What is stored under the blob key is
 /// not among it: the store encrypts that.
 pub const ENCRYPTED: &[EncryptedColumn] = &[NAME];
+
+/// Whose rows the module's tables hold (ADR 0220).
+pub const TABLES: &[Table] = &[
+    // The sweep of contents asks which of them any file names.
+    Table::of_tenants("files.files").looked_up_across(),
+    Table::of_tenants("files.changes"),
+    Table::of_the_deployment("files.data_keys", "one key encrypts everybody's names"),
+];
 
 /// [`FileRepository`] backed by the `files.files` table, and [`ChangeLog`]
 /// by `files.changes`.
@@ -81,7 +90,7 @@ impl PgFileRepository {
 macro_rules! columns {
     () => {
         "id, owner_id, name, encrypted_name, key_version, content_type, size_bytes, blob_key, \
-         created_at"
+         created_at, tenant_id"
     };
 }
 
@@ -97,13 +106,15 @@ struct FileRow {
     blob_key: String,
     #[sqlx(try_from = "PgTimestamp")]
     created_at: Timestamp,
+    tenant_id: Uuid,
 }
 
 /// What a file's name is tied to, as [`NAME`] lists it.
-fn ties<'v>(owner_id: &'v Uuid, blob_key: &'v str) -> [Tie<'v>; 2] {
+fn ties<'v>(owner_id: &'v Uuid, blob_key: &'v str, tenant_id: &'v Uuid) -> [Tie<'v>; 3] {
     [
         ("owner_id", Some(owner_id.as_bytes())),
         ("blob_key", Some(blob_key.as_bytes())),
+        ("tenant_id", Some(tenant_id.as_bytes())),
     ]
 }
 
@@ -117,7 +128,7 @@ impl FileRow {
         };
         let name = keys
             .row(self.id, self.key_version)
-            .tied_to(&ties(&self.owner_id, &self.blob_key))
+            .tied_to(&ties(&self.owner_id, &self.blob_key, &self.tenant_id))
             .open_in_place(&NAME, self.encrypted_name.as_deref(), self.name.as_deref())?
             .ok_or_else(|| corrupt("name"))?;
         Ok(File::restore(
@@ -138,7 +149,8 @@ impl FileRepository for PgFileRepository {
         let size = i64::try_from(file.size_bytes()).map_err(FileInsertNotSaved::app_error)?;
         let (id, owner_id) = (file.id().as_uuid(), file.owner_id().as_uuid());
         let blob_key = file.blob_key().as_str();
-        let ties = ties(&owner_id, blob_key);
+        let tenant_id = self.db.tenant_id().map_err(FileInsertNotSaved::app_error)?;
+        let ties = ties(&owner_id, blob_key, &tenant_id);
         let keys = self.keys().map_err(FileInsertNotSaved::app_error)?;
         let sealer = keys.to_write().await;
         let sealer = sealer.map_err(FileInsertNotSaved::app_error)?;
@@ -155,7 +167,7 @@ impl FileRepository for PgFileRepository {
         sqlx::query(concat!(
             "INSERT INTO files.files (",
             columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
         ))
         .bind(id)
         .bind(owner_id)
@@ -166,10 +178,12 @@ impl FileRepository for PgFileRepository {
         .bind(size)
         .bind(blob_key)
         .bind(PgTimestamp::from(file.created_at()))
+        .bind(tenant_id)
         .execute(&mut *connection)
         .await
         // Once sent, an error can mean the reply was lost after the insert.
         .map_err(AppError::internal)?;
+        connection.done().await.map_err(AppError::internal)?;
         Ok(())
     }
 
@@ -297,11 +311,12 @@ impl FileRepository for PgFileRepository {
             return Ok(Vec::new());
         }
         let keys: Vec<&str> = keys.iter().map(BlobKey::as_str).collect();
-        // The unique index of `blob_key` finds each.
+        // The unique index of `blob_key` finds each, whosever it is: the
+        // contents of everybody are in one store.
         let named: Vec<String> =
             sqlx::query_scalar("SELECT blob_key FROM files.files WHERE blob_key = ANY($1)")
                 .bind(&keys)
-                .fetch_all(self.db.writer())
+                .fetch_all(self.db.across_tenants().writer())
                 .await
                 .map_err(AppError::internal)?;
         parse_keys(&named)
@@ -312,7 +327,7 @@ impl FileRepository for PgFileRepository {
         let newest: Vec<String> =
             sqlx::query_scalar("SELECT blob_key FROM files.files ORDER BY id DESC LIMIT $1")
                 .bind(i64::from(limit))
-                .fetch_all(self.db.writer())
+                .fetch_all(self.db.across_tenants().writer())
                 .await
                 .map_err(AppError::internal)?;
         parse_keys(&newest)

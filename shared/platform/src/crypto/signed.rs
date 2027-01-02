@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::{
     cipher::Standing,
     keys::{KeysError, ModuleKeys, Opener, Sealer, Version},
+    names_no_tenant,
 };
 use crate::config::EncryptionMode;
 
@@ -60,6 +61,9 @@ use crate::config::EncryptionMode;
 /// - **One that is to go** is written null first, by the module's code, and
 ///   in the rows that are there as well. The next release takes it off the
 ///   list, and the one after that drops it.
+/// - **`tenant_id`**, which says whose the row is (ADR 0220), has a `DEFAULT`
+///   of all zeros from the start: where it names no tenant, it is left out as
+///   a null is.
 ///
 /// Its name and its type stay as they are, since a signature covers the one,
 /// and the bytes of the other: add another column instead. A list
@@ -495,7 +499,7 @@ impl SignedRow {
     /// and what it holds, then the name of each list and its ids. Columns,
     /// lists and ids are in the order of their names and bytes, so that it
     /// does not matter in which one the code lists them. Nulls and empty
-    /// lists are left out.
+    /// lists are left out, and so is a `tenant_id` that names no tenant.
     fn parts(&self) -> Result<Vec<Vec<u8>>, KeysError> {
         let table = self.table.name;
         let mut columns = self.table.columns.iter();
@@ -508,7 +512,9 @@ impl SignedRow {
             self.id.as_bytes().to_vec(),
         ];
         for (column, held) in &self.columns {
-            if let Some(held) = held {
+            if let Some(held) = held
+                && !names_no_tenant(column, Some(held))
+            {
                 parts.push(column.as_bytes().to_vec());
                 parts.push(held.clone());
             }
@@ -1362,6 +1368,25 @@ mod tests {
 
         let parts = |row: Result<SignedRow, AppError>| row.expect("a row").parts().expect("parts");
         assert_eq!(parts(before), parts(since));
+    }
+
+    /// The deployment's own rows were signed before there were tenants, and a
+    /// row of one tenant does not count in another.
+    #[test]
+    fn a_signature_covers_whose_a_row_is_once_that_names_a_tenant() {
+        const BEFORE: SignedTable = SignedTable::new("things.teams", &["name"]);
+        const SINCE: SignedTable = SignedTable::new("things.teams", &["name", "tenant_id"]);
+        let id = Uuid::now_v7();
+        let parts = |row: Result<SignedRow, AppError>| row.expect("a row").parts().expect("parts");
+        let of =
+            |tenant: Uuid| parts(SINCE.new_row(id, &[("name", &"Reds"), ("tenant_id", &tenant)]));
+
+        let before = parts(BEFORE.new_row(id, &[("name", &"Reds")]));
+        let (acme, globex) = (Uuid::now_v7(), Uuid::now_v7());
+
+        assert_eq!(of(Uuid::nil()), before);
+        assert_ne!(of(acme), before);
+        assert_ne!(of(acme), of(globex));
     }
 
     /// Else a release that sorts its list in another way would find no row of

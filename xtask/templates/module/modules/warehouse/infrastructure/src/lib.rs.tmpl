@@ -9,8 +9,13 @@ mod postgres;
 pub use memory::InMemoryTinyWidgetRepository;
 pub use postgres::PgTinyWidgetRepository;
 
+use platform::tenants::Table;
 use sqlx::migrate::Migrator;
 
 /// The warehouse module's migrations (`migrations/`, embedded at compile
 /// time). Schema and history table come from `sqlx.toml`.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Whose rows each of the module's tables holds. Once the deployment has
+/// tenants, Postgres hides a tenant's from every other.
+pub const TABLES: &[Table] = &[Table::of_tenants("warehouse.tiny_widgets")];

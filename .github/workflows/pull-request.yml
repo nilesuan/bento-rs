@@ -8,8 +8,10 @@ name: Pull request
 # grype.yaml; five minutes of fuzzing, when it changes a package or
 # .clusterfuzzlite/, and not only agents' instructions; the projects that
 # `cargo bento new` makes, when it changes what one starts with or is built
-# with; and whether it breaks a REST client, always. A push to main runs all
-# of them, on everything (ci.yml). ADRs 0045, 0062, 0090 and 0202.
+# with; the journeys through the whole API, when it changes what the program
+# is built from or runs with; and whether it breaks a REST client, always. A
+# push to main runs all of them, on everything (ci.yml). ADRs 0045, 0062,
+# 0090, 0202 and 0237.
 #
 # The main ruleset requires each of these checks. That of a project that was
 # made from a copy of this repository leaves out New project, which is always
@@ -49,8 +51,8 @@ jobs:
   # What the change calls for (ADRs 0022 and 0045): the integration tests
   # of the integrations whose code or tests it changes, or whose tests are
   # built from code it changes, and whether the image, the minimum Rust
-  # version and a new project must be checked again. Called from ci.yml,
-  # everything.
+  # version, a new project and the journeys must be checked again. Called
+  # from ci.yml, everything.
   #
   # As in commit.yml, xtask is asked only while the change leaves all that
   # it is built from as main has it, and everything is checked otherwise;
@@ -69,6 +71,7 @@ jobs:
       msrv: ${{ steps.affected.outputs.msrv }}
       fuzz: ${{ steps.affected.outputs.fuzz }}
       project: ${{ steps.affected.outputs.project }}
+      journeys: ${{ steps.affected.outputs.journeys }}
       integrations: ${{ steps.affected.outputs.integrations }}
       services: ${{ steps.affected.outputs.services }}
       runs: ${{ steps.affected.outputs.runs }}
@@ -82,12 +85,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # Prints `packages`, `all`, `image`, `msrv`, `fuzz` and `project`, and
-      # `integrations`, `services` and `runs`, which select the integration
-      # tests, and explains them in the log. `xtask` lists all that xtask is
-      # built from, as in commit.yml. A test holds this script to its word,
-      # and what it prints for everything to what xtask does
-      # (xtask/tests/selector.rs).
+      # Prints `packages`, `all`, `image`, `msrv`, `fuzz`, `project` and
+      # `journeys`, and `integrations`, `services` and `runs`, which select
+      # the integration tests, and explains them in the log. `xtask` lists
+      # all that xtask is built from, as in commit.yml. A test holds this
+      # script to its word, and what it prints for everything to what xtask
+      # does (xtask/tests/selector.rs).
       #
       # A push is checked by the commit.yml that its branch has. In one from
       # before ADR 0141, the branch's own xtask may choose, or a cache that
@@ -114,6 +117,7 @@ jobs:
           msrv=true
           fuzz=true
           project=true
+          journeys=true
           integrations=binary postgres rabbitmq redis s3 sqs upgrade
           services=elasticmq postgres rabbitmq s3mock valkey
           runs<<END_OF_RUNS
@@ -521,6 +525,45 @@ jobs:
           env --unset=CI cargo test --workspace --locked
           cargo test --workspace --locked
           cargo deny --locked check --allow duplicate bans licenses sources
+
+  # The journeys (ADR 0237): each file of server/tests/journeys/ walks
+  # through the API as one of its clients does, on the program itself, with
+  # Postgres, Valkey, RabbitMQ, an S3 store and a mail server behind it. The
+  # command is the one that a developer runs. It builds and starts all of
+  # that, and gets Hurl, which sends the requests, by digest.
+  #
+  # A pull request runs it when it changes what the program is built from, a
+  # journey or what they run with; the run on main, for every change.
+  journeys:
+    name: API journeys
+    needs: changes
+    if: needs.changes.outputs.journeys == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Walk through the API
+        run: cargo --locked xtask journeys
+      # The step's log says which request failed, and shows the errors that
+      # the program logged. This is the rest of what it logged.
+      - name: Keep the program's log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: journeys
+          path: target/journeys
+          if-no-files-found: ignore
 
   # Whether the change breaks a REST client (ADR 0037): oasdiff compares the
   # base's server/openapi.json with the change's, and fails on a breaking

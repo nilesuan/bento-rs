@@ -414,6 +414,13 @@ mod postgres {
         platform::testing::changes_refuse_edits(&pool, "notifications.changes").await;
     }
 
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        let tables = notifications_infrastructure::TABLES;
+        platform::testing::tables_are_listed(&pool, "notifications", tables).await;
+    }
+
     /// Whoever gets hold of the database, or of a backup, finds no link that
     /// signs somebody in, and nobody's address, nor what was written to them
     /// about. A mail server often repeats the address as it refuses it.

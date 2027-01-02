@@ -241,6 +241,9 @@ impl EncryptedColumn {
     ///
     /// The list is fixed once a row holds a value: with a column more, one
     /// less, or the same in another order, none that was written before opens.
+    /// Only `tenant_id`, which says whose the row is (ADR 0220), may join it
+    /// later, at its end: where that names no tenant, being null or all zeros,
+    /// the value is as one that is not tied to it.
     ///
     /// Each is a `UUID`, a `TEXT` or a `VARCHAR` without a length. The code
     /// gives the [bytes that Postgres sends](Tie) for it, and of another type,
@@ -378,6 +381,14 @@ impl Protected {
             .chain(self.signed.iter().map(|table| table.name))
             .collect()
     }
+}
+
+/// Whether a row says by what it holds in `column` that it is no tenant's, but
+/// the deployment's own (ADR 0220): all zeros, or nothing. What a key covers
+/// leaves that out, so that it reads as what was written before there were
+/// tenants.
+pub(crate) fn names_no_tenant(column: &str, held: Option<&[u8]>) -> bool {
+    column == "tenant_id" && held.is_none_or(|held| held == Uuid::nil().as_bytes())
 }
 
 /// The columns that hold something else once the value of `column` is

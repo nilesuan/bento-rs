@@ -10,36 +10,40 @@ use platform::{
     config::EncryptionMode,
     crypto::{EncryptedColumn, ModuleKeys, Tie, Unopened},
 };
+use uuid::Uuid;
 
 /// What a job needs to know. It counts for the job's kind alone, so that no
-/// job becomes one that deletes a person's data.
+/// job becomes one that deletes a person's data, and for its tenant, so that
+/// none works for another.
 pub(crate) const PAYLOAD: EncryptedColumn = EncryptedColumn::new("jobs.jobs", "encrypted_payload")
     .in_place_of_nullable("payload")
-    .tied_to(&["kind"]);
+    .tied_to(&["kind", "tenant_id"]);
 
 /// Why a job's last try failed, which may quote what it carries.
 pub(crate) const LAST_ERROR: EncryptedColumn =
     EncryptedColumn::new("jobs.jobs", "encrypted_last_error")
         .in_place_of_nullable("last_error")
-        .tied_to(&["kind"]);
+        .tied_to(&["kind", "tenant_id"]);
 
 pub(crate) const DEAD_PAYLOAD: EncryptedColumn =
     EncryptedColumn::new("jobs.dead_jobs", "encrypted_payload")
         .in_place_of_nullable("payload")
-        .tied_to(&["kind"]);
+        .tied_to(&["kind", "tenant_id"]);
 
 pub(crate) const DEAD_ERROR: EncryptedColumn =
     EncryptedColumn::new("jobs.dead_jobs", "encrypted_error")
         .in_place_of_nullable("error")
-        .tied_to(&["kind"]);
+        .tied_to(&["kind", "tenant_id"]);
 
 /// What the module encrypts (ADR 0184). A broker's message holds what the row
 /// of its job in `jobs.jobs` would, encrypted as there.
 pub const ENCRYPTED: &[EncryptedColumn] = &[PAYLOAD, LAST_ERROR, DEAD_PAYLOAD, DEAD_ERROR];
 
-/// What the values of a job of `kind` are tied to.
-pub(crate) fn ties(kind: &str) -> [Tie<'_>; 1] {
-    [("kind", Some(kind.as_bytes()))]
+/// What the values of a job of `kind` are tied to, which works for `tenant`,
+/// if for one.
+pub(crate) fn ties<'j>(kind: &'j str, tenant: Option<&'j Uuid>) -> [Tie<'j>; 2] {
+    let tenant = tenant.map(|tenant| tenant.as_bytes().as_slice());
+    [("kind", Some(kind.as_bytes())), ("tenant_id", tenant)]
 }
 
 /// `key` of `kind` with its code as well, which is found where only that was

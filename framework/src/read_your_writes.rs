@@ -333,7 +333,10 @@ mod tests {
         let database = Database::new(pool("writer"), pool("replica"));
         let read = move || {
             let database = database.clone();
-            async move { database.reader().connect_options().get_host().to_owned() }
+            async move {
+                let pool = database.reader().pool();
+                pool.connect_options().get_host().to_owned()
+            }
         };
         let app = following(
             Router::new().route("/orders", get(read.clone()).post(read)),

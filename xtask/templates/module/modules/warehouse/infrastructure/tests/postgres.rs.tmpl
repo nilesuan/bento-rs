@@ -1,0 +1,15 @@
+//! What only Postgres can show: that the module says of each table whose rows
+//! it holds. Ignored by default, like the contract's Postgres run.
+
+use sqlx::PgPool;
+
+mod postgres {
+    use super::*;
+
+    #[sqlx::test(migrator = "warehouse_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        let tables = warehouse_infrastructure::TABLES;
+        platform::testing::tables_are_listed(&pool, "warehouse", tables).await;
+    }
+}
