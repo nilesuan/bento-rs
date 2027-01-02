@@ -45,11 +45,13 @@ const COUNTS: &str = "server/tests/api/openapi.rs";
 
 /// What each use case's templates use of the module, by the file it is in:
 /// what `new-module` writes, and what a module written by hand has where it
-/// follows orders. `…` stands for any name.
+/// follows orders. `…` stands for any name: the templates give a function
+/// its arguments by their place, so what it calls them is the module's own
+/// choice.
 const NEEDS: &[(&str, &str)] = &[
     (
         "modules/warehouse/domain/src/ports.rs",
-        "async fn find_by_id(&self, id: TinyWidgetId) -> Result<Option<TinyWidget>, AppError>;",
+        "async fn find_by_id(&self, …: TinyWidgetId) -> Result<Option<TinyWidget>, AppError>;",
     ),
     (
         "modules/warehouse/domain/src/error.rs",
@@ -58,11 +60,11 @@ const NEEDS: &[(&str, &str)] = &[
     (AUTHORIZATION, "pub const GET_TINY_WIDGET: Action ="),
     (
         AUTHORIZATION,
-        "pub fn tiny_widget(id: TinyWidgetId) -> String {",
+        "pub fn tiny_widget(…: TinyWidgetId) -> String {",
     ),
     (
         AUTHORIZATION,
-        "pub fn on_tiny_widget(action: Action, tiny_widget: &TinyWidget) -> AccessRequest {",
+        "pub fn on_tiny_widget(…: Action, …: &TinyWidget) -> AccessRequest {",
     ),
     (
         "modules/warehouse/application/src/view.rs",
@@ -72,7 +74,7 @@ const NEEDS: &[(&str, &str)] = &[
     (APPLICATION, "tiny_widgets: Arc<dyn TinyWidgetRepository>"),
     (
         APPLICATION,
-        "pub async fn stored_tiny_widget(tiny_widgets: &InMemoryTinyWidgetRepository, …: Uuid",
+        "pub async fn stored_tiny_widget(…: &InMemoryTinyWidgetRepository, …: Uuid",
     ),
     (
         "modules/warehouse/api/src/dto.rs",
@@ -456,15 +458,21 @@ fn unbroken(code: &str) -> String {
         .replace("=>{", "=>")
 }
 
-/// Whether `code` has `text`, with any name in place of its `…`, however
-/// `cargo fmt` breaks the lines of either.
+/// Whether `code` has `text`, with any name in place of each `…` of it,
+/// however `cargo fmt` breaks the lines of either.
 fn has(code: &str, text: &str) -> bool {
     let (code, text) = (unbroken(code), unbroken(text));
-    let (start, end) = text.split_once('…').unwrap_or((&text, ""));
+    let mut parts = text.split('…');
+    let start = parts.next().unwrap_or_default();
     code.match_indices(start).any(|(at, _)| {
-        code[at + start.len()..]
-            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
-            .starts_with(end)
+        let after = &code[at + start.len()..];
+        parts
+            .clone()
+            .try_fold(after, |rest, part| {
+                rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+                    .strip_prefix(part)
+            })
+            .is_some()
     })
 }
 
@@ -771,8 +779,54 @@ mod tests {
                 false,
             ),
             ("stored_file(", false),
+            ("stored_order(…: &InMemoryOrderRepository, …: Uuid,", true),
+            ("stored_order(…: &InMemoryOrderRepository, …: u64,", false),
+            ("stored_order(…: &InMemoryUserRepository, …: Uuid,", false),
         ] {
             assert_eq!(has(code, text), there, "{text}");
+        }
+    }
+
+    /// The templates give a function its arguments by their place. So what
+    /// a module calls them is its own choice, and what they are is not.
+    #[test]
+    fn a_module_may_name_its_arguments_as_it_likes() {
+        const PORTS: &str = "modules/menagerie/domain/src/ports.rs";
+        const AUTHORIZATION: &str = "modules/menagerie/domain/src/authorization.rs";
+        const APPLICATION: &str = "modules/menagerie/application/src/lib.rs";
+        let copy = with_a_menagerie();
+        let renamed = [
+            (PORTS, "find_by_id(&self, id: ", "find_by_id(&self, fox: "),
+            (AUTHORIZATION, "arctic_fox(id: ", "arctic_fox(fox: "),
+            (
+                AUTHORIZATION,
+                "on_arctic_fox(action: Action, arctic_fox: ",
+                "on_arctic_fox(asked: Action, fox: ",
+            ),
+            (
+                APPLICATION,
+                "arctic_foxes: &InMemoryArcticFoxRepository",
+                "kept: &InMemoryArcticFoxRepository",
+            ),
+        ];
+        for (path, from, to) in renamed {
+            let code = copy.read(path);
+            assert_eq!(code.matches(from).count(), 1, "`{from}` in {path}");
+            copy.write(path, &code.replace(from, to));
+        }
+        let made = write(&copy.0, "menagerie", "GetArcticFox").expect("a use case");
+        assert_eq!(made.written.by_hand, [""; 0]);
+
+        // Another type is another function, which the templates do not call.
+        for (path, from, to) in [
+            (PORTS, "fox: ArcticFoxId", "fox: Uuid"),
+            (AUTHORIZATION, "fox: &ArcticFox", "fox: ArcticFox"),
+        ] {
+            let code = copy.read(path);
+            copy.write(path, &code.replace(from, to));
+            let refused = write(&copy.0, "menagerie", "FeedArcticFox").expect_err(to);
+            assert!(refused.contains(path), "{to}: {refused}");
+            copy.write(path, &code);
         }
     }
 

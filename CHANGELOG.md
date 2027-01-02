@@ -68,6 +68,10 @@ Bento is not on crates.io yet, and no project receives a change by itself. One t
 
   A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `shared/kernel/src/document.rs`, with its line in `lib.rs`, the ast-grep rule `no-repository-paths-in-messages` with its test, and what is new in `xtask/src/documents.rs`. The rule then names each message that needs `kernel::document!` in place of a path, but for the two that say "the runbook", in `framework/src/commands.rs` and `modules/identity/application/src/accounts.rs`. The addresses open once the project has a release, with a tag such as `v0.1.0` that names its version.
 
+- **`cargo xtask new-use-case` writes for a module whose functions name their arguments in another way.** It refused one whose repository has `find_by_id(&self, invoice_id: InvoiceId)` where `new-module` writes `id: InvoiceId`, and said that the function was not there, though what it writes gives each argument by its place. Now only the types have to match, in `find_by_id` and in the three other functions that it calls: two in `authorization.rs`, and the tests' `stored_…`.
+
+  Nothing in the binary changes. A project that takes Bento as packages gets this with the release. One that holds a copy takes `NEEDS` and `has` in `xtask/src/new_use_case.rs`.
+
 - **Attempts refused past the limit on sign-ins are logged once every 5 seconds, not twice** (#557), while `identity:ConnectedApps` is on. Letting an app into an account counts as an attempt to sign in, but kept its own time of when a refusal was last logged, so one flood at both put two `too many attempts: refused` events in the log for each that [ADR 0137](docs/adr/0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) promises. Now the two share it. `identity.attempts.refused` counted each refusal once all along.
 
   A project that takes Bento as packages gets this with the release. A project made from an earlier commit takes `attempts` in `modules/identity/application/src/sign_in.rs`, `ConnectApp::new` in `connect_app.rs`, and `IdentityUseCases::new` and `AppSignInUseCases::new` in `lib.rs`.
