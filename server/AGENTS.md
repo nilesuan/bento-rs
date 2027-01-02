@@ -19,7 +19,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 | What | Command |
 | --- | --- |
 | List the commands, or say how to use one | `cargo run -p server -- --help`, or `<command> --help` |
-| Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
+| Run only the background workers (jobs, email, schedules, the sweep of old rows) | `cargo run -p server -- work` |
 | List each module's migrations, and which have run | `cargo run -p server -- migrations` |
 | List the REST routes, and the GraphQL fields, of what is on | `cargo run -p server -- routes` |
 | Give a user a role (the first admin), by the id they read at `GET /api/v1/users/me` | `cargo run -p server -- grant-role <user-id> admin` |
@@ -41,7 +41,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 
 - **No business rule lives here.** `server` names, chooses, wires and translates.
 - **Each of the project's modules has a file in `src/`**, which implements `framework::Module` for it, and a `mod` and a `.module(…)` line in `src/lib.rs`: `cargo xtask new-module` writes them. The file has:
-  - `manifest()`: what the module declares, its `MODULE_ACCESS`, `FEATURES`, `JOBS` and `MIGRATOR`. Nothing knows of one that is left out: policies may not name its actions, or its tables are never made. The module runs unless it is turned off, or as its manifest says ([Switches](../docs/architecture.md#switches));
+  - `manifest()`: what the module declares, its `MODULE_ACCESS`, `FEATURES`, `JOBS`, `SCHEDULES` and `MIGRATOR`. Nothing knows of one that is left out: policies may not name its actions, or its tables are never made. The module runs unless it is turned off, or as its manifest says ([Switches](../docs/architecture.md#switches));
   - `build(host)`: its adapters, on Postgres where `host.database` is `Some`, and in memory where it is `None`, as in tests and for `routes`; its use cases; and its `Parts`: the API, and the hooks that it uses. It reaches no service, since every command that uses the modules builds them;
   - its bridges: a port of its own answered with a contract, `host.users`, `host.notifier` or that of another module of the project's (`host.contract`). A bridge translates and delegates, nothing more, and is tested there, against the module it calls.
 - **`src/` names no crate of Bento's own modules**, only what `framework` passes on of them: `cargo xtask architecture` refuses one.
@@ -51,7 +51,7 @@ The example is [`src/orders.rs`](src/orders.rs), with a bridge to `users`.
 - **End-to-end tests** run the whole application with in-memory adapters. `TestApp`, in `tests/api/support.rs`, is [`testing`](../testing/src/lib.rs)'s, and helpers that several tests share go beside it:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
-  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, and queues the next day's sweep of unused file contents, as the `Sweeper` does;
+  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, and queues the next day's sweep of unused file contents, as the `Sweeper` does. `queue_scheduled_jobs()` queues what a [schedule](../docs/guides/run-work-in-the-background.md#run-a-job-on-a-schedule) has due by then;
   - every module and GraphQL are on, whatever `app.toml` says;
   - GraphiQL, introspection and the limits on requests are off, as in a deployment that sets none of them.
 

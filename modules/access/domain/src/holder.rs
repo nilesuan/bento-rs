@@ -12,9 +12,11 @@ use crate::{
 /// covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolderId {
-    /// A user or a service account, with its roles, groups and policies.
+    /// A user or a service account, with its roles, groups and policies. In a
+    /// tenant, the row has another id than they do (ADR 0223).
     Principal(Uuid),
-    /// With its policies.
+    /// With its policies. In a tenant, a built-in role's row has another id
+    /// than the role.
     Role(RoleId),
     /// With its roles and policies. Its members have it on lists of theirs.
     Group(GroupId),
@@ -24,7 +26,12 @@ pub enum HolderId {
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokenHolder {
-    Principal(Uuid),
+    Principal {
+        row: Uuid,
+        /// Who that is, by their own id. None where nothing says it.
+        who: Option<Uuid>,
+    },
+    /// By the id of the role, for a built-in one too.
     Role {
         id: RoleId,
         name: String,
@@ -40,7 +47,7 @@ pub enum BrokenHolder {
 /// A holder with nothing on its lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmptyHolder {
-    Principal(Uuid),
+    Principal { row: Uuid, who: Option<Uuid> },
     Role(Role),
     Group(Group),
 }
@@ -90,7 +97,7 @@ impl BrokenHolder {
     /// others go by.
     pub fn emptied(self) -> Result<EmptyHolder, AccessError> {
         Ok(match self {
-            Self::Principal(id) => EmptyHolder::Principal(id),
+            Self::Principal { row, who } => EmptyHolder::Principal { row, who },
             Self::Role {
                 id,
                 name,
@@ -134,16 +141,17 @@ impl BrokenHolder {
 impl EmptyHolder {
     pub fn id(&self) -> HolderId {
         match self {
-            Self::Principal(id) => HolderId::Principal(*id),
+            Self::Principal { row, .. } => HolderId::Principal(*row),
             Self::Role(role) => HolderId::Role(role.id()),
             Self::Group(group) => HolderId::Group(group.id()),
         }
     }
 
-    /// What the record of its emptying names.
+    /// What the record of its emptying names: where nothing says who somebody
+    /// is, by the id of their row.
     pub fn urn(&self) -> String {
         match self {
-            Self::Principal(id) => authorization::principal(*id),
+            Self::Principal { row, who } => authorization::principal(who.unwrap_or(*row)),
             Self::Role(role) => authorization::role(role.name().as_str()),
             Self::Group(group) => authorization::group(group.name().as_str()),
         }
@@ -224,8 +232,13 @@ mod tests {
         assert_eq!(emptied.id(), HolderId::Group(GroupId::from_uuid(id)));
         assert_eq!(emptied.urn(), "urn:bento::access:group/staff");
 
-        let emptied = BrokenHolder::Principal(id).emptied().expect("a principal");
-        assert_eq!(emptied.id(), HolderId::Principal(id));
-        assert_eq!(emptied.urn(), format!("urn:bento::access:principal/{id}"));
+        let who = Uuid::now_v7();
+        for (who, named) in [(Some(who), who), (None, id)] {
+            let broken = BrokenHolder::Principal { row: id, who };
+            let emptied = broken.emptied().expect("a principal");
+            assert_eq!(emptied.id(), HolderId::Principal(id));
+            let urn = format!("urn:bento::access:principal/{named}");
+            assert_eq!(emptied.urn(), urn, "by their own id, if it says that");
+        }
     }
 }

@@ -2,6 +2,8 @@
 
 A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ. The design is in [ADR 0019](../adr/0019-background-jobs.md), what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md), and how RabbitMQ keeps it in [ADR 0021](../adr/0021-jobs-on-rabbitmq.md).
 
+What begins at set times, such as each night, runs [on a schedule](#run-a-job-on-a-schedule).
+
 This walkthrough follows the job that the files module already has, `files:DeleteContent`: deleting a file removes its record at once and queues the removal of its content, which is tried again while the blob store does not answer. A job of your own takes the same four steps.
 
 ## 1. Declare the kind of job
@@ -117,7 +119,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 
 ### A job unique by a key
 
-A sweep, a resync or a report rebuild should not pile up when a button is pressed twice, or when a schedule fires while the last run still goes. Give such a job a key:
+A sweep, a resync or a report rebuild should not pile up when a button is pressed twice. Give such a job a key (one that runs [on a schedule](#run-a-job-on-a-schedule) has one by itself):
 
 ```rust
 let job = NewJob::new(REBUILD_REPORT, &report)?.unique_by(report.id.to_string());
@@ -178,9 +180,134 @@ So an alert that waits when an admin turns Slack off is dropped, with a line in 
 - **The handler**, on its own: build a `kernel::Job` with `Job::new(id, KIND, payload, 1, enqueued_at)` and call `handle`. Test what it does with a payload it cannot read, and that running it twice does no harm. Where it asks for a feature, test it with `FakeFeatures::off()` too, where it does nothing and succeeds, and with `FakeFeatures::unreadable()`, where it fails with an `Internal` error.
 - **End to end**, in `server/tests/api/`: `app.run_jobs()` runs every job that is due, as the worker does, and returns how many tries ran. `server/tests/api/jobs.rs` deletes a file, then runs the job that removes its content.
 
+## Run a job on a schedule
+
+Some work begins at a time, and not with a request: a summary each morning, or records to fetch again from another system. The module names the kind of job, when it runs, and the feature that turns it on. Bento then queues one job at each of those times, however many instances run, and whichever queue holds the jobs ([ADR 0225](../adr/0225-run-jobs-on-a-schedule.md)). No cron and no other service is needed.
+
+Nothing runs on a schedule until a module of your project's says so, and what it says is off until an admin turns it on. As an example, the orders module could email the shop, each morning, a summary of the orders of the day before.
+
+**Declare the feature** in `modules/orders/domain/src/features.rs`, and add it to `FEATURES`. The system runs the job, and only a rollout to everyone includes the system, so the feature has to be `all_or_nothing()`: a schedule behind any other does not compile.
+
+```rust
+/// A summary of each day's orders, for the shop.
+pub const DAILY_SUMMARY: Feature = Feature::new(
+    "orders:DailySummary",
+    "Email the shop a summary of each day's orders.",
+)
+.lasting()
+.all_or_nothing();
+```
+
+**Declare the schedule** beside the kind of job, in `modules/orders/domain/src/jobs.rs`:
+
+```rust
+use kernel::{JobKind, Schedule, When};
+
+use crate::features::DAILY_SUMMARY;
+
+/// Emails the shop a summary of the orders of the day before.
+pub const SEND_DAILY_SUMMARY: JobKind = JobKind::new("orders:SendDailySummary");
+
+/// Every kind of job the module runs, for its manifest.
+pub const JOBS: &[JobKind] = &[SEND_DAILY_SUMMARY];
+
+/// What runs on a schedule, for its manifest too.
+pub const SCHEDULES: &[Schedule] = &[Schedule::behind(
+    DAILY_SUMMARY,
+    SEND_DAILY_SUMMARY,
+    When::daily_at(6, 30),
+)];
+```
+
+Then give both to the manifest, in `server/src/orders.rs`: `.jobs(orders_domain::jobs::JOBS).schedules(orders_domain::jobs::SCHEDULES)`.
+
+| When | Runs, in UTC |
+| --- | --- |
+| `When::every_minutes(15)` | At :00, :15, :30 and :45 of each hour. From 1 minute to 40,320, which are 28 days |
+| `When::daily_at(6, 30)` | Each day at 06:30 |
+| `When::weekly_on(Weekday::Monday, 6, 30)` | Each Monday at 06:30 |
+| `When::monthly_on(1, 6, 30)` | On the first of each month at 06:30. Day 28 is the last that every month has |
+
+- **A time that does not exist does not compile**, such as `daily_at(25, 0)`.
+- **A kind has one schedule.** For two, declare two kinds: one handler can run both.
+- **`Schedule::always(KIND, when)` has no feature.** It runs wherever the module is on, for what the module cannot do without.
+
+**Write the handler** as [any other](#2-write-the-handler). The job's payload is the time that it is for:
+
+```rust
+#[async_trait]
+impl JobHandler for SendDailySummary {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let ScheduledRun { time } = job.payload()?;
+        // The day before, however late this runs.
+        let until = When::daily_at(0, 0).latest(time);
+        let from = until - TimeDelta::days(1);
+        self.shop.send_summary(from, until).await
+    }
+}
+```
+
+- **Go by that time, never by the clock.** The job can run hours late, as after an outage, and is then still about the right day. It is the newest time that had come as the job began, and the same in each of its tries.
+- **Look for the work that is left**, such as orders that nobody was told of yet, rather than for what the last 15 minutes brought. Times that were missed get one job, not one each.
+- **Do no harm when it runs twice**, as every job.
+- **Queue a job for each customer**, where there is something to do for each. One that fails is then tried again alone. A schedule for each customer is not needed.
+- **Give one that comes often fewer tries**, such as `.with_max_attempts(3)`. A run that fails holds back the next ones until its last try, which takes one to two hours with the ten that a kind has by default.
+
+**Turn it on**, with no restart: `bento set-rollout orders:DailySummary '{"everyone": true}'`, or `PUT /api/v1/features/orders:DailySummary`. `'{}'` turns it off at once: a job that still waits is dropped at its turn. Each start logs the schedules that are on, and those that wait for their feature.
+
+**Test it** end to end, in `server/tests/api/`. `app.queue_scheduled_jobs()` looks once, as the server does every second, and returns the kinds of the jobs that it queued:
+
+```rust
+#[tokio::test]
+async fn the_shop_gets_a_summary_each_morning() {
+    let app = TestApp::in_memory().await;
+    app.turn_on("orders:DailySummary").await;
+    app.advance(TimeDelta::days(1));
+
+    assert_eq!(app.queue_scheduled_jobs().await, [SEND_DAILY_SUMMARY]);
+    assert_eq!(app.run_jobs().await, 1);
+}
+```
+
+What you can count on, whatever the queue:
+
+| When | Then |
+| --- | --- |
+| Several instances look at the same moment, and their clocks differ by seconds | The time gets one job |
+| The last run still goes, waits for a worker, or is to be tried again | The new time is left out, and counted |
+| No worker ran for a day, or the jobs of hours wait for one | One run once a worker is free, for the newest of the times that were missed |
+| Two jobs of it are due at once, such as the schedule's and one that an admin asked for | One runs, and the other waits for its turn. It is not tried until then, and loses no try |
+| A worker is killed in the middle of a run, or stops it at its kind's timeout | The next run, which may be the same job's, waits until a minute after that timeout |
+| The schedule is new, or was just turned on | It begins with its next time |
+| Its times changed in the code | The new ones count from the deploy on. While the old release still runs, those of both count |
+| The queue or the jobs module's database does not answer, or nothing can tell whether the feature is on | The time waits, and is looked at again every few seconds |
+| A run fails for good | It is a [dead job](#when-a-job-dies), and the next time gets its run. Of those that the schedule queued itself, only the newest is kept |
+
+A run begins within seconds of its time, if a worker is free. As any job, one can run twice, as when its worker is stopped at the wrong moment, but one run after the other: [the record](../adr/0225-run-jobs-on-a-schedule.md#consequences) has the details. `jobs.schedule.runs` counts the times that got a job and those left out, and `jobs.schedule.since_last_run` says how long ago each schedule had its last one ([observability](observability.md#what-is-recorded)).
+
+To let an admin ask for a run, have a use case queue one:
+
+- **Run one now**: `self.jobs.enqueue(ScheduledRun { time: self.clock.now() }.job(SEND_DAILY_SUMMARY)?)`. While one that was asked for this way waits or runs, that returns its id and queues nothing. The schedule's own times get their runs all the same.
+- **Do a day again**: `self.jobs.enqueue(NewJob::new(SEND_DAILY_SUMMARY, &ScheduledRun { time })?)`, for any `time`. It has no key, so it always queues a job, which runs for that time.
+
+Either waits for its turn, and is dropped while the feature is off.
+
+A use case may also queue the kind for other work, such as the summary of one shop, and the handler then tells the two apart by what they carry. A job with any payload but a `ScheduledRun`, also one with a field more than its `time`, has nothing to do with the schedule: it goes beside a run, and while the feature is off. Nor has one that works for a [tenant](../architecture.md#tenants), whatever it carries: a schedule's own jobs work for the deployment.
+
+### Which way to take
+
+| The work | Use |
+| --- | --- |
+| Begins at set times | A schedule |
+| Begins once, at a time that a request decides, such as a reminder an hour before a visit | A job queued with [`.at(when)`](#3-queue-jobs-from-a-use-case) |
+| Deletes rows that were kept for long enough | A [sweep](../conventions.md#retention), which every instance runs each hour |
+| Is done by a program of its own, such as a backup or an import script | That program's cron. It can call the API [as a service account](call-the-api-from-another-service.md) |
+
+A job that queues its own next run also repeats, but one dispatch that fails ends it for good, and one job that runs twice doubles it.
+
 ## Running the workers
 
-`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8), on the same [database connections](run-the-image.md#4-count-the-databases-connections). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more, lets its tries in hand end, and waits until the queue has taken back the jobs to try again. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job worker, or the search for overdue emails, is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
+`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8), on the same [database connections](run-the-image.md#4-count-the-databases-connections). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more, lets its tries in hand end, and waits until the queue has taken back the jobs to try again. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job worker, the search for overdue emails or the looks at a [schedule](#run-a-job-on-a-schedule) are stuck or have stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
 
 | A failed try | Waits | Then |
 | --- | --- | --- |
@@ -294,7 +421,7 @@ Jobs are not moved from one queue to another. To switch:
 
 ## When a job dies
 
-It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. A kind declared `.never_swept()` is the exception: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData`, `files:EraseOwnerFilesUntil` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
+It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. Of the jobs that [a schedule](#run-a-job-on-a-schedule) queued itself, only the newest dead one is kept. A kind declared `.never_swept()` is the exception to both: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData`, `files:EraseOwnerFilesUntil` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
 
 | Method | Path | |
 | --- | --- | --- |

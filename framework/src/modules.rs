@@ -10,7 +10,7 @@ use access_application::{
 };
 use access_domain::{
     Admins, ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository,
-    PolicySource, RoleRepository, StoredGrants,
+    PolicySource, RoleRepository, Shipped, StoredGrants,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::{Context, ensure};
@@ -43,12 +43,12 @@ use identity_infrastructure::{
     PgRevokedTokens, PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
-use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
+use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobQueue, Schedules, UniqueKeys};
 use jobs_infrastructure::{
-    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
-    PgUniqueKeys,
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    PgDeadJobRepository, PgSchedules, PgUniqueKeys,
 };
-use kernel::{Clock, FeatureFlags, Jobs, SystemClock, TimeDelta};
+use kernel::{Clock, FeatureFlags, Jobs, Schedule, SystemClock, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -157,6 +157,8 @@ pub struct Modules {
     /// What the modules queue their jobs through: a process that ends waits
     /// for those still being queued.
     pub queue: TracedJobs,
+    /// What runs on a schedule, of the modules that are on.
+    pub(crate) schedules: Vec<Schedule>,
     /// The users module's contract, for the `grant-role` command.
     pub user_directory: Arc<dyn UserDirectory>,
     /// The key of each module that encrypts or signs something, for the
@@ -209,6 +211,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
             .migrations(&access_infrastructure::MIGRATOR)
+            .tables(access_infrastructure::TABLES)
             .signed(access_infrastructure::SIGNED),
         Manifest::new("identity")
             .always_on()
@@ -577,6 +580,7 @@ struct Adapters {
     dead_jobs: Arc<dyn DeadJobRepository>,
     job_changes: Arc<dyn JobChangeLog>,
     job_keys: Arc<dyn UniqueKeys>,
+    job_schedules: Arc<dyn Schedules>,
 }
 
 /// What [`Program::in_memory`] builds the modules with, each part as a test
@@ -626,10 +630,15 @@ struct Stores {
 }
 
 /// What the `clear-grants` command runs, on the access module's `database` and
-/// with its `keys`, and nothing else.
-pub(crate) fn clear_grants(database: Database, keys: ModuleKeys) -> ClearGrants {
-    let store = Arc::new(PgAccessStore::new(database, keys));
-    ClearGrants::new(store, Arc::new(SystemClock))
+/// with its `keys`, and nothing else. The tenants, if there are any, have what
+/// is `shipped`.
+pub(crate) fn clear_grants(
+    database: Database,
+    keys: ModuleKeys,
+    shipped: Option<Arc<Shipped>>,
+) -> ClearGrants {
+    let store = PgAccessStore::new(database, keys).with_tenants(shipped.unwrap_or_default());
+    ClearGrants::new(Arc::new(store), Arc::new(SystemClock))
 }
 
 impl Program {
@@ -676,7 +685,10 @@ impl Program {
             let listed = keys.get(module).cloned();
             listed.with_context(|| format!("the {module} module encrypts and signs nothing"))
         };
-        let access = PgAccessStore::new(database("access")?, own_keys("access")?);
+        let mut access = PgAccessStore::new(database("access")?, own_keys("access")?);
+        if let Some(shipped) = self.shipped_to_tenants(&settings.off)? {
+            access = access.with_tenants(shipped);
+        }
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?, own_keys("users")?);
         // None where the module is off and never ran.
@@ -749,8 +761,10 @@ impl Program {
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
-            // Whatever the queue, unique keys stay in the jobs database.
+            // Whatever the queue, unique keys and schedules stay in the jobs
+            // database.
             job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?, own_keys("jobs")?)),
+            job_schedules: Arc::new(PgSchedules::new(database("jobs")?)),
         };
         let stores = |module: &str| -> anyhow::Result<Stores> {
             let resources = resources.module(module)?;
@@ -776,7 +790,7 @@ impl Program {
     /// holds.
     async fn in_memory_with(
         &self,
-        access: InMemoryAccessStore,
+        mut access: InMemoryAccessStore,
         with: InMemory,
     ) -> anyhow::Result<Modules> {
         choose_crypto_provider();
@@ -788,6 +802,9 @@ impl Program {
             revoked_tokens,
             app_documents,
         } = with;
+        if let Some(shipped) = self.shipped_to_tenants(&settings.off)? {
+            access = access.with_tenants(shipped);
+        }
         let features = InMemoryFeatureStore::default();
         // Its erasures end, and stop holding their ids, by the clock the
         // tests set, as a database's would.
@@ -834,6 +851,7 @@ impl Program {
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
             job_keys: Arc::new(InMemoryUniqueKeys::default()),
+            job_schedules: Arc::new(InMemorySchedules::default()),
         };
         let has_tenants = self.has_tenants(&settings.off);
         let stores = |module: &str| -> anyhow::Result<Stores> {
@@ -882,7 +900,8 @@ impl Program {
         let admins = settings.admins.clone();
         let admins = admins.map(|listed| Arc::new(Admins::new(listed, &catalog)));
         let policies = PolicyAuthorizer::new(adapters.policy_source, clock.clone())
-            .with_admins(admins.clone());
+            .with_admins(admins.clone())
+            .with_tenants(Arc::new(catalog.clone()));
         let access = AccessUseCases::new(
             Arc::new(CountedAuthorizer::new(Arc::new(policies))),
             AccessPorts {
@@ -911,6 +930,7 @@ impl Program {
             adapters.dead_jobs,
             adapters.job_changes,
             adapters.job_keys,
+            adapters.job_schedules,
             self.job_catalog_without(off)?,
             clock.clone(),
             settings.dead_job_retention,
@@ -1219,6 +1239,15 @@ impl Program {
             }
             .with_context(|| format!("adding the {module} module's job handlers"))?;
         }
+        // Turned off, a schedule stops at once: a job that waits goes too.
+        for manifest in self.manifests() {
+            for schedule in manifest.schedules {
+                if let Some(feature) = schedule.feature() {
+                    let features = features_of(manifest.name);
+                    job_handlers.run_while_on(schedule.kind(), feature, features);
+                }
+            }
+        }
         job_handlers.check(&jobs.catalog)?;
 
         // The admins' one list of every module's records of changes
@@ -1275,6 +1304,7 @@ impl Program {
             audit,
             job_handlers,
             queue: traced_jobs,
+            schedules: self.schedules_without(off),
             user_directory,
             keys,
             plugged,

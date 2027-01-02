@@ -34,8 +34,9 @@ impl ListServiceAccounts {
         actor: &Actor,
         page: PageRequest,
     ) -> Result<Page<ServiceAccountView>, AppError> {
-        self.authorizer
-            .authorize(actor, &LIST_SERVICE_ACCOUNTS.on(ALL_SERVICE_ACCOUNTS))
+        let permissions = self
+            .authorizer
+            .authorize_first(actor, &LIST_SERVICE_ACCOUNTS.on(ALL_SERVICE_ACCOUNTS))
             .await?;
         let accounts = self.accounts.list(page).await?;
         // A service account has no facts for a policy to test, so the asks
@@ -49,14 +50,17 @@ impl ListServiceAccounts {
                     .map(|action| action.on(ALL_SERVICE_ACCOUNTS))
             })
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(accounts.map(ServiceAccountView::from))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::{TimeDelta, testing::FakeAuthorizer};
+    use kernel::{
+        TimeDelta,
+        testing::{FakeAuthorizer, unreadable_page},
+    };
 
     use super::*;
     use crate::testing::Harness;
@@ -91,6 +95,7 @@ mod tests {
             [all.clone(), all.clone(), read.clone(), all, read],
             "the list, then both actions for each account on the page, on the list's resource"
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
     }
 
     #[tokio::test]
@@ -153,8 +158,12 @@ mod tests {
         let denied = harness
             .denying()
             .list_service_accounts
-            .execute(&admin, PageRequest::default())
+            .execute(&admin, unreadable_page())
             .await;
-        assert_eq!(denied.unwrap_err().code(), "authorization.denied");
+        assert_eq!(
+            denied.unwrap_err().code(),
+            "authorization.denied",
+            "before it reads a page"
+        );
     }
 }

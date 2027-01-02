@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TenantId};
 use uuid::Uuid;
 
 use crate::{
@@ -320,6 +322,21 @@ pub trait PolicySource: Send + Sync {
         principal_id: Option<Uuid>,
         implicit: &RoleName,
     ) -> Result<CallerPolicies, AppError>;
+
+    /// What applies to a caller in `tenant`: what the deployment gives them,
+    /// which is what [`policies_for`](Self::policies_for) says, and what the
+    /// tenant does. In the tenant, a built-in role has the policies that it
+    /// ships with, but for those that the tenant's admin took off it, and
+    /// those that they attached. Who belongs to the tenant, nobody asks here.
+    ///
+    /// Whomever the task works for, it reads these two, and nothing of any
+    /// other tenant's.
+    async fn policies_in(
+        &self,
+        tenant: TenantId,
+        principal_id: Uuid,
+        implicit: &RoleName,
+    ) -> Result<Layers, AppError>;
 }
 
 /// The groups and roles a caller holds, and the policies that apply to it,
@@ -328,7 +345,15 @@ pub trait PolicySource: Send + Sync {
 pub struct CallerPolicies {
     pub groups: Vec<GroupName>,
     pub roles: Vec<RoleName>,
-    pub policies: Vec<Policy>,
+    pub policies: Vec<Arc<Policy>>,
+}
+
+/// What a caller holds of the deployment's, and of the tenant that they are
+/// in: nothing for who is in none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layers {
+    pub deployments: CallerPolicies,
+    pub tenants: CallerPolicies,
 }
 
 /// Tells the access module which principals exist, so that roles, groups
@@ -359,6 +384,10 @@ pub trait GrantRepository: Send + Sync {
     /// principal holds goes whether it counts or not.
     async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError>;
 
+    /// The tenant whose the row of `holder` is, as the database says, whoever
+    /// the task works for. None for the deployment's, and where there is none.
+    async fn tenant_of(&self, holder: HolderId) -> Result<Option<TenantId>, AppError>;
+
     /// What the row of `holder` says, though it does not count, for an
     /// operator who repairs it: also that of a principal who was given
     /// something and has no row. Fails with `access.row_counts` for one that
@@ -373,6 +402,8 @@ pub trait GrantRepository: Send + Sync {
     /// Empties the lists of `holder`, whose row does not count, and writes
     /// the row as `holder` says, whatever it held: it counts from then on, and
     /// `change` is its record. Those who have the role or the group keep it.
+    /// A built-in role has no policy then, in a tenant as well: what ships with
+    /// it is taken off it there.
     /// Fails, and changes and records nothing, as
     /// [`find_broken`](Self::find_broken) does, and with `access.name_taken`
     /// when another role or group has the name.

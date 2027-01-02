@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amended by [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md): the REST API is described by an OpenAPI document generated from the code, committed as `server/openapi.json`, whose diff shows each REST change in review, and a deprecated route shows there as `deprecated: true` beside its `Deprecation` header
 - Amended by [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md): a CI job, REST compatibility, compares each change's `server/openapi.json` with its base's, with oasdiff, and fails a break that oasdiff rates ERR unless `server/openapi-breaking.md` declares it; what it passes still rests on review
+- Amended by [0238](0238-fail-a-change-that-breaks-a-graphql-client-unless-it-says-so.md): another, GraphQL compatibility, does the same for `server/schema.graphql`, with a command of xtask, unless `server/graphql-breaking.md` declares the break
 
 ## Context
 

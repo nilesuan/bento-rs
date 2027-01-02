@@ -18,6 +18,7 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
+async-graphql-parser.workspace = true
 dotenvy.workspace = true
 proc-macro2.workspace = true
 pulldown-cmark.workspace = true

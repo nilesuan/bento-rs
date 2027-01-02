@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use access_domain::{
-    Admins, CURRENT_TIME, CallerPolicies, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID,
-    PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
+    Admins, Asked, CURRENT_TIME, CallerPolicies, Catalog, Context, GLOBAL_KEYS, Layer, Layers,
+    PRINCIPAL_GROUP, PRINCIPAL_ID, PRINCIPAL_ROLE, PRINCIPAL_TENANT, PolicySource, Principal,
+    RoleName, SOURCE_IP, Verdict,
 };
 use async_trait::async_trait;
-use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decider, Decision, SecondsFormat};
 
 /// The access module's [`Authorizer`], which `framework` gives to every module.
 ///
@@ -19,24 +20,32 @@ use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, Second
 ///
 /// The facts a policy can test come from the use case's request, plus the
 /// global keys, which come from here so that no request can forge them:
-/// `principal:Id`, `principal:Role`, `principal:Group`,
+/// `principal:Id`, `principal:Role`, `principal:Group`, `principal:Tenant`,
 /// `request:CurrentTime` and `request:SourceIp`.
 ///
 /// Where the settings list who may be an admin, policies give an admin's
-/// power to those alone ([`Admins::evaluate`], ADR 0183).
+/// power to those alone ([`Admins`], ADR 0183).
+///
+/// In a deployment [with tenants](Self::with_tenants), a caller in one holds
+/// what the deployment gives them, and what the tenant does, and each of the
+/// two has a say in what is its own ([`Whose`](access_domain::Whose),
+/// ADR 0221).
 pub struct PolicyAuthorizer {
     source: Arc<dyn PolicySource>,
     clock: Arc<dyn Clock>,
     admins: Option<Arc<Admins>>,
+    tenants: Option<Arc<Catalog>>,
 }
 
 impl PolicyAuthorizer {
-    /// Without a list of who may be an admin: policies alone decide.
+    /// Without a list of who may be an admin: policies alone decide. And
+    /// without tenants: who is in one may do nothing.
     pub fn new(source: Arc<dyn PolicySource>, clock: Arc<dyn Clock>) -> Self {
         Self {
             source,
             clock,
             admins: None,
+            tenants: None,
         }
     }
 
@@ -47,6 +56,16 @@ impl PolicyAuthorizer {
         self
     }
 
+    /// The same, for a deployment that has tenants if `catalog`
+    /// [says so](Catalog::with_tenants), which then says whose each thing is.
+    #[must_use]
+    pub fn with_tenants(mut self, catalog: Arc<Catalog>) -> Self {
+        self.tenants = Some(catalog).filter(|catalog| catalog.has_tenants());
+        self
+    }
+
+    /// The facts that the policies of one layer test, where the caller holds
+    /// what `caller` says.
     fn context(&self, actor: &Actor, request: &AccessRequest, caller: &CallerPolicies) -> Context {
         let mut context = Context::new();
         for (key, values) in request.context() {
@@ -59,6 +78,9 @@ impl PolicyAuthorizer {
         }
         if let Some(id) = actor.principal_id() {
             context.set(PRINCIPAL_ID, vec![id.to_string()]);
+        }
+        if let Some(tenant) = actor.tenant() {
+            context.set(PRINCIPAL_TENANT, vec![tenant.to_string()]);
         }
         context.set(
             PRINCIPAL_ROLE,
@@ -92,33 +114,63 @@ impl PolicyAuthorizer {
         context
     }
 
-    /// The groups, roles and policies that apply to `actor`, who is not the
-    /// system.
-    async fn caller(&self, actor: &Actor) -> Result<CallerPolicies, AppError> {
+    /// What applies to `actor`, who is not the system, in the deployment, and
+    /// in the tenant that they are in. Who visits one holds nothing of its.
+    async fn caller(&self, actor: &Actor) -> Result<Layers, AppError> {
         let principal = Principal::of(actor);
         let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
-        self.source
-            .policies_for(principal.map(Principal::id), &implicit)
-            .await
+        let id = principal.map(Principal::id);
+        match (actor.tenant(), id) {
+            (Some(_), _) if self.tenants.is_none() => Err(AppError::internal(
+                "the caller is in a tenant, and the deployment has none",
+            )),
+            (Some(tenant), Some(id)) if !actor.is_visiting() => {
+                self.source.policies_in(tenant, id, &implicit).await
+            }
+            _ => Ok(Layers {
+                deployments: self.source.policies_for(id, &implicit).await?,
+                tenants: CallerPolicies::default(),
+            }),
+        }
+    }
+
+    /// What [`caller`](Self::caller) gives, for as many requests as there
+    /// are. It reads nothing for the system, which needs no policy.
+    async fn held<'a>(&'a self, actor: &'a Actor) -> Result<HeldPolicies<'a>, AppError> {
+        let caller = if actor.is_system() {
+            Layers::default()
+        } else {
+            self.caller(actor).await?
+        };
+        Ok(HeldPolicies {
+            authorizer: self,
+            actor,
+            caller,
+        })
     }
 
     /// What the policies that apply to `actor` decide about `request`.
-    fn decision(
-        &self,
-        actor: &Actor,
-        request: &AccessRequest,
-        caller: &CallerPolicies,
-    ) -> Decision {
-        let context = self.context(actor, request, caller);
-        let policies = &caller.policies;
-        let verdict = match &self.admins {
-            None => {
-                let action = request.action().name();
-                evaluate(policies, action, request.resource(), &context)
-            }
-            Some(admins) => admins.evaluate(actor.principal_id(), policies, request, &context),
+    fn decision(&self, actor: &Actor, request: &AccessRequest, caller: &Layers) -> Decision {
+        let asked = match &self.tenants {
+            None => Asked::without_tenants(actor, request),
+            Some(catalog) => Asked::of(catalog, actor, request),
         };
-        match verdict {
+        let above = self.context(actor, request, &caller.deployments);
+        let within = actor
+            .tenant()
+            .map(|tenant| (tenant, self.context(actor, request, &caller.tenants)));
+        let deployments = Layer {
+            of: None,
+            policies: caller.deployments.policies.iter().map(Arc::as_ref),
+            context: &above,
+        };
+        let tenants = within.as_ref().map(|(tenant, context)| Layer {
+            of: Some(*tenant),
+            policies: caller.tenants.policies.iter().map(Arc::as_ref),
+            context,
+        });
+        let layers = [Some(deployments), tenants].into_iter().flatten();
+        match asked.evaluate(layers, self.admins.as_deref()) {
             Verdict::Allowed { .. } => Decision::Allow,
             Verdict::Denied { .. } => Decision::ExplicitDeny,
             Verdict::NotAllowed => Decision::ImplicitDeny,
@@ -139,8 +191,7 @@ impl Authorizer for PolicyAuthorizer {
     }
 
     /// Reads the caller's policies once, however many requests there are,
-    /// and decides each as [`decide`](Self::decide) does: a list's asks
-    /// about the items on its page cost one read, not one each.
+    /// and decides each as [`decide`](Self::decide) does.
     // authorization: the Authorizer itself, which use cases ask: it answers,
     // and has no one to ask (ADR 0080).
     async fn first_denied<'a>(
@@ -148,13 +199,51 @@ impl Authorizer for PolicyAuthorizer {
         actor: &Actor,
         requests: &'a [AccessRequest],
     ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
-        if actor.is_system() || requests.is_empty() {
+        if requests.is_empty() {
             return Ok(None);
         }
-        let caller = self.caller(actor).await?;
+        self.held(actor).await?.first_denied(requests).await
+    }
+
+    /// Reads the caller's policies here, and never again for what it gives:
+    /// a list's asks, about itself and then about each item on its page, cost
+    /// one read.
+    // authorization: the Authorizer itself, which use cases ask: it answers,
+    // and has no one to ask (ADR 0080).
+    async fn decider_for<'a>(
+        &'a self,
+        actor: &'a Actor,
+    ) -> Result<Box<dyn Decider + 'a>, AppError> {
+        Ok(Box::new(self.held(actor).await?))
+    }
+}
+
+/// The policies that apply to one caller, as they were when they were read,
+/// and who the caller is, so that they decide no one else's requests.
+struct HeldPolicies<'a> {
+    authorizer: &'a PolicyAuthorizer,
+    actor: &'a Actor,
+    caller: Layers,
+}
+
+#[async_trait]
+impl Decider for HeldPolicies<'_> {
+    // authorization: what the Authorizer itself answers with, which has no
+    // one to ask (ADR 0080).
+    async fn first_denied<'a>(
+        &self,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        if self.actor.is_system() {
+            return Ok(None);
+        }
+        let decide = |request| {
+            let (actor, caller) = (self.actor, &self.caller);
+            self.authorizer.decision(actor, request, caller)
+        };
         Ok(requests
             .iter()
-            .map(|request| (request, self.decision(actor, request, &caller)))
+            .map(|request| (request, decide(request)))
             .find(|(_, decision)| !decision.is_allowed()))
     }
 }
@@ -163,24 +252,36 @@ impl Authorizer for PolicyAuthorizer {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        sync::atomic::{AtomicUsize, Ordering},
+        slice,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use access_infrastructure::InMemoryAccessStore;
-    use kernel::{Action, ConditionKey, FixedClock, Timestamp};
+    use kernel::{Action, ConditionKey, FixedClock, TenantId, Timestamp};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::*;
     use crate::testing::{CANCEL_ORDER, CUSTOMER_ID, GET_ORDER, Harness};
 
+    /// What it decides about `request`, alike whether it is asked about it
+    /// alone, as one of many, or with what it read for an earlier one.
     async fn decide(harness: &Harness, actor: &Actor, request: &AccessRequest) -> Decision {
-        harness
-            .use_cases
-            .authorizer
-            .decide(actor, request)
-            .await
-            .unwrap()
+        let authorizer = &harness.use_cases.authorizer;
+        let decision = authorizer.decide(actor, request).await.unwrap();
+
+        let many = slice::from_ref(request);
+        let one_of_many = authorizer.first_denied(actor, many).await.unwrap();
+        let held = authorizer.decider_for(actor).await.unwrap();
+        let later = held.first_denied(many).await.unwrap();
+        for denied in [one_of_many, later] {
+            let same = denied.map_or(Decision::Allow, |(_, decision)| decision);
+            assert_eq!(same, decision, "{request:?}");
+        }
+        decision
     }
 
     /// Creates a policy and attaches it to `role`.
@@ -439,10 +540,26 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.store.policies_for(principal_id, implicit).await
         }
+
+        async fn policies_in(
+            &self,
+            tenant: TenantId,
+            principal_id: Uuid,
+            implicit: &RoleName,
+        ) -> Result<Layers, AppError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.store.policies_in(tenant, principal_id, implicit).await
+        }
+    }
+
+    /// What `asked` tells the caller: nothing, or an error's code and message.
+    fn told<T>(asked: Result<T, AppError>) -> Result<(), (String, String)> {
+        let told = |err: AppError| (err.code().to_owned(), err.message().to_owned());
+        asked.map(drop).map_err(told)
     }
 
     #[tokio::test]
-    async fn asking_about_each_of_many_requests_reads_the_policies_once_and_decides_alike() {
+    async fn asking_about_many_requests_reads_the_policies_once_and_decides_alike() {
         let harness = Harness::new().await;
         let own_orders = json!({ "Statement": {
             "Effect": "Allow",
@@ -451,55 +568,134 @@ mod tests {
             "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
         } });
         grant(&harness, "authenticated", "OwnOrders", own_orders).await;
+        harness
+            .use_cases
+            .attach_role_policy
+            .execute(&Actor::system(), "service", "OwnOrders")
+            .await
+            .unwrap();
         let source = Arc::new(Counting {
             store: harness.store.clone(),
             reads: AtomicUsize::new(0),
         });
         let authorizer = PolicyAuthorizer::new(source.clone(), Arc::new(FixedClock(harness.now())));
         let ada = harness.user_with(&[]).await;
+        let robot = harness.service_account_with(&[]).await;
         let read = |customer: Uuid| {
             GET_ORDER
                 .on("urn:bento::orders:order/*")
                 .with(CUSTOMER_ID, customer)
         };
-        let hers = vec![read(ada.user_id().unwrap()); 100];
+        let of = |actor: &Actor| vec![read(actor.principal_id().unwrap()); 100];
+        let (hers, its) = (of(&ada), of(&robot));
         let mut with_another = hers.clone();
         with_another.insert(40, read(Uuid::now_v7()));
         with_another.insert(60, CANCEL_ORDER.on("urn:bento::orders:order/*"));
 
-        for (actor, requests) in [
-            (&ada, &hers),
-            (&ada, &with_another),
-            (&Actor::anonymous(), &hers),
+        for (case, actor, requests, allowed) in [
+            ("a user and their own", &ada, &hers, true),
+            (
+                "a user and another's among theirs",
+                &ada,
+                &with_another,
+                false,
+            ),
+            ("a user and the robot's", &ada, &its, false),
+            ("the robot and its own", &robot, &its, true),
+            ("the robot and a user's", &robot, &hers, false),
+            ("nobody and a user's", &Actor::anonymous(), &hers, false),
         ] {
             let before = source.reads();
-            let each = authorizer.authorize_each(actor, requests).await;
+            let each = told(authorizer.authorize_each(actor, requests).await);
             assert_eq!(source.reads(), before + 1, "one read for them all");
+
+            // As a list asks: about itself, then about each item on its page.
+            let (first, others) = requests.split_first().unwrap();
+            let listed = match authorizer.authorize_first(actor, first).await {
+                Ok(permissions) => told(permissions.authorize_each(others).await),
+                refused => told(refused),
+            };
+            assert_eq!(source.reads(), before + 2, "one read for it and them");
 
             let mut one_at_a_time = Ok(());
             for request in requests {
-                if let Err(err) = authorizer.authorize(actor, request).await {
-                    one_at_a_time = Err(err);
+                one_at_a_time = told(authorizer.authorize(actor, request).await);
+                if one_at_a_time.is_err() {
                     break;
                 }
             }
-            match (each, one_at_a_time) {
-                (Ok(()), Ok(())) => {}
-                (Err(each), Err(one)) => {
-                    assert_eq!(each.code(), one.code());
-                    assert_eq!(each.message(), one.message());
-                }
-                (each, one) => panic!("{each:?} where one at a time gives {one:?}"),
-            }
+            assert_eq!(one_at_a_time.is_ok(), allowed, "{case}");
+            assert_eq!(each, one_at_a_time, "{case}");
+            assert_eq!(listed, one_at_a_time, "{case}");
         }
 
         let before = source.reads();
         authorizer.authorize_each(&ada, &[]).await.unwrap();
-        authorizer
-            .authorize_each(&Actor::system(), &with_another)
-            .await
-            .unwrap();
+        let system = Actor::system();
+        let each = authorizer.authorize_each(&system, &with_another).await;
+        each.unwrap();
+        let listed = authorizer.authorize_first(&system, &with_another[0]).await;
+        listed.unwrap().authorize_each(&with_another).await.unwrap();
         assert_eq!(source.reads(), before, "nothing to read for either");
+    }
+
+    #[tokio::test]
+    async fn what_a_caller_loses_while_a_page_is_read_counts_from_their_next_request() {
+        let harness = Harness::new().await;
+        let ada = harness.user_with(&["admin"]).await;
+        let authorizer = &harness.use_cases.authorizer;
+        let list = GET_ORDER.on("urn:bento::orders:order/*");
+        let item = slice::from_ref(&list);
+
+        let permissions = authorizer.authorize_first(&ada, &list).await.unwrap();
+        let revoke = &harness.use_cases.revoke_role;
+        let principal = Principal::User(ada.user_id().unwrap());
+        let revoked = revoke.execute(&Actor::system(), principal, "admin").await;
+        revoked.unwrap();
+
+        // The policies that let them list still decide about that page, as
+        // they do about a page that was read a moment sooner (ADR 0234).
+        permissions.authorize_each(item).await.unwrap();
+        let next = authorizer.authorize_first(&ada, &list).await;
+        assert_eq!(next.unwrap_err().code(), "authorization.denied");
+    }
+
+    /// A clock that a test sets.
+    struct SetClock(Mutex<Timestamp>);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_held_of_a_caller_decides_by_the_time_of_each_request() {
+        let harness = Harness::new().await;
+        let until_noon = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "*",
+            "Condition": {
+                "DateLessThan": { "request:CurrentTime": "2027-01-02T12:00:00Z" }
+            }
+        } });
+        grant(&harness, "authenticated", "UntilNoon", until_noon).await;
+        let ada = harness.user_with(&[]).await;
+        let at = |time: &str| Timestamp::parse_from_rfc3339(time).unwrap();
+        let clock = Arc::new(SetClock(Mutex::new(at("2027-01-02T11:59:59Z"))));
+        let source = Arc::new(harness.store.clone());
+        let authorizer = PolicyAuthorizer::new(source, clock.clone());
+        let list = GET_ORDER.on("urn:bento::orders:order/*");
+        let item = slice::from_ref(&list);
+
+        let permissions = authorizer.authorize_first(&ada, &list).await.unwrap();
+        permissions.authorize_each(item).await.unwrap();
+        *clock.0.lock().unwrap() = at("2027-01-02T12:00:00Z");
+
+        // Only what was read of the caller is shared (ADR 0234).
+        let refused = permissions.authorize_each(item).await;
+        assert_eq!(refused.unwrap_err().code(), "authorization.denied");
     }
 
     #[test]

@@ -1,9 +1,10 @@
-use kernel::{Action, ModuleAccess, URN_PREFIX};
+use kernel::{AccessRequest, Action, Actor, ModuleAccess, ResourceType, TenantId, URN_PREFIX};
+use uuid::Uuid;
 
 use crate::{
-    AccessError, PolicyDocument,
-    document::{Statement, is_module},
-    evaluation::{GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ROLE},
+    AccessError, PolicyDocument, Principal, Whose,
+    document::{RESOURCE, Statement, is_a_place, is_module, tenants_place},
+    evaluation::{GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ROLE, after_the_tenant},
     pattern::Pattern,
 };
 
@@ -21,6 +22,19 @@ pub struct Catalog {
     /// Modules whose policies are not installed
     /// ([`Catalog::without_installing`]).
     not_installed: Vec<&'static str>,
+    /// Whether the deployment has tenants ([`Catalog::with_tenants`]).
+    has_tenants: bool,
+}
+
+/// Whose policy a document is to be, which says what it may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// What ships with the code: the deployment's, and each tenant's.
+    Code,
+    /// An admin of the deployment's.
+    Deployment,
+    /// An admin of a tenant's.
+    Tenant,
 }
 
 /// Later than any revision that a module ever has.
@@ -83,6 +97,7 @@ impl Catalog {
             modules,
             retired_policies: Vec::new(),
             not_installed: Vec::new(),
+            has_tenants: false,
         };
         catalog.check_not_shipped(&retired)?;
         Ok(catalog)
@@ -105,6 +120,65 @@ impl Catalog {
     pub fn without_installing(mut self, modules: impl IntoIterator<Item = &'static str>) -> Self {
         self.not_installed = modules.into_iter().collect();
         self
+    }
+
+    /// The same catalog, for a deployment that has tenants: what a request is
+    /// about is a tenant's or the deployment's, as its
+    /// [type](kernel::ResourceType) says, and a policy of the deployment's may
+    /// name tenants' things (ADR 0221).
+    #[must_use]
+    pub fn with_tenants(mut self) -> Self {
+        self.has_tenants = true;
+        self
+    }
+
+    pub fn has_tenants(&self) -> bool {
+        self.has_tenants
+    }
+
+    /// Whose what `actor` asks about is. Without tenants, everything is the
+    /// deployment's. With them:
+    ///
+    /// - what is of a type that is [a tenant's](kernel::ResourceType::new), or
+    ///   of none that a module declares, is a tenant's, also for a caller who
+    ///   is in none and so reaches nothing of it;
+    /// - what is of a type that [both have](kernel::ResourceType::of_both) is
+    ///   the tenant's for a caller in one;
+    /// - so is what an action that says so is about
+    ///   ([`Action::within_tenant`]);
+    /// - the rest is the deployment's, and the caller's own account if the
+    ///   request names them, or says that it is.
+    pub fn whose(&self, actor: &Actor, request: &AccessRequest) -> Whose {
+        if !self.has_tenants {
+            return Whose::Deployments;
+        }
+        let in_tenant = actor.tenant().is_some();
+        if request.action().is_within_tenant() {
+            return if in_tenant {
+                Whose::Tenants
+            } else {
+                Whose::Deployments
+            };
+        }
+        let name = request.resource();
+        let own = request.is_on_own_account()
+            || Principal::of(actor).is_some_and(|caller| caller.resource() == name);
+        match self.resource_type(name) {
+            Some(kind) if in_tenant && kind.is_a_tenants() => Whose::Tenants,
+            Some(kind) if !kind.is_the_deployments() => Whose::Tenants,
+            None if !own => Whose::Tenants,
+            _ if own => Whose::OwnAccount,
+            _ => Whose::Deployments,
+        }
+    }
+
+    /// The type of the resource `name`, if a module declares it.
+    fn resource_type(&self, name: &str) -> Option<ResourceType> {
+        let (module, rest) = after_the_tenant(name)?.split_once(':')?;
+        let (kind, _) = rest.split_once('/')?;
+        let module = self.modules.iter().find(|known| known.module == module)?;
+        let mut kinds = module.resource_types.iter().copied();
+        kinds.find(|known| known.name() == kind)
     }
 
     /// Whether the policies that ship with `module` are installed.
@@ -161,23 +235,45 @@ impl Catalog {
             .copied()
     }
 
-    /// Checks that every action, resource and condition key in `document`
-    /// exists.
+    /// Checks that every action, resource and condition key in `document`, of
+    /// a policy that ships with the code, exists.
     pub fn validate(&self, document: &PolicyDocument) -> Result<(), AccessError> {
+        self.check(document, By::Code)
+    }
+
+    /// As [`validate`](Self::validate), for a policy that an admin writes, of
+    /// the tenant `tenant` or of the deployment. No policy of a tenant's names
+    /// a tenant. One of the deployment's may, where it has tenants. It has to
+    /// for what each tenant has and the deployment does not, and may not name
+    /// one for what no tenant has: it would say nothing otherwise.
+    pub fn validate_for(
+        &self,
+        document: &PolicyDocument,
+        tenant: Option<TenantId>,
+    ) -> Result<(), AccessError> {
+        let by = if tenant.is_some() {
+            By::Tenant
+        } else {
+            By::Deployment
+        };
+        self.check(document, by)
+    }
+
+    fn check(&self, document: &PolicyDocument, by: By) -> Result<(), AccessError> {
         for (index, statement) in document.statements().iter().enumerate() {
-            self.validate_statement(statement).map_err(|reason| {
+            self.check_statement(statement, by).map_err(|reason| {
                 AccessError::InvalidPolicy(format!("Statement[{index}]: {reason}"))
             })?;
         }
         Ok(())
     }
 
-    fn validate_statement(&self, statement: &Statement) -> Result<(), String> {
+    fn check_statement(&self, statement: &Statement, by: By) -> Result<(), String> {
         for pattern in &statement.actions.patterns {
             self.check_action(pattern)?;
         }
         for pattern in &statement.resources.patterns {
-            self.check_resource(pattern)?;
+            self.check_resource(pattern, by)?;
         }
         for condition in &statement.conditions {
             self.check_key(condition.key())?;
@@ -223,11 +319,12 @@ impl Catalog {
     }
 
     /// A resource is `*`, or a pattern that matches the names of resources
-    /// of a type that a module declares: `urn:bento::<module>:<type>/<id>`
-    /// ([`kernel::urn()`]). The start, tenant, module and type are checked in
-    /// turn, wildcards and all. A `*` may stand for any run of characters,
-    /// `:` and `/` included, so what comes after one is not checked.
-    fn check_resource(&self, pattern: &Pattern) -> Result<(), String> {
+    /// of a type that a module declares:
+    /// `urn:bento:<tenant>:<module>:<type>/<id>` ([`kernel::urn()`]). The
+    /// start, tenant, module and type are checked in turn, wildcards and all.
+    /// A `*` may stand for any run of characters, `:` and `/` included, so
+    /// what comes after one is not checked.
+    fn check_resource(&self, pattern: &Pattern, by: By) -> Result<(), String> {
         let source = pattern.source();
         if source == "*" {
             return Ok(());
@@ -238,14 +335,62 @@ impl Catalog {
                  with `{URN_PREFIX}`"
             ));
         }
-        let tenant = format!("{URN_PREFIX}:");
-        if !pattern.could_match_from(&tenant) {
+        // So does `*` in the tenant's place.
+        let with_no_tenant = pattern.could_match_from(&format!("{URN_PREFIX}:"));
+        if self.has_tenants
+            && by != By::Tenant
+            && let Some((place, rest)) = tenants_place(source)
+            && !place.is_empty()
+        {
+            check_place(source, place)?;
+            let bare = format!("{URN_PREFIX}:{rest}");
+            let kinds = self.kinds_of(source, &Pattern::parse(&bare, RESOURCE)?)?;
+            if !with_no_tenant && !kinds.iter().any(|kind| kind.is_a_tenants()) {
+                return Err(format!(
+                    "the resource {source:?} is about nothing: each {} is the deployment's, and \
+                     no tenant has one. Leave the tenant empty, as in `{bare}`",
+                    each_of(&kinds)
+                ));
+            }
+            return Ok(());
+        }
+        if !with_no_tenant {
+            let why = match by {
+                _ if !self.has_tenants => "this deployment has none",
+                _ => "a policy of a tenant's is about that tenant alone",
+            };
             return Err(format!(
-                "the resource {source:?} names a tenant, and no resource belongs to one yet: \
-                 leave the tenant empty, as in `{tenant}<module>:<type>/<id>`"
+                "the resource {source:?} names a tenant, and {why}: leave the tenant empty, as \
+                 in `{URN_PREFIX}:<module>:<type>/<id>`"
             ));
         }
-        let shape = format!("names here are `{tenant}<module>:<type>/<id>`");
+        let kinds = self.kinds_of(source, pattern)?;
+        if self.has_tenants
+            && by == By::Deployment
+            && let Some((_, rest)) = tenants_place(source)
+            && !kinds.iter().any(|kind| kind.is_the_deployments())
+        {
+            return Err(format!(
+                "the resource {source:?} is about nothing: here, each {} is a tenant's. Name \
+                 every tenant's, as in `{URN_PREFIX}*:{rest}`, or one tenant's, with its id in \
+                 place of the `*`",
+                each_of(&kinds)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The types of resource that `pattern` may match, in which the tenant's
+    /// place is empty. Fails if it can match none, for a policy that says
+    /// `source`.
+    fn kinds_of(&self, source: &str, pattern: &Pattern) -> Result<Vec<ResourceType>, String> {
+        let tenant = format!("{URN_PREFIX}:");
+        let shape = match tenants_place(source) {
+            Some((place, _)) if !place.is_empty() => {
+                format!("names here are `{URN_PREFIX}<tenant>:<module>:<type>/<id>`")
+            }
+            _ => format!("names here are `{tenant}<module>:<type>/<id>`"),
+        };
         let modules: Vec<&ModuleAccess> = self
             .modules
             .iter()
@@ -253,7 +398,7 @@ impl Catalog {
             .collect();
         if modules.is_empty() {
             let prefixes: Vec<&str> = self.modules.iter().map(|module| module.module).collect();
-            return Err(match written(source, &tenant, ':') {
+            return Err(match written(pattern.source(), &tenant, ':') {
                 Some(name) => format!(
                     "the resource {source:?} names the module {name:?}, which does not exist. \
                      The modules are {}",
@@ -265,30 +410,41 @@ impl Catalog {
                 ),
             });
         }
-        let named = modules.iter().any(|module| {
-            module
-                .resource_types
-                .iter()
-                .any(|kind| pattern.could_match_past(&kernel::urn(module.module, kind, "")))
-        });
-        if named {
-            return Ok(());
+        let kinds: Vec<ResourceType> = modules
+            .iter()
+            .flat_map(|module| {
+                module
+                    .resource_types
+                    .iter()
+                    .map(move |kind| (module, *kind))
+            })
+            .filter(|(module, kind)| {
+                pattern.could_match_past(&kernel::urn(module.module, kind.name(), ""))
+            })
+            .map(|(_, kind)| kind)
+            .collect();
+        if !kinds.is_empty() {
+            return Ok(kinds);
         }
         for module in &modules {
-            if let Some(kind) = written(source, &format!("{tenant}{}:", module.module), '/')
-                && !module.resource_types.contains(&kind)
+            let named = written(
+                pattern.source(),
+                &format!("{tenant}{}:", module.module),
+                '/',
+            );
+            if let Some(kind) = named
+                && !module
+                    .resource_types
+                    .iter()
+                    .any(|known| known.name() == kind)
             {
                 return Err(format!(
-                    "the resource {source:?} has no type {kind:?}. {} has {}",
-                    module.module,
-                    list(module.resource_types)
+                    "the resource {source:?} has no type {kind:?}. {}",
+                    its_types(module)
                 ));
             }
         }
-        let types: Vec<String> = modules
-            .iter()
-            .map(|module| format!("{} has {}", module.module, list(module.resource_types)))
-            .collect();
+        let types: Vec<String> = modules.iter().map(|module| its_types(module)).collect();
         Err(format!(
             "the resource {source:?} matches no resource: {shape}, with an id after the type, \
              and {}",
@@ -336,6 +492,34 @@ impl Catalog {
     }
 }
 
+/// What a policy of the deployment's may have in the tenant's place: a
+/// tenant's id, or a wildcard. Anything else is no tenant's.
+fn check_place(source: &str, place: &str) -> Result<(), String> {
+    let is_an_id = Uuid::parse_str(place).is_ok_and(|id| id.to_string() == place);
+    if is_an_id || (is_a_place(place) && place.contains(['*', '?'])) {
+        return Ok(());
+    }
+    Err(format!(
+        "the resource {source:?} names the tenant {place:?}, which is no id of one: write a \
+         tenant's id, in lower case, or `*` for every tenant's"
+    ))
+}
+
+/// `order`, or `order and each invoice`, for a sentence about them.
+fn each_of(kinds: &[ResourceType]) -> String {
+    let kinds: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
+    kinds.join(" and each ")
+}
+
+fn its_types(module: &ModuleAccess) -> String {
+    let types: Vec<&str> = module
+        .resource_types
+        .iter()
+        .map(|kind| kind.name())
+        .collect();
+    format!("{} has {}", module.module, list(&types))
+}
+
 /// What `source` holds between `prefix` and the next `end`, if it is
 /// written out, without wildcards or variables.
 fn written<'a>(source: &'a str, prefix: &str, end: char) -> Option<&'a str> {
@@ -353,7 +537,7 @@ fn list(names: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Action, BuiltInPolicy, ConditionKey};
+    use kernel::{Action, BuiltInPolicy, ConditionKey, ResourceType};
     use serde_json::json;
 
     use super::*;
@@ -364,7 +548,7 @@ mod tests {
             Action::new("orders:GetOrder"),
             Action::new("orders:CancelOrder"),
         ],
-        resource_types: &["order"],
+        resource_types: &[ResourceType::new("order")],
         condition_keys: &[ConditionKey::new("orders:CustomerId")],
         policies: &[],
         revision: 2,
@@ -462,7 +646,7 @@ mod tests {
             ),
             (
                 "urn:bento:acme:orders:order/*",
-                "no resource belongs to one yet",
+                "names a tenant, and this deployment has none: leave the tenant empty",
             ),
             (
                 "urn:bento::bill*:invoice/*",

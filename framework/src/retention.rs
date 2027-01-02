@@ -364,14 +364,14 @@ async fn a_projects_batch(sweep: Arc<dyn Sweep>) -> Result<SweptBatch, AppError>
 }
 
 /// Says when to do something again, until it is time to stop.
-struct Timer {
+pub(crate) struct Timer {
     interval: Interval,
     shutdown: watch::Receiver<bool>,
 }
 
 impl Timer {
     /// Ticks at once, then every `period`, until `shutdown` turns true.
-    fn every(period: Duration, shutdown: &watch::Receiver<bool>) -> Self {
+    pub(crate) fn every(period: Duration, shutdown: &watch::Receiver<bool>) -> Self {
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Self {
@@ -380,8 +380,13 @@ impl Timer {
         }
     }
 
+    /// Has the next tick come `after` this long, and the others from then on.
+    pub(crate) fn wait(&mut self, after: Duration) {
+        self.interval.reset_after(after);
+    }
+
     /// Waits for the next tick. False when it is time to stop instead.
-    async fn tick(&mut self) -> bool {
+    pub(crate) async fn tick(&mut self) -> bool {
         if *self.shutdown.borrow() {
             return false;
         }

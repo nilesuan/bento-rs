@@ -15,6 +15,7 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
+    slice,
 };
 
 use async_trait::async_trait;
@@ -30,6 +31,7 @@ use crate::{Actor, AppError, ErrorKind, actor::authentication_required};
 pub struct Action {
     name: &'static str,
     decides: Decides,
+    within_tenant: bool,
 }
 
 /// Whose access an action decides.
@@ -45,6 +47,7 @@ impl Action {
         Self {
             name,
             decides: Decides::Nobodys,
+            within_tenant: false,
         }
     }
 
@@ -75,8 +78,24 @@ impl Action {
         self
     }
 
+    /// Marks an action that, for a caller in a tenant, is about what is that
+    /// tenant's, though its requests name something of the deployment's.
+    /// Giving somebody a policy names their account, which is the
+    /// deployment's ([`ResourceType::of_the_deployment`]), and is about what
+    /// they hold in the tenant, which is the tenant's (ADR 0223).
+    #[must_use]
+    pub const fn within_tenant(mut self) -> Self {
+        self.within_tenant = true;
+        self
+    }
+
     pub const fn name(self) -> &'static str {
         self.name
+    }
+
+    /// Whether it is marked as one [within a tenant](Self::within_tenant).
+    pub const fn is_within_tenant(self) -> bool {
+        self.within_tenant
     }
 
     /// Whether it is marked as one that changes who may do what: for
@@ -163,8 +182,10 @@ pub const URN_PREFIX: &str = "urn:bento:";
 /// The name of a resource, a URN: `urn:bento:<tenant>:<module>:<type>/<id>`,
 /// such as `urn:bento::orders:order/0193…` (ADR 0029).
 ///
-/// - `<tenant>` is empty: no resource belongs to a tenant yet. The slot is
-///   kept so that one can, without renaming every resource.
+/// - `<tenant>` is empty here, whosever the resource is. For a caller in a
+///   tenant, the [`Authorizer`] fills in that tenant where the resource is a
+///   tenant's ([`ResourceType`]), so that no use case can name another
+///   tenant's (ADR 0221).
 /// - `<module>` and `<type>` are a module's prefix and one of the resource
 ///   types it declares in its [`ModuleAccess`].
 /// - `<id>` is the resource's id or name, or `*` for every resource of the
@@ -212,12 +233,21 @@ impl AccessRequest {
     /// The same request, which acts on the account of whoever makes it. The
     /// use case says so once it has compared the two, the account with its
     /// [`Actor`], and never because a request says so. It matters to an action
-    /// that [decides the access of others](Action::decides_access_of_others)
-    /// alone.
+    /// that [decides the access of others](Action::decides_access_of_others);
+    /// and to a caller in a tenant, whose admin decides what people do with
+    /// their own account there (ADR 0221). There, a request that names the
+    /// caller, `urn:bento::users:user/<their id>`, is about their own account
+    /// without this.
     #[must_use]
     pub fn on_own_account(mut self) -> Self {
         self.own_account = true;
         self
+    }
+
+    /// Whether the use case said that it is
+    /// [on the caller's own account](Self::on_own_account).
+    pub fn is_on_own_account(&self) -> bool {
+        self.own_account
     }
 
     /// Whether it would change who may do what: its action is
@@ -311,6 +341,28 @@ pub trait Authorizer: Send + Sync {
         Ok(None)
     }
 
+    /// What decides `actor`'s requests where a use case has several to make,
+    /// one after another, as a list has.
+    ///
+    /// This default asks the authorizer itself each time. An implementation
+    /// that reads what it decides from, such as the caller's policies, may
+    /// read it here, once for all that follow, and must decide each request
+    /// as [`decide`](Self::decide) would.
+    ///
+    /// One that wraps another gives the other's only if it allows whatever
+    /// the other does. One that refuses more keeps this default, and refuses
+    /// in `decide`: [`authorize_first`](Self::authorize_first) asks neither
+    /// `authorize` nor `authorize_each`.
+    async fn decider_for<'a>(
+        &'a self,
+        actor: &'a Actor,
+    ) -> Result<Box<dyn Decider + 'a>, AppError> {
+        Ok(Box::new(AskAgain {
+            authorizer: self,
+            actor,
+        }))
+    }
+
     /// Told of each request of `actor`'s that a method below refuses, once,
     /// whatever the caller is told: a 401, a 403, or an error that hides
     /// what the request acts on, or that it does not exist. It does nothing
@@ -333,13 +385,56 @@ pub trait Authorizer: Send + Sync {
         }
     }
 
+    /// Like [`authorize`](Self::authorize), for the first of several
+    /// requests, where the others are known only once it is allowed. What it
+    /// gives asks about those, with what was read of the caller for the first
+    /// ([`Permissions`]), so that the caller's policies are read once.
+    ///
+    /// A list asks it about itself before it reads the page, and then about
+    /// each item on the page before it returns any (ADR 0071, ADR 0234):
+    ///
+    /// ```
+    /// use kernel::{AccessRequest, Action, Actor, AppError, Authorizer};
+    ///
+    /// const LIST_ORDERS: Action = Action::new("orders:ListOrders");
+    /// const ALL_ORDERS: &str = kernel::urn!("orders", "order", "*");
+    ///
+    /// async fn list(authorizer: &dyn Authorizer, actor: &Actor) -> Result<Vec<u64>, AppError> {
+    ///     let permissions = authorizer
+    ///         .authorize_first(actor, &LIST_ORDERS.on(ALL_ORDERS))
+    ///         .await?;
+    ///     let orders = vec![1, 2]; // read from the repository
+    ///     let each: Vec<AccessRequest> = orders
+    ///         .iter()
+    ///         .map(|_order| LIST_ORDERS.on(ALL_ORDERS))
+    ///         .collect();
+    ///     permissions.authorize_each(&each).await?;
+    ///     Ok(orders)
+    /// }
+    /// ```
+    async fn authorize_first<'a>(
+        &'a self,
+        actor: &'a Actor,
+        request: &AccessRequest,
+    ) -> Result<Permissions<'a>, AppError> {
+        let permissions = Permissions {
+            actor,
+            decider: self.decider_for(actor).await?,
+            record_denial: Box::new(move |denied| self.record_denial(actor, denied)),
+        };
+        permissions.authorize_each(slice::from_ref(request)).await?;
+        Ok(permissions)
+    }
+
     /// Succeeds if `actor` may make every one of `requests`. Otherwise it
     /// fails as [`authorize`](Self::authorize) does, for the
     /// [first that is denied](Self::first_denied). Asking about none
     /// succeeds.
     ///
-    /// A list asks it about each item on the page it read, before returning
-    /// the page (ADR 0071).
+    /// A use case that knows all that it asks before it reads anything asks
+    /// it so, as the one list of every module's changes does. One that learns
+    /// some of it from what the first request let it read, as a list does
+    /// from its page, asks with [`authorize_first`](Self::authorize_first).
     async fn authorize_each(
         &self,
         actor: &Actor,
@@ -405,10 +500,90 @@ pub trait Authorizer: Send + Sync {
     }
 }
 
+/// Decides one caller's requests, from what an [`Authorizer`] read of them
+/// when it gave this ([`Authorizer::decider_for`]).
+#[async_trait]
+pub trait Decider: Send + Sync {
+    /// The first of `requests` that the caller may not make, and the decision
+    /// about it, or `None` if they may make them all, as
+    /// [`Authorizer::first_denied`] says. It only answers.
+    async fn first_denied<'a>(
+        &self,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError>;
+}
+
+/// The [`Decider`] of an authorizer that gives none of its own: it asks the
+/// authorizer again each time.
+struct AskAgain<'a, A: ?Sized> {
+    authorizer: &'a A,
+    actor: &'a Actor,
+}
+
+#[async_trait]
+impl<A: Authorizer + ?Sized> Decider for AskAgain<'_, A> {
+    async fn first_denied<'a>(
+        &self,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        self.authorizer.first_denied(self.actor, requests).await
+    }
+}
+
+/// What one caller may do, as an [`Authorizer`] read it when it allowed their
+/// first request ([`Authorizer::authorize_first`]): what a use case asks
+/// about the requests that follow from that one with.
+///
+/// It is about that caller alone, and goes with the use case's call: it
+/// borrows the caller's [`Actor`], so it cannot be kept for another request.
+///
+/// ```compile_fail
+/// fn keep(permissions: kernel::Permissions<'_>) -> kernel::Permissions<'static> {
+///     permissions
+/// }
+/// ```
+///
+/// What is taken from the caller once it was read, such as a role, counts
+/// from their next request. So ask with it at once, as a list does about the
+/// page that it has just read, and ask the authorizer itself after anything
+/// that may take long, such as an upload.
+#[must_use = "ask it about each item that the first request led to, or call `authorize` where there is none"]
+pub struct Permissions<'a> {
+    actor: &'a Actor,
+    decider: Box<dyn Decider + 'a>,
+    /// Tells the authorizer that the use case asked of each request that is
+    /// refused ([`Authorizer::record_denial`]).
+    record_denial: Box<dyn Fn(&AccessRequest) + Send + Sync + 'a>,
+}
+
+impl Permissions<'_> {
+    /// Succeeds if the caller may make every one of `requests`. Otherwise it
+    /// fails as [`Authorizer::authorize_each`] does, for the first that is
+    /// denied. Asking about none succeeds.
+    pub async fn authorize_each(&self, requests: &[AccessRequest]) -> Result<(), AppError> {
+        match self.decider.first_denied(requests).await? {
+            None => Ok(()),
+            Some((request, decision)) => {
+                (self.record_denial)(request);
+                Err(denied(self.actor, request, decision))
+            }
+        }
+    }
+}
+
+/// Written by hand: what was read of the caller has no `Debug` of its own.
+impl fmt::Debug for Permissions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permissions")
+            .field("actor", self.actor)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The error for a request that was not allowed: `authentication.required`
 /// (401) for anonymous callers, `authorization.denied` (403) for others.
-/// Only the [`Authorizer`]'s methods make it, each once it has
-/// [recorded](Authorizer::record_denial) the denial.
+/// Only the methods of [`Authorizer`] and [`Permissions`] make it, each once
+/// the denial is [recorded](Authorizer::record_denial).
 fn denied(actor: &Actor, request: &AccessRequest, decision: Decision) -> AppError {
     if actor.is_anonymous() {
         return authentication_required();
@@ -441,6 +616,77 @@ pub struct BuiltInPolicy {
     pub attach_to: &'static [&'static str],
 }
 
+/// A type of resource that a module has: the `<type>` in its resources' names
+/// ([`urn()`]), and whose they are in a deployment with tenants (ADR 0221).
+///
+/// ```
+/// use kernel::ResourceType;
+///
+/// // Each order is one tenant's.
+/// const ORDER: ResourceType = ResourceType::new("order");
+/// // A person has one account, whichever tenants they belong to.
+/// const USER: ResourceType = ResourceType::new("user").of_the_deployment();
+/// // Each tenant has roles of its own, and so has the deployment.
+/// const ROLE: ResourceType = ResourceType::new("role").of_both();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceType {
+    name: &'static str,
+    whose: Whose,
+}
+
+/// Whose the resources of a type are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Tenants,
+    Deployments,
+    Both,
+}
+
+impl ResourceType {
+    /// A type whose resources are each a tenant's, where there are tenants:
+    /// outside of a tenant nobody reaches them. It is the default, since it
+    /// is the safe side: what one tenant has shows in no other.
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            whose: Whose::Tenants,
+        }
+    }
+
+    /// Says that its resources are the whole deployment's: no tenant's policy
+    /// has a say in them, and each tenant sees the same ones, as far as the
+    /// deployment's policies let them.
+    #[must_use]
+    pub const fn of_the_deployment(mut self) -> Self {
+        self.whose = Whose::Deployments;
+        self
+    }
+
+    /// Says that each tenant has resources of this type, and the deployment
+    /// has its own: a caller in a tenant acts on the tenant's, and a caller
+    /// in none on the deployment's.
+    #[must_use]
+    pub const fn of_both(mut self) -> Self {
+        self.whose = Whose::Both;
+        self
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// Whether what a caller in a tenant names is the tenant's.
+    pub const fn is_a_tenants(self) -> bool {
+        matches!(self.whose, Whose::Tenants | Whose::Both)
+    }
+
+    /// Whether the deployment has any, which a caller in no tenant names.
+    pub const fn is_the_deployments(self) -> bool {
+        matches!(self.whose, Whose::Deployments | Whose::Both)
+    }
+}
+
 /// What a module tells the access module about itself: the actions its use
 /// cases ask about, the resource types and condition keys their requests
 /// carry, and the policies it ships. Policies are checked against these
@@ -451,8 +697,9 @@ pub struct ModuleAccess {
     /// resources' names: `orders`.
     pub module: &'static str,
     pub actions: &'static [Action],
-    /// The `<type>` in its resources' names ([`urn()`]): `order`.
-    pub resource_types: &'static [&'static str],
+    /// The types of its resources, and whose each type's are: `order`, each a
+    /// tenant's.
+    pub resource_types: &'static [ResourceType],
     pub condition_keys: &'static [ConditionKey],
     pub policies: &'static [BuiltInPolicy],
     /// The revision of `policies`, 1 for a new module's: it goes up by one
@@ -715,6 +962,135 @@ mod tests {
         none.authorize_each(&user, &[]).await.unwrap();
         assert!(none.asked().is_empty());
         assert_eq!(none.denied(), []);
+    }
+
+    /// Reads once whom it answers, and only them, as the access module's
+    /// authorizer does, and records as [`Recording`] does.
+    #[derive(Default)]
+    struct ReadsOnce {
+        recording: Recording,
+        read: Mutex<Vec<Actor>>,
+    }
+
+    struct Read<'a> {
+        from: &'a ReadsOnce,
+        actor: Actor,
+    }
+
+    #[async_trait]
+    impl Decider for Read<'_> {
+        async fn first_denied<'a>(
+            &self,
+            requests: &'a [AccessRequest],
+        ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+            let recording = &self.from.recording;
+            recording.first_denied(&self.actor, requests).await
+        }
+    }
+
+    #[async_trait]
+    impl Authorizer for ReadsOnce {
+        async fn decide(&self, _: &Actor, _: &AccessRequest) -> Result<Decision, AppError> {
+            panic!("it is asked through what it read")
+        }
+
+        async fn decider_for<'a>(
+            &'a self,
+            actor: &'a Actor,
+        ) -> Result<Box<dyn Decider + 'a>, AppError> {
+            self.read.lock().unwrap().push(actor.clone());
+            Ok(Box::new(Read {
+                from: self,
+                actor: actor.clone(),
+            }))
+        }
+
+        fn record_denial(&self, actor: &Actor, request: &AccessRequest) {
+            self.recording.record_denial(actor, request);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_request_gives_what_asks_about_those_that_follow_from_it() {
+        let read = |customer: &str| {
+            GET_ORDER
+                .on("urn:bento::orders:order/*")
+                .with(CUSTOMER_ID, customer)
+        };
+        let cancel = CANCEL_ORDER.on("urn:bento::orders:order/*");
+        // One that gives no decider of its own, as a project's may not, asks
+        // itself each time. One that does is asked through that alone.
+        let (each_time, once) = (Recording::default(), ReadsOnce::default());
+        let asked_by: [(&dyn Authorizer, &Recording); 2] =
+            [(&each_time, &each_time), (&once, &once.recording)];
+
+        for actor in [
+            Actor::user(Uuid::now_v7()),
+            Actor::service_account(Uuid::now_v7()),
+            Actor::anonymous(),
+        ] {
+            let refusal = if actor.is_anonymous() {
+                "authentication.required"
+            } else {
+                "authorization.denied"
+            };
+            for (authorizer, recording) in asked_by {
+                recording.asked.lock().unwrap().clear();
+                let once = [(actor.clone(), cancel.clone())];
+
+                let refused = authorizer.authorize_first(&actor, &cancel).await;
+                assert_eq!(refused.unwrap_err().code(), refusal, "the first");
+                assert_eq!(recording.asked(), slice::from_ref(&cancel));
+                assert_eq!(recording.denied(), once, "once");
+
+                let allowed = authorizer.authorize_first(&actor, &read("a")).await;
+                let permissions = allowed.unwrap();
+                permissions.authorize_each(&[]).await.unwrap();
+                permissions.authorize_each(&[read("b")]).await.unwrap();
+                assert_eq!(recording.denied(), [], "none was refused");
+                let refused = permissions
+                    .authorize_each(&[read("c"), cancel.clone(), read("d")])
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code(), refusal, "one of the others");
+                assert_eq!(recording.denied(), once, "once");
+                assert_eq!(
+                    recording.asked(),
+                    [
+                        cancel.clone(),
+                        read("a"),
+                        read("b"),
+                        read("c"),
+                        cancel.clone()
+                    ],
+                    "each in turn, and nothing after the one refused"
+                );
+            }
+        }
+        let read = once.read.lock().unwrap();
+        assert_eq!(read.len(), 6, "once for each first request");
+    }
+
+    #[tokio::test]
+    async fn no_permissions_come_of_an_authorizer_that_cannot_answer() {
+        struct Down;
+
+        #[async_trait]
+        impl Authorizer for Down {
+            async fn decide(&self, _: &Actor, _: &AccessRequest) -> Result<Decision, AppError> {
+                Err(AppError::internal("the policies cannot be read"))
+            }
+
+            fn record_denial(&self, _: &Actor, _: &AccessRequest) {
+                panic!("a failure is no denial")
+            }
+        }
+        let read = GET_ORDER.on("urn:bento::orders:order/*");
+        let user = Actor::user(Uuid::now_v7());
+
+        let asked = Down.authorize_first(&user, &read).await;
+
+        assert_eq!(asked.unwrap_err().code(), "internal");
     }
 
     #[tokio::test]

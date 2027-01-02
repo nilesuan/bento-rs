@@ -12,6 +12,7 @@ mod app;
 mod busy;
 mod flags;
 mod library;
+mod schedules;
 mod switches;
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};

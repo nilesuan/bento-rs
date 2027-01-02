@@ -6,6 +6,7 @@
 //! [`Heartbeat`]s.
 
 use std::{
+    borrow::Cow,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -189,7 +190,7 @@ pub struct Heartbeat(Arc<Beats>);
 
 struct Beats {
     /// The loop, as the probes' warnings name it.
-    name: &'static str,
+    name: Cow<'static, str>,
     /// How long it may go without a beat and still count as going round.
     stalls_after: Duration,
     /// When the heartbeat was made: beats are counted from it.
@@ -214,19 +215,19 @@ const UNREACHED: u8 = 2;
 impl Heartbeat {
     /// The heartbeat of the loop `name`, which beats at least every
     /// `stalls_after` while it works. It counts as beating from now.
-    pub fn new(name: &'static str, stalls_after: Duration) -> Self {
-        Self::with_reach(name, stalls_after, REACHED)
+    pub fn new(name: impl Into<Cow<'static, str>>, stalls_after: Duration) -> Self {
+        Self::with_reach(name.into(), stalls_after, REACHED)
     }
 
     /// As [`new`](Self::new), for a loop that depends on something, such
     /// as the job worker on its queue, and says with
     /// [`reached`](Self::reached) how each call to it went: readiness fails
     /// until its first call reaches it, and whenever its last one did not.
-    pub fn reaching(name: &'static str, stalls_after: Duration) -> Self {
-        Self::with_reach(name, stalls_after, NOT_YET)
+    pub fn reaching(name: impl Into<Cow<'static, str>>, stalls_after: Duration) -> Self {
+        Self::with_reach(name.into(), stalls_after, NOT_YET)
     }
 
-    fn with_reach(name: &'static str, stalls_after: Duration, reach: u8) -> Self {
+    fn with_reach(name: Cow<'static, str>, stalls_after: Duration, reach: u8) -> Self {
         Self(Arc::new(Beats {
             name,
             stalls_after,
@@ -260,7 +261,7 @@ impl Heartbeat {
     /// Whether the loop goes round: it has not ended, and has beaten
     /// within `stalls_after`.
     pub(crate) fn alive(&self) -> Result<(), String> {
-        let name = self.0.name;
+        let name = &self.0.name;
         let last = self.0.last.load(Ordering::Relaxed);
         if last == ENDED {
             return Err(format!("{name} has ended"));
@@ -282,7 +283,7 @@ impl Heartbeat {
     /// Whether the loop has reached what it depends on, and did the last
     /// time it tried.
     pub(crate) fn reachable(&self) -> Result<(), String> {
-        let name = self.0.name;
+        let name = &self.0.name;
         match self.0.reach.load(Ordering::Relaxed) {
             NOT_YET => Err(format!("{name} has not reached what it depends on yet")),
             UNREACHED => Err(format!(

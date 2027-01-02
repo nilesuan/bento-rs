@@ -15,6 +15,7 @@ pub struct Actor {
     principal: Principal,
     source_ip: Option<IpAddr>,
     tenant: Option<TenantId>,
+    visits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ impl Actor {
             principal: Principal::Anonymous,
             source_ip: None,
             tenant: None,
+            visits: false,
         }
     }
 
@@ -41,6 +43,7 @@ impl Actor {
             principal: Principal::User(id),
             source_ip: None,
             tenant: None,
+            visits: false,
         }
     }
 
@@ -52,6 +55,7 @@ impl Actor {
             principal: Principal::ServiceAccount(id),
             source_ip: None,
             tenant: None,
+            visits: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl Actor {
             principal: Principal::System,
             source_ip: None,
             tenant: None,
+            visits: false,
         }
     }
 
@@ -80,7 +85,19 @@ impl Actor {
     #[must_use]
     pub fn in_tenant(mut self, tenant: impl Into<Option<TenantId>>) -> Self {
         self.tenant = tenant.into();
+        self.visits = false;
         self
+    }
+
+    /// The same actor, in `tenant`, which they do not belong to: a system
+    /// admin who entered it. They hold nothing of the tenant's, so they may do
+    /// there what the deployment's policies let them (ADR 0222).
+    #[must_use]
+    pub fn visiting(self, tenant: TenantId) -> Self {
+        Self {
+            visits: true,
+            ..self.in_tenant(tenant)
+        }
     }
 
     /// The signed-in user's id, if the actor is a user.
@@ -123,6 +140,12 @@ impl Actor {
     /// who is in none, as everyone is where the deployment has no tenants.
     pub fn tenant(&self) -> Option<TenantId> {
         self.tenant
+    }
+
+    /// Whether the actor [visits](Self::visiting) the tenant that they are in,
+    /// and does not belong to it.
+    pub fn is_visiting(&self) -> bool {
+        self.visits
     }
 
     /// Where the request came from, when the server knows.

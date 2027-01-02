@@ -220,13 +220,37 @@ impl World {
     }
 
     pub fn stop(&mut self) {
-        self.server = None;
+        if let Some(mut server) = self.server.take() {
+            self.end(&mut server.process);
+        }
+    }
+
+    /// Tells `process` to stop, as a platform does, and waits until it has.
+    /// Each job that it had claimed is done by then, or back in the queue.
+    /// Killed, it would keep them until their lease runs out, for longer than
+    /// a test waits.
+    fn end(&self, process: &mut Child) {
+        let told = Command::new("kill")
+            .args(["-TERM", &process.id().to_string()])
+            .status();
+        assert!(told.expect("kill runs").success(), "SIGTERM was not sent");
+        let deadline = Instant::now() + PATIENCE;
+        while process.try_wait().expect("its status").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "it did not stop: {}",
+                self.logged()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Runs the jobs in a process of their own, in place of the one that ran:
     /// the server leaves them alone where `APP_RUN_WORKERS` says so.
     pub fn start_worker(&mut self) {
-        self.worker = None;
+        if let Some(mut worker) = self.worker.take() {
+            self.end(&mut worker.0);
+        }
         let command = self.command(&["work"]);
         let (process, _) = self.keep_running("work", command);
         self.worker = Some(Worker(process));

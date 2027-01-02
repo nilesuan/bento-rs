@@ -48,11 +48,11 @@ A migration runs while the previous release is still serving, and that release m
 
 ## Page a list
 
-A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The use case asks about each item on the page with `authorize_each`, so that a list hides what a read hides. How each layer pages, and what to index, is in [docs/conventions.md](../docs/conventions.md#lists); the contract checks to copy, in [testing](../docs/testing.md#writing-tests).
+A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The use case asks with `authorize_first`, then about each item on the page, so a list hides what a read hides. How each layer pages and what to index is in [docs/conventions.md](../docs/conventions.md#lists); the contract checks to copy, in [testing](../docs/testing.md#writing-tests).
 
 ## Add an action or a policy
 
-1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
+1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, a tenant's unless its `ResourceType` says otherwise, with a function that names one with `kernel::urn`; a new fact for policies, in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`), whose `revision` goes up by one. Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data: admins write policies, roles and groups, and say who holds them, through the API ([its routes](../docs/architecture.md#http-surface)). Changes apply from the caller's next request.
 
@@ -66,7 +66,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Count on no order. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is in `JOBS`, in the module's `domain/src/jobs.rs`, and its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent, since jobs can run twice, and in any order. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. [The guide](../docs/guides/run-work-in-the-background.md) has the steps, and those for a job that runs on a schedule (`SCHEDULES`).
 
 ## Erase a deleted user
 

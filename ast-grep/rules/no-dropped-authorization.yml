@@ -1,13 +1,18 @@
 id: no-dropped-authorization
 language: rust
 severity: error
-message: A use case drops its authorizer's answer, so it goes on when the caller is refused. Return the refusal with `?`.
+message: A use case drops its authorizer's answer, so it goes on when the caller is refused, or shows what it never asked about. Return the refusal with `?`, and ask with what `authorize_first` gives.
 note: |
   Rule 13 of AGENTS.md: a use case asks its `Authorizer` before it returns or
   changes anything, and the answer is a `Result`, whose error is the refusal.
   `let _ = …`, `drop(…)` and `….ok();` only quiet the compiler's warning that
   it is not used: every caller may then do what no policy allows. Write
   `self.authorizer.authorize(actor, &ACTION.on(resource)).await?;`.
+
+  What `authorize_first` gives with that is for the items that the first
+  request led to: without it, a list shows what a policy hides. Write
+  `let permissions = self.authorizer.authorize_first(actor, &request).await?;`,
+  then `permissions.authorize_each(&each).await?;`.
 files:
   - modules/*/application/src/**/*.rs
 # Modules of test code in files of their own, whose `#[cfg(test)]` is in the
@@ -54,43 +59,71 @@ utils:
             has:
               field: field
               regex: ^(expect|unwrap)$
+  # What drops the value of an expression in it.
+  drops-it:
+    any:
+      # `let _ = X;`, `let _answer = X;`
+      - kind: let_declaration
+        has:
+          field: pattern
+          regex: ^_
+      # `_ = X;`, `_answer = X;`
+      - kind: assignment_expression
+        has:
+          field: left
+          regex: ^_
+      # `X.ok();`, `self.record(X);`
+      - kind: expression_statement
+      # `drop(X)`, `std::mem::forget(X)`, wherever they are
+      - kind: arguments
+        inside:
+          kind: call_expression
+          has:
+            field: function
+            regex: (^|::\s*)(drop|forget)$
 rule:
   all:
     - kind: call_expression
-    - has:
-        field: function
-        any:
-          # `self.authorizer.authorize(…)`
-          - has:
-              field: field
-              regex: ^(authorize|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
-          # `Authorizer::authorize(…)`
-          - has:
-              field: name
-              regex: ^(authorize|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
-    - inside:
-        stopBy:
-          not:
-            matches: still-the-answer
-        any:
-          # `let _ = X;`, `let _answer = X;`
-          - kind: let_declaration
-            has:
-              field: pattern
-              regex: ^_
-          # `_ = X;`, `_answer = X;`
-          - kind: assignment_expression
-            has:
-              field: left
-              regex: ^_
-          # `X.ok();`, `self.record(X);`
-          - kind: expression_statement
-          # `drop(X)`, `std::mem::forget(X)`, wherever they are
-          - kind: arguments
-            inside:
-              kind: call_expression
-              has:
+    - any:
+        - all:
+            - has:
                 field: function
-                regex: (^|::\s*)(drop|forget)$
+                any:
+                  # `self.authorizer.authorize(…)`
+                  - has:
+                      field: field
+                      regex: ^(authorize|authorize_first|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
+                  # `Authorizer::authorize(…)`
+                  - has:
+                      field: name
+                      regex: ^(authorize|authorize_first|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
+            - inside:
+                stopBy:
+                  not:
+                    matches: still-the-answer
+                matches: drops-it
+        # What `authorize_first` gives once its refusal is returned: `X?`.
+        - all:
+            - has:
+                field: function
+                any:
+                  - has:
+                      field: field
+                      regex: ^authorize_first$
+                  - has:
+                      field: name
+                      regex: ^authorize_first$
+            - inside:
+                stopBy:
+                  not:
+                    matches: still-the-answer
+                kind: try_expression
+                inside:
+                  stopBy:
+                    not:
+                      any:
+                        - kind: parenthesized_expression
+                        - kind: reference_expression
+                  matches: drops-it
     - not:
         matches: in-tests

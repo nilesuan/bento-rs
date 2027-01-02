@@ -236,6 +236,7 @@ mod tests {
             queue.clone(),
             jobs.dead.clone(),
             jobs.keys.clone(),
+            jobs.at(at(1)).catalog,
             Arc::new(FixedClock(at(1))),
         )
         .execute(&claims[0], Err(gone))
@@ -310,6 +311,7 @@ mod tests {
             jobs.dead.clone(),
             jobs.dead.clone(),
             jobs.keys.clone(),
+            jobs.schedules.clone(),
             catalog,
             Arc::new(kernel::FixedClock(at(60))),
             kernel::TimeDelta::days(90),

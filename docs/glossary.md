@@ -45,7 +45,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Policy** | A JSON document, in the grammar of AWS IAM, that says what may be done, and what may not. It applies to whoever it is attached to. What no policy allows is refused, and one that denies something wins over any that allows it. |
 | **Statement** | One part of a policy: it allows or denies some actions on some resources, under conditions if it has any. |
 | **Action** | One thing that somebody may be allowed to do, such as `orders:CancelOrder`. |
-| **Resource** | What an action is done to, such as one order. Policies call it by its **URN**, such as `urn:bento::orders:order/<id>`. The empty place after `urn:bento:` is kept for the tenant. |
+| **Resource** | What an action is done to, such as one order. Policies call it by its **URN**, such as `urn:bento::orders:order/<id>`. The place after `urn:bento:` is for the id of the tenant whose the resource is, and empty for what belongs to none. |
 | **Condition** | What else must be true for a statement to apply, such as that the order is the caller's own. It tests a **condition key**, such as `orders:CustomerId`. |
 | **Role** | A name, such as `support`, for what some people may do. You attach policies to it, and give it to users, service accounts and groups. |
 | **Group** | Users and service accounts that get the same roles and policies. A group holds no other group. |
@@ -79,6 +79,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Kind** | What sort of work a job is, such as `notifications:SendEmail`. The module that declares a kind has its **handler**, the code that does the work. |
 | **Queue** | Where jobs wait: in Postgres, SQS or RabbitMQ. |
 | **Worker** | What takes jobs from the queue and runs them. It runs beside the API in each server, or alone, as `bento work`. |
+| **Schedule** | The times at which a kind of job runs by itself, such as each day at 06:30 UTC. A module declares it in its code. It is off until a system admin or an operator turns on the feature that it is behind, unless the module says that it always runs. |
 | **Try** | One run of a job. After each that fails, the wait for the next is longer. By default, a job has 10 tries. |
 | **Lease** | How long a job belongs to the worker that took it. If that worker stops, the job is due again once the lease is over, or sooner. |
 | **Put off**, **passed over** | The job goes back to wait, and loses no try. It is put off when what it needs asks it to wait, and passed over by a worker that does not know its kind, such as one that only a newer release has. |

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amends [0005](0005-postgres-schema-per-module.md), [0024](0024-groups-and-policies-on-users.md) and [0025](0025-service-accounts.md)
+- Amended by [0223](0223-read-each-layer-within-its-own-rows.md): what somebody holds in a tenant, and what its admin made of a built-in role, have a UUIDv8 made of two ids
 
 ## Context
 

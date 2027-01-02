@@ -39,7 +39,7 @@ impl ListCustomerOrders {
         if let Some(id) = customer_id {
             request = request.with(CUSTOMER_ID, id);
         }
-        self.authorizer.authorize(actor, &request).await?;
+        let permissions = self.authorizer.authorize_first(actor, &request).await?;
         let customer_id = match customer_id {
             Some(id) => id,
             None => actor.require_user()?,
@@ -53,14 +53,17 @@ impl ListCustomerOrders {
             .iter()
             .flat_map(|order| [LIST_ORDERS, GET_ORDER].map(|action| on_listed_order(action, order)))
             .collect();
-        self.authorizer.authorize_each(actor, &each).await?;
+        permissions.authorize_each(&each).await?;
         Ok(orders.map(|order| OrderView::from(&order)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::{TimeDelta, testing::FakeAuthorizer};
+    use kernel::{
+        TimeDelta,
+        testing::{FakeAuthorizer, unreadable_page},
+    };
     use orders_domain::{Order, authorization::TOTAL_CENTS};
     use orders_infrastructure::InMemoryOrderRepository;
 
@@ -91,6 +94,7 @@ mod tests {
             ],
             "the list, then each order on the page with its facts"
         );
+        assert_eq!(authorizer.reads(), 1, "of the caller's policies");
     }
 
     #[tokio::test]
@@ -133,7 +137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_what_no_policy_allows() {
+    async fn refuses_what_no_policy_allows_before_it_reads_a_page() {
         let list = ListCustomerOrders::new(
             Arc::new(FakeAuthorizer::deny_all()),
             Arc::new(InMemoryOrderRepository::default()),
@@ -143,12 +147,12 @@ mod tests {
             .execute(
                 &customer(Uuid::now_v7()),
                 Some(Uuid::now_v7()),
-                PageRequest::default(),
+                unreadable_page(),
             )
             .await
             .unwrap_err();
         let anonymous = list
-            .execute(&Actor::anonymous(), None, PageRequest::default())
+            .execute(&Actor::anonymous(), None, unreadable_page())
             .await
             .unwrap_err();
 
