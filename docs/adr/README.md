@@ -91,7 +91,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0062](0062-fuzz-the-parsers-of-untrusted-text.md) | Fuzz the parsers of untrusted text, with cargo-fuzz and ClusterFuzzLite | accepted; amended by 0095 and 0141 |
 | [0063](0063-refuse-indexing-slicing-and-panic-outside-tests.md) | Refuse indexing, slicing and `panic!` outside tests | accepted |
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted; amended by 0073 and 0211 |
-| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076, 0141 and 0154 |
+| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076, 0141, 0154 and 0239 |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted; amended by 0073 |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120, 0125 and 0236 |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070, 0210 and 0211 |
@@ -216,6 +216,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md) | Count attempts in the identity module's database where there is no cache server, and in each process too, so that no key gets more than its limit from an instance whatever happens to the table (amends 0038 and 0039) | accepted |
 | [0236](0236-give-the-address-of-a-document-that-a-message-names.md) | Give the address of a document that a message names, as the release of the server has it, and refuse a bare path with an ast-grep rule (amends 0067) | accepted |
 | [0237](0237-walk-through-the-whole-api-with-hurl.md) | Walk through the whole API with Hurl: eleven journeys on the real program, with every service behind it, on a pull request that can change the server and on each push to `main` (amends 0045) | accepted |
+| [0239](0239-test-rest-from-its-document-and-hold-its-answers-to-it.md) | Test REST from its document with Schemathesis, as an admin, and fail on an answer that is not as the document says (amends 0065) | accepted |
 | [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
 | [0240](0240-go-through-each-upgrade-in-a-test.md) | Go through an upgrade from the last release to this version, back and forward again, in a test that runs for a change to what two releases share (amends 0045) | accepted |
 | [0242](0242-answer-only-for-the-hosts-that-a-deployment-lists.md) | Answer only for the hosts that a deployment lists, off by default, and the health probes for any | accepted |
