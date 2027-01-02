@@ -1111,3 +1111,22 @@ impl ChangeLog for PgDeadJobRepository {
         list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use platform::busy::is_busy;
+    use tokio::time::Instant;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_to_keys_that_gets_no_answer_is_given_up_as_by_a_server_that_is_busy() {
+        let began = Instant::now();
+
+        let given_up = answer(std::future::pending::<Result<(), AppError>>()).await;
+
+        assert_eq!(began.elapsed(), KEYS_ANSWER_WITHIN);
+        let err = given_up.unwrap_err();
+        assert!(is_busy(&err), "a request gets a 503: {err:?}");
+    }
+}
