@@ -28,6 +28,7 @@ use platform::{
     database::Database,
     environment::{Environment, ProjectSettings},
     switches::Runs,
+    tenants::Table,
 };
 use sqlx::migrate::Migrator;
 use users_contracts::UserDirectory;
@@ -77,6 +78,7 @@ pub struct Manifest {
     pub(crate) jobs: Vec<JobKind>,
     pub(crate) incoming_webhooks: Vec<IncomingWebhook>,
     pub(crate) migrations: Option<&'static Migrator>,
+    pub(crate) tables: &'static [Table],
     pub(crate) protected: Protected,
 }
 
@@ -96,6 +98,7 @@ impl Manifest {
             jobs: Vec::new(),
             incoming_webhooks: Vec::new(),
             migrations: None,
+            tables: &[],
             protected: Protected::default(),
         }
     }
@@ -179,6 +182,19 @@ impl Manifest {
     pub fn migrations(mut self, migrations: &'static Migrator) -> Self {
         let any = migrations.iter().next().is_some();
         self.migrations = any.then_some(migrations);
+        self
+    }
+
+    /// Whose rows each table of the module's holds (ADR 0220): the `TABLES` of
+    /// its `infrastructure` crate. Postgres then hides a tenant's rows from
+    /// every other, once there are tenants. A module with
+    /// [`migrations`](Self::migrations) that leaves one of its tables out
+    /// stops the start of a program with tenants.
+    ///
+    /// One whose tables are all the deployment's serves everybody the same:
+    /// its [cache](Host::cache) is one for all tenants too.
+    pub fn tables(mut self, tables: &'static [Table]) -> Self {
+        self.tables = tables;
         self
     }
 

@@ -27,7 +27,10 @@ use opentelemetry::{
     KeyValue, global,
     metrics::{Histogram, Meter},
 };
-use platform::telemetry;
+use platform::{
+    telemetry,
+    tenants::{Whom, working_for, works_for},
+};
 use tokio::{
     sync::{Semaphore, watch},
     task::{JoinHandle, JoinSet},
@@ -134,6 +137,23 @@ impl TracedJobs {
             .spawn(telemetry::in_current_reports(queuing).in_current_span())
     }
 
+    /// `job`, for whom the task works for: what a tenant's request queues is
+    /// the tenant's too. It is asked here, since a job is queued in a task of
+    /// its own, where nobody has said whom.
+    fn for_whom_it_is(job: NewJob) -> Result<NewJob, AppError> {
+        let Some(Whom::Tenant(tenant)) = works_for() else {
+            // What the system does may name a tenant itself.
+            return Ok(job);
+        };
+        match job.tenant() {
+            Some(other) if other != tenant => Err(AppError::internal(format!(
+                "work for one tenant queued a {} job for another",
+                job.kind()
+            ))),
+            _ => Ok(job.in_tenant(tenant)),
+        }
+    }
+
     /// Runs `queuing` as [`spawn`](Self::spawn) does, and waits for its answer
     /// for as long as a caller does.
     async fn wait_for<T>(
@@ -190,10 +210,15 @@ fn no_answer(waited: Duration) -> AppError {
 #[async_trait]
 impl Jobs for TracedJobs {
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+        let job = Self::for_whom_it_is(job)?;
         self.wait_for(self.queue(job)).await
     }
 
     fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
+        let job = match Self::for_whom_it_is(job) {
+            Ok(job) => job,
+            Err(err) => return failed(err),
+        };
         let queuing = self.queue(job);
         self.spawn(async move {
             if let Err(err) = queuing.await {
@@ -206,6 +231,7 @@ impl Jobs for TracedJobs {
 #[async_trait]
 impl Deliveries for TracedJobs {
     async fn queue_once(&self, delivery: WebhookDelivery, job: NewJob) -> Result<bool, AppError> {
+        let job = Self::for_whom_it_is(job)?;
         let once = self.enqueue_once.clone();
         let queuing = async move { once.execute(&delivery, job, current_trace()?).await };
         self.wait_for(in_time(queuing)).await
@@ -221,9 +247,13 @@ fn link(span: &Span, trace: &str) {
     }
 }
 
-/// The handler of each kind of job, by name.
+/// The handler of each kind of job.
 #[derive(Clone, Default)]
-pub struct Handlers(BTreeMap<&'static str, Arc<dyn JobHandler>>);
+pub struct Handlers {
+    by_name: BTreeMap<&'static str, Arc<dyn JobHandler>>,
+    /// See [`with_tenants`](Self::with_tenants).
+    with_tenants: bool,
+}
 
 impl Handlers {
     /// The handlers of one module, as its `job_handlers` lists them. Fails
@@ -233,7 +263,7 @@ impl Handlers {
         handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
     ) -> anyhow::Result<()> {
         for (kind, handler) in handlers {
-            if self.0.insert(kind.name(), handler).is_some() {
+            if self.by_name.insert(kind.name(), handler).is_some() {
                 bail!("two handlers run {kind} jobs");
             }
         }
@@ -294,7 +324,7 @@ impl Handlers {
     /// handler runs a kind in it: a job nothing runs would only ever die.
     pub fn check(&self, catalog: &JobCatalog) -> anyhow::Result<()> {
         let declared: Vec<&str> = catalog.kinds().iter().map(|kind| kind.name()).collect();
-        let handled: Vec<&str> = self.0.keys().copied().collect();
+        let handled: Vec<&str> = self.by_name.keys().copied().collect();
         if declared != handled {
             bail!(
                 "the modules declare the jobs {declared:?} but have handlers for {handled:?}: \
@@ -304,8 +334,16 @@ impl Handlers {
         Ok(())
     }
 
+    /// The same, in a process that has tenants, and runs their jobs. One that
+    /// has none would find nothing of theirs, and leaves their jobs to one
+    /// that does, as while servers restart one after another to turn tenants
+    /// on.
+    pub(crate) fn with_tenants(&mut self) {
+        self.with_tenants = true;
+    }
+
     fn get(&self, kind: JobKind) -> Option<Arc<dyn JobHandler>> {
-        self.0.get(kind.name()).cloned()
+        self.by_name.get(kind.name()).cloned()
     }
 }
 
@@ -583,11 +621,17 @@ impl Worker {
                 format!("no handler runs {kind} jobs"),
             ));
         };
-        // The handler's events are the job's: its span, and its reports.
-        let task = tokio::spawn(
-            telemetry::in_current_reports(async move { handler.handle(&job).await })
-                .in_current_span(),
-        );
+        let whom = Whom::from(job.tenant());
+        if whom != Whom::Deployment && !self.handlers.with_tenants {
+            return Err(AppError::conflict(
+                MODULE_OFF,
+                "tenants are off in this process, and may be on in another",
+            ));
+        }
+        // The handler's events are the job's: its span, and its reports. What
+        // it reads and writes is that of whom the job works for.
+        let handling = working_for(whom, async move { handler.handle(&job).await });
+        let task = tokio::spawn(telemetry::in_current_reports(handling).in_current_span());
         let abort = task.abort_handle();
         match tokio::time::timeout(kind.timeout(), task).await {
             Ok(Ok(result)) => result,
@@ -651,8 +695,8 @@ mod tests {
     use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
-        Actor, Clock, ErrorKind, Feature, FixedClock, PageRequest, SystemClock, TimeDelta,
-        Timestamp,
+        Actor, Clock, ErrorKind, Feature, FixedClock, PageRequest, SystemClock, TenantId,
+        TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
         webhooks::{Check, IncomingWebhook},
     };
@@ -840,7 +884,7 @@ mod tests {
         setup_at(queue, Arc::new(SystemClock))
     }
 
-    /// The same, by `clock`.
+    /// As [`setup`], with `queue`, by `clock`.
     fn setup_at(queue: Arc<dyn JobQueue>, clock: Arc<dyn Clock>) -> Setup {
         let dead = Arc::new(InMemoryDeadJobRepository::default());
         let jobs = JobsUseCases::new(
@@ -1166,6 +1210,132 @@ mod tests {
             .await
             .unwrap();
         assert!(dead.items().is_empty(), "{dead:?}");
+    }
+
+    /// Notes whom each of its jobs works for: by what the job says, and by
+    /// whose rows it would read.
+    #[derive(Default)]
+    struct NotesForWhom(Mutex<Vec<(Option<TenantId>, Option<Whom>)>>);
+
+    #[async_trait]
+    impl JobHandler for NotesForWhom {
+        async fn handle(&self, job: &Job) -> Result<(), AppError> {
+            self.0.lock().unwrap().push((job.tenant(), works_for()));
+            Ok(())
+        }
+    }
+
+    impl NotesForWhom {
+        /// What runs the `WORKS` jobs of `setup`, from now on.
+        fn of(setup: &mut Setup) -> Arc<Self> {
+            let notes = Arc::new(Self::default());
+            setup.handlers = Handlers::default();
+            let handler = notes.clone() as Arc<dyn JobHandler>;
+            setup.handlers.add([(WORKS, handler)]).unwrap();
+            notes
+        }
+
+        /// What it noted since it was last asked.
+        fn taken(&self) -> Vec<(Option<TenantId>, Option<Whom>)> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_works_for_whom_the_work_that_queued_it_does() {
+        let _traced = traced();
+        let mut setup = setup();
+        let notes = NotesForWhom::of(&mut setup);
+        setup.handlers.with_tenants();
+        let port = setup.port();
+        let acme = TenantId::generate();
+        let job = || NewJob::new(WORKS, &()).unwrap();
+        let worked_for = async || {
+            assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+            notes.taken()
+        };
+        let of_acme = [(Some(acme), Some(Whom::Tenant(acme)))];
+        let of_the_deployment = [(None, Some(Whom::Deployment))];
+
+        // A tenant's request, which may name its tenant.
+        for job in [job(), job().in_tenant(acme)] {
+            working_for(acme, port.enqueue(job)).await.unwrap();
+            assert_eq!(worked_for().await, of_acme);
+        }
+        // One that does not wait for the queue.
+        working_for(acme, async {
+            port.enqueue_without_waiting(job(), Box::new(|err| panic!("{err}")));
+        })
+        .await;
+        port.settled().await;
+        assert_eq!(worked_for().await, of_acme);
+        // The server itself, which may queue a job for any tenant.
+        let of_its_own = working_for(Whom::Deployment, port.enqueue(job()));
+        of_its_own.await.unwrap();
+        assert_eq!(worked_for().await, of_the_deployment);
+        let for_acme = working_for(Whom::Deployment, port.enqueue(job().in_tenant(acme)));
+        for_acme.await.unwrap();
+        assert_eq!(worked_for().await, of_acme);
+        // And a task in which nobody has said for whom.
+        port.enqueue(job()).await.unwrap();
+        assert_eq!(worked_for().await, of_the_deployment);
+    }
+
+    #[tokio::test]
+    async fn work_for_one_tenant_queues_no_job_for_another() {
+        let _traced = traced();
+        let mut setup = setup();
+        let notes = NotesForWhom::of(&mut setup);
+        setup.handlers.with_tenants();
+        let port = setup.port();
+        let [acme, globex] = [TenantId::generate(), TenantId::generate()];
+        let for_globex = || NewJob::new(WORKS, &()).unwrap().in_tenant(globex);
+
+        let without_waiting = Arc::new(Mutex::new(None));
+        let waiting = working_for(acme, async {
+            let refused = without_waiting.clone();
+            let failed = move |err| *refused.lock().unwrap() = Some(err);
+            port.enqueue_without_waiting(for_globex(), Box::new(failed));
+            port.enqueue(for_globex()).await
+        });
+        let waited = waiting.await;
+        port.settled().await;
+
+        for refused in [waited.err(), without_waiting.lock().unwrap().take()] {
+            let refused = refused.expect("refused");
+            assert_eq!(refused.kind(), ErrorKind::Internal);
+            let source = refused.source().unwrap().to_string();
+            assert!(source.contains("tests:Works"), "{source}");
+        }
+        assert_eq!(setup.worker(1).run_due().await, []);
+        assert_eq!(notes.taken(), []);
+    }
+
+    /// As while servers restart one after another to turn tenants on: one
+    /// that has none would find nothing of the tenant's, and call its job
+    /// done.
+    #[tokio::test]
+    async fn a_worker_without_tenants_leaves_a_tenants_job_to_one_that_has_them() {
+        let _traced = traced();
+        let queue = Arc::new(InMemoryJobQueue::default());
+        let now = SystemClock.now();
+        let mut without = setup_at(queue.clone(), Arc::new(FixedClock(now)));
+        let mut with = setup_at(queue, Arc::new(FixedClock(now + TimeDelta::seconds(15))));
+        let notes = NotesForWhom::of(&mut without);
+        let notes_with = NotesForWhom::of(&mut with);
+        with.handlers.with_tenants();
+        let acme = TenantId::generate();
+        let job = || NewJob::new(WORKS, &()).unwrap();
+        without.port().enqueue(job()).await.unwrap();
+        let for_acme = job().in_tenant(acme);
+        without.port().enqueue(for_acme).await.unwrap();
+
+        assert_eq!(without.worker(4).run_due().await, [WORKS, WORKS]);
+        assert_eq!(notes.taken(), [(None, Some(Whom::Deployment))]);
+        assert_eq!(without.dead().await, [], "it waits");
+
+        assert_eq!(with.worker(4).run_due().await, [WORKS]);
+        assert_eq!(notes_with.taken(), [(Some(acme), Some(Whom::Tenant(acme)))]);
     }
 
     #[tokio::test]
@@ -1574,6 +1744,39 @@ mod tests {
         let job = NewJob::new(WORKS, &()).unwrap();
         jobs.queue_once(WebhookDelivery::new(&NEWS, name), job)
             .await
+    }
+
+    /// A sender is nobody's, so that its request works for the deployment.
+    #[tokio::test]
+    async fn the_job_of_a_delivery_works_for_the_deployment_or_for_the_tenant_it_names() {
+        let _traced = traced();
+        let mut setup = setup();
+        let notes = NotesForWhom::of(&mut setup);
+        setup.handlers.with_tenants();
+        let port = setup.port();
+        let [acme, globex] = [TenantId::generate(), TenantId::generate()];
+        let job = || NewJob::new(WORKS, &()).unwrap();
+        let takes = async |whom: Whom, name: &str, job: NewJob| {
+            let delivery = WebhookDelivery::new(&NEWS, name);
+            working_for(whom, port.queue_once(delivery, job)).await
+        };
+        let worked_for = async || {
+            assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+            notes.taken()
+        };
+        let of_acme = [(Some(acme), Some(Whom::Tenant(acme)))];
+
+        assert!(takes(Whom::Deployment, "msg_1", job()).await.unwrap());
+        assert_eq!(worked_for().await, [(None, Some(Whom::Deployment))]);
+        let names_acme = takes(Whom::Deployment, "msg_2", job().in_tenant(acme)).await;
+        assert!(names_acme.unwrap());
+        assert_eq!(worked_for().await, of_acme);
+
+        // One that signs in as somebody in a tenant works for that tenant.
+        let for_another = takes(acme.into(), "msg_3", job().in_tenant(globex)).await;
+        assert_eq!(for_another.unwrap_err().kind(), ErrorKind::Internal);
+        assert!(takes(acme.into(), "msg_3", job()).await.unwrap(), "free");
+        assert_eq!(worked_for().await, of_acme);
     }
 
     #[tokio::test]

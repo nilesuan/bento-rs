@@ -1,6 +1,6 @@
 # Modules
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. A module with rules of its own has an `AGENTS.md` too, [listed there](../AGENTS.md#where-things-are).
+These add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. A module with rules of its own has an `AGENTS.md` too ([list](../AGENTS.md#where-things-are)).
 
 Copy from the example, [`orders`](orders/): private data, ownership, and policies with conditions.
 
@@ -35,9 +35,9 @@ Walkthrough with code: [the guide](../docs/guides/add-a-use-case.md).
 
 ## Change the database schema
 
-A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, the steps for each common change, and how to release them are in [the guide](../docs/guides/change-the-database-schema.md).
+A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. [The guide](../docs/guides/change-the-database-schema.md) has the reasons, and the steps for each common change.
 
-1. **Add a migration**, never edit one that is on `main`: `cargo xtask new-migration <module> <description>` starts the file, in `modules/<module>/infrastructure/migrations/`. It changes its module's schema only (`<module>.<table>`), with keys made of UUIDs (rule 16).
+1. **Add a migration**, never edit one that is on `main`: `cargo xtask new-migration <module> <description>` starts the file, in `modules/<module>/infrastructure/migrations/`. It changes its module's schema only (`<module>.<table>`), with keys made of UUIDs (rule 16). `TABLES`, in the crate's `src/`, says whose rows a new table holds ([how](../docs/guides/add-a-module.md#3-own-the-data)).
 2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Drop, rename, retype or `SET NOT NULL` what the previous release uses only in a later release, once the one that stopped using it runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
 3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`: never a plain `SET`, and never `0` or a `RESET` before the change. It changes one existing table. Step 4's migration needs none.
 4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, the one statement of a migration whose very first line is `-- no-transaction`.
@@ -77,7 +77,7 @@ A module with users' data gives `server` an idempotent `kernel::UserEraser`, wit
 ## Add or swap an adapter
 
 1. Implement the port in `infrastructure/src/<adapter>.rs`, and export it from `lib.rs` ([those that swap today](../docs/architecture.md#swapping-an-adapter)).
-2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
+2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor.
 3. Choose it in the module's file in `server/src/`, and read its settings there, with `host.settings("ORDERS")`. Bento's own modules get theirs in `framework` (rule 5), with their settings in `platform::config`. Add the settings to `.env.example`.
 4. Keep nothing in a Postgres session: a pooler shares it ([ADR 0113](../docs/adr/0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 

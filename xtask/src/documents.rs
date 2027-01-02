@@ -22,6 +22,7 @@ const FILES: &[&str] = &[
     "docs/guides/change-the-database-schema.md",
     "docs/guides/prove-a-function.md",
     "docs/product/build-and-deployment.md",
+    "docs/testing.md",
     "framework/AGENTS.md",
     "framework/UPGRADE.md",
     "framework/src/bridges/",

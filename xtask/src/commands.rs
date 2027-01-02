@@ -20,9 +20,10 @@ commands:
                     (default: origin/main)
     --all           every package, whatever changed
     --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`,
-                    `msrv`, `fuzz`, `generators` and `project`, and the
-                    integration tests the change calls for: `integrations`,
-                    `services` and `runs` (xtask/src/integrations.rs)
+                    `msrv`, `fuzz`, `generators`, `project` and `journeys`,
+                    and the integration tests the change calls for:
+                    `integrations`, `services` and `runs`
+                    (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
@@ -53,6 +54,12 @@ commands:
                     options select (default: --workspace) is in a module
                     named after its integration, and ignored for that
                     integration's reason, as CI selects it by both
+  journeys [<journey>...]
+                  walk through the whole API as its clients do, with the Hurl
+                  files in server/tests/journeys/, or those named, such as
+                  `sign-up`, on a server that this starts with every service
+                  behind it, and takes away again. It needs Docker
+                  (docs/testing.md)
   migrations      check that merged migrations are unchanged, or gone with
                   their whole module, and that new ones keep the running
                   release working (docs/guides/change-the-database-schema.md);
@@ -110,6 +117,7 @@ pub fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["copy-dependencies", checkout] => copy_dependencies(&root, checkout),
+        ["journeys", names @ ..] => journeys(&root, names),
         ["migrations", options @ ..] => migrations(&root, options),
         ["new-migration", module, description] => new_migration(&root, module, description, false),
         ["new-migration", module, description, "--no-transaction"] => {
@@ -193,6 +201,16 @@ fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
                     copied.gone
                 );
             }
+            ExitCode::SUCCESS
+        }
+        Err(err) => failed(root, &err),
+    }
+}
+
+fn journeys(root: &Path, names: &[&str]) -> ExitCode {
+    match crate::journeys::run(root, names) {
+        Ok(passed) => {
+            println!("journeys: ok ({passed} passed)");
             ExitCode::SUCCESS
         }
         Err(err) => failed(root, &err),
@@ -597,6 +615,9 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
     if affected.project {
         eprintln!("A new project is made and tried.");
     }
+    if affected.journeys {
+        eprintln!("The journeys are run: `cargo xtask journeys`.");
+    }
     if selection.everywhere {
         eprintln!("Every integration test runs, in every package.");
     } else if selection.names.is_empty() {
@@ -711,6 +732,7 @@ fn explain(packages: &[crate::affected::Package], changed: &[std::path::PathBuf]
             Owner::Image => "the Docker image".to_owned(),
             Owner::Switches(name) => format!("{name}, its tests only, and the Docker image"),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
+            Owner::Journey => "the journeys".to_owned(),
             Owner::Code(name) => name.to_owned(),
             Owner::Instructions(name) => format!("{name}, its checks of the Markdown files only"),
             Owner::Tests(name) => format!("{name}, its tests only"),

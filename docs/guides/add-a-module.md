@@ -16,7 +16,7 @@ The command writes these, then formats them, updates the API's snapshots and che
 
 - **`domain/`**: `Invoice`, with its id, its owner, its name and when it was created; its errors and their codes; its port, `InvoiceRepository`; what policies may name, in `authorization.rs`; and the policy `BillingSelfService`.
 - **`application/`**: `CreateInvoice`, `ListInvoices`, and `EraseOwnerInvoices`, which erases a deleted user's invoices (step 6). A use case takes `actor: &Actor` first, and asks its `Authorizer` before it returns or changes anything ([Security](../architecture.md#security)).
-- **`infrastructure/`**: the migration that makes `billing.invoices`; the adapters `PgInvoiceRepository` and `InMemoryInvoiceRepository`; and the contract that both pass.
+- **`infrastructure/`**: the migration that makes `billing.invoices`, and `TABLES`, which says whose rows it holds (step 3); the adapters `PgInvoiceRepository` and `InMemoryInvoiceRepository`; and the contract that both pass.
 - **`api/`**: `POST` and `GET /api/v1/invoices`, and in GraphQL `createInvoice` and `invoices`.
 - **In the program**: `server/src/billing.rs`, which plugs the module in, the lines that step 4 lists, and end-to-end tests of all this, in `server/tests/api/billing.rs`.
 
@@ -58,6 +58,13 @@ Keep its `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in
 
 The first migration is `migrations/<UTC timestamp>_create_invoices.sql`. Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Once it is on `main`, it never changes: the next change to the schema is another migration, which `cargo xtask new-migration billing <description>` starts ([guide](change-the-database-schema.md)).
 
+**Say of each table whose rows it holds**, in `TABLES`, in `infrastructure/src/lib.rs`. A deployment may come to serve several organizations, its [tenants](../architecture.md#tenants), and Postgres then hides the rows of each from the others, by these lists:
+
+- **What an organization or its people have**, as most tables hold, is `Table::of_tenants("billing.invoices")`. Such a table has `tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'`, and an index that begins with it. No query names the column. A name that only one row may have is unique with it: `UNIQUE (tenant_id, number)`.
+- **What is the same for all of them**, such as exchange rates, is `Table::of_the_deployment("billing.rates", "the same for everybody")`, with the reason, and needs no such column.
+
+The test in `infrastructure/tests/postgres.rs` fails for a table that the list leaves out. In memory, `platform::tenants::Apart` keeps each tenant's state apart, and the contract's `each_tenant_has_its_own_invoices` has every adapter show that it does: give it each new method of the port.
+
 What nobody should read in the database, or in a backup of it, such as a customer's tax number, goes in an encrypted column. [Encrypt sensitive data](encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module) does it with this module.
 
 ## 4. Plug it into the program
@@ -76,6 +83,7 @@ impl Module for Billing {
         Manifest::new("billing")
             .access(billing_domain::authorization::MODULE_ACCESS)
             .migrations(&billing_infrastructure::MIGRATOR)
+            .tables(billing_infrastructure::TABLES)
     }
 
     async fn build(&self, host: Host) -> anyhow::Result<Parts<BillingQuery, BillingMutation>> {
@@ -113,7 +121,7 @@ These are for you to add, in `server/src/billing.rs`, if billing needs them:
 - **Records of changes** (step 7): its `ChangeLog`, from the same adapter as the repository, as in orders' file, for `BillingUseCases::new`, and `.change_records(use_cases.change_records())` on the parts.
 - **Deleting rows that pile up** with use and stop being needed: `.sweep("invoice drafts", use_cases.sweep_drafts())` on the parts, whose use case implements `kernel::Sweep` ([retention](../conventions.md#retention)).
 - **When it runs**: without a word, until someone turns it off, with `billing = false` under `[modules]` in `app.toml`, or with `BILLING_ENABLED=false` ([Switches](../architecture.md#switches)). `.off_until_turned_on()` in the manifest has it wait to be turned on instead, and `.always_on()` leaves it no switch. Off, it is still built if it ran before, for its jobs and the data of deleted users, and `host.on` tells it so. Its history of migrations tells that it ran. A module that has none, and yet keeps users' data, such as with another service, says `.built_while_off()`, or the program does not start.
-- **Settings of its own**: `host.settings("BILLING").or("PAGE_SIZE", 20)?` reads `BILLING_PAGE_SIZE`. One that is wrong, or that `required` does not find, stops the start with an error that names it. Tell of it in `.env.example`.
+- **Settings of its own**: `host.settings("BILLING").or("PAGE_SIZE", 20)?` reads `BILLING_PAGE_SIZE`. One that is wrong, or that `required` does not find, stops the start with an error that names it. Tell of it in `.env.example`, and give one that is `required` a value for tests in `server/tests/journeys/settings.env`, once you write [journeys](../testing.md#journeys).
 - **Sample data**: what `bento seed` puts in a new development database, with `.seed(…)`, as orders does.
 
 ## 5. Decide who may use it
@@ -184,7 +192,7 @@ The command writes none of this. If billing has a use case of either kind, do wh
     > "$(cargo xtask new-migration billing create_changes)"
   ```
 
-  Then correct its comments, which tell of rollouts. `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger, in a test such as the one in the features module's `infrastructure/tests/postgres.rs`.
+  Then give it `tenant_id`, as in step 3, with `CREATE INDEX changes_tenant_idx ON billing.changes (tenant_id, changed_at, id);`, list it in `TABLES`, and correct its comments, which tell of rollouts. `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger, in a test such as the one in the features module's `infrastructure/tests/postgres.rs`.
 - **Make the record in the use case**: the caller, the action and the resource as it named them to the authorizer, the time from its `Clock`, and, where it is about someone, their id as its principal, such as the user whose data it is. A resource that the change creates goes by its own URN, not by its collection's, which is what the use case asked on (`urn:bento::billing:invoice/*`):
 
   ```rust

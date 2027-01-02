@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use jobs_domain::{DeadJobRepository, JobId, QUEUING_HOLD, UniqueKey, UniqueKeys, WebhookDelivery};
+use jobs_domain::{DeadJobRepository, JobId, QUEUING_HOLD, UniqueKeys, WebhookDelivery};
 use kernel::{AppError, Clock, NewJob};
 
-use crate::EnqueueJob;
+use crate::{EnqueueJob, enqueue_job::unique_key_of};
 
 /// Queues the job of each delivery of a webhook once: the jobs module's side
 /// of [`Deliveries`](jobs_domain::Deliveries), which `framework` implements
@@ -111,7 +111,7 @@ impl EnqueueOnce {
         if doing == id || !self.dead.is_dead(doing).await? {
             return Ok(doing);
         }
-        if let Some(key) = job.unique_key().map(UniqueKey::of) {
+        if let Some(key) = unique_key_of(&job) {
             self.keys
                 .release(&[(job.kind().name(), key, doing)])
                 .await?;
@@ -168,9 +168,9 @@ impl EnqueueOnce {
 mod tests {
     use std::time::Duration;
 
-    use jobs_domain::{JobCatalog, key_expiry};
+    use jobs_domain::{JobCatalog, UniqueKey, key_expiry};
     use kernel::{
-        Actor, ErrorKind, Feature, FixedClock, TimeDelta, Timestamp,
+        Actor, ErrorKind, Feature, FixedClock, TenantId, TimeDelta, Timestamp,
         webhooks::{self, Check, IncomingWebhook},
     };
     use uuid::Uuid;
@@ -364,26 +364,38 @@ mod tests {
     /// of its key, or the store of keys did not answer.
     #[tokio::test]
     async fn a_dead_job_that_still_holds_its_key_does_no_delivery_s_work() {
-        let jobs = Jobs::new();
-        let same_work = || job().unique_by("parcel/7");
-        assert!(queues(&jobs, at(0), "msg_1", same_work()).await);
-        let [dead] = run(&jobs, at(1), gone).await[..] else {
-            panic!("one job")
-        };
-        let (kind, key) = (DELETE_CONTENT.name(), UniqueKey::of("parcel/7"));
-        let (dead, until) = (JobId::from_uuid(dead), key_expiry(at(1)));
-        let took = jobs.keys.take(kind, key, dead, at(1), until).await.unwrap();
-        assert_eq!(took, dead);
-        let held = [(kind, key, dead)];
-        jobs.keys.refresh(&held, until).await.unwrap();
+        let acme = TenantId::generate();
+        for (tenant, key) in [
+            (None, UniqueKey::of("parcel/7")),
+            (Some(acme), UniqueKey::in_tenant(acme, "parcel/7")),
+        ] {
+            let jobs = Jobs::new();
+            let same_work = || {
+                let job = job().unique_by("parcel/7");
+                tenant.map_or(job.clone(), |tenant| job.in_tenant(tenant))
+            };
+            assert!(queues(&jobs, at(0), "msg_1", same_work()).await);
+            let [dead] = run(&jobs, at(1), gone).await[..] else {
+                panic!("one job")
+            };
+            let (kind, dead, until) = (
+                DELETE_CONTENT.name(),
+                JobId::from_uuid(dead),
+                key_expiry(at(1)),
+            );
+            let took = jobs.keys.take(kind, key, dead, at(1), until).await.unwrap();
+            assert_eq!(took, dead);
+            let held = [(kind, key, dead)];
+            jobs.keys.refresh(&held, until).await.unwrap();
 
-        assert!(queues(&jobs, at(2), "msg_2", same_work()).await);
+            assert!(queues(&jobs, at(2), "msg_2", same_work()).await);
 
-        let [doing] = run(&jobs, at(3), || Ok(())).await[..] else {
-            panic!("a job of its own")
-        };
-        assert_ne!(doing, dead.as_uuid());
-        assert!(!queues(&jobs, at(4), "msg_2", same_work()).await, "done");
+            let [doing] = run(&jobs, at(3), || Ok(())).await[..] else {
+                panic!("a job of its own, in {tenant:?}")
+            };
+            assert_ne!(doing, dead.as_uuid());
+            assert!(!queues(&jobs, at(4), "msg_2", same_work()).await, "done");
+        }
     }
 
     #[tokio::test]

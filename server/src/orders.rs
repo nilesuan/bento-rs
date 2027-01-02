@@ -27,6 +27,7 @@ impl Module for Orders {
             .access(orders_domain::authorization::MODULE_ACCESS)
             .features(orders_domain::features::FEATURES)
             .migrations(&orders_infrastructure::MIGRATOR)
+            .tables(orders_infrastructure::TABLES)
     }
 
     async fn build(&self, host: Host) -> anyhow::Result<Parts<OrdersQuery, OrdersMutation>> {

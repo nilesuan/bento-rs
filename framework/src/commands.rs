@@ -111,6 +111,7 @@ use crate::{
     invoked_as::invoked_as,
     modules::{FILES, clear_grants},
     report_backlogs, report_pools, routes, seed,
+    tenants::for_the_deployment,
     time_limit::within,
     webhooks::report_those_without_a_secret,
 };
@@ -463,7 +464,9 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
         "the APIs and modules that are on, beside those that always are"
     );
     let runtime = runtime()?;
-    let result = runtime.block_on(run_with(program, command, &configured));
+    // What a command does, it does for the deployment itself. A request and a
+    // job say otherwise.
+    let result = runtime.block_on(for_the_deployment(run_with(program, command, &configured)));
     drop(runtime);
     drop(telemetry);
     result
@@ -538,18 +541,30 @@ async fn run_with(
         .await
         .context("connecting to the databases")?;
     let off = program.off(switches, &resources).await?;
+    let resources = program.resources(resources, &off);
 
     if migrates {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
         for (module, migrator) in program.migrations_without(&off) {
-            database::migrate(resources.module(module)?.database.writer(), &[migrator])
-                .await
-                .with_context(|| format!("running the {module} module's migrations"))?;
+            database::migrate(
+                resources.module(module)?.database.writer().pool(),
+                &[migrator],
+            )
+            .await
+            .with_context(|| format!("running the {module} module's migrations"))?;
+        }
+        if resources.has_tenants() {
+            program.keep_tenants_apart(&off, &resources).await?;
         }
         tracing::info!("migrations applied");
     } else if matches!(command, Command::Serve | Command::Work) {
         program.check_migrated(&off, &resources).await?;
+    }
+    // Before anything reads a row: `migrate` reads none, and nor does the
+    // list of migrations.
+    if resources.has_tenants() && !matches!(command, Command::Migrate | Command::Migrations) {
+        program.check_tenants_apart(&off, &resources).await?;
     }
     // Before readiness can say yes, and before any request: a flood that
     // keeps the cores busy leaves no time to open them later (ADR 0136).
@@ -1388,7 +1403,7 @@ async fn list_migrations(
     let mut refused = Vec::new();
     for (module, migrator) in program.migrations_without(off) {
         let found = database::migration_status(
-            resources.module(module)?.database.writer(),
+            resources.module(module)?.database.writer().pool(),
             migrator,
             &format!("{module}._sqlx_migrations"),
         )

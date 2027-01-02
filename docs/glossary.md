@@ -135,6 +135,7 @@ The words that have a meaning of their own in Bento: in its docs, its code and i
 | **Error code** | A fixed name for something that went wrong, such as `users.email_taken`, for clients to go by. Once released, it never changes. |
 | **Page**, **cursor** | A list that can grow long comes in pages. A cursor is the mark that leads to the next one, or to the one before. |
 | **Snapshot** | A file that holds the API as it is, `server/schema.graphql` or `server/openapi.json`, or the built-in roles and policies, `server/built-ins.json`. A test fails while the code differs from it, so each change shows in the pull request. |
+| **Journey** | What somebody does with the API from start to end, such as signing up, as the requests that their client sends. Each is a file that [runs on the real program](testing.md#journeys). |
 
 ## Projects and releases
 

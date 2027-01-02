@@ -107,6 +107,7 @@ The example is the `billing` module of [add a module](add-a-module.md), as `carg
 ```sql
 CREATE TABLE billing.invoices (
     id          UUID PRIMARY KEY,
+    tenant_id   UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     owner_id    UUID NOT NULL,
     -- Encrypted: ENCRYPTED, in src/postgres.rs.
     name        BYTEA NOT NULL,
@@ -115,6 +116,7 @@ CREATE TABLE billing.invoices (
     created_at  TIMESTAMPTZ NOT NULL
 );
 
+CREATE INDEX invoices_tenant_idx ON billing.invoices (tenant_id, created_at, id);
 CREATE INDEX invoices_key_version_idx ON billing.invoices (key_version);
 
 -- The versions of the key that encrypts the module's values (ADR 0180).
@@ -135,9 +137,10 @@ Each version of the key is a change that admins read, so the module needs its ta
 **The list and the repository**, in `modules/billing/infrastructure/src/postgres.rs`. The list names each encrypted column once, and the repository gets the module's keys beside its database:
 
 ```rust
-/// What an invoice is called. Tied to its owner, who may read it.
+/// What an invoice is called. Tied to its owner, who may read it, and to its
+/// tenant.
 const NAME: EncryptedColumn =
-    EncryptedColumn::new("billing.invoices", "name").tied_to(&["owner_id"]);
+    EncryptedColumn::new("billing.invoices", "name").tied_to(&["owner_id", "tenant_id"]);
 
 /// The columns that the module encrypts.
 pub const ENCRYPTED: &[EncryptedColumn] = &[NAME];
@@ -148,14 +151,31 @@ pub struct PgInvoiceRepository {
 }
 ```
 
-**Tie a value to what decides who sees it**, here the invoice's owner. Else whoever can write to the database makes themselves the owner of somebody else's invoice, and has the server show them its name. Tied, it opens only beside the `owner_id` that it was written with.
+**Tie a value to what decides who sees it**, here the invoice's owner, and its [tenant](../architecture.md#tenants). Else whoever can write to the database makes themselves the owner of somebody else's invoice, and has the server show them its name. Tied, it opens only beside the `owner_id` and the `tenant_id` that it was written with. While a deployment has no tenants, the value is as one that is not tied to any.
 
-To write a row, ask for the key first, then store each value sealed, and `key_version` with it:
+**Say in `TABLES`**, in `src/lib.rs`, that the rows are looked up across tenants, since all of them are written anew after a change of the module's key, and whose the key is:
+
+```rust
+pub const TABLES: &[Table] = &[
+    Table::of_tenants("billing.invoices").looked_up_across(),
+    Table::of_tenants("billing.changes"),
+    Table::of_the_deployment("billing.data_keys", "the module has one key for every tenant"),
+];
+```
+
+To write a row, ask for the key first, then store each value sealed, and `key_version` with it. `Database::tenant_id` says for whom it is:
+
+```rust
+/// What an invoice's name is tied to, as `NAME` lists it.
+fn ties<'v>(owner: &'v Uuid, tenant: &'v Uuid) -> [Tie<'v>; 2] {
+    [("owner_id", Some(owner.as_bytes())), ("tenant_id", Some(tenant.as_bytes()))]
+}
+```
 
 ```rust
 let key = self.keys.to_write().await?;
-let owner = invoice.owner_id().as_uuid();
-let ties = [("owner_id", Some(owner.as_bytes().as_slice()))];
+let (owner, tenant) = (invoice.owner_id().as_uuid(), self.db.tenant_id()?);
+let ties = ties(&owner, &tenant);
 let row = key.row(invoice.id().as_uuid()).tied_to(&ties);
 sqlx::query(
     "INSERT INTO billing.invoices (id, owner_id, name, key_version, created_at) \
@@ -167,7 +187,7 @@ sqlx::query(
 .bind(row.version())
 ```
 
-To read rows, select `key_version` too (`name` is a `Vec<u8>` in `InvoiceRow`, and `key_version` an `i32`), and ask for the keys of all of them at once:
+To read rows, select `tenant_id` and `key_version` too (`name` is a `Vec<u8>` in `InvoiceRow`, `tenant_id` a `Uuid`, and `key_version` an `i32`), and ask for the keys of all of them at once:
 
 ```rust
 let versions = rows.iter().map(|row| row.key_version);
@@ -178,7 +198,7 @@ let invoices: Result<_, _> = rows.into_iter().map(|row| row.into_invoice(&keys))
 ```rust
 impl InvoiceRow {
     fn into_invoice(self, keys: &Opener) -> Result<Invoice, AppError> {
-        let ties = [("owner_id", Some(self.owner_id.as_bytes().as_slice()))];
+        let ties = ties(&self.owner_id, &self.tenant_id);
         let row = keys.row(self.id, self.key_version).tied_to(&ties);
         Ok(Invoice::restore(
             InvoiceId::from_uuid(self.id),
@@ -196,6 +216,7 @@ impl InvoiceRow {
 Manifest::new("billing")
     .access(billing_domain::authorization::MODULE_ACCESS)
     .migrations(&billing_infrastructure::MIGRATOR)
+    .tables(billing_infrastructure::TABLES)
     .encrypted(billing_infrastructure::ENCRYPTED)
 ```
 
@@ -238,7 +259,7 @@ What to watch for:
 - **A value is tied to its row's `id`, and to its table and column.** Renaming one, giving a row another id, or copying it in SQL leaves a value that does not open.
 - **The row's other columns can still be changed** by whoever can write to the database. Tie a value to each one beside which it must not count when that has changed: who may read it, as above, or where it goes. It has to be a `UUID` or a `TEXT`. Where it is null, its tie is `None`. Code that changes one of them writes the encrypted value again. Where another encrypted column took the place of [that one](#encrypt-a-column-that-holds-readable-values-already), name the readable one all the same, as the outbox does for the `recipient` of an email's text: the tie is then to what the two say, whichever holds it. That it is encrypted in the same row is not enough, since with `both` an instance encrypts an address that somebody else put there. Open that one first, and give its text as the tie, where you write too. Where it has none, that is an empty text if the readable column is `NOT NULL`, as that column holds then, and `None` if it may be null. A start refuses a list where that one has ties itself, or where the tied one has a [fingerprint](#find-a-row-by-an-encrypted-value).
 - **What a value is tied to can change between your read and your write.** Then the value opens no more. So write the value and that column in one `UPDATE`, or name what you read in the `WHERE`, such as `owner_id = $3`, or read the row `FOR UPDATE` in the same transaction.
-- **What a column's values are tied to is fixed once a row holds one.** With a column more in `tied_to`, one less, or the same in another order, none that was written before opens. So settle the list before the first release that has it.
+- **What a column's values are tied to is fixed once a row holds one.** With a column more in `tied_to`, one less, or the same in another order, none that was written before opens. So settle the list before the first release that has it. Only `tenant_id` may join it later, at its end: where that is all zeros, as in each row while there are no tenants, the value is as one that is not tied to it.
 - **Within a transaction**, read with `to_read_on(&mut tx, versions)`, which takes no second connection from the pool, and ask for `to_write()` before the transaction begins.
 - **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, one whose key is missing once `data_keys` is restored, and one whose key is locked with a root key that this process lacks once it has that.
 - **Only the table is encrypted.** Keep the value out of what else a module writes: logs, records of changes, the payloads of jobs, and [caches](cache-what-a-module-reads.md).

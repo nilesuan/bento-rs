@@ -15,8 +15,8 @@ use tracing::instrument::WithSubscriber as _;
 
 use crate::{
     cache::{
-        Cache, MemoryCache, Namespaced, RedisCache, RedisConnection, ping_redis, redis_connection,
-        redis_connection_apart,
+        Cache, MemoryCache, Namespaced, PerTenant, RedisCache, RedisConnection, ping_redis,
+        redis_connection, redis_connection_apart,
     },
     config::{Config, DatabaseEndpoint, Endpoint},
     database::{self, Database, Failing, KEEP_EVERY, Lending, Pass, ReadYourWrites},
@@ -77,6 +77,8 @@ pub struct Resources {
     /// Where callers' windows of read-your-writes are kept: see
     /// [`read_your_writes`](Self::read_your_writes).
     read_your_writes: Option<ReadYourWrites>,
+    /// See [`with_tenants`](Self::with_tenants).
+    has_tenants: bool,
 }
 
 /// A distinct pool of [`Resources`].
@@ -247,6 +249,7 @@ impl Resources {
                 pools: Vec::new(),
                 caches: Vec::new(),
                 read_your_writes: None,
+                has_tenants: false,
             },
         };
         // First, so that each pool goes by the name that this gives it.
@@ -306,6 +309,35 @@ impl Resources {
     /// without one, in this process's memory, which suits one instance.
     pub fn read_your_writes(&self) -> Option<ReadYourWrites> {
         self.read_your_writes.clone()
+    }
+
+    /// The same, in a deployment that has tenants
+    /// ([ADR 0220](../../../docs/adr/0220-keep-each-tenants-rows-apart.md)):
+    /// what each module keeps in its database and its cache is that of whom
+    /// the task works for ([`tenants::working_for`](crate::tenants::working_for)),
+    /// but for the modules of which `is_the_deployments` says that all they
+    /// keep is the deployment's, whoever is served.
+    #[must_use]
+    pub fn with_tenants(mut self, is_the_deployments: impl Fn(&str) -> bool) -> Self {
+        if self.has_tenants {
+            return self;
+        }
+        self.has_tenants = true;
+        for (name, module) in &mut self.modules {
+            let database = module.database.clone().with_tenants();
+            if is_the_deployments(name) {
+                module.database = database.of_the_deployment();
+            } else {
+                module.database = database;
+                module.cache = Arc::new(PerTenant::new(Arc::clone(&module.cache)));
+            }
+        }
+        self
+    }
+
+    /// Whether they are those of a deployment that has tenants.
+    pub fn has_tenants(&self) -> bool {
+        self.has_tenants
     }
 
     /// The database and cache of the module called `name`.
@@ -707,13 +739,16 @@ fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> Re
 
 #[cfg(test)]
 mod tests {
+    use kernel::TenantId;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,
     };
+    use uuid::Uuid;
 
     use crate::{
         cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime},
+        tenants::working_for,
         testing::pooler::{Lend, Names, pooler},
     };
 
@@ -763,6 +798,46 @@ mod tests {
             resources.module("billing"),
             Err(ResourceError::UnknownModule(_))
         ));
+    }
+
+    /// But for what a module says is the deployment's, which is everybody's.
+    #[tokio::test]
+    async fn with_tenants_a_module_keeps_what_is_of_whom_the_task_works_for() {
+        let plain = resources(&[("DATABASE_URL", "postgres://central/app")]).unwrap();
+        assert!(!plain.has_tenants() && !plain.module("orders").unwrap().database.has_tenants());
+
+        let resources = plain.with_tenants(|module| module == "files");
+        // Twice is as once: the program and a test may both say it.
+        let resources = resources.with_tenants(|_| panic!("it was said before"));
+        assert!(resources.has_tenants());
+        let (acme, globex) = (TenantId::generate(), TenantId::generate());
+        let kept = async |module: &str, whom: TenantId, value: &[u8]| {
+            let ModuleResources {
+                database, cache, ..
+            } = resources.module(module).unwrap();
+            assert!(database.has_tenants());
+            working_for(whom, async {
+                let before = cache.get("key").await.unwrap();
+                cache
+                    .set("key", value, Duration::from_secs(60))
+                    .await
+                    .unwrap();
+                (database.tenant_id().unwrap(), before)
+            })
+            .await
+        };
+
+        assert_eq!(kept("orders", acme, b"acme").await, (acme.as_uuid(), None));
+        let its_own = (globex.as_uuid(), None);
+        assert_eq!(kept("orders", globex, b"globex").await, its_own);
+        let of_acme = (acme.as_uuid(), Some(b"acme".to_vec()));
+        assert_eq!(kept("orders", acme, b"again").await, of_acme);
+
+        assert_eq!(kept("files", acme, b"all").await, (Uuid::nil(), None));
+        let of_everybody = (Uuid::nil(), Some(b"all".to_vec()));
+        assert_eq!(kept("files", globex, b"all").await, of_everybody);
+        let orders = resources.module("orders").unwrap();
+        assert!(orders.database.tenant_id().is_err(), "nobody said whose");
     }
 
     #[tokio::test]
@@ -822,8 +897,8 @@ mod tests {
         let module = |name| resources.module(name).unwrap().database;
         for (name, writer, reader) in [("orders", 20, 5), ("files", 3, 3)] {
             let database = module(name);
-            assert_eq!(size(database.writer()), writer, "{name}");
-            assert_eq!(size(database.reader()), reader, "{name}");
+            assert_eq!(size(database.writer().pool()), writer, "{name}");
+            assert_eq!(size(database.reader().pool()), reader, "{name}");
         }
     }
 
@@ -2449,7 +2524,8 @@ mod tests {
                         .module(module)
                         .expect("a module")
                         .database
-                        .writer(),
+                        .writer()
+                        .pool(),
                 )
                 .await;
             }

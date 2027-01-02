@@ -24,6 +24,7 @@ mod documents;
 pub mod fuzzing;
 pub mod generate;
 pub mod integrations;
+pub mod journeys;
 pub mod links;
 mod lockfile;
 mod metadata;
