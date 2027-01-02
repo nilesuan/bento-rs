@@ -1,7 +1,7 @@
 //! What is known of somebody, which counts for nothing in their password,
 //! however they write it there (ADR 0229).
 
-use std::{cmp::Reverse, collections::BTreeSet, iter, ops::RangeInclusive};
+use std::{iter, ops::RangeInclusive};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -14,8 +14,8 @@ pub struct KnownWords {
     /// Each forwards and backwards, the longest first, as the letters that
     /// [`letter`] makes of it.
     words: Vec<Vec<char>>,
-    /// Each as it is, for zxcvbn.
-    plain: BTreeSet<String>,
+    /// Each as it is, for zxcvbn, the longest first.
+    plain: Vec<String>,
 }
 
 impl KnownWords {
@@ -25,6 +25,10 @@ impl KnownWords {
     /// Anything shorter, such as `of`, says nothing about whose password it
     /// is. It is in bytes, since two characters make a whole name in Chinese.
     const LEAST_BYTES: usize = 3;
+    /// How many words count, the longest of them: an address, a name and what
+    /// a service is called have a third of that. Judging a password takes
+    /// longer with each, and a request may bring a hundred for a name.
+    const MOST_WORDS: usize = 100;
 
     /// These, and those of `texts`: each as a whole, by its words from the
     /// last to the first, on either side of an `@`, `/` or `:`, word by word,
@@ -43,11 +47,8 @@ impl KnownWords {
             }));
             known.add(&plain);
         }
-        known.words.sort_unstable_by(|one, other| {
-            let longest_first = |word: &Vec<char>| Reverse(word.len());
-            (longest_first(one), one).cmp(&(longest_first(other), other))
-        });
-        known.words.dedup();
+        known.words = longest(known.words, Vec::len);
+        known.plain = longest(known.plain, String::len);
         known
     }
 
@@ -65,7 +66,7 @@ impl KnownWords {
         {
             let plain: String = piece.chars().filter(|c| c.is_alphanumeric()).collect();
             if plain.len() >= Self::LEAST_BYTES {
-                self.plain.insert(plain);
+                self.plain.push(plain);
             }
             let word: Vec<char> = piece.chars().filter_map(letter).collect();
             let bytes: usize = word.iter().map(|c| c.len_utf8()).sum();
@@ -83,7 +84,7 @@ impl KnownWords {
 
     /// Whether `word`, which zxcvbn found, is one of them.
     pub(crate) fn hold(&self, word: &str) -> bool {
-        self.plain.contains(word)
+        self.plain.iter().any(|known| known == word)
     }
 
     /// `text` without the words that it holds, the longest first, nor the
@@ -116,6 +117,14 @@ impl KnownWords {
     pub(crate) fn count(&self) -> usize {
         self.words.len()
     }
+}
+
+/// As many of `words` as count, each once, the longest first.
+fn longest<T: Ord>(mut words: Vec<T>, length: fn(&T) -> usize) -> Vec<T> {
+    words.sort_unstable_by(|one, other| (length(other), one).cmp(&(length(one), other)));
+    words.dedup();
+    words.truncate(KnownWords::MOST_WORDS);
+    words
 }
 
 /// The letter that `c` is or stands for, as the `4` and the `@` in `4d@` do,
@@ -236,6 +245,17 @@ mod tests {
         ] {
             assert_eq!(rest(known, text), left, "{known}: {text}");
         }
+    }
+
+    /// So that a name cannot make a password take long to judge.
+    #[test]
+    fn of_very_many_words_the_longest_count() {
+        let many: Vec<String> = ('一'..='龥').take(127).map(String::from).collect();
+        let known = KnownWords::default().with([many.join(" ").as_str(), "lovelace"]);
+
+        assert_eq!(known.words.len(), KnownWords::MOST_WORDS);
+        assert_eq!(known.plain().len(), KnownWords::MOST_WORDS);
+        assert_eq!(known.taken_out_of("lovelace"), "");
     }
 
     #[test]

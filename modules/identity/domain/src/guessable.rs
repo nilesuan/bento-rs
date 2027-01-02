@@ -22,14 +22,9 @@ use crate::{KnownWords, NewPassword, judged_part::judged_chars, known_words::fol
 /// One to a line, in order. ADR 0229 says where they come from, and how to
 /// make them again.
 const COMMON: &str = include_str!("common_passwords.txt");
-/// How long a line of [`COMMON`] is, with the end of the line.
-const LINE: usize = 17;
-// Where Git writes other line ends, as it may on Windows, no password would
-// be found on the list: `.gitattributes` tells it not to.
-const _: () = assert!(
-    COMMON.len() == 3_000 * LINE,
-    "common_passwords.txt must have 3,000 lines that end in LF alone: check it out again"
-);
+/// How long a line of [`COMMON`] is, with its end, which Git may have
+/// written as it is on Windows: 16 digits and one character, or two.
+const LINE: usize = COMMON.len() / 3_000;
 
 /// How many guesses a password must take, at the least: as many as zxcvbn
 /// gives 3 of its 4 points for.
@@ -84,7 +79,7 @@ pub(crate) fn weakness(typed: &str, known: &KnownWords) -> Option<Weakness> {
         .or_else(|| {
             let unshifted: String = text.chars().map(unshifted).collect();
             let other = (unshifted != text).then_some(unshifted)?;
-            easy_to_read(&other, 1, known)
+            easy(&other, known)
         })
         .or_else(|| {
             let rest = known.taken_out_of(&text);
@@ -210,9 +205,12 @@ fn is_common(text: &str) -> bool {
 fn is_listed(text: &str) -> bool {
     let hash = Sha256::digest(text);
     let hex = hash.iter().take(8).map(|byte| format!("{byte:02x}"));
-    let line = hex.collect::<String>() + "\n";
+    let fingerprint: String = hex.collect();
     let (lines, _) = COMMON.as_bytes().as_chunks::<LINE>();
-    let found = lines.binary_search_by(|common| common.as_slice().cmp(line.as_bytes()));
+    let found = lines.binary_search_by(|line| {
+        let listed = line.iter().take(fingerprint.len());
+        listed.cmp(fingerprint.as_bytes())
+    });
     found.is_ok()
 }
 
@@ -449,6 +447,9 @@ mod tests {
             "a11b22c33d44e55f66g77h88i99j00k11",
             // Both.
             "aabb11ccdd22eeff33",
+            // The same with the shift key held for the digits.
+            "b!c@d#e$f%g^h&i*",
+            "))((**&&^^%%$$##",
             // The same word several times, in any writing.
             "пароль пароль пароль",
             "パスワードパスワードパスワード",
@@ -603,13 +604,15 @@ mod tests {
     /// Ten milliseconds on an ordinary processor, the most that #532 allows,
     /// and ten times that here: this build is not optimised, and other tests
     /// run beside it. The first three are the slowest that a search of two
-    /// hours found.
+    /// hours found. A name of a hundred words makes none of them slower.
     #[test]
     fn no_password_takes_long_to_judge() {
+        let name: Vec<String> = ('一'..='龥').take(127).map(String::from).collect();
+        let known = known().with([name.join(" ").as_str()]);
         for slow in [
+            "(1a775$!@a1a7+56!4+1a7@5aa$91@ada1999|9b@5929+1@$@$@@9+1@$@@1@(+1+$",
             "9<!!6+($$aab(+a!6+($(|55!<$+@1!a+1(65696179||b+12.12.1999b.12.1999!",
-            "<qwpassw1rd51a9@77+<a@17<7571a1(b1756$4@9977<b|$956$4@9977<b|45ada4a+",
-            "a$a|+717@1ada$a(1717a1ada|a(1715a9a(a7b(17a5a9aadaa(49!<a9b6b54(@9!|",
+            "0%abab798|50!5a1a77ada50a5a1aabab05065b1a[79805665b1{499805<|5b1449",
             &"4@8({[<369!1|70$5+%2abc".repeat(5),
             &"0123456789".repeat(12),
             &"a".repeat(128),
@@ -617,7 +620,7 @@ mod tests {
         ] {
             let quickest = (0..5).map(|_| {
                 let start = Instant::now();
-                weakness(slow, &known());
+                weakness(slow, &known);
                 start.elapsed()
             });
             let took = quickest.min().unwrap();
