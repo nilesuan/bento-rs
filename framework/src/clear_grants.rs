@@ -320,11 +320,11 @@ mod tests {
         let (tenant, ada) = (TenantId::generate(), Uuid::now_v7());
         let printed = printed_of(Some(tenant), of(id, Some(ada)), &[], 0);
         let first = format!("access.principals {ID}: the row is the tenant {tenant}'s\n");
-        assert!(printed.starts_with(&first), "{printed}");
+        assert!(printed.starts_with(&first));
         assert!(printed.contains(&format!("/api/v1/access/changes?principal={ada}")));
         let printed = printed_of(Some(tenant), of(id, None), &[], 0);
-        assert!(printed.contains("Nothing says whose it is"), "{printed}");
-        assert!(!printed.contains("/api/v1"), "{printed}");
+        assert!(printed.contains("Nothing says whose it is"));
+        assert!(!printed.contains("/api/v1"));
 
         let admin = RoleName::parse("admin").expect("a name");
         let row = BrokenHolder::Role {
@@ -334,7 +334,7 @@ mod tests {
         };
         let printed = printed_of(Some(tenant), row, &[], 0);
         let back = format!("  my-api attach-policy --tenant {tenant} admin AdministratorAccess\n");
-        assert!(printed.contains(&back), "{printed}");
+        assert!(printed.contains(&back));
     }
 
     /// Its policies do not come back by themselves: without this, nobody

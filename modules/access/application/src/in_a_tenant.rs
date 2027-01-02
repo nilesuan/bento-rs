@@ -77,7 +77,7 @@ fn an_order_of(customer: &Actor, action: Action) -> AccessRequest {
     order.with(CUSTOMER_ID, id)
 }
 
-fn the_account_of(person: &Actor, action: Action) -> AccessRequest {
+fn on_the_user(person: &Actor, action: Action) -> AccessRequest {
     let id = person.principal_id().expect("a person");
     action.on(format!("urn:bento::users:user/{id}"))
 }
@@ -130,23 +130,23 @@ async fn a_tenants_admin_decides_about_the_tenants_things_and_no_others() {
     let in_globex = Actor::user(admin.user_id().unwrap()).in_tenant(globex);
     let outside = Actor::user(admin.user_id().unwrap());
     let role = || PUT_ROLE.on("urn:bento::access:role/editor");
-    let to_ada = || the_account_of(&ada, ATTACH_USER_POLICY);
+    let to_ada = || on_the_user(&ada, ATTACH_USER_POLICY);
     let rollout = || SET_ROLLOUT.on(ANY_FEATURE);
 
     for (who, asks, may) in [
         (&ada, an_order_of(&ada, GET_ORDER), true),
         (&ada, an_order_of(&admin, GET_ORDER), false),
         (&ada, role(), false),
-        (&ada, the_account_of(&ada, CHANGE_PASSWORD), true),
-        (&ada, the_account_of(&admin, GET_USER), false),
+        (&ada, on_the_user(&ada, CHANGE_PASSWORD), true),
+        (&ada, on_the_user(&admin, GET_USER), false),
         (&ada, LIST_ENABLED.on(ANY_FEATURE), true),
         (&admin, an_order_of(&ada, CANCEL_ORDER), true),
         (&admin, role(), true),
         // Of what Ada holds in the tenant, though it names her account.
         (&admin, to_ada(), true),
-        (&admin, the_account_of(&ada, GET_USER), false),
-        (&admin, the_account_of(&ada, CHANGE_PASSWORD), false),
-        (&admin, the_account_of(&admin, CHANGE_PASSWORD), true),
+        (&admin, on_the_user(&ada, GET_USER), false),
+        (&admin, on_the_user(&ada, CHANGE_PASSWORD), false),
+        (&admin, on_the_user(&admin, CHANGE_PASSWORD), true),
         (&admin, rollout(), false),
         // Their role is Acme's alone.
         (&in_globex, an_order_of(&ada, CANCEL_ORDER), false),
@@ -154,7 +154,7 @@ async fn a_tenants_admin_decides_about_the_tenants_things_and_no_others() {
         (&in_globex, to_ada(), false),
         (&outside, role(), false),
         (&outside, rollout(), false),
-        (&outside, the_account_of(&ada, GET_USER), false),
+        (&outside, on_the_user(&ada, GET_USER), false),
     ] {
         assert_eq!(harness.allows(who, &asks).await, may, "{who:?} {asks:?}");
     }
@@ -234,7 +234,7 @@ async fn a_tenant_decides_what_its_people_do_there_with_their_own_account() {
     let in_acme = member(&harness, acme, &[]).await;
     let outside = Actor::user(in_acme.user_id().unwrap());
     let in_globex = outside.clone().in_tenant(globex);
-    let own = the_account_of(&outside, CHANGE_PASSWORD);
+    let own = on_the_user(&outside, CHANGE_PASSWORD);
 
     take_off(&harness, acme, "authenticated", "UsersSelfService").await;
     take_off(&harness, acme, "authenticated", "OrdersSelfService").await;
@@ -259,7 +259,7 @@ async fn a_use_case_says_what_else_is_the_callers_own() {
     let harness = Harness::with_tenants(MODULES).await;
     let acme = TenantId::generate();
     let ada = member(&harness, acme, &["admin"]).await;
-    let another = the_account_of(&Actor::user(Uuid::now_v7()), CHANGE_PASSWORD);
+    let another = on_the_user(&Actor::user(Uuid::now_v7()), CHANGE_PASSWORD);
 
     assert!(!harness.allows(&ada, &another).await);
     assert!(harness.allows(&ada, &another.on_own_account()).await);
@@ -395,7 +395,7 @@ async fn a_list_asks_about_each_item_as_about_one() {
     let all = [
         an_order_of(&ada, GET_ORDER),
         LIST_ENABLED.on(ANY_FEATURE),
-        the_account_of(&ada, GET_USER),
+        on_the_user(&ada, GET_USER),
         an_order(GET_ORDER),
     ];
     let authorizer = &harness.use_cases.authorizer;
