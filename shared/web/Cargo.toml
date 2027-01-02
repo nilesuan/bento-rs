@@ -19,6 +19,7 @@ axum.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
@@ -30,7 +31,6 @@ futures-util.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 kernel = { workspace = true, features = ["testing"] }
 proptest.workspace = true
-serde_json.workspace = true
 # `test-util`: tests that stop the clock, so that a wait takes no time.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

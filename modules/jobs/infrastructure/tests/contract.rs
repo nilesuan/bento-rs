@@ -2085,6 +2085,8 @@ mod dead_jobs {
         assert_eq!(list(None).await, [other, newer.clone(), older.clone()]);
         assert_eq!(list(Some(DELETE_CONTENT)).await, [newer, older]);
         assert!(list(Some("files:deletecontent")).await.is_empty());
+        // Postgres holds no NUL in a text, and refuses one that is bound.
+        assert!(list(Some("files:DeleteContent\0")).await.is_empty());
     }
 
     /// Five dead jobs of one kind, as the list orders them, the second and
