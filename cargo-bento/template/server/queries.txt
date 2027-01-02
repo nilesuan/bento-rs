@@ -1,0 +1,7 @@
+# How many queries each list makes of its database, however many rows it has
+# (server/tests/api/queries.rs). The tests write this file, with DATABASE_URL set:
+# UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries
+# example:start
+GET /api/v1/orders 3
+query orders 3
+# example:end

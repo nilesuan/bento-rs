@@ -304,7 +304,7 @@ impl Table {
 }
 
 /// The framework's modules alone, as `program` is called.
-fn without_modules(program: &Program) -> Program {
+pub(crate) fn without_modules(program: &Program) -> Program {
     Bento::new(program.service()).build()
 }
 
@@ -367,7 +367,7 @@ fn assert_listed(
 
 /// The route of `routes` that `request` reaches: of those whose parameters
 /// it fills, the one with the fewest, as the router picks it.
-fn route(routes: &BTreeSet<String>, request: &str) -> String {
+pub(crate) fn route(routes: &BTreeSet<String>, request: &str) -> String {
     let path = request.split('?').next().unwrap_or_default();
     routes
         .iter()

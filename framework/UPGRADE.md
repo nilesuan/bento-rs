@@ -90,6 +90,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `impl Authorizer for`, and in it `fn authorize`.
 - **Do:** move what it refuses into its `decide`. Leave out `decider_for`, whose default asks `decide` each time; hand on another's only where yours allows whatever that one does.
 
+### Name what makes a row of each list
+
+- **Likely to matter:** to a project with modules of its own. A new test asks for each of their lists, over REST and GraphQL, on Postgres with 2 rows and again with 20. It fails where that takes more queries, since a list that asks the database again for each of its rows is slow for whoever has many. The upgrade brings the test, in `server/tests/api/queries.rs`, and `server/queries.txt`, which says how many queries each list makes. Both know the example's list at most, so until the project adds its own, the test `every_list_has_a_row` fails.
+- **Search for:** what `cargo test -p server --test api every_list_has_a_row` names.
+- **Do:** give each list its row in `LISTS`, in `server/tests/api/queries.rs`: the route, the field, and the requests that make one row of it, such as `list("GET /api/v1/invoices", "invoices").rows(&[("POST /api/v1/invoices", Some(r#"{ "name": "Invoice <n>" }"#))])`. Then set `DATABASE_URL`, as for the other tests on Postgres, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries`, and commit `server/queries.txt`. Where that prints that a list asks again for each of its rows, have it load what they all need in one query, such as with `WHERE id = ANY($1)`. [Bento's guide to testing](https://github.com/nilesuan/bento-rs/blob/main/docs/testing.md#writing-tests) says what else a row may hold.
+
 ### Ask a module's database for its pool where a function takes one
 
 - **Likely to matter:** hardly. `Database::writer()` and `reader()` gave sqlx's `&PgPool`, and now give `platform::database::Connections`, which know for which [tenant](https://github.com/nilesuan/bento-rs/blob/main/docs/architecture.md#tenants) the task works. They take the calls that the pool takes, such as `.fetch_all(self.db.reader())` and `self.db.writer().begin()`, so an adapter that `cargo xtask new-module` wrote compiles as it is. One that hands them to a function of its own that takes a `&PgPool`, or holds a connection for several statements, does not.

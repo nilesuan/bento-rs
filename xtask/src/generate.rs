@@ -272,6 +272,9 @@ pub(crate) enum At {
     /// the list that it opens, whose entries have a line each: below the last
     /// line that holds the second text, or first where none does.
     Manifest(&'static str, &'static str),
+    /// Each line above the first that comes after it, in a file of lines in
+    /// order.
+    InOrder,
 }
 
 /// A file's Rust code, read for where its brackets and its entries are.
@@ -396,6 +399,16 @@ fn in_manifest(manifest: &str, opening: &str, holding: &str) -> Option<usize> {
     Some(below.map_or(first, |(end, _)| end))
 }
 
+/// `text`, whose lines are in order, with each of `added` in its place.
+fn in_order(text: &str, added: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    for line in added.lines() {
+        let after = lines.iter().position(|other| *other > line);
+        lines.insert(after.unwrap_or(lines.len()), line);
+    }
+    lines.join("\n") + "\n"
+}
+
 /// The start of the line that `at` is on.
 fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |end| end + 1)
@@ -420,6 +433,9 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
         format!("{before}{lines}{after}")
     };
     let lines = format!("{addition}\n");
+    if at == At::InOrder {
+        return Ok(Some(in_order(text, addition)));
+    }
     if let At::Manifest(opening, holding) = at {
         let place = in_manifest(text, opening, &names.fill(holding));
         return Ok(place.map(|place| insert(place, &lines)));
@@ -433,7 +449,7 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
     }
     let code = Code::read(text)?;
     Ok(match at {
-        At::Manifest(..) | At::Mods => None,
+        At::Manifest(..) | At::Mods | At::InOrder => None,
         At::Start(texts) => code
             .inside(&fill(texts))
             .map(|inside| insert(inside.range.start, &format!("\n{addition}"))),
@@ -777,6 +793,7 @@ impl std::fmt::Display for At {
                 "in `{opening}`, below the last line with `{}`, if there is one",
                 holding.trim()
             ),
+            Self::InOrder => write!(f, "among its lines, in order"),
         }
     }
 }
@@ -1097,6 +1114,20 @@ mod tests {
             added(tested, At::EndOfFile, "fn z() {}").as_deref(),
             Some("fn a() {}\n\nfn z() {}\n\n#[cfg(test)]\nmod tests {}\n")
         );
+    }
+
+    #[test]
+    fn an_addition_to_lines_in_order_keeps_them_so() {
+        let lines = "GET /b 3\nquery b 3";
+        for (text, with_it) in [
+            ("# Why.\n", "# Why.\nGET /b 3\nquery b 3\n"),
+            (
+                "# Why.\nGET /a 3\nGET /c 2\nquery c 2\n",
+                "# Why.\nGET /a 3\nGET /b 3\nGET /c 2\nquery b 3\nquery c 2\n",
+            ),
+        ] {
+            assert_eq!(added(text, At::InOrder, lines).as_deref(), Some(with_it));
+        }
     }
 
     /// A line of another table, such as one that patches a dependency, may

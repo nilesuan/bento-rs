@@ -1,6 +1,6 @@
 [package]
 name = "bento-testing"
-description = "What the end-to-end tests of a program made with Bento share: the program in memory, its users and requests, and the checks that its API follows Bento's rules."
+description = "What the end-to-end tests of a program made with Bento share: the program in memory or on Postgres, its users and requests, and the checks that its API follows Bento's rules."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,13 +15,15 @@ name = "testing"
 [dependencies]
 framework.workspace = true
 kernel.workspace = true
-platform.workspace = true
+# `testing`: what sees the statements that a request runs.
+platform = { workspace = true, features = ["testing"] }
 access-application.workspace = true
 access-domain.workspace = true
 files-domain.workspace = true
 files-infrastructure.workspace = true
 identity-domain.workspace = true
 identity-infrastructure.workspace = true
+jobs-infrastructure.workspace = true
 notifications-domain.workspace = true
 notifications-infrastructure.workspace = true
 async-trait.workspace = true
@@ -29,6 +31,7 @@ axum.workspace = true
 http-body-util.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 tower.workspace = true
 url.workspace = true

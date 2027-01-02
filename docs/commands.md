@@ -69,5 +69,6 @@ The commands below are there in such a project too, for its own code.
 | `cargo xtask new-use-case <module> <UseCase>` | Write a use case, such as `GetInvoice`, with its REST route, its GraphQL field and its tests ([guide](guides/add-a-use-case.md)) |
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
 | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
+| `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries` | Update `server/queries.txt`, which says how many queries each list makes, once a list is new or makes more or fewer. It needs Postgres, in `DATABASE_URL` ([testing](testing.md#writing-tests)) |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
 | `cargo xtask rename <name>` | Give a project another name, or a copy of this repository its first, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |

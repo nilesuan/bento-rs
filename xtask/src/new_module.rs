@@ -37,6 +37,7 @@ const VERSION: &str = "00000000000000";
 
 const PROGRAM: &str = "server/src/lib.rs";
 const REFUSALS: &str = "server/tests/api/refusals.rs";
+const QUERIES: &str = "server/tests/api/queries.rs";
 
 /// Each place that names every module, and what a new one adds there.
 ///
@@ -124,6 +125,21 @@ warehouse-infrastructure.workspace = true",
                 .post_as(&owner, "/api/v1/tiny-widgets", json!({ "name": "First" }))
                 .await),
         ),"#,
+    ),
+    (
+        QUERIES,
+        At::End(&["const LISTS: &[List] = &["]),
+        r##"    // warehouse
+    list("GET /api/v1/tiny-widgets", "tinyWidgets")
+        .rows(&[("POST /api/v1/tiny-widgets", Some(r#"{ "name": "New" }"#))]),"##,
+    ),
+    (
+        // Whether the caller's token was revoked, the caller's policies, and
+        // the page.
+        "server/queries.txt",
+        At::InOrder,
+        "GET /api/v1/tiny-widgets 3
+query tinyWidgets 3",
     ),
 ];
 
@@ -705,6 +721,20 @@ mod tests {
         );
         assert_eq!(stand_in_left(&copy, &made.written), None);
         assert_eq!(copy.new_violations(), [""; 0]);
+
+        // A new list asks the database for what the example's does.
+        let queries = copy.read("server/queries.txt");
+        let of = |list: &str| queries.lines().find_map(|line| line.strip_prefix(list));
+        for (new, examples) in [
+            ("GET /api/v1/arctic-foxes ", "GET /api/v1/orders "),
+            ("query arcticFoxes ", "query orders "),
+        ] {
+            assert_eq!(
+                of(new),
+                of(examples),
+                "{new}: say in ADDITIONS, in xtask/src/new_module.rs, how many queries it makes"
+            );
+        }
     }
 
     /// The first module of a project that has taken the example out goes

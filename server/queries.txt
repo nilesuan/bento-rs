@@ -1,0 +1,47 @@
+# How many queries each list makes of its database, however many rows it has
+# (server/tests/api/queries.rs). The tests write this file, with DATABASE_URL set:
+# UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- --ignored queries
+GET /api/v1/access/changes 3
+GET /api/v1/audit/changes 10
+GET /api/v1/auth/connected-apps 3
+GET /api/v1/features 3
+GET /api/v1/features/enabled 3
+GET /api/v1/files 3
+GET /api/v1/groups 3
+GET /api/v1/groups/{group}/members 6
+GET /api/v1/identity/changes 3
+GET /api/v1/jobs/dead 3
+GET /api/v1/orders 3
+GET /api/v1/policies 3
+GET /api/v1/roles 3
+GET /api/v1/service-accounts 3
+GET /api/v1/service-accounts/{id}/groups 5
+GET /api/v1/service-accounts/{id}/policies 5
+GET /api/v1/service-accounts/{id}/roles 5
+GET /api/v1/service-accounts/{id}/secrets 4
+GET /api/v1/users 3
+GET /api/v1/users/{id}/groups 4
+GET /api/v1/users/{id}/policies 4
+GET /api/v1/users/{id}/roles 4
+query accessChanges 3
+query auditChanges 10
+query clientSecrets 4
+query connectedApps 3
+query deadJobs 3
+query enabledFeatures 3
+query features 3
+query files 3
+query groupMembers 6
+query groups 3
+query identityChanges 3
+query orders 3
+query policies 3
+query roles 3
+query serviceAccountGroups 5
+query serviceAccountPolicies 5
+query serviceAccountRoles 5
+query serviceAccounts 3
+query userGroups 4
+query userPolicies 4
+query userRoles 4
+query users 3

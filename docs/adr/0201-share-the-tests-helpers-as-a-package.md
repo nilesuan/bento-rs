@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0117](0117-ship-bento-as-packages.md): the helpers of the end-to-end tests are a package of their own, `bento-testing`, tried in a project outside this repository
+- Amended by [0235](0235-keep-how-many-queries-each-list-makes.md): `bento-testing` also starts a program on Postgres, and checks how many queries each list makes
 
 ## Context
 

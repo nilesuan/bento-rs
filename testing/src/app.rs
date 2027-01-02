@@ -1,5 +1,6 @@
-//! A program started in memory: its real modules, workers and router, with
-//! no database, network or port.
+//! A program started in this process: its real modules, workers and router,
+//! with no network or port, and its stores in memory, or in Postgres for a
+//! test of what it asks of its database.
 
 use std::{
     num::{NonZeroU32, NonZeroUsize},
@@ -25,10 +26,17 @@ use framework::{
 };
 use identity_domain::{AppDocuments, RevokedTokens};
 use identity_infrastructure::{InMemoryAppDocuments, InMemoryRevokedTokens};
+use jobs_infrastructure::PgJobQueue;
 use kernel::{AppError, Clock, JobKind, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::jobs::SEND_EMAIL;
 use notifications_infrastructure::InMemoryMailbox;
-use platform::{database::ReadYourWrites, hosts::AllowedHost};
+use platform::{
+    config::Config,
+    crypto::ModuleKeys,
+    database::{self, ReadYourWrites},
+    hosts::AllowedHost,
+    resources::{Opening, Resources},
+};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -115,6 +123,27 @@ pub struct TestApp {
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
     blobs: CountedBlobs,
+}
+
+/// What the modules reach that is neither a store nor the job queue.
+struct Outside {
+    mail_server: Arc<MailServer>,
+    clock: Arc<TestClock>,
+    blobs: CountedBlobs,
+}
+
+impl Default for Outside {
+    fn default() -> Self {
+        let clock = Arc::new(TestClock::default());
+        Self {
+            mail_server: Arc::default(),
+            blobs: CountedBlobs {
+                memory: InMemoryBlobStore::with_clock(clock.clone()),
+                read: Arc::default(),
+            },
+            clock,
+        }
+    }
 }
 
 /// Where the app's emails go: a mailbox, but while a test has the mail
@@ -214,29 +243,76 @@ impl TestApp {
     /// `settings.request_timeout`, as the erasure of a deleted user's data
     /// expects.
     pub async fn with(program: &Program, options: Options) -> Self {
-        let mail_server = Arc::new(MailServer::default());
-        let clock = Arc::new(TestClock::default());
-        let blobs = CountedBlobs {
-            memory: InMemoryBlobStore::with_clock(clock.clone()),
-            read: Arc::default(),
-        };
-        let request_timeout = options.settings.request_timeout;
+        let outside = Outside::default();
         let modules = program
             .in_memory(InMemory {
-                settings: options.settings,
-                email: mail_server.clone(),
-                blobs: Arc::new(blobs.clone()),
-                clock: clock.clone(),
-                revoked_tokens: options.revoked_tokens,
-                app_documents: options.app_documents,
+                settings: options.settings.clone(),
+                email: outside.mail_server.clone(),
+                blobs: Arc::new(outside.blobs.clone()),
+                clock: outside.clock.clone(),
+                revoked_tokens: options.revoked_tokens.clone(),
+                app_documents: options.app_documents.clone(),
             })
             .await
             .expect("the modules start");
+        Self::serving(modules, outside, options).await
+    }
+
+    /// `program`, with its modules' stores, and its job queue, in the
+    /// Postgres database at `url`, whose tables it makes first: what each
+    /// request asks of it is what it asks of a deployment's
+    /// ([`queries`](crate::queries)). The emails and the files' contents stay
+    /// in memory. Of `options`, it ignores the list of revoked tokens and
+    /// what apps say of themselves, which it has as a server would.
+    pub async fn on_postgres(program: &Program, url: &str, options: Options) -> Self {
+        let outside = Outside::default();
+        let config = Config::from_lookup("tests", &program.module_names(), |name| match name {
+            "DATABASE_URL" => Some(url.to_owned()),
+            // For one test, which sends its requests one by one.
+            "DATABASE_MAX_CONNECTIONS" => Some("4".to_owned()),
+            _ => None,
+        })
+        .expect("a valid configuration");
+        // It runs the migrations next.
+        let migrates = true;
+        let resources = Resources::connect(&config, migrates, Opening::OnFirstUse)
+            .await
+            .expect("the database");
+        for (module, migrator) in program.migrations() {
+            let module = resources.module(module).expect("a module");
+            database::migrate(module.database.writer().pool(), &[migrator])
+                .await
+                .expect("the module's tables");
+        }
+        let jobs = resources.module("jobs").expect("a module").database;
+        let keys = ModuleKeys::start(
+            "jobs",
+            jobs.clone(),
+            jobs_infrastructure::ENCRYPTED,
+            &options.settings.encryption,
+        );
+        let queue = PgJobQueue::new(jobs, keys.await.expect("the module's key"));
+        let modules = program
+            .postgres(
+                &resources,
+                outside.mail_server.clone(),
+                Some(Arc::new(outside.blobs.clone())),
+                Arc::new(queue),
+                &options.settings,
+                outside.clock.clone(),
+            )
+            .await
+            .expect("the modules start");
+        Self::serving(modules, outside, options).await
+    }
+
+    /// The app, which answers with `modules`.
+    async fn serving(modules: Modules, outside: Outside, options: Options) -> Self {
         let health = Health::default();
         let router = App {
             modules: modules.clone(),
             health: health.clone(),
-            request_timeout,
+            request_timeout: options.settings.request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             files: modules.files.is_some().then_some(FileLimits {
                 max_bytes: MAX_UPLOAD_BYTES,
@@ -256,6 +332,11 @@ impl TestApp {
         // As the workers do when a server starts: each schedule begins now.
         let mut scheduler = Scheduler::new(&modules);
         scheduler.look().await;
+        let Outside {
+            mail_server,
+            clock,
+            blobs,
+        } = outside;
         Self {
             router,
             modules,
