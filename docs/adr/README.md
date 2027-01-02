@@ -32,7 +32,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; extended by 0012, amended by 0027, 0028, 0055, 0088 and 0220 |
-| [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
+| [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 and 0248 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 and 0045 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0014, 0015, 0025, 0026, 0038, 0039, 0085, 0146, 0222 and 0229 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129, 0140, 0183 and 0221 |
@@ -135,7 +135,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 and 0200 |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
-| [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted; amended by 0154 |
+| [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted; amended by 0154 and 0248 |
 | [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md) | Measure the backlogs of jobs and of email, from every process that runs or queues them | accepted |
 | [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md) | Size each database pool by its own variable, and let a connection pooler stand in front of Postgres | accepted; amended by 0125 and 0136 |
 | [0114](0114-give-each-checkout-its-own-build-folder.md) | Give each checkout its own build folder, copy compiled dependencies between them with `cargo xtask copy-dependencies`, and trim the dependencies' debug info to line tables | accepted; amended by 0161 |
@@ -215,7 +215,7 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0225](0225-run-jobs-on-a-schedule.md) | Run jobs on a schedule, one for each of its times, and none until an admin turns it on: the scheduler claims a time in a small table of the jobs module, and a job asks at its turn whether another of its schedule runs (amends 0019, 0086 and 0134) | accepted |
 | [0229](0229-refuse-a-new-password-that-is-easy-to-guess.md) | Refuse a new password that is easy to guess: one that many people use, one that zxcvbn reaches too soon, or one made of the person's address or name or of the service's; and ask for 15 characters (amends 0008, 0038 and 0137) | accepted |
 | [0230](0230-let-in-only-tokens-with-a-given-claim.md) | Let in only tokens with a given claim, behind an identity provider that serves other people too: unset by default, and a 403 for everyone else (amends 0015) | accepted |
-| [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) | Keep the list of revoked tokens in the identity module's database where there is no cache server: an unlogged table, which every instance reads with each token, and which begins again when Postgres restarts or is replaced (amends 0026, 0039, 0099 and 0186) | accepted |
+| [0231](0231-keep-the-list-of-revoked-tokens-in-postgres-without-a-cache-server.md) | Keep the list of revoked tokens in the identity module's database where there is no cache server: an unlogged table, which every instance reads with each token, and which begins again when Postgres restarts or is replaced (amends 0026, 0039, 0099 and 0186) | accepted; amended by 0248 |
 | [0232](0232-count-attempts-in-postgres-and-in-each-process-without-a-cache-server.md) | Count attempts in the identity module's database where there is no cache server, and in each process too, so that no key gets more than its limit from an instance whatever happens to the table (amends 0038 and 0039) | accepted |
 | [0234](0234-read-the-callers-policies-once-for-a-list.md) | Read the caller's policies once for a list: the first request gives what asks about the items (amends 0071, 0080 and 0120) | accepted |
 | [0235](0235-keep-how-many-queries-each-list-makes.md) | Keep how many queries each list makes, and fail a list that makes one for each row (amends 0201) | accepted |
@@ -226,3 +226,4 @@ The commands that 0059, 0061 and 0067 put in `.github/AGENTS.md`, which run zizm
 | [0240](0240-go-through-each-upgrade-in-a-test.md) | Go through an upgrade from the last release to this version, back and forward again, in a test that runs for a change to what two releases share (amends 0045) | accepted |
 | [0241](0241-measure-load-beside-the-last-release.md) | Measure load beside the last release, with a program of our own that starts both builds and reads each answer, and report it each week | accepted |
 | [0242](0242-answer-only-for-the-hosts-that-a-deployment-lists.md) | Answer only for the hosts that a deployment lists, off by default, and the health probes for any | accepted |
+| [0248](0248-answer-503-while-the-database-is-busy.md) | Answer 503 `request.server_busy`, not 500, while a database has no connection free in time or gives up on a statement: told from the error's causes where it becomes an answer, so that no adapter changes, and logged as one `WARN` in 5 seconds (amends 0006, 0111 and 0231) | accepted |

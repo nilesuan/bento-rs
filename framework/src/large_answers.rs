@@ -186,11 +186,7 @@ fn leave_out_others(
     operations: &[AnswerSize],
     room: &mut Room,
 ) -> Result<(), Refused> {
-    let answers = match answer {
-        BatchResponse::Single(answer) => slice::from_mut(answer),
-        BatchResponse::Batch(answers) => answers,
-    };
-    let mut others: Vec<_> = answers
+    let mut others: Vec<_> = each_answer(answer)
         .iter_mut()
         .zip(operations)
         .filter(|(_, operation)| !operation.has_mutated())
@@ -203,6 +199,14 @@ fn leave_out_others(
         length -= its_length;
     }
     Ok(())
+}
+
+/// What each operation of a request answers, in their order.
+pub fn each_answer(answer: &mut BatchResponse) -> &mut [async_graphql::Response] {
+    match answer {
+        BatchResponse::Single(answer) => slice::from_mut(answer),
+        BatchResponse::Batch(answers) => answers,
+    }
 }
 
 /// One answer, or those to a batch.
@@ -710,7 +714,9 @@ impl AnswerSize {
         self.lock().grow(bytes)
     }
 
-    fn has_mutated(&self) -> bool {
+    /// Whether one of its mutations has begun, which may have written
+    /// something.
+    pub fn has_mutated(&self) -> bool {
         self.lock().has_mutated
     }
 

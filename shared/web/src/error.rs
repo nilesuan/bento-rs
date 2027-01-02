@@ -9,6 +9,8 @@ use kernel::{AppError, ErrorKind};
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::busy;
+
 /// An [`AppError`] on its way out over HTTP. Handlers return [`ApiResult`]
 /// and use `?` on use-case results.
 #[derive(Debug)]
@@ -46,6 +48,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let err = self.0;
         log_if_internal(&err);
+        if busy::is_busy(&err) {
+            return busy::response();
+        }
         let status = status_for(err.kind());
         let mut response = problem(status, err.code(), err.message());
         if status == StatusCode::UNAUTHORIZED {
@@ -115,6 +120,9 @@ pub struct Unlogged;
 /// an `AppError` implicitly: that drops the extensions.
 pub fn graphql_error(err: AppError) -> async_graphql::Error {
     log_if_internal(&err);
+    if busy::is_busy(&err) {
+        return busy::graphql();
+    }
     let code = graphql_code(err.kind());
     let reason = err.code();
     let retry_after = err.retry_after().map(retry_after_secs);
@@ -180,11 +188,14 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 /// cause's own `Debug`, which may quote what no log may: a database
 /// error's quotes the values of the row that broke a constraint.
 ///
+/// One that says only that the server [is busy](crate::is_busy) is no
+/// `ERROR`: `framework` logs it as a `WARN`, and not each of them.
+///
 /// [`ApiError`] and [`graphql_error`] call it. A route that answers in a
 /// form of its own, as OAuth's token endpoint does, calls it before it
 /// answers an internal error.
 pub fn log_if_internal(err: &AppError) {
-    if err.kind() == ErrorKind::Internal {
+    if err.kind() == ErrorKind::Internal && !busy::logged_as_busy(err) {
         match err.source() {
             Some(source) => tracing::error!(error = source, details = ?err, "internal error"),
             None => tracing::error!(details = ?err, "internal error"),

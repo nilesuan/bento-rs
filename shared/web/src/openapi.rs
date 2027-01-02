@@ -61,7 +61,10 @@ impl Modify for ApiConventions {
                     .description(
                         "An error, as RFC 9457 problem details with the stable `code`. A 401 \
                          carries `WWW-Authenticate: Bearer`, and a refusal that says how long \
-                         to wait carries `Retry-After`.",
+                         to wait carries `Retry-After`. While a database is too busy, any route \
+                         may answer 503 `request.server_busy`: with `Retry-After`, the request \
+                         wrote nothing, and may be sent again as it is; without, it may have \
+                         saved something.",
                     )
                     .content(
                         "application/problem+json",

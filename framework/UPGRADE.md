@@ -54,6 +54,12 @@ One deploy takes a project here from 0.5.0 or later.
 - **Search for:** `CACHE_URL` in the deployment's settings.
 - **Do:** nothing, to keep it: with a cache server, nothing changes. To take it away, follow "Moving the list from a cache server to Postgres" in [run the image](https://github.com/nilesuan/bento-rs/blob/main/docs/guides/run-the-image.md#3-run-it-in-kubernetes): it stops every instance first.
 
+### Look for 503s where you looked for 500s of a busy database
+
+- **Likely to matter:** to a deployment that learns from an `ERROR` in its log, from Sentry or from the status 500 that its database is too busy, or gone. Such a request now gets 503 `request.server_busy`, where it got 500 `internal`. The log has one `WARN` for all of them every 5 seconds at most, "the server was too busy for a request, …", and Sentry has nothing. It matters too where something in front of the server sends any request again by itself after a 503, as Istio does by default [before 1.24](https://istio.io/latest/news/releases/1.24.x/announcing-1.24/change-notes): what a request saved before it met the busy database may then be saved twice.
+- **Search for:** nothing in the project, but in the deployment: alerts on `ERROR`s, on new issues in Sentry, on the status 500 alone, or on `internal` as the `error.type` of a GraphQL operation; and what its proxy, its service mesh and its clients send again by themselves.
+- **Do:** alert on `/health/ready`, or on the share of 5xx in `http.server.request.duration`, and add `request.server_busy` to what an alert on `api.graphql.operation.duration` looks for. Have a proxy send only a `GET` again after a 503.
+
 ### Say which hosts an `App` of your own answers for
 
 - **Likely to matter:** hardly. `App` has a new field, `allowed_hosts`, so a project whose own code or tests build one does not compile without it. Nothing that `cargo bento new` writes builds one, and `testing::TestApp` builds its own.

@@ -81,6 +81,7 @@ tests/switches.rs      with no switch set, serve has neither GraphQL nor uploads
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once, of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, and refuses other hosts once APP_ALLOWED_HOSTS lists some, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
+tests/busy.rs          on Postgres, while a locked table holds every connection: 503, and when to come again (ADR 0248)
 tests/runbook.rs       on Postgres, the query that docs/product/runbook.md gives names who holds the migration lock
 tests/guides.rs        on Postgres, the triggers that docs/guides/encrypt-sensitive-data.md has a module copy do what its tests ask for
 tests/upgrade/         a deployment goes from the last release to this version, back, and forward again, while people ask both (ADR 0240). Have them ask for what is new, once it has been released
