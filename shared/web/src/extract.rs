@@ -20,11 +20,12 @@ use utoipa::{
     openapi::{KnownFormat, ObjectBuilder, RefOr, Schema, SchemaFormat, Type},
 };
 
-use crate::ApiError;
+use crate::{ApiError, objects::Objects};
 
-/// `axum::Json`, but a malformed body becomes a 422 problem response, and
-/// one that comes in small pieces takes no more memory than another
-/// ([`read_whole`]). Also usable as a response body.
+/// `axum::Json`, but a malformed body becomes a 422 problem response, and so
+/// does one with an array where a struct belongs ([`Objects`]); and one that
+/// comes in small pieces takes no more memory than another ([`read_whole`]).
+/// Also usable as a response body.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Json<T>(pub T);
 
@@ -45,7 +46,7 @@ where
         let axum::Json(IgnoredAny) = axum::Json::from_request(typed, state).await?;
 
         let content = read_whole(request, state).await?;
-        let axum::Json(value) = axum::Json::from_bytes(&content)?;
+        let axum::Json(Objects(value)) = axum::Json::from_bytes(&content)?;
         Ok(Self(value))
     }
 }
@@ -277,6 +278,25 @@ mod tests {
         assert!(of_json <= 3, "{of_json} buffers were kept at once");
         assert!(of_bytes <= 3, "{of_bytes} buffers were kept at once");
         assert!(of_blocks <= 3, "{of_blocks} buffers were kept at once");
+    }
+
+    /// serde alone would take the array's item for the first field.
+    #[tokio::test]
+    async fn an_array_in_place_of_an_object_is_an_invalid_body() {
+        let request = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"["n"]"#))
+            .expect("a request");
+
+        let refused = Json::<Order>::from_request(request, &()).await;
+
+        let ApiError(err) = refused.expect_err("an array is no order");
+        assert_eq!(err.code(), "request.invalid_body");
+        assert!(
+            err.to_string()
+                .contains("invalid type: sequence, expected struct Order"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

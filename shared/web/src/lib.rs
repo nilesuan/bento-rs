@@ -19,7 +19,7 @@
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //!   [`Blocks`] reads a large body a block at a time, for a route that passes
-//!   it on.
+//!   it on. [`from_json`] reads from a text what [`Json`] reads from a body.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
 //!   caller, to pass to use cases. [`CurrentUser`] is the same but rejects a
 //!   caller who is not a user before the handler runs, so a handler that
@@ -47,6 +47,7 @@ mod date_time;
 mod error;
 mod extract;
 mod nullable_int_object;
+mod objects;
 mod openapi;
 mod page;
 mod who;
@@ -63,6 +64,7 @@ pub use error::{
 };
 pub use extract::{Bytes, Json, Path, Query};
 pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
+pub use objects::from_json;
 pub use openapi::{ApiConventions, BEARER};
 pub use page::{PageDto, connection, graphql_page};
 pub use who::Who;
