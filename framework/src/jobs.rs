@@ -22,10 +22,10 @@ use std::{
 use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{
-    ASK_AGAIN_AFTER, Claim, ClaimJobs, EnqueueJob, Enqueued, FinishJob, JobsUseCases,
+    ASK_AGAIN_AFTER, Claim, ClaimJobs, EnqueueJob, EnqueueOnce, Enqueued, FinishJob, JobsUseCases,
     NO_TURN_WHILE_OFF, Outcome, TakeTurn, Tried,
 };
-use jobs_domain::{JobCatalog, QUEUING_HOLD};
+use jobs_domain::{Deliveries, JobCatalog, QUEUING_HOLD, WebhookDelivery};
 use kernel::{
     Actor, AppError, ErrorKind, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob,
 };
@@ -102,7 +102,8 @@ const TAKE_BACK_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The `kernel::Jobs` that every module gets: queues each job
 /// with the trace that queues it, so that each of its tries links to it,
-/// and fails if the queue has not taken it within [`ENQUEUE_TIMEOUT`].
+/// and fails if the queue has not taken it within [`ENQUEUE_TIMEOUT`]. The
+/// job of a webhook's delivery is queued in the same way ([`Deliveries`]).
 ///
 /// Queuing goes on, for up to [`QUEUING_HOLD`], though its caller was told
 /// that it took too long, or was dropped, as a request is when its client
@@ -110,6 +111,7 @@ const TAKE_BACK_PATIENCE: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct TracedJobs {
     enqueue: EnqueueJob,
+    enqueue_once: EnqueueOnce,
     /// How long a caller waits.
     patience: Duration,
     /// The jobs being queued, each in a task of its own.
@@ -121,9 +123,10 @@ impl TracedJobs {
     /// half of it at most, so that a queue that does not answer makes no
     /// request time out which could do without its job, as deleting a file
     /// can.
-    pub fn new(enqueue: EnqueueJob, request_timeout: Duration) -> Self {
+    pub fn new(jobs: &JobsUseCases, request_timeout: Duration) -> Self {
         Self {
-            enqueue,
+            enqueue: jobs.enqueue_job.clone(),
+            enqueue_once: jobs.enqueue_once.clone(),
             patience: ENQUEUE_TIMEOUT.min(request_timeout / 2),
             queuing: TaskTracker::new(),
         }
@@ -172,37 +175,62 @@ impl TracedJobs {
         }
     }
 
-    /// Queues `job` with the current trace, within [`QUEUING_HOLD`]. Cut
-    /// short, this would leave a unique job's key held with no job queued,
-    /// or its job queued with a key that soon expires, so it ends before the
-    /// key it took does, and runs in a [task](Self::spawn) that its caller
-    /// does not stop. And a connection to the broker that takes longer to
-    /// open than a caller waits would never open.
-    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Enqueued, AppError> {
-        let headers: BTreeMap<String, String> = telemetry::trace_headers(&Span::current())
-            .into_iter()
-            .collect();
-        let trace = if headers.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&headers).map_err(AppError::internal)?)
-        };
-        let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
-        tokio::time::timeout(limit, enqueue.execute_and_tell(job, trace))
+    /// Runs `queuing` as [`spawn`](Self::spawn) does, and waits for its answer
+    /// for as long as a caller does.
+    async fn wait_for<T>(
+        &self,
+        queuing: impl Future<Output = Result<T, AppError>> + Send + 'static,
+    ) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+    {
+        tokio::time::timeout(self.patience, self.spawn(queuing))
             .await
-            .map_err(|_| no_answer(limit))?
+            .map_err(|_| no_answer(self.patience))?
+            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
+    }
+
+    /// Queues `job` with the current trace.
+    fn queue(
+        &self,
+        job: NewJob,
+    ) -> impl Future<Output = Result<Enqueued, AppError>> + Send + 'static {
+        let enqueue = self.enqueue.clone();
+        in_time(async move { enqueue.execute_and_tell(job, current_trace()?).await })
     }
 
     /// As [`enqueue`](Jobs::enqueue), and says whether the id is that of
     /// `job`, or of another that holds its key.
     pub(crate) async fn enqueue_and_tell(&self, job: NewJob) -> Result<Enqueued, AppError> {
         let job = Self::for_whom_it_is(job)?;
-        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
-        tokio::time::timeout(self.patience, queuing)
-            .await
-            .map_err(|_| no_answer(self.patience))?
-            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
+        self.wait_for(self.queue(job)).await
     }
+}
+
+/// `queuing`, within [`QUEUING_HOLD`]. Cut short, it would leave a unique
+/// job's key held with no job queued, or its job queued with a key that soon
+/// expires, so it ends before the key it took does, and runs in a
+/// [task](TracedJobs::spawn) that its caller does not stop. And a connection
+/// to the broker that takes longer to open than a caller waits would never
+/// open.
+async fn in_time<T>(queuing: impl Future<Output = Result<T, AppError>>) -> Result<T, AppError> {
+    let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
+    tokio::time::timeout(limit, queuing)
+        .await
+        .map_err(|_| no_answer(limit))?
+}
+
+/// The trace that a job is queued with, as [`link`] reads it: the current
+/// one's, if there is one.
+fn current_trace() -> Result<Option<String>, AppError> {
+    let headers: BTreeMap<String, String> = telemetry::trace_headers(&Span::current())
+        .into_iter()
+        .collect();
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let trace = serde_json::to_string(&headers).map_err(AppError::internal)?;
+    Ok(Some(trace))
 }
 
 /// The error of a job that the queue has not taken within `waited`.
@@ -222,12 +250,22 @@ impl Jobs for TracedJobs {
             Ok(job) => job,
             Err(err) => return failed(err),
         };
-        let queuing = Self::queue(self.enqueue.clone(), job);
+        let queuing = self.queue(job);
         self.spawn(async move {
             if let Err(err) = queuing.await {
                 failed(err);
             }
         });
+    }
+}
+
+#[async_trait]
+impl Deliveries for TracedJobs {
+    async fn queue_once(&self, delivery: WebhookDelivery, job: NewJob) -> Result<bool, AppError> {
+        let job = Self::for_whom_it_is(job)?;
+        let once = self.enqueue_once.clone();
+        let queuing = async move { once.execute(&delivery, job, current_trace()?).await };
+        self.wait_for(in_time(queuing)).await
     }
 }
 
@@ -910,9 +948,10 @@ mod tests {
         InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
     };
     use kernel::{
-        Actor, Clock, ErrorKind, FixedClock, PageRequest, Schedule, ScheduledRun, SystemClock,
-        TenantId, TimeDelta, Timestamp, When,
+        Actor, Clock, ErrorKind, Feature, FixedClock, PageRequest, Schedule, ScheduledRun,
+        SystemClock, TenantId, TimeDelta, Timestamp, When,
         testing::{ErrorEvent, FakeAuthorizer, FakeFeatures, TracedErrors},
+        webhooks::{Check, IncomingWebhook},
     };
     use notifications_domain::{
         DeliveryError, Email, EmailAddress, Message, Notification, Subject, jobs::SEND_EMAIL,
@@ -1171,7 +1210,7 @@ mod tests {
 
         /// What a module queues its jobs through.
         fn port(&self) -> TracedJobs {
-            TracedJobs::new(self.jobs.enqueue_job.clone(), REQUEST_TIMEOUT)
+            TracedJobs::new(&self.jobs, REQUEST_TIMEOUT)
         }
 
         async fn enqueue(&self, kind: JobKind) {
@@ -1771,7 +1810,7 @@ mod tests {
         let (older_ran, newer_ran) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
         let (_, older) = release(&[WORKS], older_ran.clone(), now);
         let (newer, _) = release(&[WORKS, NEW], newer_ran.clone(), now);
-        TracedJobs::new(newer.enqueue_job.clone(), REQUEST_TIMEOUT)
+        TracedJobs::new(&newer, REQUEST_TIMEOUT)
             .enqueue(NewJob::new(NEW, &()).unwrap())
             .await
             .unwrap();
@@ -2338,7 +2377,7 @@ mod tests {
         ] {
             let queue = Failing::holding_pushes();
             let setup = setup_with(queue.clone());
-            let jobs = TracedJobs::new(setup.jobs.enqueue_job.clone(), request_timeout);
+            let jobs = TracedJobs::new(&setup.jobs, request_timeout);
             let started = tokio::time::Instant::now();
 
             let failed = jobs
@@ -2358,6 +2397,126 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(setup.worker(1).run_due().await, [WORKS]);
         }
+    }
+
+    /// What a module takes from another system, whose job does [`WORKS`].
+    const NEWS: IncomingWebhook = IncomingWebhook::new(
+        Feature::new("tests:News", "Hears from another system."),
+        Check::GitHub,
+        |_| NewJob::new(WORKS, &()).map(Some),
+    );
+
+    /// Queues the job of the delivery `name`.
+    async fn deliver(jobs: &TracedJobs, name: &str) -> Result<bool, AppError> {
+        let job = NewJob::new(WORKS, &()).unwrap();
+        jobs.queue_once(WebhookDelivery::new(&NEWS, name), job)
+            .await
+    }
+
+    /// A sender is nobody's, so that its request works for the deployment.
+    #[tokio::test]
+    async fn the_job_of_a_delivery_works_for_the_deployment_or_for_the_tenant_it_names() {
+        let _traced = traced();
+        let mut setup = setup();
+        let notes = NotesForWhom::of(&mut setup);
+        setup.handlers.with_tenants();
+        let port = setup.port();
+        let [acme, globex] = [TenantId::generate(), TenantId::generate()];
+        let job = || NewJob::new(WORKS, &()).unwrap();
+        let takes = async |whom: Whom, name: &str, job: NewJob| {
+            let delivery = WebhookDelivery::new(&NEWS, name);
+            working_for(whom, port.queue_once(delivery, job)).await
+        };
+        let worked_for = async || {
+            assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+            notes.taken()
+        };
+        let of_acme = [(Some(acme), Some(Whom::Tenant(acme)))];
+
+        assert!(takes(Whom::Deployment, "msg_1", job()).await.unwrap());
+        assert_eq!(worked_for().await, [(None, Some(Whom::Deployment))]);
+        let names_acme = takes(Whom::Deployment, "msg_2", job().in_tenant(acme)).await;
+        assert!(names_acme.unwrap());
+        assert_eq!(worked_for().await, of_acme);
+
+        // One that signs in as somebody in a tenant works for that tenant.
+        let for_another = takes(acme.into(), "msg_3", job().in_tenant(globex)).await;
+        assert_eq!(for_another.unwrap_err().kind(), ErrorKind::Internal);
+        assert!(takes(acme.into(), "msg_3", job()).await.unwrap(), "free");
+        assert_eq!(worked_for().await, of_acme);
+    }
+
+    #[tokio::test]
+    async fn the_job_of_a_delivery_is_queued_once_with_the_trace_of_its_request() {
+        let _traced = traced();
+        let setup = setup();
+        let jobs = setup.port();
+        let request = tracing::info_span!("request");
+        telemetry::continue_trace(&request, |name| {
+            (name == "traceparent").then_some(TRACEPARENT)
+        });
+
+        let first = deliver(&jobs, "msg_1").instrument(request).await;
+        let again = deliver(&jobs, "msg_1").await;
+        let another = deliver(&jobs, "msg_2").await;
+
+        assert!(first.unwrap() && another.unwrap());
+        assert!(!again.unwrap());
+        let claims = setup.jobs.claim_jobs.execute(10).await.unwrap();
+        let traces = claims.iter().filter_map(|claim| claim.trace());
+        let its = traces.filter(|trace| trace.contains("0af7651916cd43dd8448eb211c80319c"));
+        assert_eq!((claims.len(), its.count()), (2, 1));
+    }
+
+    /// As when RabbitMQ is short of memory or disk. A sender that gets a 200
+    /// for its second try never sends the news again, so it may get one only
+    /// once the job is in the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_counts_as_taken_only_once_the_queue_has_its_job() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        let jobs = setup.port();
+        let started = tokio::time::Instant::now();
+
+        let first = deliver(&jobs, "msg_1").await.unwrap_err();
+        assert_eq!(started.elapsed(), ENQUEUE_TIMEOUT);
+        let again = deliver(&jobs, "msg_1").await.unwrap_err();
+        assert!(started.elapsed() <= ENQUEUE_TIMEOUT * 2);
+
+        for failed in [first, again] {
+            assert_eq!(failed.kind(), ErrorKind::Internal);
+        }
+        queue.pushes.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!deliver(&jobs, "msg_1").await.unwrap(), "the first's is in");
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+    }
+
+    /// The time that tokio has, which a test that stops its clock moves.
+    struct TokioClock(tokio::time::Instant);
+
+    impl Clock for TokioClock {
+        fn now(&self) -> Timestamp {
+            let start: Timestamp = "2026-12-31T10:00:00Z".parse().unwrap();
+            start + TimeDelta::from_std(self.0.elapsed()).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_that_the_queue_never_took_is_free_for_the_senders_next_try() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let clock = Arc::new(TokioClock(tokio::time::Instant::now()));
+        let setup = setup_at(queue.clone(), clock);
+        let jobs = setup.port();
+        deliver(&jobs, "msg_1").await.unwrap_err();
+
+        tokio::time::sleep(QUEUING_HOLD.to_std().unwrap()).await;
+        queue.pushes.add_permits(1);
+
+        assert!(deliver(&jobs, "msg_1").await.unwrap());
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
     }
 
     /// Queues a job without waiting. Returns the errors that this gives,

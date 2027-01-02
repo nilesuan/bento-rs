@@ -119,6 +119,7 @@ use crate::{
     report_backlogs, report_pools, routes, seed,
     tenants::for_the_deployment,
     time_limit::within,
+    webhooks::report_those_without_a_secret,
 };
 
 /// What `--help` prints, below a line on how to call the program: a line for
@@ -1318,6 +1319,7 @@ async fn serve(
         );
     }
 
+    report_those_without_a_secret(&modules).await;
     report_pools(&resources);
     // Whether or not this process runs jobs: more and more wait just when
     // none does.

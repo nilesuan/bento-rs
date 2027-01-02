@@ -18,6 +18,7 @@ This guide does so on a running server. [What they may do](../architecture.md#wh
 | Every service account, through `service` | see itself, and list, create and revoke its own client secrets | `IdentitySelfService` |
 | | ask which features are on | `FeaturesSelfService` |
 | Every caller without a token, through `anonymous` | ask which features are on | `FeaturesSelfService` |
+| | send to a webhook of a module's, with the signature that it asks for ([guide](take-webhooks-from-other-systems.md)); users and service accounts may too | `JobsReceiveWebhooks` |
 | Users who are given `support` | read any user, any order, and who each feature is on for | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess`, `FeaturesReadOnlyAccess` |
 | Users who are given `admin` | everything | `AdministratorAccess` |
 

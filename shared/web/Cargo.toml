@@ -27,10 +27,14 @@ utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 # `channel`: a request body that comes piece by piece.
 http-body-util = { workspace = true, features = ["channel"] }
 kernel = { workspace = true, features = ["testing"] }
 proptest.workspace = true
+# `test-util`: tests that stop the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

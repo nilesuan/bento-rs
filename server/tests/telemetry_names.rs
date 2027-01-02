@@ -25,13 +25,15 @@ use axum::{
     http::{HeaderName, Method, StatusCode, header},
 };
 use framework::{
-    Bento, CountedFlags, Handlers, Host, Manifest, Module, NoFields, Parts, Service, Worker,
-    report_backlogs, report_pools,
+    Bento, CountedFlags, Handlers, Host, Manifest, Module, NoFields, Parts, Service, Settings,
+    Worker, report_backlogs, report_pools,
 };
 use identity_domain::Limit;
 use kernel::{
-    Actor, AppError, Feature, FeatureFlags as _, Job, JobHandler, JobKind, NewJob, Schedule,
-    TimeDelta, When, testing::FakeFeatures,
+    Actor, AppError, Clock as _, Feature, FeatureFlags as _, Job, JobHandler, JobKind, NewJob,
+    Schedule, SystemClock, TimeDelta, When,
+    testing::{FakeFeatures, webhook_headers},
+    webhooks::{Check, Delivery, IncomingWebhook},
 };
 use opentelemetry::{KeyValue, Value, global, trace::TracerProvider as _};
 use opentelemetry_sdk::{
@@ -44,6 +46,7 @@ use opentelemetry_sdk::{
 use platform::{
     config::Config,
     crypto::EncryptedColumn,
+    environment::Environment,
     resources::{Opening, Resources},
     telemetry::RESOURCE_ATTRIBUTES,
     testing::unread_module_keys,
@@ -107,7 +110,10 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
     global::set_meter_provider(meters.clone());
 
     do_what_is_recorded().await;
-    let hidden = connect_an_app().await;
+    let mut hidden = connect_an_app().await;
+    for webhook in WEBHOOKS {
+        hidden.extend(hear_from_the_sender_of(webhook).await);
+    }
     // On another thread: this one runs what the gauges of what waits read.
     tokio::task::spawn_blocking(move || meters.force_flush())
         .await
@@ -126,6 +132,10 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
         "a refresh token was used twice",
         "an app's code was used twice",
         "change recorded",
+        "a webhook's request was refused",
+        "a webhook's sender signed a request that its module cannot read",
+        "the delivery was taken before",
+        "the parcels' module is at fault",
     ] {
         assert!(lines.contains(event), "no {event:?} in the log:\n{lines}");
     }
@@ -394,6 +404,129 @@ async fn connect_an_app() -> Vec<(String, &'static str)> {
         let refused = post(&app, "/api/v1/auth/token", used, None).await;
         assert_eq!(refused.body["error"], "invalid_grant", "{refused:?}");
     }
+    hidden
+}
+
+/// A module of the test's that hears from other systems: from one that signs
+/// what it sends, and from one that sends its secret along in a header.
+const WEBHOOKS: [IncomingWebhook; 2] = [
+    IncomingWebhook::new(
+        Feature::new("parcels:News", "Hears from the carrier."),
+        Check::GitHub,
+        parcel_news,
+    ),
+    IncomingWebhook::new(
+        Feature::new("parcels:OtherNews", "Hears from another carrier."),
+        Check::GITLAB_TOKEN,
+        parcel_news,
+    ),
+];
+const REFRESH_PARCEL: JobKind = JobKind::new("parcels:Refresh");
+
+/// Ends as the sender says it should.
+fn parcel_news(delivery: &Delivery<'_>) -> Result<Option<NewJob>, AppError> {
+    let (event, parcel, _): (&str, u32, &str) = delivery.json()?;
+    match event {
+        "delivered" => NewJob::new(REFRESH_PARCEL, &parcel).map(Some),
+        "fails" => Err(AppError::internal("the parcels' module is at fault")),
+        _ => Ok(None),
+    }
+}
+
+struct Parcels;
+
+impl Module for Parcels {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("parcels")
+            .jobs(&[REFRESH_PARCEL])
+            .incoming_webhooks(&WEBHOOKS)
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        let handler = Arc::new(AsTold) as Arc<dyn JobHandler>;
+        let parts = Parts::new(Default::default(), NoFields(), NoFields());
+        Ok(parts.job_handlers([(REFRESH_PARCEL, handler)]))
+    }
+}
+
+/// Has all become of a request that can, for the sender of `webhook`
+/// (ADR 0227). Returns what no signal may hold: the secret, what it signs
+/// with that, and of what it sends the id and the text.
+async fn hear_from_the_sender_of(webhook: IncomingWebhook) -> Vec<(String, &'static str)> {
+    let secret = Uuid::now_v7().simple().to_string();
+    let program = Bento::new(Service {
+        name: "tests",
+        version: "0.0.0",
+        commit: None,
+    });
+    let variables = ["PARCELS_NEWS", "PARCELS_OTHER_NEWS"]
+        .map(|name| (format!("{name}_WEBHOOK_SECRETS"), secret.clone()));
+    let options = testing::Options {
+        settings: Settings {
+            environment: Environment::of(variables),
+            ..Settings::for_tests()
+        },
+        ..testing::Options::default()
+    };
+    let app = testing::TestApp::with(&program.module(Parcels).build(), options).await;
+    let admin = app.admin("admin@example.com").await;
+
+    let mut hidden = vec![
+        (secret.clone(), "a webhook's secret"),
+        (
+            "grace@example.com".to_owned(),
+            "the text of a webhook's request",
+        ),
+    ];
+    let uri = format!("/api/v1/incoming-webhooks/{}", webhook.name());
+    let mut send = async |secret: &str, id: &str, body: String| {
+        let headers = webhook_headers(webhook.check(), secret, id, SystemClock.now(), &body);
+        let headers: Vec<_> = headers
+            .into_iter()
+            .map(|(name, value)| (HeaderName::from_static(name), value))
+            .collect();
+        for (_, value) in &headers {
+            let signature = value.strip_prefix("sha256=").unwrap_or(value);
+            hidden.push((signature.to_owned(), "a header of a webhook's request"));
+        }
+        let sent = app.send_raw(Method::POST, &uri, Body::from(body), &headers);
+        sent.await.json()
+    };
+    let news = |event: &str| json!([event, 7, "grace@example.com"]).to_string();
+    let id = || Uuid::now_v7().to_string();
+
+    let off = send(&secret, &id(), news("delivered")).await;
+    assert_eq!(off.status, StatusCode::NOT_FOUND, "{off:?}");
+    app.turn_on(webhook.name()).await;
+    let delivery = id();
+    for outcome in ["accepted", "repeated"] {
+        let taken = send(&secret, &delivery, news("delivered")).await;
+        assert_eq!(taken.body["outcome"], outcome, "{taken:?}");
+    }
+    let ignored = send(&secret, &id(), news("scanned")).await;
+    assert_eq!(ignored.body["outcome"], "ignored", "{ignored:?}");
+    let too_large = "x".repeat(webhook.max_body() + 1);
+    let other_secret = Uuid::now_v7().simple().to_string();
+    let unreadable = r#"["delivered", "grace@example.com"]"#.to_owned();
+    for (secret, body, status) in [
+        (&other_secret, news("delivered"), StatusCode::UNAUTHORIZED),
+        (&secret, too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        (&secret, unreadable, StatusCode::UNPROCESSABLE_ENTITY),
+        (&secret, news("fails"), StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let refused = send(secret, &id(), body).await;
+        assert_eq!(refused.status, status, "{refused:?}");
+    }
+    // Once no policy lets anyone send, as where an admin takes the built-in
+    // one away.
+    let everyone = "/api/v1/roles/anonymous/policies/JobsReceiveWebhooks";
+    let taken_away = app.delete_as(&admin, everyone).await;
+    assert!(taken_away.status.is_success(), "{taken_away:?}");
+    let denied = send(&secret, &id(), news("delivered")).await;
+    assert_eq!(denied.body["code"], "authentication.required", "{denied:?}");
     hidden
 }
 

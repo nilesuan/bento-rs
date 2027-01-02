@@ -6,6 +6,8 @@
 //! kernel = { workspace = true, features = ["testing"] }
 //! ```
 
+mod webhooks;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -20,6 +22,8 @@ use std::{
 use async_trait::async_trait;
 
 use uuid::Uuid;
+
+pub use webhooks::webhook_headers;
 
 use crate::{
     AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Cursor,

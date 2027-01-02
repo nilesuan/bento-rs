@@ -1774,6 +1774,54 @@
         }
       }
     },
+    "/api/v1/incoming-webhooks/{name}": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Takes what another system sends.",
+        "description": "To the webhook that a module declares by this name, such as\n`orders:ParcelNews`, once its feature is on and its secret is set. The\nrequest is as its sender makes it, signed in the way that the webhook\nexpects: with Standard Webhooks, as GitHub, Stripe or Slack do, with the\nsecret itself in a header, or in a way of the project's own. No access\ntoken is needed (`jobs:ReceiveWebhook`, which everyone has by default).\n\nThe same delivery counts once for a week, or for as long as the webhook\nsays. A 5xx asks for it again, and so does a 429. Anything else will be the\nsame the next time: 401 `jobs.webhook_refused` for a request that is not\nsigned as it should be, or was signed more than 5 minutes ago, and 422\n`jobs.webhook_unreadable` for one that this server cannot read. A webhook\ntakes 64 KiB, or up to 1 MiB where it says so. Slack's 200 is empty, since\nSlack acts on the text of an answer.",
+        "operationId": "receive_webhook",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The webhook's name, such as `orders:ParcelNews`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "What the sender signed, exactly as it signed it.",
+          "content": {
+            "*/*": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What became of it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAnswerDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/jobs/dead": {
       "get": {
         "tags": [
@@ -4688,6 +4736,15 @@
           }
         }
       },
+      "ReceivedDto": {
+        "type": "string",
+        "description": "What became of it: nothing more is to be sent, whichever it is.",
+        "enum": [
+          "accepted",
+          "repeated",
+          "ignored"
+        ]
+      },
       "RefreshTokenRequest": {
         "type": "object",
         "description": "Body of `POST /api/v1/auth/refresh`, `POST /api/v1/auth/sign-out` and\n`POST /api/v1/auth/sign-out-others`. The mutations take `refreshToken`\nas an argument.",
@@ -5069,6 +5126,18 @@
           },
           "createdAt": {
             "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      },
+      "WebhookAnswerDto": {
+        "type": "object",
+        "description": "What became of a request that a webhook's sender signed.",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/ReceivedDto"
           }
         }
       }

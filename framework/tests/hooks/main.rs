@@ -14,6 +14,7 @@ mod flags;
 mod library;
 mod schedules;
 mod switches;
+mod webhooks;
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
@@ -23,7 +24,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     middleware,
     response::Response,
-    routing::post,
+    routing::get,
 };
 use framework::{
     Bento, Host, MailerHost, Manifest, Module, NoFields, Parts, RouteLimit, Seed, Service,
@@ -714,25 +715,23 @@ async fn the_project_adds_a_route_and_then_a_layer_around_the_whole_api() {
         response
     }
     let program = a_program()
-        .router(|router| router.route("/webhooks/returned", post(|| async { "Thank you." })))
+        .router(|router| router.route("/robots.txt", get(|| async { "User-agent: *" })))
         .router(|router| router.layer(middleware::map_response(marked)))
         .build();
     let app = start(&program).await;
 
-    let hooked = app
-        .send(Method::POST, "/webhooks/returned", None, None)
-        .await;
+    let hooked = app.get("/robots.txt", None).await;
     let probed = app.get("/health/live", None).await;
-    let unknown = app.get("/webhooks/unknown", None).await;
+    let unknown = app.get("/humans.txt", None).await;
 
     assert_eq!(hooked.status, StatusCode::OK);
-    assert_eq!(hooked.body, json!("Thank you."));
+    assert_eq!(hooked.body, json!("User-agent: *"));
     assert_eq!(unknown.body["code"], "request.unknown_route");
     for answer in [hooked, probed, unknown] {
         assert_eq!(answer.headers["x-served-by"], "a library");
     }
     let document = app.get("/api/openapi.json", None).await.body;
-    assert!(document["paths"].get("/webhooks/returned").is_none());
+    assert!(document["paths"].get("/robots.txt").is_none());
 }
 
 #[tokio::test]

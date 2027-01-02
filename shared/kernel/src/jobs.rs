@@ -172,9 +172,10 @@ impl NewJob {
 
     /// The same job, which works for `tenant`: what it reads and writes is
     /// that tenant's. Only what the system does for each tenant in turn names
-    /// one, such as a sweep. Any other job works for whom the work that
-    /// queues it does, and `framework` says so; and it refuses one that a
-    /// tenant's request queues for another tenant.
+    /// one, such as a sweep, and a webhook whose news is about one. Any other
+    /// job works for whom the work that queues it does, and `framework` says
+    /// so; and it refuses one that a tenant's request queues for another
+    /// tenant.
     #[must_use]
     pub fn in_tenant(self, tenant: TenantId) -> Self {
         Self {

@@ -19,7 +19,7 @@ use async_graphql::{
 };
 use kernel::{
     Actor, AppError, Authorizer, ChangeRecords, Clock, Feature, FeatureFlags, JobHandler, JobKind,
-    Jobs, ModuleAccess, Schedule, Sweep, UserEraser,
+    Jobs, ModuleAccess, Schedule, Sweep, UserEraser, webhooks::IncomingWebhook,
 };
 use notifications_contracts::Notifier;
 use platform::{
@@ -64,9 +64,9 @@ pub trait Module: Send + Sync + 'static {
 }
 
 /// What a module declares: its name, and what its `domain` and
-/// `infrastructure` crates list of it. Features, kinds of job and schedules
-/// add up over several calls. Of `access`, of `migrations`, of `encrypted` and
-/// of `signed` a module has one: the last that it is given.
+/// `infrastructure` crates list of it. Features, kinds of job, schedules and
+/// webhooks add up over several calls. Of `access`, of `migrations`, of
+/// `encrypted` and of `signed` a module has one: the last that it is given.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct Manifest {
@@ -76,6 +76,7 @@ pub struct Manifest {
     pub(crate) access: Option<ModuleAccess>,
     pub(crate) features: Vec<Feature>,
     pub(crate) jobs: Vec<JobKind>,
+    pub(crate) incoming_webhooks: Vec<IncomingWebhook>,
     pub(crate) schedules: Vec<Schedule>,
     pub(crate) migrations: Option<&'static Migrator>,
     pub(crate) tables: &'static [Table],
@@ -96,6 +97,7 @@ impl Manifest {
             access: None,
             features: Vec::new(),
             jobs: Vec::new(),
+            incoming_webhooks: Vec::new(),
             schedules: Vec::new(),
             migrations: None,
             tables: &[],
@@ -156,6 +158,21 @@ impl Manifest {
         self
     }
 
+    /// The webhooks that the module takes from other systems (ADR 0227): its
+    /// `webhooks::WEBHOOKS`. Each brings the feature that turns it on, which
+    /// is not among the module's [`features`](Self::features) too.
+    ///
+    /// `orders:ParcelNews` is at `POST
+    /// /api/v1/incoming-webhooks/orders:ParcelNews`, and takes nothing until
+    /// an admin turns that feature on and
+    /// `ORDERS_PARCEL_NEWS_WEBHOOK_SECRETS` holds its sender's secret: one,
+    /// or two with a comma between them, while the sender changes from one to
+    /// the other. A module that is off takes nothing either.
+    pub fn incoming_webhooks(mut self, webhooks: &'static [IncomingWebhook]) -> Self {
+        self.incoming_webhooks.extend_from_slice(webhooks);
+        self
+    }
+
     /// Which of those kinds run on a schedule, and when: its
     /// `jobs::SCHEDULES`. What turns one on is one of its
     /// [`features`](Self::features). While the module is off, none runs.
@@ -206,6 +223,14 @@ impl Manifest {
     pub fn signed(mut self, tables: &'static [SignedTable]) -> Self {
         self.protected.signed = tables;
         self
+    }
+
+    /// Every feature of the module: those that it lists, and those that turn
+    /// its webhooks on.
+    pub(crate) fn every_feature(&self) -> impl Iterator<Item = Feature> {
+        let webhooks = self.incoming_webhooks.iter();
+        let turn_on = webhooks.map(IncomingWebhook::feature);
+        self.features.iter().copied().chain(turn_on)
     }
 
     /// `keys`, the module's, told which migrations this program has: so they
@@ -336,7 +361,9 @@ impl Host {
     /// `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS`,
     /// `DATABASE_MIN_CONNECTIONS`, `DATABASE_READ_URL`,
     /// `DATABASE_READ_MAX_CONNECTIONS`, `DATABASE_READ_MIN_CONNECTIONS`,
-    /// `CACHE_URL` and `CACHE_READ_URL`.
+    /// `CACHE_URL` and `CACHE_READ_URL`. So are those that end in
+    /// `_WEBHOOK_SECRETS`, by its webhooks
+    /// ([`Manifest::incoming_webhooks`]).
     pub fn settings(&self, prefix: &str) -> ProjectSettings {
         self.environment.settings(prefix)
     }

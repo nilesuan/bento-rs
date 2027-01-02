@@ -219,7 +219,9 @@ async fn a_caller_with_too_many_untaken_answers_still_gets_small_ones_of_graphql
     let _untaken = untaken_answers(&app, &ada).await;
     let names: String = (0..30).map(|i| format!("n{i}: name ")).collect();
     let small = format!("{{ policies {{ {names} }} }}");
-    let large = "{ policies { document } }";
+    // Twice as much as each of her answers holds: as much as one, without the
+    // rest of it, may just fit in what they left.
+    let large = "{ policies { document again: document } }";
     let documents: String = (0..40).map(|i| format!("d{i}: document ")).collect();
     let mutation = format!(
         r#"mutation($document: JSON!) {{

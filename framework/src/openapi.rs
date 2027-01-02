@@ -46,7 +46,11 @@ pub(crate) fn rest(
         .merge(audit_api::router(modules.audit.clone()))
         .merge(files)
         .merge(features_api::router(modules.features.clone()))
-        .merge(jobs_api::router(modules.jobs.clone()));
+        .merge(jobs_api::router(
+            modules.jobs.clone(),
+            modules.receive_webhook.clone(),
+            request_timeout,
+        ));
     let project = modules.plugged.routes.iter().cloned();
     project.fold(own, OpenApiRouter::merge)
 }

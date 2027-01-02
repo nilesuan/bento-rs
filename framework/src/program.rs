@@ -2,7 +2,12 @@
 //! framework's, and what it answers in the framework's place (ADR 0134).
 
 use std::{
-    collections::BTreeSet, marker::PhantomData, panic::resume_unwind, pin::Pin, sync::Arc, thread,
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+    panic::resume_unwind,
+    pin::Pin,
+    sync::Arc,
+    thread,
 };
 
 use access_domain::{Catalog, Shipped};
@@ -12,7 +17,7 @@ use features_domain::FeatureCatalog;
 use files_domain::BlobStore;
 use identity_domain::IdentityMailer;
 use jobs_domain::JobCatalog;
-use kernel::Schedule;
+use kernel::{Feature, Schedule};
 use notifications_contracts::Notifier;
 use notifications_domain::EmailSender;
 use platform::{
@@ -30,6 +35,7 @@ use crate::{
     modules,
     switches::OffModules,
     terminal::printable,
+    webhooks,
 };
 
 /// Puts a project's program together: its name first, then a line for each
@@ -234,8 +240,8 @@ impl<Modules: List> Bento<Modules> {
     }
 
     /// Changes the finished router: adds a route outside any module, such
-    /// as a webhook that another service calls, or a layer around every
-    /// request. A second call changes what the first one returned.
+    /// as `/robots.txt`, or a layer around every request. A second call
+    /// changes what the first one returned.
     ///
     /// What it adds is outermost, so it gets nothing of what the framework
     /// does for its own routes: the caller, the request id, the time limit,
@@ -243,7 +249,9 @@ impl<Modules: List> Bento<Modules> {
     /// the limits on requests and on a body's size, the log and the
     /// metrics. A layer sees each request before the framework does, the
     /// health probes included. Neither is in the OpenAPI document. A route
-    /// that a caller of the API uses belongs in a module.
+    /// that a caller of the API uses belongs in a module, and what another
+    /// system sends when something happens there is a module's webhook
+    /// ([`Manifest::incoming_webhooks`]).
     ///
     /// Told to stop, `serve` waits for a request of such a route for as long
     /// as it runs, so a grace period covers the longest. A route that reads a
@@ -454,7 +462,7 @@ impl Program {
     ) -> anyhow::Result<FeatureCatalog> {
         let declared = self.manifests().into_iter();
         let on = declared.filter(|manifest| off.is_on(manifest.name));
-        FeatureCatalog::new(on.flat_map(|manifest| manifest.features))
+        FeatureCatalog::new(on.flat_map(|manifest| manifest.every_feature().collect::<Vec<_>>()))
             .map_err(anyhow::Error::msg)
             .context("the modules' feature declarations are inconsistent")
     }
@@ -504,6 +512,8 @@ impl Program {
             "the program is called {name:?}: a name is letters, digits, `-`, `_` and `.`"
         );
         let mut names = BTreeSet::new();
+        // The setting of each webhook's secrets, and the webhook.
+        let mut webhook_settings = BTreeMap::new();
         for manifest in self.manifests() {
             let name = manifest.name;
             let valid = name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -524,6 +534,30 @@ impl Program {
                      module than its manifest",
                     access.module
                 );
+            }
+            for webhook in &manifest.incoming_webhooks {
+                let (feature, webhook) = (webhook.feature(), webhooks::variable(webhook));
+                ensure!(
+                    feature.name().split(':').next() == Some(name),
+                    "the {name} module takes the webhook {feature}, whose name is not its own: \
+                     name its feature `{name}:<Feature>`"
+                );
+                let listed = |listed: &Feature| listed.name() == feature.name();
+                ensure!(
+                    !manifest.features.iter().any(listed),
+                    "the {name} module has {feature} among its features and its webhooks: a \
+                     webhook brings its feature, so leave it out of FEATURES"
+                );
+                if let Some(other) = webhook_settings.insert(webhook.clone(), feature) {
+                    ensure!(
+                        other.name() != feature.name(),
+                        "the webhook {feature} is declared twice"
+                    );
+                    bail!(
+                        "the webhooks {other} and {feature} would both have their secrets in \
+                         {webhook}: give one of them another name"
+                    );
+                }
             }
             let mut scheduled = BTreeSet::new();
             for schedule in &manifest.schedules {

@@ -157,7 +157,7 @@ impl ConnectApp {
 #[cfg(test)]
 mod tests {
     use kernel::{
-        Author, ErrorKind,
+        Author, ErrorKind, LOG_EVERY,
         testing::{FakeAuthorizer, FakeFeatures, TracedChanges},
     };
     use uuid::Uuid;
@@ -166,7 +166,6 @@ mod tests {
     use crate::{
         AttemptLimits, ConnectedAppView, FlowLimits, ResetPasswordInput, SessionSettings,
         SignInInput,
-        quiet::LOG_EVERY,
         testing::{
             ADDRESS, APP, APP_RETURN, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords,
             MovingClock, OTHER_ADDRESS, PASSWORD, REQUEST_TIMEOUT, RESOURCE, TracedWarnings,

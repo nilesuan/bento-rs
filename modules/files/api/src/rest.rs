@@ -20,14 +20,11 @@ use utoipa_axum::{
 };
 use uuid::Uuid;
 use web::{
-    ApiError, ApiResult, Blocks, Bytes, CurrentActor, CurrentUser, Json, PageDto, Path, Query,
-    log_if_internal,
+    ApiError, ApiResult, Blocks, Bytes, CurrentActor, CurrentUser, Json, PageDto, Path, Place,
+    Places, PlacesFor, Query, log_if_internal,
 };
 
-use crate::{
-    dto::FileDto,
-    places::{Place, Places},
-};
+use crate::dto::FileDto;
 
 /// What the routes take.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +37,27 @@ pub struct FileLimits {
     /// How many downloads, in the same way (`FILES_MAX_DOWNLOADS`).
     pub max_downloads: NonZeroUsize,
 }
+
+/// How many files the process carries at once, those that come in apart from
+/// those that go out. An upload holds up to 13 MiB of memory for as long as
+/// its client takes, and a download up to 1 MiB for a store such as S3.
+const UPLOADS: PlacesFor = PlacesFor {
+    what: "a transfer",
+    set_by: "FILES_MAX_UPLOADS",
+    too_many: (
+        "files.too_many_transfers",
+        "you have as many transfers under way as one caller may: try again once one of them has \
+         ended",
+    ),
+    full: (
+        "files.at_capacity",
+        "this server carries as many transfers as it may: try again in a moment",
+    ),
+};
+const DOWNLOADS: PlacesFor = PlacesFor {
+    set_by: "FILES_MAX_DOWNLOADS",
+    ..UPLOADS
+};
 
 #[derive(Clone, FromRef)]
 struct Files {
@@ -90,8 +108,8 @@ pub fn router(
         .routes(routes!(download_file))
         .with_state(Files {
             use_cases,
-            uploads: Places::new("FILES_MAX_UPLOADS", limits.max_uploads, request_timeout),
-            downloads: Places::new("FILES_MAX_DOWNLOADS", limits.max_downloads, request_timeout),
+            uploads: Places::new(UPLOADS, limits.max_uploads, request_timeout),
+            downloads: Places::new(DOWNLOADS, limits.max_downloads, request_timeout),
         })
 }
 
@@ -394,7 +412,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_that_breaks_off_is_an_error_which_is_logged() {
         let errors = TracedErrors::start();
-        let places = Places::new("FILES_MAX_DOWNLOADS", NonZeroUsize::MIN, Duration::ZERO);
+        let places = Places::new(DOWNLOADS, NonZeroUsize::MIN, Duration::ZERO);
         let place = async || places.take(&Actor::anonymous()).await.ok();
         let content = Content::new(10, BreaksOff { given: false });
 
@@ -411,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_has_its_place_until_its_last_piece_is_gone() {
-        let places = Places::new("FILES_MAX_DOWNLOADS", NonZeroUsize::MIN, Duration::ZERO);
+        let places = Places::new(DOWNLOADS, NonZeroUsize::MIN, Duration::ZERO);
         let place = async || places.take(&Actor::anonymous()).await.ok();
         let content = Content::from(b"hello".to_vec());
 

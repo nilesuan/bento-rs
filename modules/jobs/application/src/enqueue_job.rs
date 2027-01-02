@@ -80,6 +80,24 @@ impl EnqueueJob {
         job: NewJob,
         trace: Option<String>,
     ) -> Result<Enqueued, AppError> {
+        let id = JobId::generate();
+        let doing = self.queue(id, job, trace).await?;
+        Ok(if doing == id {
+            Enqueued::New(id.as_uuid())
+        } else {
+            Enqueued::Held(doing.as_uuid())
+        })
+    }
+
+    /// As [`execute`](Self::execute), under `id`, which no job has yet.
+    /// Returns the job that does the work: `id`, or another that holds the
+    /// same key.
+    pub(crate) async fn queue(
+        &self,
+        id: JobId,
+        job: NewJob,
+        trace: Option<String>,
+    ) -> Result<JobId, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
             return Err(JobsError::UnknownKind(kind.to_owned()).into());
@@ -93,11 +111,7 @@ impl EnqueueJob {
             .into());
         }
         let now = self.clock.now();
-        let id = JobId::generate();
-        let key = job.unique_key().map(|key| match job.tenant() {
-            Some(tenant) => UniqueKey::in_tenant(tenant, key),
-            None => UniqueKey::of(key),
-        });
+        let key = unique_key_of(&job);
         let queued = QueuedJob::new(
             id,
             kind,
@@ -111,7 +125,7 @@ impl EnqueueJob {
         let Some(key) = key else {
             // A new id, so the queue adds it: no job there has that id.
             self.queue.push(&queued).await?;
-            return Ok(Enqueued::New(id.as_uuid()));
+            return Ok(id);
         };
         let holder = self
             .keys
@@ -123,7 +137,7 @@ impl EnqueueJob {
                 job.kind = kind,
                 "a job with the same key waits or runs; nothing queued"
             );
-            return Ok(Enqueued::Held(holder.as_uuid()));
+            return Ok(holder);
         }
         if let Err(err) = self.queue.push(&queued).await {
             if let Err(err) = self.keys.give_up(kind, key, id).await {
@@ -137,8 +151,17 @@ impl EnqueueJob {
             return Err(err);
         }
         refresh(&*self.keys, [&queued], queued.run_at()).await;
-        Ok(Enqueued::New(id.as_uuid()))
+        Ok(id)
     }
+}
+
+/// What `job` is unique by, if it is: its key, in the tenant it works for.
+pub(crate) fn unique_key_of(job: &NewJob) -> Option<UniqueKey> {
+    let key = job.unique_key()?;
+    Some(match job.tenant() {
+        Some(tenant) => UniqueKey::in_tenant(tenant, key),
+        None => UniqueKey::of(key),
+    })
 }
 
 const KEY_NOT_RELEASED: &str = "could not release a job's unique key; it is tried again for a few \
@@ -208,7 +231,7 @@ mod tests {
     use kernel::{ErrorKind, TenantId, TimeDelta};
 
     use super::*;
-    use crate::testing::{DELETE_CONTENT, Jobs, LosesAnswers, at, internal};
+    use crate::testing::{Broken, DELETE_CONTENT, Jobs, LosesAnswers, at, internal};
 
     #[tokio::test]
     async fn queues_a_job_due_now_with_the_trace_that_queued_it() {
@@ -421,59 +444,6 @@ mod tests {
         ran.sort_unstable();
         first.sort_unstable();
         assert_eq!(ran, first, "each once, for its own");
-    }
-
-    /// A queue that takes no job: each call fails, once this long has
-    /// passed.
-    struct Broken(Duration);
-
-    impl Broken {
-        async fn answer<T>(&self) -> Result<T, AppError> {
-            tokio::time::sleep(self.0).await;
-            Err(internal("the queue did not answer"))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl JobQueue for Broken {
-        async fn push(&self, _: &QueuedJob) -> Result<bool, AppError> {
-            self.answer().await
-        }
-
-        async fn claim(
-            &self,
-            _: kernel::Timestamp,
-            _: kernel::Timestamp,
-            _: u32,
-        ) -> Result<Vec<jobs_domain::ClaimedJob>, AppError> {
-            self.answer().await
-        }
-
-        async fn complete(&self, _: &jobs_domain::ClaimedJob) -> Result<bool, AppError> {
-            self.answer().await
-        }
-
-        async fn retry(
-            &self,
-            _: &jobs_domain::ClaimedJob,
-            _: kernel::Timestamp,
-            _: &str,
-        ) -> Result<(), AppError> {
-            self.answer().await
-        }
-
-        async fn pass_over(
-            &self,
-            _: &jobs_domain::ClaimedJob,
-            _: kernel::Timestamp,
-            _: Option<kernel::Timestamp>,
-        ) -> Result<(), AppError> {
-            self.answer().await
-        }
-
-        async fn backlog(&self, _: kernel::Timestamp) -> Result<jobs_domain::Backlog, AppError> {
-            self.answer().await
-        }
     }
 
     /// Queues to a [`Broken`] queue that takes `answers_after` to fail, with

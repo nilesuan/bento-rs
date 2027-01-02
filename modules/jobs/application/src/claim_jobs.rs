@@ -327,6 +327,10 @@ mod tests {
             Err(internal("the store did not answer"))
         }
 
+        async fn delete_expired_before(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
         async fn give_up(&self, _: &str, _: UniqueKey, _: JobId) -> Result<(), AppError> {
             unreachable!("a worker queues no job")
         }

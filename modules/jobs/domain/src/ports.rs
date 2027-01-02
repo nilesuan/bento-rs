@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
+use kernel::{AppError, Change, ChangeFilter, NewJob, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
 
-use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
+use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey, WebhookDelivery};
 
 /// Where jobs wait until a worker runs them. Implemented in
 /// `jobs-infrastructure`: Postgres, SQS and in memory. Every implementation
@@ -123,6 +123,9 @@ pub struct Backlog {
 /// expires. Implemented in `jobs-infrastructure` (Postgres and in-memory).
 /// Keys are kept as hashes or as codes of them ([`UniqueKey`]): one that was
 /// taken in either form is held in both.
+///
+/// The deliveries of webhooks are remembered here too, each by a key that its
+/// job goes on holding once it is done ([`WebhookDelivery::kind`]).
 #[async_trait]
 pub trait UniqueKeys: Send + Sync {
     /// Takes `key` of `kind` for `job`, which is about to be queued, to
@@ -176,6 +179,35 @@ pub trait UniqueKeys: Send + Sync {
     /// to be queued ([`refresh`](Self::refresh)). A worker that claimed it has
     /// said so then: the queue took the job, and only its answer was lost.
     async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
+
+    /// Forgets up to `limit` keys that expired before `before`, and returns
+    /// how many it forgot. The job of one that is forgotten can no longer
+    /// keep it. Callers that run at once forget different keys, and none
+    /// waits for one that another holds.
+    async fn delete_expired_before(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+}
+
+/// Queues the job of each delivery of a webhook once. The server implements
+/// it with this module's own use case, as it does `kernel::Jobs`: with the
+/// trace of the request, and in a task that no sender who goes away stops.
+#[async_trait]
+pub trait Deliveries: Send + Sync {
+    /// Queues `job` for `delivery`, unless its job was queued before, and
+    /// returns whether it did. While another instance queues it, this waits
+    /// to see, as [`UniqueKeys::take`] does.
+    ///
+    /// If this fails, the delivery counts as not taken, and its sender may
+    /// send it again. Where only the queue's answer was lost, its job then
+    /// runs twice.
+    async fn queue_once(&self, delivery: WebhookDelivery, job: NewJob) -> Result<bool, AppError>;
+}
+
+/// Counts what became of the requests that came for each webhook, for those
+/// who watch them.
+pub trait WebhookCounts: Send + Sync {
+    /// Counts one that came for `webhook`, a declared one, and never a name
+    /// that a caller made up.
+    fn count(&self, webhook: &'static str, outcome: &'static str);
 }
 
 /// How far each schedule has come, and which run of it goes, for every
@@ -322,6 +354,10 @@ pub trait DeadJobRepository: Send + Sync {
     async fn insert(&self, job: &DeadJob) -> Result<(), AppError>;
 
     async fn find(&self, id: JobId) -> Result<Option<DeadJob>, AppError>;
+
+    /// Whether a dead job with that id is kept, whatever became of what it
+    /// carried: one that no longer opens is there too.
+    async fn is_dead(&self, id: JobId) -> Result<bool, AppError>;
 
     /// A page of dead jobs, newest first: by when they died, then by id
     /// ([`TimeAndId`](kernel::TimeAndId)). Only those of `kind`, if given.

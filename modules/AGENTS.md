@@ -12,7 +12,7 @@ modules/<module>/
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
                          features.rs (its feature flags: FEATURES; optional),
-                         jobs.rs (the kinds of background job it runs: JOBS; optional)
+                         jobs.rs (its kinds of job: JOBS; optional), webhooks.rs (WEBHOOKS; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
@@ -66,7 +66,9 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is in `JOBS`, in the module's `domain/src/jobs.rs`, and its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent, since jobs can run twice, and in any order. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. [The guide](../docs/guides/run-work-in-the-background.md) has the steps, and those for a job that runs on a schedule (`SCHEDULES`).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Declare its kind in `domain/src/jobs.rs`, in `JOBS`, and list its handler, a `kernel::JobHandler` in the application layer, in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent: a job may run twice, in any order. It returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills it at once. A payload holds ids and values, never secrets. For set times: `SCHEDULES` ([guide](../docs/guides/run-work-in-the-background.md)).
+
+Another system's webhook needs no route: declare it ([guide](../docs/guides/take-webhooks-from-other-systems.md)).
 
 ## Erase a deleted user
 

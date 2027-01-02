@@ -1,6 +1,6 @@
 # Run work in the background
 
-A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ. The design is in [ADR 0019](../adr/0019-background-jobs.md), what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md), and how RabbitMQ keeps it in [ADR 0021](../adr/0021-jobs-on-rabbitmq.md).
+A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a request to another service or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ. The design is in [ADR 0019](../adr/0019-background-jobs.md), what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md), and how RabbitMQ keeps it in [ADR 0021](../adr/0021-jobs-on-rabbitmq.md).
 
 What begins at set times, such as each night, runs [on a schedule](#run-a-job-on-a-schedule).
 
@@ -116,6 +116,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 - **Never put a secret in a payload.** Payloads are encrypted in every queue, and among the dead jobs ([ADR 0184](../adr/0184-encrypt-personal-data-and-find-it-by-a-fingerprint.md)), but admins read those of the jobs that die.
 - **For later**, queue `NewJob::new(KIND, &payload)?.at(when)`. A job never runs before its time, and runs as soon after it as a worker is free.
 - **Once at a time**, queue `NewJob::new(KIND, &payload)?.unique_by(key)`: see below.
+- **When another system says that something happened**, let a [webhook](take-webhooks-from-other-systems.md) queue the job: it needs no use case.
 
 ### A job unique by a key
 
@@ -133,7 +134,7 @@ While a job of the same kind with the same key waits, runs, or waits to be tried
 - **A dispatch while the job runs is dropped.** If the job must see a change made while it runs, do not make it unique, or have it check again before it ends.
 - **A job queued for later, with `.at(when)`, holds its key while it waits for its time**: until it has run, a dispatch with that key queues nothing, even one for now.
 - **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's code with it. On SQS alone, a worker whose lease ran out, or the first of two that SQS handed the job to at once, releases the key when its try ends the job, while the other may still run it.
-- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses the job's message or an instance stops before it releases the key, holds back its dispatches until then. A job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
+- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses the job's message or an instance stops before it releases the key, holds back its dispatches until then. A job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one. What nobody has taken over a day later is deleted.
 - **The id that `enqueue` returns is always that of a job that was queued.** While another dispatch is still queuing the job that holds the key, `enqueue` waits for that. If queuing it fails, `enqueue` queues its own job. If it takes more than 5 seconds, `enqueue` fails, and can be called again.
 - **Queuing the job goes on when its request ends**, as when the client goes away or the request runs out of time, and when `enqueue` fails because the queue has not answered in time, for a minute at most, as for any job. Only an instance that stops cuts it short, once it has waited 6 seconds for the jobs it is queuing. If the job was not queued yet, the key holds for a minute, and dispatches with it fail meanwhile. If it just was, the key may expire in a minute while the job waits, and a dispatch can then queue a second one.
 - **An admin's retry of a dead job** runs without its key: a job queued since with that key may run beside it.
@@ -449,6 +450,6 @@ It prints its answer alone on standard output, for a script or for `bento dead-j
 
 It exits with 0, or with 1 and, on standard error, `Error: <code>: <message>`, with the code that the API would answer, such as `jobs.not_found`. A call takes as long as a request may (`APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default), and then fails with `request.timeout`. Only `retry` needs the job queue, and RabbitMQ holds it that long while it is short of memory or disk: the job then stays dead, though RabbitMQ may still take it, and a worker run it, once it recovers.
 
-Not every dead job is worth a retry. A `notifications:SendEmail` job that died after its email was given up on sends nothing when it is retried, since the email's body is gone: its user asks for another link ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)).
+Not every dead job is worth a retry. A `notifications:SendEmail` job that died after its email was given up on sends nothing when it is retried, since the email's body is gone: its user asks for another link ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)). A job that a [webhook](take-webhooks-from-other-systems.md#6-look-regularly-too) queued is better retried than deleted: once the dead job is gone, its sender can no longer have the same delivery taken again.
 
 Nor is every one safe to delete or retry. Before either, for a `users:EraseUserData`, `files:EraseOwnerFilesUntil` or `files:EraseOwnerFiles` job, follow [RB-05](../product/runbook.md#rb-05-handle-dead-jobs) step 5: deleting a pass of an erasure can keep the user's id refused for good, and retrying a pass that a release before #279 queued can delete an account that the same identity made again under the id ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)).

@@ -4,14 +4,10 @@ use identity_domain::{
     Account, AttemptFlow, Credential, CredentialRepository, IdentityError, Password, PasswordHash,
     PasswordHasher, UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, LOG_EVERY, QuietPeriods};
 use uuid::Uuid;
 
-use crate::{
-    IdentityPorts,
-    accounts::still_has_its_address,
-    quiet::{LOG_EVERY, QuietPeriods},
-};
+use crate::{IdentityPorts, accounts::still_has_its_address};
 
 /// The user's credential as it is stored now, if `typed`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`

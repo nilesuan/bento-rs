@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use axum::{extract::State, http::StatusCode};
-use jobs_application::JobsUseCases;
+use jobs_application::{JobsUseCases, ReceiveWebhook};
 use kernel::PageRequest;
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -7,10 +9,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
-use crate::dto::DeadJobDto;
+use crate::{dto::DeadJobDto, webhooks};
 
 /// The jobs REST routes, mounted by `framework`. Each needs the action in
-/// brackets. Only admins have them by default, through
+/// brackets. Only admins have those for dead jobs by default, through
 /// `AdministratorAccess`: payloads can name people. Attach
 /// `JobsReadOnlyAccess` or `JobsFullAccess` to a role to share them.
 ///
@@ -18,15 +20,24 @@ use crate::dto::DeadJobDto;
 /// - `GET    /api/v1/jobs/dead/{id}` one dead job (`jobs:GetDeadJob`)
 /// - `POST   /api/v1/jobs/dead/{id}/retry` queues it again, with all its tries ahead of it (`jobs:RetryDeadJob`, 202)
 /// - `DELETE /api/v1/jobs/dead/{id}` forgets it without running it (`jobs:DeleteDeadJob`, 204)
+/// - `POST   /api/v1/incoming-webhooks/{name}` takes what another system sends to a webhook that a module declares, if it is signed as that says (`jobs:ReceiveWebhook`, which everyone has)
+///
+/// `request_timeout` is how long a request may take: a large one to a webhook
+/// waits for half of it at most to be read.
 ///
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078).
-pub fn router(use_cases: JobsUseCases) -> OpenApiRouter {
+pub fn router(
+    use_cases: JobsUseCases,
+    receive_webhook: ReceiveWebhook,
+    request_timeout: Duration,
+) -> OpenApiRouter {
     OpenApiRouter::default()
         .routes(routes!(list_dead_jobs))
         .routes(routes!(get_dead_job, delete_dead_job))
         .routes(routes!(retry_dead_job))
         .with_state(use_cases)
+        .merge(webhooks::router(receive_webhook, request_timeout))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

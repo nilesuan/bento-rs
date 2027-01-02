@@ -16,6 +16,7 @@
 | [guides/add-a-module.md](guides/add-a-module.md) | add a business capability with its own data, from the command that writes it |
 | [guides/prove-a-function.md](guides/prove-a-function.md) | prove that a function does what it promises, for every input (worked example) |
 | [guides/run-work-in-the-background.md](guides/run-work-in-the-background.md) | queue work as a job: retries, dead jobs, the worker |
+| [guides/take-webhooks-from-other-systems.md](guides/take-webhooks-from-other-systems.md) | let another system, such as GitLab, GitHub or Stripe, tell yours that something happened |
 | [guides/cache-what-a-module-reads.md](guides/cache-what-a-module-reads.md) | cache what a module reads: which caching strategies fit, what never goes in a cache, for how long |
 | [guides/change-the-database-schema.md](guides/change-the-database-schema.md) | change tables without breaking or blocking the running release, and release the change |
 | [guides/new-project.md](guides/new-project.md) | start a new project on Bento with `cargo bento new`, settle what it needs first, and take the example out; or copy this whole repository |

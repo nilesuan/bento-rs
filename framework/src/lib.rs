@@ -65,6 +65,7 @@ mod time_limit;
 mod timed_writes;
 mod unread;
 mod users_command;
+mod webhooks;
 
 pub use app::App;
 pub use attempts::{check_attempt_script, check_attempt_table};

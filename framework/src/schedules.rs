@@ -239,10 +239,15 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use jobs_application::EnqueueJob;
+    use jobs_application::JobsUseCases;
     use jobs_domain::{JobCatalog, JobQueue as _, Run, Schedules, TimeClaim, Turn};
-    use jobs_infrastructure::{InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys};
-    use kernel::{Clock, Feature, TimeDelta, Timestamp, When, testing::FakeFeatures};
+    use jobs_infrastructure::{
+        InMemoryDeadJobRepository, InMemoryJobQueue, InMemorySchedules, InMemoryUniqueKeys,
+    };
+    use kernel::{
+        Clock, Feature, TimeDelta, Timestamp, When,
+        testing::{FakeAuthorizer, FakeFeatures},
+    };
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, SdkMeterProvider,
@@ -396,19 +401,23 @@ mod tests {
                 .build();
             let clock = Arc::new(RuntimesClock(Instant::now()));
             let (queue, keys) = (InMemoryJobQueue::default(), Arc::default());
-            let catalog = Arc::new(JobCatalog::new([REMIND, COUNT]).unwrap());
-            let enqueue = EnqueueJob::new(
+            let dead = Arc::new(InMemoryDeadJobRepository::default());
+            let jobs = JobsUseCases::new(
+                Arc::new(FakeAuthorizer::allow_all()),
                 Arc::new(queue.clone()),
+                dead.clone(),
+                dead,
                 Arc::clone(&keys) as _,
-                catalog,
+                store.clone(),
+                JobCatalog::new([REMIND, COUNT]).unwrap(),
                 clock.clone(),
+                TimeDelta::days(90),
             );
             let features = Arc::new(features);
-            let step = QueueScheduledJob::new(store.clone(), features.clone(), clock.clone());
             let mut scheduler = Scheduler::of(
                 schedules,
-                &step,
-                &TracedJobs::new(enqueue, Duration::from_secs(30)),
+                &jobs.queue_scheduled_job(features.clone()),
+                &TracedJobs::new(&jobs, Duration::from_secs(30)),
                 features,
                 &metrics.meter("test"),
             );

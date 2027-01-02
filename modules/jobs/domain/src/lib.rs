@@ -16,20 +16,28 @@
 //! [`Schedules`] keeps how far each has come, so that one instance queues a
 //! job for each of its times, and which [`Run`] of it goes, so that two never
 //! do.
+//!
+//! A module also declares the webhooks that it takes from other systems, as
+//! `kernel::webhooks::IncomingWebhook`s, which the [`WebhookCatalog`]
+//! collects. What a sender signed queues a job of the module's once for each
+//! [`WebhookDelivery`], which [`UniqueKeys`] remembers too (ADR 0228).
 
 pub mod authorization;
 mod catalog;
 mod error;
 mod job;
 mod ports;
+mod webhooks;
 
 pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
-pub use error::JobsError;
+pub use error::{JobsError, WEBHOOK_REFUSED};
 pub use job::{
     ClaimedJob, DeadJob, JobId, KEY_HOLD, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QUEUING_HOLD,
     QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
     put_off_delay, retry_delay,
 };
 pub use ports::{
-    Backlog, ChangeLog, DeadJobRepository, JobQueue, Run, Schedules, TimeClaim, Turn, UniqueKeys,
+    Backlog, ChangeLog, DeadJobRepository, Deliveries, JobQueue, Run, Schedules, TimeClaim, Turn,
+    UniqueKeys, WebhookCounts,
 };
+pub use webhooks::{Received, Webhook, WebhookCatalog, WebhookDelivery};

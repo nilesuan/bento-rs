@@ -4,14 +4,10 @@ use identity_domain::{
     ExternalClaims, ExternalIdentityRepository, ExternalTokens, IdentityError, UnmetClaim,
     UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, LOG_EVERY, QuietPeriods};
 use uuid::Uuid;
 
-use crate::{
-    ProviderPorts,
-    accounts::asked_for,
-    quiet::{LOG_EVERY, QuietPeriods},
-};
+use crate::{ProviderPorts, accounts::asked_for};
 
 /// What `framework` reads from the configuration when an identity provider
 /// keeps the accounts.
@@ -160,11 +156,10 @@ mod tests {
     use std::sync::Arc;
 
     use identity_domain::{Account, ExternalIdentity, ExternalIdentityRepository, UnmetClaim};
-    use kernel::{ErrorKind, TimeDelta};
+    use kernel::{ErrorKind, LOG_EVERY, TimeDelta};
 
     use crate::{
         IdentityUseCases, ProviderPorts, ProviderSettings,
-        quiet::LOG_EVERY,
         testing::{
             AnswersWith, Logged, MovingClock, NeverAsked, ProviderHarness, TracedWarnings,
             provider_claims,

@@ -185,6 +185,7 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with the
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider. Once it refuses the old one, emails wait, for 24 hours at most, and go once the workers restart with the new one |
 | `AWS_*` keys | Every process, with `s3` or `sqs`; the workers, with `MAIL_TRANSPORT=ses` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate`, `migrations` and `routes` | Yes, with a second user |
+| `<MODULE>_<NAME>_WEBHOOK_SECRETS`, one setting for each webhook | `serve`; every other command that wires the modules checks its form | Yes: two count at once, with a comma between them. For a leak, turn the webhook's feature off until the old one is out ([guide](../guides/take-webhooks-from-other-systems.md#9-change-the-secret)) |
 | OTLP headers, `SENTRY_DSN` | Every process | Depends on the backend |
 | A service account's client secrets | The program that signs in as it, not `bento` | Yes: two work at once, and the program rotates them itself ([guide](../guides/call-the-api-from-another-service.md#6-rotate-its-secrets)) |
 

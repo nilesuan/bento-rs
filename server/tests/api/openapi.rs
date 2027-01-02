@@ -180,8 +180,8 @@ async fn the_openapi_document_has_every_path_and_operation() {
 
 /// How many paths and operations the REST API has, and how many of its
 /// operations read a list a page at a time: change them with a route.
-const PATHS: usize = 58;
-const OPERATIONS: usize = 79;
+const PATHS: usize = 59;
+const OPERATIONS: usize = 80;
 const LISTS: usize = 10;
 
 /// The token endpoint speaks OAuth: a form, Basic credentials, OAuth's

@@ -449,7 +449,7 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
     ),
     (
         "base64",
-        "writes bytes as text: page cursors and secret tokens",
+        "writes bytes as text: page cursors, secret tokens and webhooks' signatures",
     ),
     (
         "bytes",
@@ -459,7 +459,10 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "getrandom",
         "secret tokens' bytes, from the generator that uuid's `v7` reads anyway",
     ),
-    ("hmac", "keyed hashes: identity's attempt keys"),
+    (
+        "hmac",
+        "keyed hashes: identity's attempt keys, and what a webhook's sender signs (ADR 0227)",
+    ),
     (
         "serde",
         "derives how plain data is written and read, with no format of its own",

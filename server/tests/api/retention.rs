@@ -28,6 +28,9 @@ async fn the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed
     assert_eq!(app.run_jobs().await, 1, "it dies of its first try");
 
     assert_eq!(app.sweep().await, Swept::default(), "nothing is old enough");
+    // Each sweep queues the job that looks for contents that no file has. It
+    // is unique, and no worker runs here, so its key has expired by the next.
+    let unique_keys = 1;
 
     // The links expired after 48 hours, the app's code after a minute, and
     // the emails went at once: each is kept 30 days.
@@ -41,6 +44,7 @@ async fn the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed
                 ..DeletedTokens::default()
             },
             notifications: 2,
+            unique_keys,
             ..Swept::default()
         }
     );
@@ -56,6 +60,7 @@ async fn the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed
                 connected_apps: 1,
                 ..DeletedTokens::default()
             },
+            unique_keys,
             ..Swept::default()
         }
     );
@@ -66,6 +71,7 @@ async fn the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed
         app.sweep().await,
         Swept {
             dead_jobs: 1,
+            unique_keys,
             ..Swept::default()
         }
     );

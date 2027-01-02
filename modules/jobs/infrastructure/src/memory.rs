@@ -268,6 +268,21 @@ impl UniqueKeys for InMemoryUniqueKeys {
         Ok(())
     }
 
+    async fn delete_expired_before(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut expired: Vec<_> = keys
+            .iter()
+            .filter(|(_, held)| held.expires_at < before)
+            .map(|(slot, held)| (held.expires_at, slot.clone()))
+            .collect();
+        expired.sort_by_key(|(at, _)| *at);
+        expired.truncate(limit as usize);
+        for (_, slot) in &expired {
+            keys.remove(slot);
+        }
+        Ok(expired.len() as u64)
+    }
+
     async fn give_up(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = (kind.to_owned(), key);
@@ -502,6 +517,11 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let jobs = &state.jobs;
         Ok(jobs.get(&id).cloned())
+    }
+
+    async fn is_dead(&self, id: JobId) -> Result<bool, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.jobs.contains_key(&id))
     }
 
     async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError> {

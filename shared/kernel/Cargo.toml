@@ -1,6 +1,6 @@
 [package]
 name = "bento-kernel"
-description = "Shared kernel: the error model, the actor, the authorization, feature-flag, jobs and user-erasure ports, clock, pagination and the records of changes every module agrees on. No I/O."
+description = "Shared kernel: the error model, the actor, the authorization, feature-flag, jobs and user-erasure ports, webhooks and their signatures, clock, pagination and the records of changes every module agrees on. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,11 +19,15 @@ testing = []
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+hmac.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+# The contract and proof of how a webhook's headers are read (ADR 0091).
+vstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
@@ -31,3 +35,7 @@ tokio.workspace = true
 
 [lints]
 workspace = true
+
+# `cargo xtask prove` proves this crate's contracts.
+[package.metadata.verus]
+verify = true

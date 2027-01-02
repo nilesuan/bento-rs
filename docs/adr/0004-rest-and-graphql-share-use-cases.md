@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0154](0154-limit-what-large-answers-take.md): the server writes GraphQL's answers as JSON itself, and `async-graphql-axum` is gone
+- Amended by [0227](0227-take-webhooks-from-other-systems.md): the webhooks of other systems come over REST alone, as uploads do
 
 ## Context
 

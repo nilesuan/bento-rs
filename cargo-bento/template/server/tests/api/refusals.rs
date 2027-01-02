@@ -97,7 +97,7 @@ const ASKS: &[Ask] = &[
 const NO_REQUEST_ASKS: &[(&str, &str)] = &[];
 
 /// The routes that ask for no action, each with its GraphQL field, if it has
-/// one, and the reason: such as a webhook, whose signature says who sent it.
+/// one, and the reason: such as one that answers everybody the same.
 const ASK_FOR_NOTHING: &[(&str, Option<&str>, &str)] = &[];
 
 /// What an admin sends before each request, with its body: what the rows need
