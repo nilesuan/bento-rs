@@ -364,7 +364,11 @@ async fn request_password_reset(
 /// Sets a new password.
 ///
 /// With the token that the emailed link carries. Every session of the user
-/// ends, and every app that they connected is disconnected.
+/// ends, and every app that they connected is disconnected. A password that
+/// is too short or easy to guess is 422 `identity.weak_password`, and the
+/// link works on. Counts the passwords tried with a user's links, and
+/// answers 429 `identity.too_many_attempts` with `Retry-After` past the
+/// limit.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/reset-password",

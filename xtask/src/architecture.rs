@@ -485,6 +485,11 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "events and spans, which only `platform::telemetry` sends anywhere (ADR 0017)",
     ),
     (
+        "unicode-normalization",
+        "takes the accents off a new password, in identity's domain, with Unicode's own tables \
+         (ADR 0229)",
+    ),
+    (
         "uuid",
         "IDs: UUIDv7, from the clock and the system's generator (ADR 0028)",
     ),
@@ -492,6 +497,11 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "vstd",
         "Verus's library: the contracts and proofs that `cargo xtask prove` checks, in kernel \
          and the domains alone (ADR 0091)",
+    ),
+    (
+        "zxcvbn",
+        "how many guesses reach a new password, in identity's domain; it reads the clock, for \
+         which year it is, and nothing else (ADR 0229)",
     ),
 ];
 

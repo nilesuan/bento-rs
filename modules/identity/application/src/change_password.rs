@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    AttemptFlow, CredentialRepository, IdentityError, OneTimeTokenRepository, Password,
-    PasswordChange, PasswordHasher, SessionId, UserAccounts,
+    AttemptFlow, CredentialRepository, IdentityError, KnownWords, NewPassword,
+    OneTimeTokenRepository, PasswordChange, PasswordHasher, SessionId, UserAccounts,
     authorization::{self, CHANGE_PASSWORD},
     jobs::RevocationFlow,
 };
@@ -96,6 +96,7 @@ pub struct ChangePassword {
     credentials: Arc<dyn CredentialRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
+    service: KnownWords,
     attempts: Attempts,
     refusals: QuietPeriods,
     sessions: SessionIssuer,
@@ -110,6 +111,7 @@ impl ChangePassword {
             credentials: ports.credentials.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             passwords: ports.passwords.clone(),
+            service: ports.service.clone(),
             attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
             refusals: QuietPeriods::new(ports.clock.clone()),
             sessions: SessionIssuer::new(ports, settings),
@@ -129,7 +131,7 @@ impl ChangePassword {
             .authorize(actor, &CHANGE_PASSWORD.on(own))
             .await?;
         let asking = asking.ok_or_else(signed_out)?;
-        let password = Password::parse(&input.new_password)?;
+        let password = NewPassword::parse(&input.new_password)?;
         if input.new_password == input.current_password {
             return Err(IdentityError::SamePassword.into());
         }
@@ -139,9 +141,12 @@ impl ChangePassword {
         // Before the account is found: the session is issued as of then,
         // however long the passwords take (ADR 0074).
         let now = self.sessions.issue_time().await;
-        if find_account(&*self.accounts, user_id).await?.is_none() {
+        let Some(account) = find_account(&*self.accounts, user_id).await? else {
             return Err(self.refusal("the user was deleted"));
-        }
+        };
+        let theirs = [account.email.as_str(), account.name.as_str()];
+        let known = self.service.with(theirs);
+        let password = self.passwords.judge(password, known).await?;
         let Some(credential) = self.credentials.find(user_id).await? else {
             return Err(self.refusal("the user has no password"));
         };
@@ -412,6 +417,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_easy_password_changes_nothing_and_counts_as_an_attempt() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada.lovelace@example.com").await;
+        let limits = AttemptLimits {
+            password_change: FlowLimits {
+                per_account: limit(2),
+                per_address: None,
+            },
+            ..harness.limits()
+        };
+        let change = harness.accounts_limited(&limits).change_password;
+        let (user, here) = (Actor::user(ada.user_id), harness.in_session(&ada));
+        let work = harness.password_work();
+
+        for easy in ["ada.lovelace@example.com", "bento-bento-bento-bento"] {
+            let refused = change.execute(&user, here, input(PASSWORD, easy)).await;
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Validation);
+            assert_eq!(refused.code(), "identity.weak_password");
+        }
+        let right = input(PASSWORD, &new_password());
+        let refused = change.execute(&user, here, right).await.unwrap_err();
+
+        assert_eq!(refused.code(), "identity.too_many_attempts");
+        assert_eq!(harness.password_work(), work, "no password checked");
+        assert!(goes_on(&harness, &ada).await);
+    }
+
+    #[tokio::test]
     async fn past_its_limit_a_user_is_refused_before_any_password_is_checked() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
@@ -644,7 +678,8 @@ mod tests {
             let ada = Actor::user(ada.user_id);
             change.execute(&ada, asking, changed).await.unwrap();
         });
-        let reset = crate::ResetPassword::new(&IdentityPorts { passwords, ..ports });
+        let reset =
+            crate::ResetPassword::new(&IdentityPorts { passwords, ..ports }, &harness.limits());
 
         let refused = reset
             .execute(ResetPasswordInput {

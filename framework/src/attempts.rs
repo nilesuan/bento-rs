@@ -78,6 +78,9 @@ pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result
             config.password_reset_per_address,
             config.password_reset_per_email,
         ),
+        // As many as changes, and apart from them: whoever tries the one
+        // leaves the other.
+        reset_link: limits(0, config.password_change_per_user),
         password_change: limits(
             config.password_change_per_address,
             config.password_change_per_user,
@@ -117,11 +120,12 @@ pub fn attempt_limiter(
 /// attempts are counted, for a second (ADR 0096). A server that refuses
 /// it, as one whose ACL does not allow `EVAL`, or `GET`, `INCR`, `PTTL`
 /// and `PEXPIRE` on `identity:attempts:*`, does, would fail each sign-in,
-/// sign-up, change of a password, request for a reset or verification link,
-/// and request for a service account's token until it is changed: `serve`
-/// and `work` call it once as they start, after the list of revoked tokens'
-/// check, and stop on the error it returns, which names the variable that
-/// set the server's URL, never the URL, and what the server answered.
+/// sign-up, change or reset of a password, request for a reset or
+/// verification link, and request for a service account's token until it is
+/// changed: `serve` and `work` call it once as they start, after the list of
+/// revoked tokens' check, and stop on the error it returns, which names the
+/// variable that set the server's URL, never the URL, and what the server
+/// answered.
 /// `work` counts no attempts, but shares the server, and its user, with
 /// `serve`. They call it only where this server keeps the accounts and a
 /// limit on attempts is on (`BuiltinAuthConfig::counts_attempts`): behind
@@ -141,8 +145,8 @@ pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(
                 error,
                 "the identity module's cache server did not answer as this process started, so \
                  whether it runs the script that counts attempts was not checked: signing in, \
-                 signing up, changing a password, and asking for a link or a token fail while \
-                 it does not answer"
+                 signing up, changing or resetting a password, and asking for a link or a token \
+                 fail while it does not answer"
             );
             Ok(())
         }
@@ -183,8 +187,8 @@ impl CountedAttempts {
                 .with_unit("{attempt}")
                 .with_description(
                     "Attempts refused past their limits, by flow: sign_in, sign_up, \
-                     password_reset, password_change, email_verification, client_credentials or \
-                     connect_app.",
+                     password_reset, reset_link, password_change, email_verification, \
+                     client_credentials or connect_app.",
                 )
                 .build(),
         }
@@ -244,6 +248,8 @@ mod tests {
         assert_eq!(limits.sign_up.per_address, limit(20));
         assert_eq!(limits.sign_up.per_account, None);
         assert_eq!(limits.password_reset.per_account, limit(3));
+        assert_eq!(limits.reset_link.per_address, None);
+        assert_eq!(limits.reset_link.per_account, limit(10));
         assert_eq!(limits.password_change.per_address, limit(50));
         assert_eq!(limits.password_change.per_account, limit(10));
         assert_eq!(limits.email_verification.per_account, limit(3));

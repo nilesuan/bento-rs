@@ -1,6 +1,6 @@
 use kernel::{AppError, TimeDelta};
 
-use crate::Password;
+use crate::Weakness;
 
 /// Everything that can go wrong in the identity domain.
 ///
@@ -8,8 +8,9 @@ use crate::Password;
 /// does not say whether the email or the password was wrong.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityError {
-    #[error("passwords must be {min} to {max} characters long", min = Password::MIN_CHARS, max = Password::MAX_CHARS)]
-    WeakPassword,
+    /// Says why, and never repeats the password.
+    #[error(transparent)]
+    WeakPassword(#[from] Weakness),
     #[error("the email or the password is wrong")]
     InvalidCredentials,
     /// Said to a signed-in user, of their own password, so it hides nothing.
@@ -94,7 +95,9 @@ impl From<IdentityError> for AppError {
     fn from(err: IdentityError) -> Self {
         let message = err.to_string();
         match err {
-            IdentityError::WeakPassword => AppError::validation("identity.weak_password", message),
+            IdentityError::WeakPassword(_) => {
+                AppError::validation("identity.weak_password", message)
+            }
             IdentityError::InvalidCredentials => {
                 AppError::unauthorized("identity.invalid_credentials", message)
             }

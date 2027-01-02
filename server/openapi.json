@@ -647,7 +647,7 @@
           "identity"
         ],
         "summary": "Sets a new password.",
-        "description": "With the token that the emailed link carries. Every session of the user\nends, and every app that they connected is disconnected.",
+        "description": "With the token that the emailed link carries. Every session of the user\nends, and every app that they connected is disconnected. A password that\nis too short or easy to guess is 422 `identity.weak_password`, and the\nlink works on. Counts the passwords tried with a user's links, and\nanswers 429 `identity.too_many_attempts` with `Retry-After` past the\nlimit.",
         "operationId": "reset_password",
         "requestBody": {
           "content": {
@@ -3590,7 +3590,7 @@
           },
           "newPassword": {
             "type": "string",
-            "description": "The password that replaces it: 12 to 128 characters."
+            "description": "The password that replaces it: 15 to 128 characters, and hard to\nguess."
           }
         }
       },
@@ -4714,7 +4714,7 @@
           },
           "password": {
             "type": "string",
-            "description": "The new password: 12 to 128 characters."
+            "description": "The new password: 15 to 128 characters, and hard to guess."
           }
         }
       },
@@ -4925,7 +4925,7 @@
           },
           "password": {
             "type": "string",
-            "description": "12 to 128 characters."
+            "description": "15 to 128 characters, and hard to guess."
           }
         }
       },

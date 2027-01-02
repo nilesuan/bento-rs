@@ -869,15 +869,18 @@ mod tests {
         harness.users.remove(ada.user_id);
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         let ports = harness.ports();
-        let reset = ResetPassword::new(&IdentityPorts {
-            passwords: Arc::new(ErasedWhileHashing {
-                inner: ports.passwords.clone(),
-                eraser: EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT),
-                credentials: ports.credentials.clone(),
-                user: ada.user_id,
-            }),
-            ..ports.clone()
-        });
+        let reset = ResetPassword::new(
+            &IdentityPorts {
+                passwords: Arc::new(ErasedWhileHashing {
+                    inner: ports.passwords.clone(),
+                    eraser: EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT),
+                    credentials: ports.credentials.clone(),
+                    user: ada.user_id,
+                }),
+                ..ports.clone()
+            },
+            &harness.limits(),
+        );
 
         // The link is claimed, then the pass runs while the new password is
         // hashed: it deletes her links, then her password.
