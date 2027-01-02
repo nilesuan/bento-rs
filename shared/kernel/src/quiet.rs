@@ -12,7 +12,8 @@ use crate::{Clock, TimeDelta, Timestamp};
 pub const LOG_EVERY: TimeDelta = TimeDelta::seconds(5);
 
 /// When each event of a use case was last logged: see [`LOG_EVERY`]. The
-/// clones of a use case share it.
+/// clones of a use case share it, and so do two use cases that count the
+/// same attempts.
 ///
 /// An `Event` is a name, or several things that the code names, such as what
 /// was refused and why. It is never anything that a request holds: each one

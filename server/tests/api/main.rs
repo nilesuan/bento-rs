@@ -18,6 +18,7 @@ mod features;
 mod files;
 mod graphiql;
 mod graphql;
+mod hosts;
 mod http;
 mod identity;
 mod jobs;

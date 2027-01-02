@@ -166,6 +166,7 @@ fn serve(
             max_downloads: NonZeroUsize::MIN,
         }),
         cors_allowed_origins: Vec::new(),
+        allowed_hosts: Vec::new(),
         graphql: true,
         graphiql: false,
         introspection: false,
