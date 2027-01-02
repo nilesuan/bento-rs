@@ -287,89 +287,15 @@ mod binary {
         }
     }
 
-    /// It is set, in Latin-1 say. As good as unset, it would mean the default,
-    /// which for the first of these lets everyone in.
-    #[test]
-    fn a_setting_that_is_not_utf_8_stops_a_command_with_an_error_that_names_it() {
-        for (name, said) in [
-            (
-                "AUTH_OIDC_REQUIRED_CLAIM",
-                "the value of AUTH_OIDC_REQUIRED_CLAIM is not UTF-8",
-            ),
-            (
-                "FILES_S3_BUCKET",
-                "the value of FILES_S3_BUCKET is not UTF-8",
-            ),
-            ("FILES_ENABLED", "invalid value for FILES_ENABLED"),
-        ] {
-            refuses_what_is_not_utf_8(name, None, said);
-        }
-    }
-
-    /// The file sets what the environment does not, and so not this, wherever
-    /// a byte order mark stands, as some editors write one, and whether the
-    /// name is a setting's or only another line uses it.
-    #[test]
-    fn what_is_not_utf_8_stops_a_command_though_the_env_file_sets_it_too() {
-        const CLAIM: &str = "AUTH_OIDC_REQUIRED_CLAIM";
-        for (name, file) in [
-            (CLAIM, "AUTH_OIDC_REQUIRED_CLAIM=groups=everyone\n"),
-            (CLAIM, "\u{feff}AUTH_OIDC_REQUIRED_CLAIM=groups=everyone"),
-            (
-                CLAIM,
-                "# Two files\r\n\u{feff}export AUTH_OIDC_REQUIRED_CLAIM='groups=everyone'\r\n",
-            ),
-            ("HOSTS", "HOSTS=a.example\nAPP_ALLOWED_HOSTS=$HOSTS\n"),
-        ] {
-            let said = format!("the value of {name} is not UTF-8, and ");
-            refuses_what_is_not_utf_8(name, Some(file), &said);
-        }
-
-        // One that the file does not set is none of the program's.
-        let dir = tempfile::tempdir().expect("a new directory");
-        fs::write(dir.path().join(".env"), "# HOSTS\nMY_HOSTS=HOSTS\n").expect("a file");
-        let mut routes = command(&["routes"], "", dir.path(), dir.path(), &[]);
-        let output = routes.env("HOSTS", OsStr::from_bytes(b"\xe9")).output();
-        assert!(output.expect("the binary runs").status.success());
-    }
-
-    /// Checks that a command says `said` and stops where the environment sets
-    /// `name` to what is not UTF-8, with `file` as its `.env`, if any.
-    fn refuses_what_is_not_utf_8(name: &str, file: Option<&str>, said: &str) {
-        let good = [
-            ("AUTH_PROVIDER", "oidc"),
-            ("AUTH_OIDC_ISSUER", "https://login.example.com"),
-            ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
-            ("FILES_STORAGE", "s3"),
-            ("FILES_S3_BUCKET", "files"),
-        ];
-        let stderr = refuses_settings_with(&good, |command| {
-            command.env(name, OsStr::from_bytes(b"groups=employ\xe9s"));
-            if let Some(file) = file {
-                let dir = command.get_current_dir().expect("a directory");
-                fs::write(dir.join(".env"), file).expect("a file");
-            }
-        });
-        assert!(stderr.contains(said), "{name}, {file:?}: {stderr}");
-        assert!(!stderr.contains("employ"), "{name}, {file:?}: {stderr}");
-    }
-
     /// What a command says as it stops at the settings in `env`.
     fn refuses_settings(env: &[(&str, &str)]) -> String {
-        refuses_settings_with(env, |_| ())
-    }
-
-    /// The same, where `further` sets what no `&str` can hold.
-    fn refuses_settings_with(env: &[(&str, &str)], further: impl FnOnce(&mut Command)) -> String {
         let dir = tempfile::tempdir().expect("a new directory");
         // Nothing answers there: the settings are read before anything
         // connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
         let env = [&[JWT_SECRET], env].concat();
 
-        let mut migrate = command(&["migrate"], nowhere, dir.path(), dir.path(), &env);
-        further(&mut migrate);
-        let output = migrate.output().expect("the binary runs");
+        let output = run_binary_with(&["migrate"], nowhere, dir.path(), dir.path(), &env);
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -420,9 +346,9 @@ mod binary {
         }
 
         // One that can be read counts to its end, but for what the
-        // environment sets.
+        // environment sets. Two files in one have two marks at a line's start.
         let text = "\u{feff}# What's first\r\nAPP_PORT=none # it's open\r\n\
-                    APP_ALLOWED_HOSTS='localhost, *' ";
+                    \u{feff}APP_ALLOWED_HOSTS='localhost, *' ";
         fs::write(&file, text).expect("write .env");
         let stderr = stops("migrate", &[("APP_PORT", "80")]);
         assert!(stderr.contains("for APP_ALLOWED_HOSTS"), "{stderr}");
@@ -446,8 +372,216 @@ mod binary {
         // Nor is it read beside one that can.
         fs::write(&file, "no name, and no value").expect("write .env");
         fs::write(&nearer, "").expect("write .env");
-        let output = run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
+        let routes = || run_binary_with(&["routes"], "", &started_in, dir.path(), &[]);
+        let output = routes();
         assert!(output.status.success(), "{output:?}");
+
+        // The device that hides one from a container sets nothing.
+        fs::remove_file(&file).expect("the file goes");
+        fs::remove_file(&nearer).expect("the file goes");
+        symlink("/dev/null", &nearer).expect("a link");
+        let output = routes();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// What `times` commands say that start at once where the `.env` is a
+    /// named pipe, as some secret managers make, so that no secret is on the
+    /// disk. The lines of `text` are written to it one by one: a moment later,
+    /// or `late`, when each command says that it waits.
+    fn say_at_a_pipe(times: usize, text: &str, late: bool) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // A terminal would obey what is in this name.
+        let started_in = dir.path().join("\u{1b}[7m");
+        fs::create_dir(&started_in).expect("a directory");
+        let pipe = started_in.join(".env");
+        let made = Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo runs").success());
+
+        let names = (0..times).map(|number| dir.path().join(format!("stderr-{number}")));
+        let said: Vec<PathBuf> = names.collect();
+        let start = |said: &PathBuf| {
+            let nowhere = "postgres://nobody@127.0.0.1:1/none";
+            command(
+                &["migrate"],
+                nowhere,
+                &started_in,
+                dir.path(),
+                &[JWT_SECRET],
+            )
+            .stderr(fs::File::create(said).expect("a file"))
+            .spawn()
+            .expect("the binary runs")
+        };
+        let commands: Vec<Child> = said.iter().map(start).collect();
+
+        let (files, text) = (said.clone(), text.to_owned());
+        // Nobody waits for this thread: it opens the pipe once a command
+        // does, which a broken one may never do.
+        thread::spawn(move || {
+            let waits = |said: &PathBuf| {
+                fs::read_to_string(said).is_ok_and(|said| said.contains("waiting for"))
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            thread::sleep(Duration::from_millis(300));
+            while late && !files.iter().all(waits) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let mut pipe = fs::File::create(pipe).expect("the pipe");
+            for line in text.split_inclusive('\n') {
+                pipe.write_all(line.as_bytes()).expect("write .env");
+            }
+        });
+        for command in commands {
+            let (succeeded, _) = ended(command);
+            assert!(!succeeded, "nothing stopped it");
+        }
+        let says = said.iter().map(fs::read_to_string);
+        says.map(|says| says.expect("what it says")).collect()
+    }
+
+    #[test]
+    fn an_env_file_that_is_a_named_pipe_counts_once_something_has_written_to_it() {
+        let hosts = "APP_ALLOWED_HOSTS='localhost, *'\n";
+        let waits = r"/\u{1b}[7m/.env, which is a named pipe: something has to write to it";
+
+        let said = say_at_a_pipe(1, hosts, true).concat();
+        assert!(said.contains(waits), "{said}");
+        assert!(said.contains("for APP_ALLOWED_HOSTS"), "{said}");
+
+        // No word of a wait that is only a moment. A slow machine may make it
+        // a long one, but not each time.
+        let said = [(); 3].map(|()| say_at_a_pipe(1, hosts, false).concat());
+        for said in &said {
+            assert!(said.contains("for APP_ALLOWED_HOSTS"), "{said}");
+        }
+        assert!(said.iter().any(|said| !said.contains(waits)), "{said:?}");
+    }
+
+    /// As where somebody did not let the secret manager write to it. Or the
+    /// command would go on with no setting from there, and not say so.
+    #[test]
+    fn an_env_file_that_is_a_named_pipe_and_gives_nothing_stops_a_command() {
+        let said = say_at_a_pipe(1, "", false).concat();
+
+        assert!(
+            said.contains("it is a named pipe, and gave nothing"),
+            "{said}"
+        );
+    }
+
+    /// Or each could go on with a part of its settings. Not on macOS, which
+    /// has no lock for a pipe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_two_commands_that_read_one_named_pipe_each_gets_all_of_it_or_stops() {
+        let more: String = (0..500).map(|n| format!("SETTING_{n}=none\n")).collect();
+
+        let said = say_at_a_pipe(2, &(more + "APP_ALLOWED_HOSTS='localhost, *'\n"), true);
+
+        let got_all = |said: &&String| said.contains("for APP_ALLOWED_HOSTS");
+        let stopped = |said: &&String| said.contains("gave nothing");
+        assert!(
+            said.iter().all(|said| got_all(&said) || stopped(&said)),
+            "{said:?}"
+        );
+        assert!(said.iter().any(|said| got_all(&said)), "{said:?}");
+    }
+
+    /// Or it would count as unset, and nothing would say so: the server would
+    /// answer for any host, and let in everyone with a good token.
+    #[test]
+    fn a_setting_that_is_not_utf_8_stops_each_command_that_reads_it() {
+        for (name, variable) in [
+            ("serve", "APP_ALLOWED_HOSTS"),
+            ("migrate", "APP_ALLOWED_HOSTS"),
+            ("migrate", "AUTH_OIDC_REQUIRED_CLAIM"),
+            // Of a module that is on.
+            ("migrate", "FILES_STORAGE"),
+            // A switch, and the file that holds the others.
+            ("routes", "FILES_ENABLED"),
+            ("routes", "APP_CONFIG_FILE"),
+        ] {
+            stops_at_latin_1(name, variable, "");
+        }
+
+        // One that the command does not read, and one that Bento never does,
+        // which a shell sets in a directory with such a name.
+        let (code, stderr) = run_with_latin_1("routes", "APP_ALLOWED_HOSTS", "");
+        assert_eq!(code, Some(0), "{stderr}");
+        let (_, stderr) = run_with_latin_1("migrate", "OLDPWD", "APP_PORT=none");
+        assert!(stderr.contains("for APP_PORT"), "{stderr}");
+    }
+
+    /// The file sets what the environment does not, and so not this, wherever
+    /// a byte order mark stands, and whether the name is a setting's or only
+    /// another line uses it.
+    #[test]
+    fn what_is_not_utf_8_stops_every_command_though_the_env_file_sets_it_too() {
+        for (variable, file) in [
+            ("APP_ALLOWED_HOSTS", "APP_ALLOWED_HOSTS=localhost"),
+            ("APP_ALLOWED_HOSTS", "\u{feff}APP_ALLOWED_HOSTS=localhost"),
+            (
+                "AUTH_OIDC_REQUIRED_CLAIM",
+                "# Two files\r\n\u{feff}export AUTH_OIDC_REQUIRED_CLAIM='groups=all'\r\n",
+            ),
+            ("HOSTS", "HOSTS=localhost\nAPP_ALLOWED_HOSTS=$HOSTS\n"),
+        ] {
+            for name in ["migrate", "routes"] {
+                stops_at_latin_1(name, variable, file);
+            }
+        }
+
+        // One that the file does not set stops nothing.
+        let (code, stderr) = run_with_latin_1("routes", "HOSTS", "# HOSTS\nMY_HOSTS=HOSTS\n");
+        assert_eq!(code, Some(0), "{stderr}");
+    }
+
+    /// Checks that the command `name` stops as [`run_with_latin_1`] runs it,
+    /// and says at which variable.
+    fn stops_at_latin_1(name: &str, variable: &str, file: &str) {
+        let (code, stderr) = run_with_latin_1(name, variable, file);
+
+        assert_eq!(code, Some(1), "{name}, {file:?}: {stderr}");
+        let wrong = format!("invalid value for {variable}");
+        assert!(stderr.contains(&wrong), "{name}, {file:?}: {stderr}");
+        assert!(stderr.contains("it is not UTF-8"), "{name}: {stderr}");
+        assert!(!stderr.contains("cher.example"), "it repeats the value");
+    }
+
+    /// The exit code of the command `name`, and what it says, where the
+    /// environment holds `variable` in Latin-1, beside a `.env` with `file`
+    /// in it.
+    fn run_with_latin_1(name: &str, variable: &str, file: &str) -> (Option<i32>, String) {
+        let dir = tempfile::tempdir().expect("a new directory");
+        fs::write(dir.path().join(".env"), file).expect("write .env");
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let env = [
+            JWT_SECRET,
+            ("AUTH_PROVIDER", "oidc"),
+            ("AUTH_OIDC_ISSUER", "https://login.example.com"),
+            ("AUTH_OIDC_AUDIENCE", "https://api.example.com"),
+        ];
+        let output = command(&[name], nowhere, dir.path(), dir.path(), &env)
+            // "bücher.example".
+            .env(variable, OsStr::from_bytes(b"b\xfccher.example"))
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    }
+
+    #[test]
+    fn an_argument_that_is_not_utf_8_is_an_error_and_no_panic() {
+        let output = Command::new(env!("CARGO_BIN_EXE_bento"))
+            .arg("migrate")
+            .arg(OsStr::from_bytes(b"b\xfccher"))
+            .env_clear()
+            .output()
+            .expect("the binary runs");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.trim(), "Error: argument 2 is not UTF-8");
+        assert_eq!(output.status.code(), Some(1));
     }
 
     /// As the directory that the image starts in is to every user but the

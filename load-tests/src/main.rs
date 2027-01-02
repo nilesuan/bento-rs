@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         print!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
-    // As the program reads it.
+    // For this one setting, which has to be there. The program is stricter.
     dotenvy::dotenv().ok();
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
     server::allow_many_connections()?;

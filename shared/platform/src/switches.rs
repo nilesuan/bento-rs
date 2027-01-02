@@ -28,6 +28,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::environment::{Environment, SettingError};
+
 /// The file of switches, unless `APP_CONFIG_FILE` names another. A program
 /// without one goes by the variables and the defaults.
 pub const SWITCHES_FILE: &str = "app.toml";
@@ -147,6 +149,9 @@ pub enum SwitchError {
     Value { variable: String },
     #[error("{variable} is set, but {part} always runs, and has no switch: unset {variable}")]
     AlwaysOn { variable: String, part: String },
+    /// A value that is not UTF-8, as [`Environment::read`] finds it.
+    #[error(transparent)]
+    NotText(#[from] SettingError),
 }
 
 /// The variable of the switch of `module`: `FILES_ENABLED`.
@@ -160,12 +165,7 @@ impl Switches {
     pub fn from_env(
         modules: impl IntoIterator<Item = (&'static str, Runs)>,
     ) -> Result<Self, SwitchError> {
-        // What is not UTF-8 is set, and is no switch's `true` or `false`.
-        let lookup = |name: &str| {
-            let value = std::env::var_os(name)?;
-            Some(value.to_string_lossy().into_owned())
-        };
-        Self::from_lookup(modules, lookup, Path::new(""))
+        Environment::process().read(|lookup| Self::from_lookup(modules, lookup, Path::new("")))
     }
 
     /// Reads them through `lookup`, which returns the value of a variable if
