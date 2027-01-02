@@ -14,4 +14,11 @@ mod postgres {
     async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
         platform::testing::changes_refuse_edits(&pool, "features.changes").await;
     }
+
+    #[sqlx::test(migrator = "features_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn each_table_says_whose_rows_it_holds(pool: PgPool) {
+        let tables = features_infrastructure::TABLES;
+        platform::testing::tables_are_listed(&pool, "features", tables).await;
+    }
 }

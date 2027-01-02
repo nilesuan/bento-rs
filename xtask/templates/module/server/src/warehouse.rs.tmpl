@@ -20,6 +20,7 @@ impl Module for Warehouse {
         Manifest::new("warehouse")
             .access(warehouse_domain::authorization::MODULE_ACCESS)
             .migrations(&warehouse_infrastructure::MIGRATOR)
+            .tables(warehouse_infrastructure::TABLES)
     }
 
     async fn build(&self, host: Host) -> anyhow::Result<Parts<WarehouseQuery, WarehouseMutation>> {

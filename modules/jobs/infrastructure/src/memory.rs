@@ -172,6 +172,7 @@ fn with(
         passed_over_at,
     )
     .with_unique_key(job.unique_key())
+    .in_tenant(job.tenant())
 }
 
 /// [`UniqueKeys`] kept in memory, for tests and for running the server

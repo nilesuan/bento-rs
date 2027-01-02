@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::{
     Claimed, ColumnName, EncryptedColumn, Encryption, Protected, SignedTable, Unopened, Why,
     cipher::{DataKey, DataSecret, Place, Standing},
+    names_no_tenant,
     renew::Tending,
 };
 use crate::{
@@ -76,9 +77,19 @@ const BEGIN_MAKE: &str = "BEGIN; \
 /// error, and does not go on without the rows that they hide. A start needs
 /// none of them, so it does not end there. And no trigger waits for the end
 /// of the transaction, by when nobody reads any more what it made of a row.
-pub(super) const BEGIN_CHANGE: &str = "BEGIN; \
+const BEGIN_CHANGE: &str = "BEGIN; \
      SET CONSTRAINTS ALL IMMEDIATE; \
      SET LOCAL row_security = off; \
+     SET LOCAL statement_timeout = '5s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '5s'";
+
+/// As [`BEGIN_CHANGE`], where the tables have row policies: Bento's own, which
+/// hide nothing from a transaction for every tenant. A server with tenants
+/// starts only where a table has no other ([`tenants::check_apart`]).
+///
+/// [`tenants::check_apart`]: crate::tenants::check_apart
+const BEGIN_CHANGE_ACROSS_TENANTS: &str = "BEGIN; \
+     SET CONSTRAINTS ALL IMMEDIATE; \
      SET LOCAL statement_timeout = '5s'; \
      SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
@@ -598,7 +609,7 @@ impl ModuleKeys {
         let module = self.0.module;
         let is_there: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(self.changes())
-            .fetch_one(self.0.database.writer())
+            .fetch_one(self.0.database.of_the_deployment().writer())
             .await
             .map_err(|error| self.failed(error))?;
         if is_there {
@@ -643,7 +654,7 @@ impl ModuleKeys {
             query = query.bind(number);
         }
         query
-            .fetch_one(self.0.database.writer())
+            .fetch_one(self.0.database.across_tenants().writer())
             .await
             .map_err(|error| self.failed(error))
     }
@@ -791,7 +802,9 @@ impl ModuleKeys {
             related: None,
             principal: None,
         };
-        let mut tx = self.begin(BEGIN_MAKE).await?;
+        // The key is the deployment's, one for all its tenants.
+        let own = self.0.database.of_the_deployment();
+        let mut tx = self.begin_on(&own, BEGIN_MAKE).await?;
         // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
         let mut insert = QueryBuilder::<Postgres>::new(format!(
             "INSERT INTO {module}.data_keys (id, version, locked_key, created_at) \
@@ -818,13 +831,34 @@ impl ModuleKeys {
         Ok(true)
     }
 
-    /// Begins a transaction on the writer, with the limits that `begin` sets.
+    /// Begins a transaction on the writer that goes over the rows of every
+    /// tenant, with the limits that `begin` sets.
     pub(super) async fn begin(
         &self,
         begin: &'static str,
     ) -> Result<Transaction<'static, Postgres>, KeysError> {
-        let writer = self.0.database.writer();
-        writer
+        self.begin_on(&self.0.database.across_tenants(), begin)
+            .await
+    }
+
+    /// As [`begin`](Self::begin), for one that changes a version, or writes
+    /// rows anew.
+    pub(super) async fn begin_change(&self) -> Result<Transaction<'static, Postgres>, KeysError> {
+        self.begin(if self.0.database.has_tenants() {
+            BEGIN_CHANGE_ACROSS_TENANTS
+        } else {
+            BEGIN_CHANGE
+        })
+        .await
+    }
+
+    async fn begin_on(
+        &self,
+        database: &Database,
+        begin: &'static str,
+    ) -> Result<Transaction<'static, Postgres>, KeysError> {
+        database
+            .writer()
             .begin_with(begin)
             .await
             .map_err(|error| self.failed(error))
@@ -1113,7 +1147,8 @@ impl ModuleKeys {
     }
 
     async fn read_through_the_pool(&self) -> Result<Versions, KeysError> {
-        let mut tx = self.begin(BEGIN_READ).await?;
+        let own = self.0.database.of_the_deployment();
+        let mut tx = self.begin_on(&own, BEGIN_READ).await?;
         let read = self.read(&mut tx).await?;
         tx.commit().await.map_err(|error| self.failed(error))?;
         Ok(read)
@@ -1234,6 +1269,9 @@ fn place(column: &EncryptedColumn, row: Uuid, ties: &[Tie<'_>]) -> Result<Place,
     ];
     for tie in column.ties {
         let (_, value) = ties.iter().find(|(name, _)| name == tie).ok_or(*tie)?;
+        if names_no_tenant(tie, *value) {
+            continue;
+        }
         parts.push(tie.as_bytes());
         // So that a null is no empty text.
         parts.push(if value.is_some() { b"value" } else { b"null" });
@@ -2130,6 +2168,50 @@ pub(super) mod tests {
         }
         let forgotten = opened(&[address, hers], &[address]);
         assert_eq!(forgotten, Some(Why::NotTied("owner_id")));
+    }
+
+    /// What was written before there were tenants opens beside the zeros that
+    /// its row has had since, and what is a tenant's in no other's row.
+    #[test]
+    fn a_value_is_tied_to_its_rows_tenant_once_there_is_one() {
+        const BEFORE: EncryptedColumn =
+            EncryptedColumn::new("things.things", "link").tied_to(&["owner_id"]);
+        const SINCE: EncryptedColumn =
+            EncryptedColumn::new("things.things", "link").tied_to(&["owner_id", "tenant_id"]);
+        let root = RootKeys::random();
+        let (row, owner) = (Uuid::now_v7(), Uuid::now_v7());
+        let live = version(&root, 1, Standing::Live);
+        let Version::Open(_, key) = &live else {
+            panic!("it is open");
+        };
+        let key = Arc::clone(key);
+        let keys = opener(EncryptionMode::On, [(1, live)]);
+        let hers = ("owner_id", Some(owner.as_bytes().as_slice()));
+        let (nil, acme, globex) = (Uuid::nil(), Uuid::now_v7(), Uuid::now_v7());
+        let of = |tenant: &'static str, id: Option<&Uuid>| {
+            let id = id.map(|id| id.as_bytes().to_vec());
+            (tenant, id)
+        };
+        let opened = |written: &EncryptedColumn, whose: Option<&Uuid>, read: Option<&Uuid>| {
+            let (written_in, read_in) = (of("tenant_id", whose), of("tenant_id", read));
+            let ties = [hers, (written_in.0, written_in.1.as_deref())];
+            let place = place(written, row, &ties).expect("its ties");
+            let sealed = key.values.seal(&place, b"a link");
+            let ties = [hers, (read_in.0, read_in.1.as_deref())];
+            why(keys.row(row, 1).tied_to(&ties).open(&SINCE, &sealed))
+        };
+
+        for nobodys in [None, Some(&nil)] {
+            assert_eq!(opened(&BEFORE, None, nobodys), None);
+            assert_eq!(opened(&SINCE, nobodys, Some(&nil)), None);
+            let taken = opened(&SINCE, nobodys, Some(&acme));
+            assert_eq!(taken, Some(Why::Changed(1)));
+            let let_go = opened(&SINCE, Some(&acme), nobodys);
+            assert_eq!(let_go, Some(Why::Changed(1)));
+        }
+        assert_eq!(opened(&SINCE, Some(&acme), Some(&acme)), None);
+        let moved = opened(&SINCE, Some(&acme), Some(&globex));
+        assert_eq!(moved, Some(Why::Changed(1)));
     }
 
     #[test]

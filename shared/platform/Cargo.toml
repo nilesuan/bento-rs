@@ -20,6 +20,8 @@ testing = ["tokio/io-util"]
 kernel.workspace = true
 async-trait.workspace = true
 aws-lc-rs.workspace = true
+# The stream that a statement answers with, in a tenant's transaction.
+futures-util.workspace = true
 opentelemetry.workspace = true
 opentelemetry-appender-tracing.workspace = true
 opentelemetry-otlp.workspace = true

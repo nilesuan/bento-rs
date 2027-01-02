@@ -1,5 +1,7 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
+mod connections;
+
 use std::{
     collections::BTreeMap,
     env, fmt,
@@ -16,7 +18,8 @@ use std::{
 };
 
 use kernel::{
-    AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
+    AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TenantId, TimeAndId,
+    Timestamp,
 };
 use sqlx::{
     AssertSqlSafe, Connection as _, Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder,
@@ -38,9 +41,13 @@ use tokio::{
 };
 use tracing::instrument::WithSubscriber as _;
 
+use connections::Rows;
+pub use connections::{Connections, Held};
+
 use crate::{
     cache::{Cache, Namespaced},
     config::is_loopback,
+    tenants,
 };
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
@@ -56,29 +63,143 @@ use crate::{
 ///   too: `framework` runs a request there while its caller has just written,
 ///   so that their lists show what they wrote ([`ReadYourWrites`]).
 ///
+/// Both give [`Connections`], which take the calls that sqlx's `&PgPool` does.
+///
+/// While tenants are on, they read and write the rows of whom the task works
+/// for alone, which `framework` says of each request and each job
+/// ([`tenants::working_for`]). Two kinds of code want other rows, and say so by
+/// name:
+///
+/// - [`of_the_deployment`](Self::of_the_deployment), for tables that hold no
+///   tenant's rows, such as people's accounts, whoever is served;
+/// - [`across_tenants`](Self::across_tenants), for what goes over everybody's,
+///   such as the renewal of keys. It is where to look in a review.
+///
 /// Cloning is cheap: both are handles to shared pools.
 #[derive(Debug, Clone)]
 pub struct Database {
     writer: PgPool,
     reader: PgPool,
+    tenants: Tenants,
+}
+
+/// Whether there are tenants, and whose rows a [`Database`] then gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tenants {
+    Off,
+    /// Those of whom the task works for.
+    OfTheTask,
+    /// These, whomever the task works for.
+    Only(Rows),
 }
 
 impl Database {
     pub fn new(writer: PgPool, reader: PgPool) -> Self {
-        Self { writer, reader }
+        Self {
+            writer,
+            reader,
+            tenants: Tenants::Off,
+        }
     }
 
-    pub fn writer(&self) -> &PgPool {
-        &self.writer
+    /// The writer's connections.
+    pub fn writer(&self) -> Connections<'_> {
+        Connections::new(&self.writer, self.rows())
     }
 
-    /// The replica, or the writer when there is none, or when the task
-    /// runs within [`reading_from_writer`].
-    pub fn reader(&self) -> &PgPool {
-        if FROM_WRITER.try_with(|_| ()).is_ok() {
+    /// The replica's connections, or the writer's when there is none, or
+    /// when the task runs within [`reading_from_writer`].
+    pub fn reader(&self) -> Connections<'_> {
+        let pool = if FROM_WRITER.try_with(|_| ()).is_ok() {
             &self.writer
         } else {
             &self.reader
+        };
+        Connections::new(pool, self.rows())
+    }
+
+    /// The tenant whose rows these are, as the column `tenant_id` has it: all
+    /// zeros for the deployment's own. An adapter that signs a new row, or
+    /// ties a value to what it holds, writes the column itself, with this;
+    /// for any other, its default does. Fails where nobody said whom the task
+    /// works for, and [across tenants](Self::across_tenants), where a row may
+    /// be anybody's.
+    pub fn tenant_id(&self) -> Result<Uuid, AppError> {
+        match self.rows() {
+            Rows::Deployments => Ok(Uuid::nil()),
+            Rows::Tenants(tenant) => Ok(tenant.as_uuid()),
+            Rows::Everyones => Err(AppError::internal(
+                "a new row is somebody's, and this works across tenants",
+            )),
+            Rows::Unsaid => Err(AppError::internal(
+                "nobody said whom this task works for, so whose row is meant",
+            )),
+        }
+    }
+
+    fn rows(&self) -> Rows {
+        match self.tenants {
+            Tenants::Off => Rows::Deployments,
+            Tenants::Only(rows) => rows,
+            Tenants::OfTheTask => match tenants::works_for() {
+                Some(tenants::Whom::Tenant(tenant)) => Rows::Tenants(tenant),
+                Some(tenants::Whom::Deployment) => Rows::Deployments,
+                None => Rows::Unsaid,
+            },
+        }
+    }
+
+    /// The same database, in a deployment that has tenants: each statement
+    /// reads and writes the rows of whom the task works for, and fails where
+    /// nobody said whom.
+    #[must_use]
+    pub fn with_tenants(self) -> Self {
+        Self {
+            tenants: Tenants::OfTheTask,
+            ..self
+        }
+    }
+
+    /// Whether the deployment has tenants, and Postgres hides their rows.
+    pub fn has_tenants(&self) -> bool {
+        self.tenants != Tenants::Off
+    }
+
+    /// The same database, whomever the task works for: for tables that hold
+    /// no tenant's rows, or of one that has some, the deployment's own.
+    #[must_use]
+    pub fn of_the_deployment(&self) -> Self {
+        self.only(Rows::Deployments)
+    }
+
+    /// The same database, with the rows of `tenant` alone, whomever the task
+    /// works for.
+    #[must_use]
+    pub fn of_tenant(&self, tenant: TenantId) -> Self {
+        self.only(Rows::Tenants(tenant))
+    }
+
+    /// The same database, with everybody's rows, the deployment's own among
+    /// them: for what goes over them all, and compares whose each is where it
+    /// matters. Only tables that say they are
+    /// [looked up across tenants](tenants::Table::looked_up_across) give
+    /// them. Any other answers with an error.
+    ///
+    /// Name the tenant in each `INSERT` here: there is none to fill in.
+    #[must_use]
+    pub fn across_tenants(&self) -> Self {
+        self.only(Rows::Everyones)
+    }
+
+    fn only(&self, rows: Rows) -> Self {
+        let tenants = match self.tenants {
+            // All rows are the deployment's then, and nothing hides any.
+            Tenants::Off => Tenants::Off,
+            Tenants::OfTheTask | Tenants::Only(_) => Tenants::Only(rows),
+        };
+        Self {
+            tenants,
+            ..self.clone()
         }
     }
 }
@@ -86,10 +207,7 @@ impl Database {
 /// One pool for both: a database without a replica.
 impl From<PgPool> for Database {
     fn from(pool: PgPool) -> Self {
-        Self {
-            writer: pool.clone(),
-            reader: pool,
-        }
+        Self::new(pool.clone(), pool)
     }
 }
 
@@ -1491,18 +1609,18 @@ impl ChangeRow {
 /// a time. Each filter has its index: `(actor_id, changed_at, id)`, and so
 /// on; a resource is looked for in `resource` and in `related`.
 pub async fn list_changes(
-    pool: &PgPool,
+    connections: Connections<'_>,
     table: &'static str,
     filter: &ChangeFilter,
     page: &PageRequest,
 ) -> Result<Page<Change>, AppError> {
-    list_changes_in(pool, table, None, filter, page).await
+    list_changes_in(connections, table, None, filter, page).await
 }
 
 /// As [`list_changes`], where `table` was put together from names in code,
 /// and of one `action` alone, if it is given.
 pub(crate) async fn list_changes_in(
-    pool: &PgPool,
+    connections: Connections<'_>,
     table: &str,
     action: Option<&str>,
     filter: &ChangeFilter,
@@ -1539,7 +1657,7 @@ pub(crate) async fn list_changes_in(
     push_page(&mut query, page, ("changed_at", "id"), filtered)?;
     let rows = query
         .build_query_as::<ChangeRow>()
-        .fetch_all(pool)
+        .fetch_all(connections)
         .await
         .map_err(AppError::internal)?;
     page.try_page(rows, ChangeRow::into_change, Change::sort_key)
@@ -1570,8 +1688,8 @@ pub(crate) mod tests {
     const GRACE: Uuid = Uuid::from_u128(2);
 
     /// The host of the database `pool` connects to.
-    fn host(pool: &PgPool) -> String {
-        pool.connect_options().get_host().to_owned()
+    fn host(connections: Connections<'_>) -> String {
+        connections.pool().connect_options().get_host().to_owned()
     }
 
     /// A cache that keeps entries in memory, and fails every command while

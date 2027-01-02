@@ -103,7 +103,7 @@ mod postgres {
                 .expect("the databases");
             for (module, migrator) in program.migrations() {
                 let module = resources.module(module).expect("a module");
-                database::migrate(module.database.writer(), &[migrator])
+                database::migrate(module.database.writer().pool(), &[migrator])
                     .await
                     .expect("the writer's schema");
             }

@@ -239,6 +239,7 @@ impl ModuleKeys {
         let conn = self.0.database.writer().acquire().await;
         let mut conn = conn.map_err(AppError::internal)?;
         let (found, _) = self.search(&mut conn, &wanted, versions, false).await?;
+        conn.done().await.map_err(AppError::internal)?;
         Ok(found.holding)
     }
 

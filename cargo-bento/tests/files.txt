@@ -70,6 +70,10 @@ modules/orders/infrastructure/Cargo.toml
 modules/orders/infrastructure/build.rs
 modules/orders/infrastructure/migrations/20261204000002_create_orders.sql
 modules/orders/infrastructure/migrations/20261216055250_create_changes.sql
+modules/orders/infrastructure/migrations/20261231235805_say_whose_each_order_is.sql
+modules/orders/infrastructure/migrations/20261231235806_index_orders_by_tenant.sql
+modules/orders/infrastructure/migrations/20261231235807_say_whose_each_change_is.sql
+modules/orders/infrastructure/migrations/20261231235808_index_changes_by_tenant.sql
 modules/orders/infrastructure/sqlx.toml
 modules/orders/infrastructure/src/customers.rs
 modules/orders/infrastructure/src/lib.rs
