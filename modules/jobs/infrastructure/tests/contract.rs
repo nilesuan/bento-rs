@@ -1259,6 +1259,10 @@ mod keys {
 
         let err = taken.expect_err("no job is queued");
         assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(
+            platform::busy::is_busy(&err),
+            "a request gets a 503: {err:?}"
+        );
         assert_eq!(
             keys.take(SWEEP, key, first, now, until)
                 .await

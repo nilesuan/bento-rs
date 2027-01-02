@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use jobs_domain::JobId;
 use kernel::{AppError, TimeDelta};
+use platform::busy::OutOfTime;
 use tokio::time::Instant;
 
 /// How long a dispatch waits for another to queue the job that holds its
@@ -40,10 +41,11 @@ impl Wait {
     pub(crate) async fn for_the_queuing_of(&mut self, holder: JobId) -> Result<(), AppError> {
         let left = LONGEST.saturating_sub(self.since.elapsed());
         if left.is_zero() {
-            return Err(AppError::internal(format!(
+            let cause = format!(
                 "job {holder}, which holds the same unique key, was still being queued after {}s",
                 LONGEST.as_secs()
-            )));
+            );
+            return Err(AppError::internal(OutOfTime(cause)));
         }
         tokio::time::sleep(self.next.min(left)).await;
         self.next = (self.next * 2).min(AT_MOST);

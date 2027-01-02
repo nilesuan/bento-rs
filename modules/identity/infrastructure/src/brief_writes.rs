@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kernel::AppError;
 use platform::{
+    busy::OutOfTime,
     database::Database,
     telemetry,
     tenants::{Whom, working_for},
@@ -59,9 +60,9 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
         tokio::time::timeout(LONGEST, work)
             .await
             .unwrap_or_else(|_| {
-                Err(AppError::internal(format!(
-                    "the identity module's database did not answer within {LONGEST:?}"
-                )))
+                let cause =
+                    format!("the identity module's database did not answer within {LONGEST:?}");
+                Err(AppError::internal(OutOfTime(cause)))
             })
     };
     let work = working_for(Whom::Deployment, work);
@@ -74,9 +75,21 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use kernel::TenantId;
-    use platform::tenants::works_for;
+    use platform::{busy::is_busy, tenants::works_for};
+    use tokio::time::Instant;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn what_gets_no_answer_is_given_up_as_by_a_server_that_is_busy() {
+        let began = Instant::now();
+
+        let given_up = to_its_end(std::future::pending::<Result<(), AppError>>()).await;
+
+        assert_eq!(began.elapsed(), LONGEST);
+        let err = given_up.unwrap_err();
+        assert!(is_busy(&err), "a request gets a 503: {err:?}");
+    }
 
     #[tokio::test]
     async fn what_it_runs_works_for_the_deployment_whoever_asked() {

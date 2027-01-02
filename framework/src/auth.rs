@@ -14,7 +14,7 @@ use kernel::{Actor, AppError, ErrorKind};
 use platform::tenants::{Whom, working_for};
 use web::ApiError;
 
-use crate::tenants::for_the_deployment;
+use crate::{busy, tenants::for_the_deployment};
 
 /// Where the caller's address comes from, for policies that test
 /// `request:SourceIp`.
@@ -98,7 +98,13 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
                     Actor::anonymous()
                 }
                 Err(err) if err.kind() == ErrorKind::Internal => {
-                    return ApiError(err).into_response();
+                    let is_busy = web::is_busy(&err);
+                    let mut response = ApiError(err).into_response();
+                    if is_busy {
+                        // It has not begun, whatever it was to do.
+                        busy::ask_again_later(&mut response);
+                    }
+                    return response;
                 }
                 Err(err) => {
                     without_account = Some(WithoutAccount(Arc::new(err)));

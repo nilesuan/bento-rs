@@ -14,7 +14,8 @@
 //! migrates too; and `migrate` fails on just the states said to stop it.
 //! About `has_migrated`: it tells a module that has migrated from one that
 //! has not, or whose first migration failed, whatever the login may do in
-//! the module's schema.
+//! the module's schema. About `is_busy`: it tells a wait that the pool or
+//! Postgres gave up from what Postgres refuses (ADR 0248).
 //! Ignored by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -28,9 +29,12 @@ use std::{
 };
 
 use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
-use platform::database::{
-    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, has_migrated,
-    migrate, migration_status, push_page,
+use platform::{
+    busy::is_busy,
+    database::{
+        MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, has_migrated,
+        migrate, migration_status, push_page,
+    },
 };
 use sqlx::{
     PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
@@ -945,5 +949,39 @@ mod postgres {
                 "{becomes}: {migrated:?}"
             );
         }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_wait_that_is_given_up_is_a_busy_database_and_what_it_refuses_is_not(pool: PgPool) {
+        let table = sqlx::raw_sql("CREATE TABLE held (id int)");
+        table.execute(&pool).await.unwrap();
+        let mut lock = pool.begin().await.unwrap();
+        let locked = sqlx::raw_sql("LOCK TABLE held").execute(&mut *lock).await;
+        locked.unwrap();
+        let mut other = pool.acquire().await.unwrap();
+
+        // What a failed one sets is undone with it.
+        for (statement, busy) in [
+            ("SET lock_timeout = '50ms'; SELECT id FROM held", true),
+            ("SET statement_timeout = '50ms'; SELECT id FROM held", true),
+            ("SELECT 1; LOCK TABLE held NOWAIT", true),
+            ("SELECT id FROM gone", false),
+            ("SELECT 1 / 0", false),
+            // As a server does that stops. It is the last on its connection.
+            ("SELECT pg_terminate_backend(pg_backend_pid())", false),
+        ] {
+            let refused = sqlx::raw_sql(statement).execute(&mut *other).await;
+            let refused = refused.expect_err(statement);
+            assert_eq!(is_busy(&refused), busy, "{statement}: {refused}");
+        }
+
+        let full = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let _held = full.acquire().await.unwrap();
+        let no_connection = full.acquire().await.expect_err("it has one alone");
+        assert!(is_busy(&no_connection), "{no_connection}");
     }
 }
