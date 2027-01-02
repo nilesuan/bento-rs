@@ -123,7 +123,7 @@ fn manifest(&self) -> Manifest {
 
 and, on the parts that `build` returns, `.job_handlers(use_cases.job_handlers())`. That is all: no route, no use case and no policy.
 
-**Think twice before you make the job [unique by a key](run-work-in-the-background.md#a-job-unique-by-a-key)**, such as the parcel's id. It saves work when ten webhooks of one parcel come at once. But news that comes while the job already runs is dropped then, though the job may have asked the carrier a moment too early.
+**Think twice before you make the job [unique by a key](run-work-in-the-background.md#a-job-unique-by-a-key)**, such as the parcel's id. It saves work when ten webhooks of one parcel come at once. But news that comes while the job already runs is dropped then, though the job may have asked the carrier a moment too early. On SQS and RabbitMQ, so is what comes in the hour after a worker stopped just as it ended that job, before it freed the key. The sender gets `accepted` all the same, and does not send it again.
 
 ## 3. Test it
 
